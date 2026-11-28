@@ -1345,9 +1345,8 @@ screens: `opus-5.5` · 8; packaging: `gpt-6.1-sol` · 8.
     log, and the next launch says the app quit unexpectedly and offers
     the log, as the backend's crash log does today. Implementation ·
     `gpt-6.1-sol` · 8.
-  These two gate the bridge release (S5.5). Whether the opt-in beta may
-  start before S4.M1 is the owner's call
-  ([Questions](#questions-for-the-owner)).
+  S4.M1 gates the opt-in beta (S5.4) and so the bridge release; S4.M2
+  gates the bridge release (S5.5) (D17, R5).
 
 ### Phase 5: one switch
 
@@ -1362,9 +1361,10 @@ installer signed by our workflows, W with WC-4.2; c: Linux packages, L5);
 S5.2 the updater wired, its UI and the second feed on all three, the
 release scripts and the `videorc-release` skill (L2); S5.3 a week on the
 signed builds, Electron and GPUI back to back (the owner on macOS, the
-contributors on Windows, ogre on Linux); S5.4 the opt-in beta on all three
-at once (it may start without the room, D9); S5.5 the bridge release on all
-three. About 14 slices. Every release slice: Release · `fable-5.1` · 10.
+contributors on Windows, ogre on Linux); S5.4 the opt-in beta, opened per
+platform as each passes its gates, macOS first (D17; it may start without
+the room, D9, and waits for S4.M1); S5.5 the bridge release on all three at
+once. About 14 slices. Every release slice: Release · `fable-5.1` · 10.
 
 **Not blocking the switch (D15, 2026-11-28):** the cloud comparison checks
 of `smoke:cloud-parity` (the other cloud smokes already pass on GPUI), the
@@ -1378,10 +1378,12 @@ block it.
 marked **owner** can only be done by the owner; agents prepare it and
 stop.
 
-1. Phases 3 and 4 done per platform: the proof sweep has a passing record
-   for every line, and the phase gate runs green (`smoke:local-gates` on
-   macOS, plan 257's matrix on ogre, `smoke:local-gates:windows` on both
-   PCs).
+1. Phases 3 and 4 done per platform, S4.M1 (the session outlives an app
+   crash) included: the proof sweep has a passing record for every line,
+   and the phase gate runs green (`smoke:local-gates` on macOS, plan 257's
+   matrix on ogre, `smoke:local-gates:windows` on both PCs). The steps
+   below run per platform; the beta opens on each platform as that
+   platform's steps are done, macOS first (D17, R1).
 2. A candidate commit is picked, and S5.0 regenerates the parity list
    again at that commit (the 2026-11-28 list is already behind: Electron
    still gains UI changes each day).
@@ -1405,16 +1407,15 @@ stop.
    workflow (S5.1b); the second feed is created on videorc.com and R2.
 8. S5.3: a week on the signed builds (**owner** on macOS, the contributors
    on Windows, ogre on Linux).
-9. **Owner:** S5.4, the opt-in beta, published by the owner.
+9. **Owner:** S5.4, the opt-in beta, published by the owner per platform
+   as that platform's steps 1 to 8 are done (macOS first; D17).
 
-**D15 at the bridge release (review 2026-11-28).** D15 is right for the
-opt-in beta: a streamer who uses HTML banners can simply not opt in. The
-bridge release (S5.5) moves every install, and with it the streamers who
-use an HTML banner today would lose it with no way back but a manual
-download. Before S5.5 either the page host ships, or the bridge build
-leaves an install that has an HTML banner on Electron's feed until it
-does. Which one is the owner's call
-([Questions](#questions-for-the-owner)).
+**D15 at the bridge release (review 2026-11-28; decided 2026-11-28, D17
+R3).** D15 is right for the opt-in beta: a streamer who uses HTML banners
+can simply not opt in. The bridge release (S5.5) moves every install, and
+with it the streamers who use an HTML banner today would lose it with no
+way back but a manual download. So the bridge build leaves an install that
+has an HTML banner on Electron's feed until the page host ships.
 
 ### Phase 6: delete Electron
 
@@ -1740,7 +1741,7 @@ switches without Windows.
 | The update from Electron into the GPUI app fails | S5.0 proves it on all three before any release slice; the fallback is a one-time manual download |
 | The Developer ID certificate expires on 2027-02-01, before the earliest switch | Renew it and the Videorc Camera profile before the bridge release (`docs/releases/macos-signing.md`) |
 | Two UIs maintained for months | D7's rule and a fixed end: Electron bug fixes only from the GPUI beta |
-| A crash of the GPUI app ends the take and the stream, where Electron's window crash did not (review 2026-11-28) | S4.M1 and S4.M2 in Phase 4; a smoke that kills only the app while live; they gate the bridge release |
+| A crash of the GPUI app ends the take and the stream, where Electron's window crash did not (review 2026-11-28) | S4.M1 and S4.M2 in Phase 4; a smoke that kills only the app while live; S4.M1 gates the opt-in beta and the bridge release, S4.M2 the bridge release |
 | Ticks that prove the look and not the behaviour (review 2026-11-28) | The proof sweep writes a record per line and platform; the switch counts records, not ticks; the kit's accessibility gaps are fixed before the sweep |
 | `main` goes red, or the backend regresses, unseen: no GitHub run finishes on `main` at this merge rate (review 2026-11-28) | A side-branch run of the whole CI after each batch, a nightly backend suite, and a queue that stops on two red checks ([Merging without blocking](#merging-without-blocking)) |
 | The Windows preview is not started and has no lane (review 2026-11-28) | Route (d) first by our lanes, S0.2c on the real element, then D12 ([Phase 2](#phase-2-the-shell-on-all-three-platforms)) |
@@ -1786,7 +1787,10 @@ recommended; the rest are the recommended defaults.
   Windows and Linux reach parity before anyone switches, so the Windows and
   Linux preview routes (S0.2, S0.3) and their spikes are on the critical
   path, and Phases 2 to 5 run each platform side by side
-  ([Phases](#phases-and-slices)). **The hardware it needs:**
+  ([Phases](#phases-and-slices)). _Amended 2026-11-28 (D17, R1): the
+  opt-in beta (S5.4) opens on a platform as soon as that platform passes
+  its own gates, macOS first; the switch for everyone, the bridge release
+  (S5.5), stays one release for all three._ **The hardware it needs:**
   - **Windows: the two contributors' own PCs.** Windows 11 x64 on real
     hardware (no VM), no waiver; ideally one with integrated and one with
     discrete graphics, and at least one display above 100 % scale. Their
@@ -1823,7 +1827,9 @@ recommended; the rest are the recommended defaults.
 - **D12. Windows preview route. Decided 2026-11-23: taken on S0.2's
   numbers;** if they allow, (a), a native view for Windows contributed to
   GPUI, with (d) CPU frames as the fallback for machines without a shared
-  texture. The pick itself waits for S0.2c.
+  texture. The pick itself waits for S0.2c. _Amended 2026-11-28 (D17,
+  R2): Windows switches on route (d), CPU frames over shared memory; route
+  (a), the native view, comes later only if real-PC numbers ask for it._
 - **D13. The bar for text and accessibility at the switch. Decided
   2026-11-23:** IME, colour emoji, inline emotes, selectable chat and Notes
   text, and screen-reader names on every control are required on all three
@@ -1834,7 +1840,11 @@ recommended; the rest are the recommended defaults.
   CI.** The owner: "Don't wait for CI builds on GitHub. Forget about
   GitHub. Do tests your way so you can see that it is working, and push it
   through." The rule is under [Merging without
-  blocking](#merging-without-blocking).
+  blocking](#merging-without-blocking). _Amended 2026-11-28 (D17, R4): for
+  JS and docs PRs the steward also reads GitHub's two-minute jobs (JS
+  checks, Node logic tests, Desktop tests 1 to 4); when they are green at
+  the head, the author need not run the full JS and desktop suites on the
+  Mac. The macOS Rust job is still not waited for._
 - **D15. What the switch waits for. Decided 2026-11-28:** it does not wait
   for the 31 cloud comparison checks, the HTML banner page host (CEF) or
   the S7a/S13a re-spec; they are follow-ups. Phase 4 and Phase 5 (minus
@@ -1843,6 +1853,24 @@ recommended; the rest are the recommended defaults.
 - **D16. The honest HTML-banner state. Decided 2026-11-28:** until the page
   host ships, the GPUI app shows "HTML banners come in a later update" for
   an HTML banner (kit components, no text links, both themes).
+- **D17. The owner's answers to the 2026-11-28 review (R1 to R5). Decided
+  2026-11-28:**
+  - **R1, yes: the opt-in beta opens per platform** as each passes its
+    gates (macOS first). The bridge release, the switch for everyone,
+    stays one release for all three (amends D8; S5.4, S5.5).
+  - **R2, yes: Windows switches on route (d),** the CPU-frame preview; the
+    native route (a) comes later only if real-PC numbers ask for it
+    (amends D12).
+  - **R3: installs that use an HTML banner stay on Electron at the bridge
+    release** until the page host ships: the bridge build leaves such an
+    install on Electron's feed (amends D15's reach at S5.5).
+  - **R4, yes: the steward reads GitHub's two-minute JS jobs** for JS and
+    docs PRs, so authors need not run the full JS and desktop suites on
+    the Mac when those jobs are green at the head; the macOS Rust job is
+    still not waited for (amends D14).
+  - **R5: the opt-in beta waits for S4.M1** (the session outlives an app
+    crash). The beta is not published before it, and S4.M1 also gates the
+    bridge release, as S4.M2 does.
 
 ## Questions for the owner
 
@@ -1859,31 +1887,12 @@ do, not to decide:
   2026-11-28)._
 - **Xcode's Metal Toolchain** on this Mac before the first release build.
 
-**Questions the 2026-11-28 review leaves for the owner.** None of them is
-decided here; each changes a decision that is the owner's.
-
-- **R1. May the opt-in beta start per platform?** D8 says all three switch
-  together and S5.4 says the beta starts on all three at once. macOS is
-  far ahead of Windows. The switch (S5.5, the bridge release) can stay
-  one release for all three while the opt-in beta opens on a platform as
-  soon as that platform's gates pass. That brings real streamers' reports
-  on macOS weeks sooner and changes nothing for anyone who does not opt
-  in.
-- **R2. D12: may Windows switch on route (d)?** Route (d) (CPU frames
-  over shared memory) is needed in every outcome and is already better
-  than Electron's Windows preview. Route (a) (the native view) needs GPUI
-  patch three of four and weeks of contributor time. The proposal: (d)
-  for the switch, (a) afterwards if S0.2c's numbers on the real app ask
-  for it.
-- **R3. D15 at the bridge release:** ship the HTML banner page host
-  before S5.5, or leave installs that use an HTML banner on Electron
-  until it ships?
-- **R4. D14: may the steward read GitHub's two-minute JS jobs** instead
-  of the author running the Node and desktop tests on this Mac? It
-  removes the heaviest JS load from the Mac and would have caught #2595.
-  The macOS Rust job is still not waited for.
-- **R5. May the opt-in beta start before S4.M1** (the session outliving
-  an app crash), with the gap named in the beta's notes?
+**Questions the 2026-11-28 review asked, answered the same day (D17).**
+R1 (the opt-in beta per platform): yes. R2 (Windows on route (d)): yes. R3
+(HTML banners at the bridge release): those installs stay on Electron until
+the page host ships. R4 (the steward reads GitHub's two-minute JS jobs):
+yes. R5 (the beta before S4.M1): no, it waits for S4.M1. Nothing is left
+open for the owner here.
 
 ## STOP conditions
 
