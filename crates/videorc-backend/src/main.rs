@@ -189,6 +189,7 @@ mod metal_compositor;
 mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
+mod microphone_reference;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
