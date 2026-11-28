@@ -156,11 +156,14 @@ export const CAPTURE_DECAY_RETENTION_POINTS = Object.freeze([
   })
 ])
 
-/** The retention points with evidence: the GPUI presenter reports no import counters. */
-export function retentionPointsFor({ appOwnsSurface = false } = {}) {
-  return appOwnsSurface
-    ? CAPTURE_DECAY_RETENTION_POINTS.filter((point) => point.id !== 'nativePreviewPresenterImports')
-    : CAPTURE_DECAY_RETENTION_POINTS
+/**
+ * The retention points with evidence. Both presenters report their cached
+ * IOSurface imports (Electron's native-preview presenter and the GPUI
+ * presenter, through `preview.surface.present`), so every point applies to
+ * both apps.
+ */
+export function retentionPointsFor() {
+  return CAPTURE_DECAY_RETENTION_POINTS
 }
 
 export const CAPTURE_DECAY_RELEASE_ENV = Object.freeze({
