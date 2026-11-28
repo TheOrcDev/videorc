@@ -735,6 +735,34 @@ describe("LiveKit's recorder in the room (plan 234 T3)", () => {
     expect(publishData).toHaveBeenCalledTimes(1)
     await room.disconnect()
   })
+
+  // A guest still setting up its connection when it joined drops the stage
+  // sent then (seen on a loaded Mac: 15-19 s setups, no stage, guests never
+  // heard each other); it gets it again once it can take data.
+  it('gets the stage again once it is active; the recorder still never does', async () => {
+    const { room } = client()
+    await room.connect()
+    await room.sendStage(['host:sh_talk', 'g_ada'])
+    const publishData = vi.fn(async () => {})
+    latestRoom().localParticipant.publishData = publishData
+    const recorder = participant('EG_a1B2c3D4e5F6', '')
+    latestRoom().emit('ParticipantActive', recorder)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(publishData).not.toHaveBeenCalled()
+    const ada = participant('g_ada', 'Ada')
+    latestRoom().remoteParticipants.set(ada.identity, ada)
+    latestRoom().emit('ParticipantConnected', ada)
+    latestRoom().emit('ParticipantActive', ada)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(publishData).toHaveBeenCalledTimes(2)
+    const [payload, options] = publishData.mock.calls[1] as unknown as [
+      Uint8Array,
+      { topic: string }
+    ]
+    expect(options.topic).toBe('videorc.stage')
+    expect(JSON.parse(new TextDecoder().decode(payload)).onStage).toEqual(['host:sh_talk', 'g_ada'])
+    await room.disconnect()
+  })
 })
 
 // PH-12 (perf hunt 11-20): LiveKit fires ActiveSpeakersChanged on every
