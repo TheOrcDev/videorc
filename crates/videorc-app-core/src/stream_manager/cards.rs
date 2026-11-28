@@ -7,9 +7,7 @@
 //! Nothing here posts to chat. A proposed post only goes when the streamer
 //! answers its card, and Sidekick never posts on its own.
 
-use super::buddy::{
-    CohostLinkMade, CohostUtterance, utterance_trigger_label,
-};
+use super::buddy::{CohostLinkMade, CohostUtterance, utterance_trigger_label};
 use crate::chat::model::LiveChatProviderState;
 use crate::chat::view::platform_label;
 
@@ -68,15 +66,17 @@ pub fn open_milestone_utterances(
         .filter(|utterance| {
             utterance.milestone.is_some()
                 && utterance.status != "dismissed"
-                && epoch_ms(&utterance.at)
-                    .is_some_and(|at| now_ms - at < MILESTONE_CARD_OFFER_MS)
+                && epoch_ms(&utterance.at).is_some_and(|at| now_ms - at < MILESTONE_CARD_OFFER_MS)
         })
         .collect()
 }
 
 /// The cards still waiting on the streamer: proposed and not yet expired
 /// (`openProposedUtterances`).
-pub fn open_proposed_utterances(utterances: &[CohostUtterance], now_ms: i64) -> Vec<&CohostUtterance> {
+pub fn open_proposed_utterances(
+    utterances: &[CohostUtterance],
+    now_ms: i64,
+) -> Vec<&CohostUtterance> {
     utterances
         .iter()
         .filter(|utterance| {
@@ -384,10 +384,7 @@ mod tests {
             utterance_title(&everywhere, &destinations),
             "Greeting · posts as you · to Twitch and YouTube"
         );
-        assert_eq!(
-            utterance_title(&everywhere, &[]),
-            "Greeting · posts as you"
-        );
+        assert_eq!(utterance_title(&everywhere, &[]), "Greeting · posts as you");
         assert_eq!(destinations_line(&["A", "B", "C"]), " · to A, B and C");
     }
 
@@ -440,7 +437,8 @@ mod tests {
 
     #[test]
     fn enter_answers_only_with_nothing_focused_or_the_card_itself() {
-        let key = |key, focus, modified, repeat| card_key_answer(key, focus, modified, repeat, 0, true);
+        let key =
+            |key, focus, modified, repeat| card_key_answer(key, focus, modified, repeat, 0, true);
         assert_eq!(
             key(CardKey::Enter, KeyFocus::Window, false, false),
             Some(CardAnswer::Primary)

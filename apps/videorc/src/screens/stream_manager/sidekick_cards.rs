@@ -49,7 +49,8 @@ use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
 use super::rows::chat_platform;
-use super::sidekick::{SidekickEvent, SidekickPane};
+use super::cohost::SidekickEvent;
+use super::sidekick::SidekickPane;
 
 /// The capped region's height (`max-h-64`).
 const AREA_MAX_H: f32 = 256.;
@@ -483,10 +484,9 @@ pub(super) fn build(input: &Input<'_>) -> Built {
     let proposed = cards::open_proposed_utterances(&state.utterances, now_ms);
     let newest = proposed.last().map(|utterance| utterance.id.clone());
     for utterance in &proposed {
-        built.notices.push((
-            utterance.id.clone(),
-            utterance_card_label(input.name),
-        ));
+        built
+            .notices
+            .push((utterance.id.clone(), utterance_card_label(input.name)));
         built
             .cards
             .push(utterance_card(utterance, newest.as_deref(), input, now_ms));
@@ -783,9 +783,10 @@ impl SidekickPane {
                         .child(strip.heard.clone()),
                 )
             })
-            .when(!strip.heard.is_empty() && !strip.message.is_empty(), |row| {
-                row.child(div().flex_none().text_color(hsla(t.subtle)).child("·"))
-            })
+            .when(
+                !strip.heard.is_empty() && !strip.message.is_empty(),
+                |row| row.child(div().flex_none().text_color(hsla(t.subtle)).child("·")),
+            )
             .when(!strip.message.is_empty(), |row| {
                 row.child(
                     div()
@@ -922,7 +923,8 @@ impl SidekickPane {
             .glyph(card.glyph)
             .description(description);
         if let Some(timer) = card.timer.clone() {
-            alert = alert.inline_action(div().text_color(muted).type_scale(text::META).child(timer));
+            alert =
+                alert.inline_action(div().text_color(muted).type_scale(text::META).child(timer));
         }
         let id = card.id.clone();
         div()
@@ -1282,7 +1284,10 @@ fn mark(platform: &str) -> AnyElement {
 /// A finished removal's line, for six seconds (`RemovalResult`).
 fn removal_result(result: &RemovalResult, muted: gpui::Hsla) -> AnyElement {
     div()
-        .id(SharedString::from(format!("removal-result-{}", result.operation_id)))
+        .id(SharedString::from(format!(
+            "removal-result-{}",
+            result.operation_id
+        )))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -1349,7 +1354,9 @@ mod tests {
     use videorc_app_core::stream_manager::buddy::{CohostCommand, CohostUtteranceTrigger};
 
     fn at(iso: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(iso).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     fn now() -> DateTime<Utc> {
@@ -1575,7 +1582,10 @@ mod tests {
         assert_eq!(card.title, "Remove from chat?");
         assert_eq!(card.timer.as_deref(), Some("Expires in 18s"));
         assert_eq!(card.kind, Some(CardKind::Removal));
-        assert_eq!(card.primary.as_ref().unwrap().variant, CardVariant::Destructive);
+        assert_eq!(
+            card.primary.as_ref().unwrap().variant,
+            CardVariant::Destructive
+        );
         assert_eq!(
             key_action(card, CardKey::Enter, KeyFocus::Window, false, false),
             Some(CardAction::RemovalConfirm {
@@ -1648,10 +1658,7 @@ mod tests {
         assert_eq!(card.timer.as_deref(), Some("18s"));
         assert_eq!(card.primary.as_ref().unwrap().label, "Send");
         assert_eq!(card.decline.as_ref().unwrap().label, "Dismiss");
-        assert_eq!(
-            built.notices[0].1,
-            "Pip wants to post, it expires soon"
-        );
+        assert_eq!(built.notices[0].1, "Pip wants to post, it expires soon");
         // Nothing is sent by building the card: only an answer is an action.
         assert_eq!(
             key_action(card, CardKey::Delete, KeyFocus::Window, false, false),
@@ -1744,7 +1751,10 @@ mod tests {
             proposed("u2", "2026-11-28T10:00:58Z"),
         ];
         let built = fixture.build();
-        assert_eq!(cards_waiting(built.notices.len()).as_deref(), Some("2 waiting"));
+        assert_eq!(
+            cards_waiting(built.notices.len()).as_deref(),
+            Some("2 waiting")
+        );
     }
 
     #[test]
@@ -1768,12 +1778,17 @@ mod tests {
     fn a_finished_voice_command_fades_out_of_the_strip() {
         let mut fixture = Fixture::new();
         let mut done = command("not-found", "highlight");
-        done.at = "2026-11-28T10:00:20Z".into();
-        fixture.state.command = Some(done);
+        done.at = "2026-11-28T10:00:28Z".into();
+        fixture.state.command = Some(done.clone());
         let built = fixture.build();
         assert!(built.cards.is_empty());
         let strip = built.strip.unwrap();
         assert!(strip.quiet);
+        assert!(!strip.fading, "two seconds in, the strip is still whole");
+        // In its last second the strip fades.
+        done.at = "2026-11-28T10:00:25Z".into();
+        fixture.state.command = Some(done);
+        assert!(fixture.build().strip.unwrap().fading);
         let mut old = command("not-found", "highlight");
         old.at = "2026-11-28T09:59:00Z".into();
         fixture.state.command = Some(old);

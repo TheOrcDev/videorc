@@ -1165,20 +1165,22 @@ impl Render for StreamManager {
                 // else has the keyboard, and Esc while a control (not a text
                 // field or an open menu: they take Esc first) has it. A key
                 // another handler took never reaches here.
-                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    let focus = if this.focus.is_focused(window) {
-                        KeyFocus::Window
-                    } else {
-                        KeyFocus::Control
-                    };
-                    let visible = this.panes.visible(Pane::Sidekick, Tier::of(width));
-                    let answered = this.sidekick.update(cx, |pane, cx| {
-                        pane.window_key(event, focus, visible, window, cx)
-                    });
-                    if answered {
-                        cx.stop_propagation();
-                    }
-                }))
+                .on_key_down(
+                    cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        let focus = if this.focus.is_focused(window) {
+                            KeyFocus::Window
+                        } else {
+                            KeyFocus::Control
+                        };
+                        let visible = this.panes.visible(Pane::Sidekick, Tier::of(width));
+                        let answered = this.sidekick.update(cx, |pane, cx| {
+                            pane.window_key(event, focus, visible, window, cx)
+                        });
+                        if answered {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .child(WindowHeader::new(TITLE).mac(mac))
                 .children(self.history.as_ref().map(|(title, started)| {
                     let entity = cx.entity();
