@@ -115,6 +115,13 @@ fn main() -> Result<()> {
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
     platform::linux::x11_scale::apply();
+    // Windows: set Electron's AppUserModelID and strip any operator pilot
+    // bearer from the process env before spawning the backend or any helper.
+    #[cfg(target_os = "windows")]
+    {
+        platform::windows::set_app_user_model_id(APP_ID);
+        app::update_feed::capture_startup_env();
+    }
     // A launch as the update helper (plan 260 S5.2) installs the update the
     // app left ready once the app is gone, and does nothing else.
     #[cfg(target_os = "macos")]
@@ -245,7 +252,7 @@ fn main() -> Result<()> {
         BackendLaunch::binary(backend, &root, paths.user_data_dir.clone())
     };
     launch.isolation = paths.isolation;
-    launch.app_version = Some(APP_VERSION.to_string());
+    launch.app_version = Some(app::update_feed::running_version());
     // Electron's `extraResources` (preset pictures and live posters, pet
     // packs, starter sounds): this checkout's in a dev build, the package's
     // resources once there is one. The backend gets the managed roots
@@ -358,7 +365,7 @@ fn main() -> Result<()> {
         StudioConfig {
             logger: logger.clone(),
             settings_journal: Some(paths.ui_settings_journal_file()),
-            app_version: Some(APP_VERSION.to_string()),
+            app_version: Some(app::update_feed::running_version()),
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.
             withhold_device_defaults: smoke_run,
@@ -439,12 +446,13 @@ fn main() -> Result<()> {
         studio.clone(),
     );
     deep_links.set_account_sink(accounts.clone());
-    // The updater (plan 260 S5.2): the GPUI app's own feed on macOS, the
-    // changelog notice on Linux; a dev run doesn't update itself.
+    // The updater (plan 260 S5.2, WC-4.2): the GPUI app's own feed on macOS
+    // and Windows, the changelog notice on Linux; a dev run doesn't update itself.
     let updater = app::updater::start(
         runtime.handle(),
         &paths.user_data_dir,
         supervisor.restarter(),
+        supervisor.state(),
         smoke::shell::packaged(),
         &logger,
     );
@@ -620,7 +628,7 @@ fn main() -> Result<()> {
             quit_instance.borrow_mut().take();
             quit_permissions.relaunch_if_requested();
             // A ready update installs once the app is gone.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             app::update_feed::apply_at_quit();
             async {}
         })
@@ -1280,7 +1288,7 @@ fn main() -> Result<()> {
     stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     app::update_feed::apply_at_quit();
     Ok(())
 }

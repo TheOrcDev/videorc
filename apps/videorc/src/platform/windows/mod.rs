@@ -21,6 +21,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{OsResult, Platform, ScreenFrame, SmokeWindowLevel};
 
+/// Registers Electron's AppUserModelID (`dev.theorcdev.videorc`) for this
+/// process so Windows toast notifications and Start Menu/taskbar pinning match
+/// the installed shortcut and Electron's `app.setAppUserModelId`.
+pub fn set_app_user_model_id(app_id: &str) {
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let wide: Vec<u16> = app_id.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+    if hr < 0 {
+        eprintln!(
+            "[videorc-app] SetCurrentProcessExplicitAppUserModelID({app_id}) failed: 0x{:08x}",
+            hr as u32
+        );
+    }
+}
+
 /// The user's way of writing a day and a time (`format::day_label`): the
 /// user locale's region ("en-GB") and its time format's hour cycle ("HH:mm"
 /// is 24-hour, "h:mm tt" 12-hour), as Settings → Time & language sets them.

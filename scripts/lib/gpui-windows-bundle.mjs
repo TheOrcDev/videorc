@@ -1,0 +1,554 @@
+// Plan 260 WC-4.2: the GPUI app's Windows staging tree and NSIS installer,
+// unsigned, for local builds and upgrade-over-Electron testing.
+//
+// The layout mirrors where the GPUI app and backend look at run time on Windows:
+// - `$INSTDIR\Videorc.exe`: the GPUI app. `videorc-backend.exe`,
+//   `videorc-mcp.exe` and `videorc_wer_helper.dll` sit beside it: `main.rs`
+//   finds the backend beside `Videorc.exe`, takes the bridge folder from the
+//   backend's folder, and `windows_crash_dump.rs` loads `videorc_wer_helper.dll`
+//   beside `videorc-backend.exe`.
+// - `$INSTDIR\resources\`: electron-builder's `extraResources` under the same
+//   names (`apps/desktop/electron-builder.yml`), which
+//   `videorc_app_core::bundled::packaged_resources_dir` recognises by
+//   `background-assets\bundled`, the bundled FFmpeg the backend is pointed at
+//   (`VIDEORC_BUNDLED_FFMPEG_PATH`), `icon.ico`, and `version.txt` (read by
+//   the Windows updater and Settings -> About).
+// - NSIS installer: per-user (`$LOCALAPPDATA\Programs\Videorc`, `perMachine: false`,
+//   assisted directory picker, `/S` silent update mode with `/UPDATED` and `/LAUNCH`),
+//   reusing Electron's exact HKCU Uninstall GUID (`dc132180-0846-56c7-9bcd-5739e177950a`),
+//   AppUserModelID (`dev.theorcdev.videorc`), Start Menu shortcut, and `videorc://`
+//   protocol registration, while cleaning stale Electron-only files on in-place upgrade
+//   and preserving user data in `%APPDATA%\Videorc` and `%LOCALAPPDATA%\Videorc`.
+//
+// Signing, promotion and release workflows are NOT here: those remain the owner's.
+
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { matchesFilter } from './gpui-macos-bundle.mjs'
+
+export { matchesFilter }
+
+export const APP_NAME = 'Videorc'
+export const APP_ID = 'dev.theorcdev.videorc'
+export const PUBLISHER = 'TheOrcDev'
+export const URL_SCHEME = 'videorc'
+export const EXECUTABLE = 'Videorc.exe'
+export const BACKEND = 'videorc-backend.exe'
+export const BRIDGE = 'videorc-mcp.exe'
+export const WER_HELPER = 'videorc_wer_helper.dll'
+export const UNINSTALLER_EXE = 'Uninstall Videorc.exe'
+export const VERSION_FILE = 'resources/version.txt'
+export const STAGE_DIR = 'win-unpacked'
+
+/**
+ * Exact electron-builder NSIS uninstall GUID for `appId: dev.theorcdev.videorc`
+ * (`UUID.v5('dev.theorcdev.videorc', '50e065bc-3134-11e6-9bab-38c9862bdaf3')`).
+ * Reusing this key makes an in-place upgrade over Electron replace the existing
+ * Apps & Features entry cleanly instead of leaving duplicate Videorc entries.
+ */
+export const ELECTRON_UNINSTALL_GUID = 'dc132180-0846-56c7-9bcd-5739e177950a'
+export const UNINSTALL_REG_KEY = `Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${ELECTRON_UNINSTALL_GUID}`
+export const INSTALL_REG_KEY = `Software\\${ELECTRON_UNINSTALL_GUID}`
+export const URL_SCHEME_REG_KEY = `Software\\Classes\\${URL_SCHEME}`
+export const DEFAULT_INSTALL_DIR = `$LOCALAPPDATA\\Programs\\${APP_NAME}`
+
+/**
+ * Electron-only files and folders removed from `$INSTDIR` during an in-place
+ * upgrade from Electron to GPUI so no dead Chromium/ASAR payloads linger.
+ */
+export const LEGACY_ELECTRON_DIRS = [
+  'locales',
+  'swiftshader',
+  'resources\\app.asar.unpacked'
+]
+
+export const LEGACY_ELECTRON_FILES = [
+  'resources\\app.asar',
+  'resources\\app-update.yml',
+  'resources\\elevate.exe',
+  'resources\\videorc-backend.exe',
+  'resources\\videorc-mcp.exe',
+  'resources\\videorc_wer_helper.dll',
+  'chrome_100_percent.pak',
+  'chrome_200_percent.pak',
+  'resources.pak',
+  'icudtl.dat',
+  'v8_context_snapshot.bin',
+  'snapshot_blob.bin',
+  'vk_swiftshader_icd.json',
+  'd3dcompiler_47.dll',
+  'ffmpeg.dll',
+  'libEGL.dll',
+  'libGLESv2.dll',
+  'vk_swiftshader.dll',
+  'vulkan-1.dll',
+  'LICENSE.electron.txt',
+  'LICENSES.chromium.html',
+  'uninstallerIcon.ico',
+  UNINSTALLER_EXE
+]
+
+/** Managed resource subdirectories refreshed cleanly on upgrade. */
+export const MANAGED_RESOURCE_DIRS = [
+  'resources\\background-assets',
+  'resources\\buddy-assets',
+  'resources\\sounds',
+  'resources\\licenses',
+  'resources\\ffmpeg'
+]
+
+/** A release version as the Windows package and NSIS installer state it. */
+export function isWindowsVersion(version) {
+  return typeof version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)
+}
+
+/** Windows installer filename matching `windows-alpha-release.mjs` & `latest.yml`. */
+export function windowsInstallerFilename(version) {
+  if (!isWindowsVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  return `${APP_NAME}-${version}-win-x64.exe`
+}
+
+/** Four-part numeric version required by NSIS `VIProductVersion` (`X.Y.Z.0`). */
+export function windowsViProductVersion(version) {
+  if (!isWindowsVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  const [numeric] = version.split('-', 1)
+  return `${numeric}.0`
+}
+
+/**
+ * Checks the PE DOS (`MZ`) + NT (`PE\0\0`) signature so a macOS/Linux binary
+ * can never slip into a Windows package.
+ */
+export function isWindowsPe(file) {
+  const handle = fs.openSync(file, 'r')
+  try {
+    const stat = fs.fstatSync(handle)
+    if (stat.size < 64) return false
+    const dos = Buffer.alloc(64)
+    fs.readSync(handle, dos, 0, 64, 0)
+    if (dos[0] !== 0x4d || dos[1] !== 0x5a) return false
+    const peOffset = dos.readUInt32LE(0x3c)
+    if (peOffset < 64 || peOffset + 4 > stat.size) return false
+    const sig = Buffer.alloc(4)
+    fs.readSync(handle, sig, 0, 4, peOffset)
+    return sig[0] === 0x50 && sig[1] === 0x45 && sig[2] === 0x00 && sig[3] === 0x00
+  } finally {
+    fs.closeSync(handle)
+  }
+}
+
+/**
+ * What goes into the Windows staging directory, as copies from the checkout
+ * and the binaries folder. Each entry: `from` (absolute), `to` (relative to
+ * the install root), `files` (glob patterns under `from`, for a folder), `required`.
+ */
+export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
+  const desktop = path.join(root, 'apps/desktop')
+  return [
+    { from: path.join(binaries, EXECUTABLE), to: EXECUTABLE, required: true },
+    { from: path.join(binaries, BACKEND), to: BACKEND, required: true },
+    { from: bridge, to: BRIDGE, required: false },
+    { from: werHelper, to: WER_HELPER, required: false },
+    {
+      from: path.join(desktop, 'build-resources/icon.ico'),
+      to: 'resources/icon.ico',
+      required: true
+    },
+    {
+      from: path.join(desktop, 'src/renderer/src/assets/videorc-logo.png'),
+      to: 'resources/videorc-logo.png',
+      required: true
+    },
+    {
+      from: path.join(desktop, 'src/renderer/src/assets/backgrounds'),
+      to: 'resources/background-assets/bundled',
+      files: ['*.webp'],
+      required: true
+    },
+    {
+      from: path.join(desktop, 'resources/buddy'),
+      to: 'resources/buddy-assets/bundled',
+      files: ['**'],
+      exclude: ['.gitkeep', 'README.md'],
+      required: true
+    },
+    {
+      from: path.join(desktop, 'resources/sounds/starter'),
+      to: 'resources/sounds/starter',
+      files: ['*.ogg', 'manifest.json', 'LICENSES.md'],
+      required: true
+    },
+    {
+      from: path.join(root, 'licenses/rnnoise-rs'),
+      to: 'resources/licenses/rnnoise-rs',
+      files: ['LICENSE.txt', 'UPSTREAM-NOTICES.txt', 'SOURCE.txt'],
+      required: true
+    },
+    {
+      from: ffmpeg,
+      to: 'resources/ffmpeg',
+      files: [
+        'bin/ffmpeg.exe',
+        'bin/ffprobe.exe',
+        'bin/ffmpeg-capture.exe',
+        'capture/**',
+        'LICENSE.txt',
+        'NOTICE.txt',
+        'SOURCE.txt',
+        'BUILD-CONFIG.txt',
+        'licenses/**',
+        'source-patches/**'
+      ],
+      required: false
+    }
+  ]
+}
+
+/** Escapes a string literal for an NSIS double-quoted directive. */
+function escapeNsisLiteral(value, label) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`${label} must be a non-empty string`)
+  }
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`${label} cannot contain control characters`)
+  }
+  return value.replaceAll('$', () => '$$').replaceAll('"', () => '$\\"')
+}
+
+/** Formats a canonical single-installer Windows `latest.yml` for local updater tests. */
+export function formatLatestYml({ version, filename, sha512, size, releaseDate }) {
+  if (!isWindowsVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error(`size must be a positive integer, got ${size}`)
+  }
+  return [
+    `version: ${version}`,
+    'files:',
+    `  - url: ${filename}`,
+    `    sha512: ${sha512}`,
+    `    size: ${size}`,
+    `path: ${filename}`,
+    `sha512: ${sha512}`,
+    `releaseDate: '${releaseDate}'`,
+    ''
+  ].join('\n')
+}
+
+/**
+ * Generates a self-contained Unicode NSIS 3.x script that compiles with stock
+ * `makensis` (no custom plugins). Supports:
+ * - assisted per-user installation into `$LOCALAPPDATA\Programs\Videorc` (changeable)
+ * - silent updates (`/S /UPDATED [/LAUNCH]` or `--updated` / `--force-run`)
+ * - clean in-place upgrade over an existing Electron install (same HKCU Uninstall GUID,
+ *   same InstallLocation lookup, scoped process stop inside `$INSTDIR`, stale Electron
+ *   file cleanup, user data preserved)
+ * - Start Menu shortcut with AppUserModelID `dev.theorcdev.videorc`
+ * - `videorc://` URL scheme registration under `HKCU\Software\Classes\videorc`
+ * - clean uninstall leaving zero app files while preserving user data
+ */
+export function renderNsisScript({
+  version,
+  stagingDir,
+  outputExe,
+  iconPath,
+  publisher = PUBLISHER,
+  year = new Date().getUTCFullYear()
+}) {
+  if (!isWindowsVersion(version)) {
+    throw new Error(`not a release version: ${JSON.stringify(version)}`)
+  }
+  const viVersion = windowsViProductVersion(version)
+  const safeVersion = escapeNsisLiteral(version, 'version')
+  const safeStagingDir = escapeNsisLiteral(stagingDir, 'stagingDir')
+  const safeOutputExe = escapeNsisLiteral(outputExe, 'outputExe')
+  const safeIconPath = escapeNsisLiteral(iconPath, 'iconPath')
+  const safePublisher = escapeNsisLiteral(publisher, 'publisher')
+
+  // PowerShell snippet invoked via nsExec with VIDEORC_INSTALL_DIR set in the
+  // process environment (no path interpolation into command-line quotes).
+  // Terminates only processes whose ExecutablePath lives strictly inside $INSTDIR.
+  const stopProcessesPs = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    '$root = [System.IO.Path]::GetFullPath($env:VIDEORC_INSTALL_DIR).TrimEnd([char]92) + [char]92',
+    '$procs = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) })',
+    'foreach ($p in $procs) { $gp = Get-Process -Id $p.ProcessId; if ($gp) { $null = $gp.CloseMainWindow() } }',
+    '$deadline = (Get-Date).AddSeconds(6)',
+    'while ((Get-Date) -lt $deadline) { $alive = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) }); if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }',
+    '$left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) })',
+    'foreach ($p in $left) { Stop-Process -Id $p.ProcessId -Force }',
+    'if ($left.Count -gt 0) { Start-Sleep -Milliseconds 500 }'
+  ].join('; ')
+
+  // Stamps System.AppUserModel.ID onto the Start Menu shortcut so Windows toast
+  // notifications and taskbar grouping match Electron's `dev.theorcdev.videorc`.
+  // Uses VIDEORC_SHORTCUT_PATH and VIDEORC_APP_USER_MODEL_ID from env (best-effort).
+  const stampAumidPs = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "$code = @'",
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class VideorcShortcutAumid {',
+    '  [StructLayout(LayoutKind.Sequential, Pack = 4)]',
+    '  public struct PROPERTYKEY { public Guid fmtid; public uint pid; }',
+    '  [StructLayout(LayoutKind.Explicit)]',
+    '  public struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr ptr; }',
+    '  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+    '  public interface IPropertyStore {',
+    '    uint GetCount(out uint cProps);',
+    '    uint GetAt(uint iProp, out PROPERTYKEY pkey);',
+    '    uint GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);',
+    '    uint SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);',
+    '    uint Commit();',
+    '  }',
+    '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+    '  static extern int SHGetPropertyStoreFromParsingName(string pszPath, IntPtr pbc, uint flags, ref Guid riid, out IPropertyStore ppv);',
+    '  public static void Set(string lnkPath, string appId) {',
+    '    Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");',
+    '    IPropertyStore store;',
+    '    if (SHGetPropertyStoreFromParsingName(lnkPath, IntPtr.Zero, 2, ref iid, out store) != 0 || store == null) return;',
+    '    var key = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };',
+    '    var val = new PROPVARIANT { vt = 31, ptr = Marshal.StringToCoTaskMemUni(appId) };',
+    '    try { store.SetValue(ref key, ref val); store.Commit(); }',
+    '    finally { Marshal.FreeCoTaskMem(val.ptr); Marshal.ReleaseComObject(store); }',
+    '  }',
+    '}',
+    "'@",
+    'Add-Type -TypeDefinition $code',
+    '[VideorcShortcutAumid]::Set($env:VIDEORC_SHORTCUT_PATH, $env:VIDEORC_APP_USER_MODEL_ID)'
+  ].join('\n')
+
+  const stampAumidBase64 = Buffer.from(stampAumidPs, 'utf16le').toString('base64')
+  const stopProcessesBase64 = Buffer.from(stopProcessesPs, 'utf16le').toString('base64')
+
+  const cleanLegacyDirLines = LEGACY_ELECTRON_DIRS.map((dir) => `  RMDir /r "$INSTDIR\\${dir}"`)
+  const cleanLegacyFileLines = LEGACY_ELECTRON_FILES.map((file) => `  Delete "$INSTDIR\\${file}"`)
+  const cleanManagedDirLines = MANAGED_RESOURCE_DIRS.map((dir) => `  RMDir /r "$INSTDIR\\${dir}"`)
+
+  return [
+    '; Generated by scripts/package-gpui-windows.mjs (Plan 260 WC-4.2)',
+    'Unicode True',
+    'ManifestDPIAware true',
+    'RequestExecutionLevel user',
+    'SetCompressor /SOLID lzma',
+    '',
+    '!include "MUI2.nsh"',
+    '!include "LogicLib.nsh"',
+    '!include "FileFunc.nsh"',
+    '!include "WinVer.nsh"',
+    '!include "x64.nsh"',
+    '',
+    `!define APP_NAME "${APP_NAME}"`,
+    `!define APP_ID "${APP_ID}"`,
+    `!define APP_PUBLISHER "${safePublisher}"`,
+    `!define APP_VERSION "${safeVersion}"`,
+    `!define APP_EXECUTABLE "${EXECUTABLE}"`,
+    `!define UNINSTALLER_EXE "${UNINSTALLER_EXE}"`,
+    `!define URL_SCHEME "${URL_SCHEME}"`,
+    `!define UNINSTALL_GUID "${ELECTRON_UNINSTALL_GUID}"`,
+    `!define UNINSTALL_REG_KEY "${UNINSTALL_REG_KEY}"`,
+    `!define INSTALL_REG_KEY "${INSTALL_REG_KEY}"`,
+    `!define URL_SCHEME_REG_KEY "${URL_SCHEME_REG_KEY}"`,
+    `!define STAGING_DIR "${safeStagingDir}"`,
+    `!define OUTPUT_EXE "${safeOutputExe}"`,
+    `!define ICON_PATH "${safeIconPath}"`,
+    `!define STOP_PROCS_ENC "${stopProcessesBase64}"`,
+    `!define STAMP_AUMID_ENC "${stampAumidBase64}"`,
+    '',
+    'Name "${APP_NAME}"',
+    'OutFile "${OUTPUT_EXE}"',
+    `InstallDir "${DEFAULT_INSTALL_DIR}"`,
+    'InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"',
+    'BrandingText "${APP_NAME} ${APP_VERSION}"',
+    '',
+    `VIProductVersion "${viVersion}"`,
+    'VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"',
+    'VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"',
+    'VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Installer"',
+    'VIAddVersionKey /LANG=1033 "FileVersion" "${APP_VERSION}"',
+    'VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"',
+    `VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright © ${year} ${safePublisher}"`,
+    '',
+    '!define MUI_ICON "${ICON_PATH}"',
+    '!define MUI_UNICON "${ICON_PATH}"',
+    '!define MUI_ABORTWARNING',
+    '!define MUI_FINISHPAGE_RUN "$INSTDIR\\${APP_EXECUTABLE}"',
+    '!define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"',
+    '',
+    '!insertmacro MUI_PAGE_WELCOME',
+    '!insertmacro MUI_PAGE_DIRECTORY',
+    '!insertmacro MUI_PAGE_INSTFILES',
+    '!insertmacro MUI_PAGE_FINISH',
+    '',
+    '!insertmacro MUI_UNPAGE_CONFIRM',
+    '!insertmacro MUI_UNPAGE_INSTFILES',
+    '',
+    '!insertmacro MUI_LANGUAGE "English"',
+    '',
+    'Var LaunchAfterInstall',
+    'Var IsUpdatedRun',
+    '',
+    '!macro StopInstalledProcesses',
+    '  ${If} ${FileExists} "$INSTDIR\\*.*"',
+    '    System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_INSTALL_DIR", w "$INSTDIR")\'',
+    '    nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STOP_PROCS_ENC}\'',
+    '    Pop $0',
+    '  ${EndIf}',
+    '!macroend',
+    '',
+    'Function .onInit',
+    '  SetShellVarContext current',
+    '  StrCpy $LaunchAfterInstall "0"',
+    '  StrCpy $IsUpdatedRun "0"',
+    '',
+    '  ; Allow only one installer instance for this user.',
+    '  System::Call \'kernel32::CreateMutexW(p 0, i 1, w "Local\\${APP_ID}.installer") p .r0 ?e\'',
+    '  Pop $1',
+    '  ${If} $1 == 183',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONINFORMATION "${APP_NAME} setup is already running."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
+    '',
+    '  ${IfNot} ${RunningX64}',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} requires 64-bit Windows."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
+    '',
+    '  ${IfNot} ${AtLeastWin10}',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} requires Windows 10 or Windows 11."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
+    '',
+    '  ; Upgrade-in-place lookup: match Electron or a prior GPUI install folder.',
+    '  ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"',
+    '  ${If} $0 == ""',
+    '    ReadRegStr $0 HKCU "${INSTALL_REG_KEY}" "InstallLocation"',
+    '  ${EndIf}',
+    '  ${If} $0 != ""',
+    `    ${'${If}'} $INSTDIR == "${DEFAULT_INSTALL_DIR}"`,
+    '      StrCpy $INSTDIR $0',
+    '    ${EndIf}',
+    '  ${EndIf}',
+    '',
+    '  ; Parse updater flags: /LAUNCH or --force-run relaunches after silent /S;',
+    '  ; /UPDATED or --updated passes --relaunched so the single-instance lock waits.',
+    '  ${GetParameters} $R0',
+    '  ClearErrors',
+    '  ${GetOptions} $R0 "/LAUNCH" $R1',
+    '  ${IfNot} ${Errors}',
+    '    StrCpy $LaunchAfterInstall "1"',
+    '  ${EndIf}',
+    '  ClearErrors',
+    '  ${GetOptions} $R0 "--force-run" $R1',
+    '  ${IfNot} ${Errors}',
+    '    StrCpy $LaunchAfterInstall "1"',
+    '  ${EndIf}',
+    '  ClearErrors',
+    '  ${GetOptions} $R0 "/UPDATED" $R1',
+    '  ${IfNot} ${Errors}',
+    '    StrCpy $IsUpdatedRun "1"',
+    '  ${EndIf}',
+    '  ClearErrors',
+    '  ${GetOptions} $R0 "--updated" $R1',
+    '  ${IfNot} ${Errors}',
+    '    StrCpy $IsUpdatedRun "1"',
+    '  ${EndIf}',
+    'FunctionEnd',
+    '',
+    'Section "Install" SecInstall',
+    '  SetShellVarContext current',
+    '  !insertmacro StopInstalledProcesses',
+    '',
+    '  ; Remove stale Electron-only payloads when upgrading over Electron in place.',
+    '  ; Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc user data.',
+    ...cleanLegacyDirLines,
+    ...cleanLegacyFileLines,
+    '',
+    '  ; Refresh managed resource directories cleanly.',
+    ...cleanManagedDirLines,
+    '',
+    '  SetOutPath "$INSTDIR"',
+    '  File /r "${STAGING_DIR}\\*.*"',
+    '',
+    '  WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"',
+    '',
+    '  ; Start Menu shortcut with Electron AppUserModelID for toasts and taskbar pinning.',
+    '  CreateShortcut "$SMPROGRAMS\\${APP_NAME}.lnk" "$INSTDIR\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0',
+    '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$SMPROGRAMS\\${APP_NAME}.lnk")\'',
+    '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_APP_USER_MODEL_ID", w "${APP_ID}")\'',
+    '  nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STAMP_AUMID_ENC}\'',
+    '  Pop $0',
+    '',
+    '  ; Register videorc:// custom URL scheme for per-user sign-in callbacks.',
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "" "URL:${APP_NAME} Protocol"',
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "URL Protocol" ""',
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\",0"',
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\" \\"%1\\""',
+    '',
+    '  ; Write single per-user Uninstall registration matching Electron GUID.',
+    '  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2',
+    '  IntFmt $0 "0x%08X" $0',
+    '  WriteRegStr HKCU "${INSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\\${APP_EXECUTABLE},0"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "UninstallString" "\\"$INSTDIR\\${UNINSTALLER_EXE}\\""',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "QuietUninstallString" "\\"$INSTDIR\\${UNINSTALLER_EXE}\\" /S"',
+    '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "URLInfoAbout" "https://www.videorc.com"',
+    '  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoModify" 1',
+    '  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1',
+    '  WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"',
+    '',
+    '  ; Relaunch after a silent updater install when requested.',
+    '  ${If} ${Silent}',
+    '    ${If} $LaunchAfterInstall == "1"',
+    '      ${If} $IsUpdatedRun == "1"',
+    '        Exec \'"$INSTDIR\\${APP_EXECUTABLE}" --relaunched\'',
+    '      ${Else}',
+    '        Exec \'"$INSTDIR\\${APP_EXECUTABLE}"\'',
+    '      ${EndIf}',
+    '    ${EndIf}',
+    '  ${EndIf}',
+    'SectionEnd',
+    '',
+    'Function un.onInit',
+    '  SetShellVarContext current',
+    'FunctionEnd',
+    '',
+    'Section "Uninstall"',
+    '  SetShellVarContext current',
+    '  !insertmacro StopInstalledProcesses',
+    '',
+    '  ; Remove installed app files; preserve %APPDATA%\\Videorc and %LOCALAPPDATA%\\Videorc.',
+    '  Delete "$INSTDIR\\${APP_EXECUTABLE}"',
+    `  Delete "$INSTDIR\\${BACKEND}"`,
+    `  Delete "$INSTDIR\\${BRIDGE}"`,
+    `  Delete "$INSTDIR\\${WER_HELPER}"`,
+    '  Delete "$INSTDIR\\${UNINSTALLER_EXE}"',
+    '  RMDir /r "$INSTDIR\\resources"',
+    '  RMDir "$INSTDIR"',
+    '',
+    '  ; Remove shortcuts and per-user registry registrations.',
+    '  Delete "$SMPROGRAMS\\${APP_NAME}.lnk"',
+    '  Delete "$DESKTOP\\${APP_NAME}.lnk"',
+    '  DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"',
+    '  DeleteRegKey HKCU "${INSTALL_REG_KEY}"',
+    '  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"',
+    'SectionEnd',
+    ''
+  ].join('\n')
+}

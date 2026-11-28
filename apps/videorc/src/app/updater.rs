@@ -14,12 +14,13 @@
 use std::sync::Arc;
 
 use gpui::{App, Global, SystemNotification};
+use tokio::sync::watch;
 use videorc_app_core::log::Logger;
 use videorc_app_core::studio::scenes_section::session_active;
 use videorc_app_core::supervisor::SupervisorRestart;
 use videorc_app_core::updater::{UpdateStatus, Updater, update_ready_notification};
 
-use videorc_app_core::{BackendClient, Studio};
+use videorc_app_core::{BackendClient, BackendState, Studio};
 
 /// The update-ready notice's tag: a newer one replaces it.
 const UPDATE_READY_TAG: &str = "videorc-update-ready";
@@ -40,10 +41,11 @@ pub fn start(
     runtime: &tokio::runtime::Handle,
     user_data_dir: &std::path::Path,
     restart: SupervisorRestart,
+    backend: watch::Receiver<BackendState>,
     packaged: bool,
     logger: &Logger,
 ) -> Arc<Updater> {
-    super::update_feed::start(runtime, user_data_dir, restart, packaged, logger)
+    super::update_feed::start(runtime, user_data_dir, restart, backend, packaged, logger)
 }
 
 /// Makes the updater reachable from the chip and Settings, and redraws the
@@ -52,8 +54,8 @@ pub fn install(cx: &mut App, updater: Arc<Updater>, studio: Arc<Studio<BackendCl
     let mut status = updater.watch();
     cx.set_global(Shared { updater, studio });
     // Restart & install, once the backend admitted it: the app quits the
-    // normal way and the helper installs at the quit.
-    #[cfg(target_os = "macos")]
+    // normal way and the platform installer runs at the quit.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(mut quit) = super::update_feed::quit_requests() {
         cx.spawn(async move |cx| {
             while quit.changed().await.is_ok() {

@@ -68,5 +68,6 @@ pub mod second_feed;
 #[cfg(target_os = "macos")]
 pub mod signature;
 pub mod status;
+pub mod windows_install;
 pub mod windows_pilot;
 pub mod windows_signature;
