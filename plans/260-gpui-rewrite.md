@@ -45,6 +45,12 @@ The owner's answers, the same day:
   (ui.videorc.com is kept and gains a GPUI flavour) changed
   ([Owner decisions](#owner-decisions)). Owed before the switch: the
   hardware under [D8](#owner-decisions).
+- **Update 2026-11-28 (owner go to finish):** three decisions change how
+  the work is merged and what the switch waits for: [D14](#owner-decisions)
+  (local proof replaces GitHub CI for merging), [D15](#owner-decisions)
+  (the switch does not wait for the cloud comparison checks, the HTML
+  banner page host or the S7a/S13a re-spec) and [D16](#owner-decisions)
+  (GPUI shows an honest state for an HTML banner until the host ships).
 - **What it is:** one Rust desktop app on GPUI, Zed's GPU-accelerated UI
   framework, that replaces the Electron shell (`apps/desktop`: main
   process, React renderer, preload) on macOS, Windows and Linux, and looks,
@@ -553,6 +559,12 @@ rules. The system web view was measured and rejected (sheared CSS 3D, no
 WebM alpha; `videorc-rust:docs/rust-ui/spike-html-banners.md:218-260`). GPUI's
 `NativeView` can show a `WKWebView`, but banners are drawn offscreen for
 the compositor, not shown in the UI, so it does not change this answer.
+
+**Switch scope (D15, D16; owner, 2026-11-28).** The CEF page host is a
+follow-up after the switch, not a blocker. Until it ships, an HTML banner
+in the GPUI app shows an honest state ("HTML banners come in a later
+update"), built from kit components in both themes, instead of failing
+silently or being dropped on import.
 
 ### Windows, menus and the shell
 
@@ -1183,6 +1195,14 @@ contributors on Windows, ogre on Linux); S5.4 the opt-in beta on all three
 at once (it may start without the room, D9); S5.5 the bridge release on all
 three. About 14 slices. Every release slice: Release · `fable-5.1` · 10.
 
+**Not blocking the switch (D15, 2026-11-28):** the cloud comparison checks
+of `smoke:cloud-parity` (the other cloud smokes already pass on GPUI), the
+HTML banner page host (D16 gives the honest state meanwhile) and the S7a
+and S13a re-spec (those two slices qualify bridges into Electron's
+renderer that the GPUI backend room does not have). Everything else in
+Phase 4 and Phase 5, the soak runs and the Windows proof on real PCs still
+block it.
+
 ### Phase 6: delete Electron
 
 One release cycle after the switch, on the owner's go, and only with the
@@ -1297,8 +1317,26 @@ busy in each window.
 ### Merging without blocking
 
 - One slice, one small PR to `main` (under about 800 changed lines,
-  generated files aside). A lane's agent merges its own PR once CI is
-  green and its review route has passed: squash, never `--admin`.
+  generated files aside).
+- **The merge gate since 2026-11-28 (D14): local proof, not GitHub CI.**
+  `main` has no required status checks, only the "Require PRs for main"
+  ruleset, so a PR merges with `gh pr merge N --squash --match-head-commit
+  <sha>`; never `--admin`, never `--auto`. The author proves the PR
+  locally at its exact head and writes `LOCAL-GREEN <sha>: <what ran>` on
+  its MERGE QUEUE line: `pnpm format:check`, `pnpm lint` and `pnpm
+  test:scripts` for every PR (plus `pnpm typecheck` when TypeScript
+  changed and the desktop tests for desktop changes); for Rust,
+  `cargo fmt --check --all`, the Plan 260 clippy with `-D warnings`, the
+  touched crates' tests (backend tests only through the sentinel's
+  admission) and a GPUI build; a Windows-only change tries `cargo check
+  --target x86_64-pc-windows-msvc -p <crate>` and says "not compiled for
+  Windows" when the Mac cannot; a behaviour change runs its smoke or
+  probe on the app. The steward merges a PR whose queue line has
+  LOCAL-GREEN at its current head and that merges with no conflicts; a
+  moved head needs a fresh LOCAL-GREEN. The sentinel keeps building and
+  launch-checking `main`, and after each batch of merges a lane runs the
+  local gates on `main`. Builds use the build slot at
+  `CARGO_BUILD_JOBS=4 nice -n 10`.
 - Every file has one owner lane (the table above). A change a lane needs in
   a file it doesn't own is a small PR by the owning lane first: protocol
   changes by L2, kit changes by L3 in videorc-ui. The shared files (root
@@ -1444,6 +1482,20 @@ recommended; the rest are the recommended defaults.
   text, and screen-reader names on every control are required on all three
   platforms; spellcheck in the chat composer and Notes waits for a
   follow-up (no Rust toolkit has it; Electron gets it from Chromium).
+
+- **D14. How a PR merges. Decided 2026-11-28: local proof replaces GitHub
+  CI.** The owner: "Don't wait for CI builds on GitHub. Forget about
+  GitHub. Do tests your way so you can see that it is working, and push it
+  through." The rule is under [Merging without
+  blocking](#merging-without-blocking).
+- **D15. What the switch waits for. Decided 2026-11-28:** it does not wait
+  for the 31 cloud comparison checks, the HTML banner page host (CEF) or
+  the S7a/S13a re-spec; they are follow-ups. Phase 4 and Phase 5 (minus
+  those), the soak runs and the Windows proof on real PCs still block it.
+  The owner runs the releases.
+- **D16. The honest HTML-banner state. Decided 2026-11-28:** until the page
+  host ships, the GPUI app shows "HTML banners come in a later update" for
+  an HTML banner (kit components, no text links, both themes).
 
 ## Questions for the owner
 
