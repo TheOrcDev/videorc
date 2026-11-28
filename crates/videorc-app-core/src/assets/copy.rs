@@ -59,6 +59,12 @@ pub const SHOWING: &str = "Showing";
 pub const LIVE_BADGE: &str = "Live";
 /// An HTML banner's tag (plan 232).
 pub const HTML_BADGE: &str = "HTML";
+/// The honest state while this app has no page host to draw an HTML banner
+/// (plan 260: the HTML banner host comes after the switch). Said wherever an
+/// HTML banner would otherwise fail silently.
+pub const HTML_BANNERS_LATER: &str = "HTML banners come in a later update.";
+pub const HTML_BANNERS_LATER_DETAIL: &str =
+    "Your HTML banners are kept, but this app doesn't draw them yet.";
 /// `BANNER_MAX_SHOWN` and its refusal (plan 186 D7).
 pub const BANNER_MAX_SHOWN: usize = 4;
 pub const BANNER_SHOWN_LIMIT_REASON: &str = "Four banners are showing. Hide one first.";

@@ -418,8 +418,13 @@ impl ImagesPanel {
 
     fn import_banner(&mut self, kind: BannerImportKind, cx: &mut Context<Self>) {
         if self.banner_import != ImportPhase::Idle
-            || assets::banner_import_blocked_reason(false, ImportPhase::Idle, self.banners.len())
-                .is_some()
+            || assets::banner_kind_import_blocked_reason(
+                kind,
+                false,
+                ImportPhase::Idle,
+                self.banners.len(),
+            )
+            .is_some()
         {
             return;
         }
@@ -1019,13 +1024,19 @@ impl Render for ImagesPanel {
                     .child(image_tiles),
             );
 
-        let banner_reason =
-            assets::banner_import_blocked_reason(offline, self.banner_import, self.banners.len());
+        let banner_count = self.banners.len();
+        let banner_phase = self.banner_import;
         // Import image… and Import HTML…, side by side (plan 232): each
         // wears its mark, or a spinner while its import runs.
         let banner_import = |id: &'static str, kind: BannerImportKind| {
             let entity = entity.clone();
-            let reason = banner_reason;
+            // Import HTML… says why it is off (no page host yet) in its tooltip.
+            let reason = assets::banner_kind_import_blocked_reason(
+                kind,
+                offline,
+                banner_phase,
+                banner_count,
+            );
             let running = self.banner_import != ImportPhase::Idle && self.banner_kind == kind;
             // Electron's CodeIcon leads Import HTML…
             let glyph = if running {
@@ -1183,6 +1194,20 @@ impl Render for ImagesPanel {
                         .id(SharedString::from(format!("banner-host-{id}")))
                         .group(KEBAB_HOST)
                         .child(row),
+                );
+            }
+            // An HTML banner has no page host in this app yet: say so, never
+            // a banner that shows and draws nothing.
+            if self
+                .banners
+                .iter()
+                .any(|banner| banner.kind == videorc_app_core::protocol::BannerKind::Html)
+            {
+                banners_section = banners_section.child(
+                    Alert::new("banners-html-later")
+                        .variant(AlertVariant::Quiet)
+                        .title(assets::HTML_BANNERS_LATER)
+                        .description(assets::HTML_BANNERS_LATER_DETAIL),
                 );
             }
             banners_section = banners_section.child(list);

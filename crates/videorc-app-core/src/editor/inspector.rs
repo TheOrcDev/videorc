@@ -1556,6 +1556,9 @@ pub struct BannerView {
     pub name: String,
     pub state: &'static str,
     pub state_line: &'static str,
+    /// An HTML banner has no page host in this app yet: the honest words that
+    /// say so (`assets::HTML_BANNERS_LATER`), `None` for an image.
+    pub html_note: Option<&'static str>,
     pub shown: bool,
     pub show_enabled: bool,
     pub show_reason: Option<&'static str>,
@@ -1808,6 +1811,8 @@ fn banner_view(input: &InspectorInput<'_>, id: &str) -> Option<InspectorView> {
             name: banner.name.clone(),
             state,
             state_line,
+            html_note: (banner.kind == videorc_protocol::BannerKind::Html)
+                .then_some(crate::assets::HTML_BANNERS_LATER),
             shown: banner.shown,
             show_enabled: blocked.is_none() && show_reason.is_none(),
             show_reason,

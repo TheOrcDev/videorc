@@ -189,6 +189,13 @@ impl ScenePage {
                 Alert::new("scene-banner-locked")
                     .variant(AlertVariant::Locked)
                     .title(reason)
+            }))
+            // An HTML banner is kept but not drawn yet: say so.
+            .children(banner.html_note.map(|note| {
+                Alert::new("scene-banner-html-later")
+                    .variant(AlertVariant::Quiet)
+                    .title(note)
+                    .description(videorc_app_core::assets::HTML_BANNERS_LATER_DETAIL)
             }));
 
         // P602: Place keeps the image's size and moves it.
@@ -235,8 +242,8 @@ impl ScenePage {
                         .child(advice.verdict_line.clone()),
                 ),
         );
-        // P604 (an HTML banner's page status) waits for the app to read the
-        // HTML overlays' statuses.
+        // P604 (an HTML banner's page status) is the note above until the
+        // app has a page host to read the HTML overlays' statuses from.
 
         // P605: Opacity, one update on release.
         section = section.child(self.knob_row(Knob::Opacity, copy::OPACITY, blocked, None, cx));
