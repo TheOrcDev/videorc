@@ -565,6 +565,29 @@ fn the_vertical_view_names_the_vertical_streams_snaps_and_places() {
 }
 
 #[test]
+fn an_html_banner_says_it_comes_in_a_later_update_and_an_image_says_nothing() {
+    let layout = json!({"layoutPreset": "screen-camera", "arrangementMode": "preset"});
+    let sources = json!({"testPattern": true});
+    let scene: Vec<SceneSource> = Vec::new();
+    let mut page = banner("page", true);
+    page.kind = videorc_protocol::BannerKind::Html;
+    let banners = [banner("image", true), page];
+    let mut selected = input(
+        &layout,
+        &sources,
+        &scene,
+        InspectorSelection::Banner("image".into()),
+    );
+    selected.banners = &banners;
+    assert_eq!(inspector_view(&selected).banner.unwrap().html_note, None);
+    selected.selection = InspectorSelection::Banner("page".into());
+    assert_eq!(
+        inspector_view(&selected).banner.unwrap().html_note,
+        Some("HTML banners come in a later update.")
+    );
+}
+
+#[test]
 fn the_layout_section_names_the_presets_and_why_some_are_off() {
     let layout = json!({"layoutPreset": "screen-only", "arrangementMode": "preset", "horizontalScreenFraming": "fit"});
     let sources = json!({"testPattern": true});

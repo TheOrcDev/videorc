@@ -94,6 +94,21 @@ pub fn banner_import_blocked_reason(
     None
 }
 
+/// Why banner Import is off for `kind`: an HTML banner has no page host in
+/// this app yet, so its import says so first, whatever else holds
+/// ([`copy::HTML_BANNERS_LATER`]); an image follows [`banner_import_blocked_reason`].
+pub fn banner_kind_import_blocked_reason(
+    kind: BannerImportKind,
+    offline: bool,
+    phase: ImportPhase,
+    count: usize,
+) -> Option<&'static str> {
+    match kind {
+        BannerImportKind::Html => Some(copy::HTML_BANNERS_LATER),
+        BannerImportKind::Image => banner_import_blocked_reason(offline, phase, count),
+    }
+}
+
 /// Live background display name from the catalogue (`LIVE_BACKGROUND_CATALOG`).
 pub fn live_background_name(id: &str) -> &'static str {
     match id {
@@ -206,6 +221,36 @@ pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importing_an_html_banner_says_it_comes_in_a_later_update() {
+        // First, whatever else holds: offline, an import running, a full library.
+        for (offline, phase, count) in [
+            (false, ImportPhase::Idle, 0),
+            (true, ImportPhase::Idle, 0),
+            (false, ImportPhase::Importing, 3),
+            (false, ImportPhase::Idle, 24),
+        ] {
+            assert_eq!(
+                banner_kind_import_blocked_reason(BannerImportKind::Html, offline, phase, count),
+                Some("HTML banners come in a later update.")
+            );
+        }
+        // An image still follows its own reasons.
+        assert_eq!(
+            banner_kind_import_blocked_reason(BannerImportKind::Image, false, ImportPhase::Idle, 0),
+            None
+        );
+        assert_eq!(
+            banner_kind_import_blocked_reason(
+                BannerImportKind::Image,
+                false,
+                ImportPhase::Idle,
+                24
+            ),
+            Some("You have 24 banners. Delete one to import another.")
+        );
+    }
 
     #[test]
     fn banner_import_words() {
