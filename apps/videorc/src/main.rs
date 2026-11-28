@@ -430,6 +430,11 @@ fn main() -> Result<()> {
         logger.clone(),
     );
     let deep_links: links::Links = Arc::new(DeepLinks::new(client.clone(), logger.clone()));
+    // An AppImage installs no desktop entry: this launch writes the user's
+    // (`videorc.desktop`, `x-scheme-handler/videorc`) so a browser's
+    // `videorc://` links reach the app. Only a packaged AppImage run does.
+    #[cfg(target_os = "linux")]
+    platform::linux::desktop::register_in_background(logger.clone());
     // S1.6f (L4): the Videorc account. `videorc://account/callback` goes to
     // the sign-in this app started; any other is refused by name.
     let accounts = app::accounts::start(
