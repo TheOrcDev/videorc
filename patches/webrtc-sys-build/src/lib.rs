@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     env,
     fs::{self, File},
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Seek, Write},
     path,
     process::Command,
 };
@@ -57,17 +57,26 @@ pub fn pinned_sha256(triple: &str) -> Option<&'static str> {
 /// Lowercase hex SHA-256 of a file.
 pub fn sha256_file(path: &path::Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
+    sha256_reader(&mut file)
+}
+
+/// Lowercase hex SHA-256 of everything `reader` yields.
+fn sha256_reader(reader: &mut impl io::Read) -> Result<String> {
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).with_context(|| format!("Failed to read {path:?}"))?;
+    io::copy(reader, &mut hasher).context("Failed to read the WebRTC archive")?;
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Fails unless the archive at `path` has the pinned SHA-256 for `triple`.
-pub fn verify_archive(path: &path::Path, triple: &str) -> Result<()> {
+/// Fails unless `archive` (read from its start) has the pinned SHA-256 for
+/// `triple`. It hashes the very handle the zip is then read from, and leaves it
+/// at its start, so no other file can be swapped in between.
+pub fn verify_archive(archive: &mut File, triple: &str) -> Result<()> {
     let expected = pinned_sha256(triple).ok_or_else(|| {
         anyhow!("no pinned SHA-256 for libwebrtc {WEBRTC_TAG} {triple}; refusing to use an unverified download")
     })?;
-    let actual = sha256_file(path)?;
+    archive.seek(io::SeekFrom::Start(0)).context("Failed to rewind the WebRTC archive")?;
+    let actual = sha256_reader(archive)?;
+    archive.seek(io::SeekFrom::Start(0)).context("Failed to rewind the WebRTC archive")?;
     if actual != expected {
         return Err(anyhow!(
             "libwebrtc {WEBRTC_TAG} {triple}: the download's SHA-256 is {actual}, the pinned one is {expected}; refusing it"
@@ -123,6 +132,10 @@ pub fn use_debug() -> bool {
 }
 
 /// The location of the custom build is defined by the user
+///
+/// Videorc patch note: an existing `LK_CUSTOM_WEBRTC` folder is linked as it
+/// is, unverified, as upstream does: it is a developer's own libwebrtc. No
+/// Videorc build or workflow sets it.
 pub fn custom_dir() -> Option<path::PathBuf> {
     if let Ok(path) = env::var("LK_CUSTOM_WEBRTC") {
         return Some(path::PathBuf::from(path));
@@ -293,12 +306,14 @@ pub fn download_webrtc() -> Result<()> {
         .write(true)
         .read(true)
         .create(true)
+        // Videorc patch: a leftover from an earlier run must not trail the download.
+        .truncate(true)
         .open(&tmp_path)
         .context("Failed to create temporary file for WebRTC download")?;
     resp.copy_to(&mut file).context("Failed to write WebRTC download to temporary file")?;
     file.sync_all().context("Failed to flush the WebRTC download")?;
     // Videorc patch: nothing is unpacked unless the archive has the pinned hash.
-    if let Err(error) = verify_archive(&tmp_path, &webrtc_triple()) {
+    if let Err(error) = verify_archive(&mut file, &webrtc_triple()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(error);
     }
@@ -466,10 +481,13 @@ mod videorc_pin_tests {
         fs::write(&archive, b"not the real archive").unwrap();
         let actual = sha256_file(&archive).unwrap();
         assert_eq!(actual.len(), 64);
-        let refused = verify_archive(&archive, "linux-x64-release").unwrap_err().to_string();
+        let mut file = File::open(&archive).unwrap();
+        // Hashed from the start even when the handle was left at its end.
+        file.seek(io::SeekFrom::End(0)).unwrap();
+        let refused = verify_archive(&mut file, "linux-x64-release").unwrap_err().to_string();
         assert!(refused.contains("refusing it"), "{refused}");
         assert!(refused.contains(&actual), "{refused}");
-        let unpinned = verify_archive(&archive, "linux-x64-debug").unwrap_err().to_string();
+        let unpinned = verify_archive(&mut file, "linux-x64-debug").unwrap_err().to_string();
         assert!(unpinned.contains("no pinned SHA-256"), "{unpinned}");
         fs::remove_dir_all(&dir).unwrap();
     }

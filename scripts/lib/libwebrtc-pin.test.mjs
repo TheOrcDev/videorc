@@ -70,7 +70,7 @@ describe('the libwebrtc download is pinned (I10)', () => {
 
   it('verifies the archive before unpacking it, and names the pin in the cache folder', () => {
     const download = lib.slice(lib.indexOf('pub fn download_webrtc()'))
-    const verify = download.indexOf('verify_archive(&tmp_path')
+    const verify = download.indexOf('verify_archive(&mut file')
     const unpack = download.indexOf('zip::ZipArchive::new(')
     assert.ok(verify > 0 && unpack > verify, 'verify_archive must run before the zip is opened')
     assert.match(lib, /"livekit\/\{\}-\{\}-sha256-\{\}\/\{\}"/)
