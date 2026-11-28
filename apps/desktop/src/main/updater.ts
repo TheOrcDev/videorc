@@ -12,6 +12,8 @@ import {
 } from './linux-update-notice'
 import { safeConsole } from './safe-console'
 import { secureIpcHandle, sendElectronEvent } from './secure-ipc'
+import { bridgeFeedSelection, UPDATE_FEED_URL_ENV } from './updater-bridge'
+import type { BridgeFeedSelection } from './updater-bridge'
 import { createAppUpdateConfigGate } from './updater-config-file'
 import { installUpdateWithInterruptionLease } from './updater-install'
 import { createUpdaterLog } from './updater-log'
@@ -64,6 +66,9 @@ let updaterConfigurationBlocked = false
 let feedRoute: UpdateFeedRoute = 'primary'
 // Operator pilot mode (env token) pins every check to the pilot feed.
 let pilotFeedActive = false
+// The bridge build (plan 260 S5.5, updater-bridge.ts) reads the GPUI app's feed
+// instead of Electron's, so its updates install the GPUI app. Null otherwise.
+let bridgeFeed: BridgeFeedSelection | null = null
 // Signed-in Windows installs: the current check moved to the pilot feed with a
 // short-lived account token. Every check starts on the public feed again.
 let accountPilotActive = false
@@ -105,6 +110,17 @@ const allowsUpdateCheck = createAppUpdateConfigGate({
   log: (message) => updaterLog.info(message)
 })
 
+// The feed a check reads: the GPUI app's on the bridge build, Electron's on
+// every other build.
+function feedUrls(): Record<UpdateFeedRoute, string> {
+  return bridgeFeed?.urls ?? UPDATE_FEED_URLS
+}
+
+// A feed pinned in code needs no app-update.yml next to the app.
+function feedPinned(): boolean {
+  return pilotFeedActive || bridgeFeed !== null
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -138,7 +154,7 @@ function switchFeedRoute(route: UpdateFeedRoute): void {
   if (pilotFeedActive || accountPilotActive || feedRoute === route) {
     return
   }
-  autoUpdater.setFeedURL({ provider: 'generic', url: UPDATE_FEED_URLS[route] })
+  autoUpdater.setFeedURL({ provider: 'generic', url: feedUrls()[route] })
   feedRoute = route
 }
 
@@ -179,7 +195,7 @@ function leaveAccountPilotFeed(): void {
   accountPilotActive = false
   autoUpdater.requestHeaders = null
   autoUpdater.disableDifferentialDownload = differentialDownloadDisabled
-  autoUpdater.setFeedURL({ provider: 'generic', url: UPDATE_FEED_URLS.primary })
+  autoUpdater.setFeedURL({ provider: 'generic', url: feedUrls().primary })
   feedRoute = 'primary'
 }
 
@@ -425,6 +441,13 @@ export function initAutoUpdater(
     return
   }
 
+  // The bridge build reads the GPUI feed only: no operator pilot, no account
+  // grant (they are Electron's Windows alpha feed).
+  bridgeFeed = bridgeFeedSelection({ env: process.env, resourcesPath: process.resourcesPath })
+  if (bridgeFeed) {
+    delete process.env.VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN
+  }
+
   let backgroundUpdatesDisabled: boolean
   try {
     const startup = consumeWindowsUpdaterStartupConfig(process.env, process.platform)
@@ -446,9 +469,24 @@ export function initAutoUpdater(
     return
   }
 
+  if (bridgeFeed) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: bridgeFeed.urls.primary })
+    feedRoute = 'primary'
+    // The GPUI app's releases are not Electron's: a differential download would
+    // diff against the wrong blockmap.
+    autoUpdater.disableDifferentialDownload = true
+    updaterLog.info(
+      `bridge build (${bridgeFeed.source}): updates come from the GPUI app's feed ` +
+        `${bridgeFeed.urls.primary}${bridgeFeed.local ? ' (on this computer)' : ''}`
+    )
+    if (bridgeFeed.ignoredOverride) {
+      updaterLog.warn(`${UPDATE_FEED_URL_ENV} is not a feed on this computer; ignored`)
+    }
+  }
+
   // Operator mode already pins the pilot feed; otherwise a signed-in Windows
-  // install may follow it (manual checks included).
-  if (process.platform === 'win32' && !pilotFeedActive) {
+  // install may follow it (manual checks included). The bridge build has none.
+  if (process.platform === 'win32' && !pilotFeedActive && !bridgeFeed) {
     requestAccountPilotGrant = options.requestWindowsPilotUpdateGrant ?? null
   }
 
@@ -459,7 +497,7 @@ export function initAutoUpdater(
     return
   }
 
-  if (!allowsUpdateCheck(pilotFeedActive)) {
+  if (!allowsUpdateCheck(feedPinned())) {
     setStatus(updateStatusFromEvent({ type: 'unsupported' }))
     return
   }
@@ -526,7 +564,7 @@ export function registerUpdaterIpc(
   secureIpcHandle('updates:get-status', () => currentStatus)
 
   secureIpcHandle('updates:check', async (): Promise<UpdateStatus> => {
-    if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(pilotFeedActive)) {
+    if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(feedPinned())) {
       setStatus(updateStatusFromEvent({ type: 'unsupported' }))
       return currentStatus
     }
@@ -552,7 +590,7 @@ export function registerUpdaterIpc(
   })
 
   secureIpcHandle('updates:download', async (): Promise<UpdateStatus> => {
-    if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(pilotFeedActive)) {
+    if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(feedPinned())) {
       setStatus(updateStatusFromEvent({ type: 'unsupported' }))
       return currentStatus
     }

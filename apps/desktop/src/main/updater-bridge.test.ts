@@ -1,0 +1,130 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+
+import {
+  BRIDGE_ENV,
+  BRIDGE_MARKER_FILE,
+  bridgeFeedSelection,
+  GPUI_MIRROR_UPDATE_FEED_URL,
+  GPUI_PRIMARY_UPDATE_FEED_URL,
+  localUpdateFeedBase,
+  UPDATE_FEED_URL_ENV
+} from './updater-bridge'
+import { MIRROR_UPDATE_FEED_URL, PRIMARY_UPDATE_FEED_URL } from './updater-mirror'
+
+const NO_FILES = () => false
+const MARKED = (path: string) => path.endsWith(BRIDGE_MARKER_FILE)
+
+describe('the bridge build', () => {
+  it('is every other Electron build when nothing marks it', () => {
+    expect(bridgeFeedSelection({ env: {}, resourcesPath: '/r', fileExists: NO_FILES })).toBeNull()
+    // The override alone does not turn the bridge on: an old build must never be
+    // pointed at the GPUI app by a stray variable.
+    expect(
+      bridgeFeedSelection({
+        env: { [UPDATE_FEED_URL_ENV]: 'http://127.0.0.1:9000/' },
+        resourcesPath: '/r',
+        fileExists: NO_FILES
+      })
+    ).toBeNull()
+    expect(
+      bridgeFeedSelection({ env: { [BRIDGE_ENV]: '0' }, resourcesPath: '/r', fileExists: NO_FILES })
+    ).toBeNull()
+  })
+
+  it('reads the GPUI feed, not Electron’s, when the release marks it', () => {
+    const bridge = bridgeFeedSelection({ env: {}, resourcesPath: '/r', fileExists: MARKED })
+    expect(bridge).toEqual({
+      urls: { primary: GPUI_PRIMARY_UPDATE_FEED_URL, mirror: GPUI_MIRROR_UPDATE_FEED_URL },
+      source: 'marker',
+      local: false,
+      ignoredOverride: false
+    })
+    expect(bridge?.urls.primary).not.toBe(PRIMARY_UPDATE_FEED_URL)
+    expect(bridge?.urls.mirror).not.toBe(MIRROR_UPDATE_FEED_URL)
+    // The GPUI feed sits under Electron's addresses, as the GPUI app's does.
+    expect(bridge?.urls.primary.startsWith(PRIMARY_UPDATE_FEED_URL)).toBe(true)
+    expect(bridge?.urls.mirror.startsWith(MIRROR_UPDATE_FEED_URL)).toBe(true)
+  })
+
+  it('can be turned on for a rehearsal, and then reads a feed on this computer', () => {
+    const bridge = bridgeFeedSelection({
+      env: { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'http://127.0.0.1:9000/feed' },
+      resourcesPath: '/r',
+      fileExists: NO_FILES
+    })
+    expect(bridge).toEqual({
+      urls: { primary: 'http://127.0.0.1:9000/feed/', mirror: 'http://127.0.0.1:9000/feed/' },
+      source: 'env',
+      local: true,
+      ignoredOverride: false
+    })
+  })
+
+  it('never takes an override that is not on this computer, and says so', () => {
+    const bridge = bridgeFeedSelection({
+      env: { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'https://example.com/feed/' },
+      resourcesPath: '/r',
+      fileExists: NO_FILES
+    })
+    expect(bridge?.urls.primary).toBe(GPUI_PRIMARY_UPDATE_FEED_URL)
+    expect(bridge?.local).toBe(false)
+    expect(bridge?.ignoredOverride).toBe(true)
+  })
+})
+
+describe('a feed on this computer', () => {
+  it('takes only loopback addresses, as the GPUI app does', () => {
+    for (const raw of [
+      'http://127.0.0.1:8123/feed',
+      'http://localhost:8123/feed/',
+      'https://[::1]:8443/',
+      'http://LOCALHOST/feed'
+    ]) {
+      const base = localUpdateFeedBase(raw)
+      expect(base, raw).not.toBeNull()
+      expect(base?.endsWith('/'), raw).toBe(true)
+    }
+    for (const raw of [
+      'https://www.videorc.com/api/updates/',
+      'http://127.0.0.1.example.com/feed',
+      'http://user@127.0.0.1/feed',
+      'http://evil.example@localhost/',
+      'file:///tmp/feed',
+      'ftp://127.0.0.1/feed',
+      'http://127.0.0.1/feed?x=1',
+      'http://localhost.evil.example/',
+      ''
+    ]) {
+      expect(localUpdateFeedBase(raw), raw).toBeNull()
+    }
+  })
+
+  it('is the same list of addresses as the Rust rule (second_feed.rs)', () => {
+    // The Rust tests are the source of truth for both ports: every address they
+    // accept or refuse is in this file's two lists above.
+    const rust = readFileSync(
+      new URL('../../../../crates/videorc-updater/src/second_feed.rs', import.meta.url),
+      'utf8'
+    )
+    for (const address of [
+      'http://127.0.0.1:8123/feed',
+      'http://localhost:8123/feed/',
+      'https://[::1]:8443/',
+      'http://LOCALHOST/feed',
+      'https://www.videorc.com/api/updates/',
+      'http://127.0.0.1.example.com/feed',
+      'http://user@127.0.0.1/feed',
+      'http://evil.example@localhost/',
+      'file:///tmp/feed',
+      'ftp://127.0.0.1/feed',
+      'http://127.0.0.1/feed?x=1',
+      'http://localhost.evil.example/'
+    ]) {
+      expect(rust, address).toContain(address)
+    }
+    // And the feed addresses themselves.
+    expect(rust).toContain(`"${GPUI_PRIMARY_UPDATE_FEED_URL}"`)
+    expect(rust).toContain(`"${GPUI_MIRROR_UPDATE_FEED_URL}"`)
+  })
+})
