@@ -23,8 +23,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  BASE_APP_ENTITLEMENTS_PATH,
-  INHERIT_ENTITLEMENTS_PATH,
   collectNestedCodePaths,
   embedCameraExtension,
   isMachOFile,
@@ -32,6 +30,9 @@ import {
 } from './lib/camera-extension-packaging.mjs'
 import { EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
 import {
+  GPUI_APP_ENTITLEMENTS_PATH,
+  GPUI_GENERATED_APP_ENTITLEMENTS_PATH,
+  GPUI_INHERIT_ENTITLEMENTS_PATH,
   MACOS_HELPERS,
   gpuiLayoutProblems,
   gpuiNestedCodePaths,
@@ -101,7 +102,9 @@ async function main() {
     unsignedReason: adhoc
       ? 'ad hoc signing (the extension needs the Developer ID and its profile)'
       : null,
-    log
+    log,
+    baseEntitlementsPath: GPUI_APP_ENTITLEMENTS_PATH,
+    generatedEntitlementsPath: GPUI_GENERATED_APP_ENTITLEMENTS_PATH
   })
 
   const helpersPresent = MACOS_HELPERS.map((helper) => helper.name).filter((name) => {
@@ -122,8 +125,8 @@ async function main() {
     appPath,
     identity,
     nestedCodePaths: nested,
-    appEntitlementsPath: camera.appEntitlementsPath ?? path.join(root, BASE_APP_ENTITLEMENTS_PATH),
-    inheritEntitlementsPath: path.join(root, INHERIT_ENTITLEMENTS_PATH),
+    appEntitlementsPath: camera.appEntitlementsPath ?? path.join(root, GPUI_APP_ENTITLEMENTS_PATH),
+    inheritEntitlementsPath: path.join(root, GPUI_INHERIT_ENTITLEMENTS_PATH),
     extensionPath: camera.embedded ? camera.extensionPath : null,
     extensionEntitlementsPath: camera.embedded ? camera.extensionEntitlementsPath : null
   })
@@ -134,7 +137,7 @@ async function main() {
   })
   // The app plist the main executable got, for the record.
   const appPlist = readFileSync(
-    camera.appEntitlementsPath ?? path.join(root, BASE_APP_ENTITLEMENTS_PATH),
+    camera.appEntitlementsPath ?? path.join(root, GPUI_APP_ENTITLEMENTS_PATH),
     'utf8'
   )
   log(

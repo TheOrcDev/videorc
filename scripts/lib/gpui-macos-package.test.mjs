@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 
+import {
+  BASE_APP_ENTITLEMENTS_PATH,
+  INHERIT_ENTITLEMENTS_PATH
+} from './camera-extension-packaging.mjs'
+import { entitlementKeysFromPlistXml } from './camera-extension-identifiers.mjs'
 import { infoPlistValues } from './gpui-macos-bundle.mjs'
 import {
+  GPUI_APP_ENTITLEMENTS_PATH,
+  GPUI_INHERIT_ENTITLEMENTS_PATH,
   dmgCreateArgs,
   dmgFileName,
   entitlementProblems,
@@ -18,6 +26,13 @@ import {
 } from './gpui-macos-package.mjs'
 
 const app = '/x/Videorc.app'
+const repoRoot = path.resolve(import.meta.dirname, '..', '..')
+const keysOf = (relative) =>
+  entitlementKeysFromPlistXml(readFileSync(path.join(repoRoot, relative), 'utf8')).sort()
+const V8_KEYS = [
+  'com.apple.security.cs.allow-jit',
+  'com.apple.security.cs.allow-unsigned-executable-memory'
+]
 const BASE = ['allow-jit', 'camera', 'mic']
 const RESTRICTED = ['system-extension.install', 'application-groups']
 
@@ -59,6 +74,19 @@ describe('the GPUI macOS package', () => {
       4,
       'Info.plist, the app, the backend and the bundled backgrounds'
     )
+  })
+
+  it("signs with Electron's entitlements less V8's JIT keys, the app and every helper", () => {
+    for (const [gpui, electron] of [
+      [GPUI_APP_ENTITLEMENTS_PATH, BASE_APP_ENTITLEMENTS_PATH],
+      [GPUI_INHERIT_ENTITLEMENTS_PATH, INHERIT_ENTITLEMENTS_PATH]
+    ]) {
+      assert.deepEqual(
+        keysOf(gpui),
+        keysOf(electron).filter((key) => !V8_KEYS.includes(key)),
+        gpui
+      )
+    }
   })
 
   it('signs ad hoc unless an identity is named', () => {

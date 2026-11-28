@@ -25,6 +25,16 @@ import {
   USAGE_DESCRIPTIONS
 } from './gpui-macos-bundle.mjs'
 
+/**
+ * The GPUI app's own entitlements: Electron's less V8's JIT keys
+ * (`apps/videorc/packaging/macos/`), and where the signer writes the app
+ * plist it signs with (plus the camera keys with the profile).
+ */
+export const GPUI_APP_ENTITLEMENTS_PATH = 'apps/videorc/packaging/macos/entitlements.mac.plist'
+export const GPUI_INHERIT_ENTITLEMENTS_PATH =
+  'apps/videorc/packaging/macos/entitlements.mac.inherit.plist'
+export const GPUI_GENERATED_APP_ENTITLEMENTS_PATH = 'target/gpui-package/entitlements.mac.app.plist'
+
 /** The helpers beside the main executable: the backend is required, the bridge optional. */
 export const MACOS_HELPERS = [
   { name: BACKEND, required: true },

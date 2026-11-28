@@ -13,9 +13,13 @@ and the release workflows are the owner's and are not here.
 - `Info.plist`: Electron's keys for `dev.theorcdev.videorc` (the same
   permission words), less Electron's own.
 
-The entitlements here are Electron's, copied for the signed build to use
-(`entitlements.mac.plist` for the app, `entitlements.mac.inherit.plist` for
-the backend, the bridge and FFmpeg). An unsigned bundle carries none. The
+The entitlements here are Electron's less V8's two JIT keys
+(`com.apple.security.cs.allow-jit`, `allow-unsigned-executable-memory`):
+`entitlements.mac.plist` for the app, `entitlements.mac.inherit.plist` for
+the backend, the bridge and FFmpeg. None of them runs a JIT. **If HTML
+banners come back through CEF, its renderer needs both keys again.** A test
+keeps these plists equal to Electron's less exactly those two. An unsigned
+bundle carries none. The
 Videorc Camera extension, its app group and its profile come with the
 signed build.
 

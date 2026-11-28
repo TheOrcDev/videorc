@@ -2,6 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- Plan 260 S5.1a: the GPUI app signs WITHOUT Electron's
+       com.apple.security.cs.allow-jit and
+       com.apple.security.cs.allow-unsigned-executable-memory. Those were V8's;
+       the GPUI app, its backend, the bridge and FFmpeg run no JIT (none of them
+       imports pthread_jit_write_protect_np or sys_icache_invalidate, 2026-11-28).
+       If HTML banners come back through CEF, its renderer needs both again:
+       add them back here and in the inherit plist then. -->
   <!-- Plan 214 B2: the entitlements of every binary that is NOT the app
        itself: Electron's helpers, frameworks, dylibs, crashpad and ShipIt,
        and the bare binaries in Contents/Resources (videorc-backend,
@@ -14,10 +21,6 @@
        entitlements.mac.plist (plus the camera keys when the app profile is
        configured; see scripts/lib/camera-extension-packaging.mjs). The
        extension has its own two-key plist and no profile. -->
-  <key>com.apple.security.cs.allow-jit</key>
-  <true/>
-  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-  <true/>
   <key>com.apple.security.cs.disable-library-validation</key>
   <true/>
   <!-- Hardened-runtime AV device access. Without these, camera/microphone are

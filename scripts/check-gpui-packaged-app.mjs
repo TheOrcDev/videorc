@@ -25,10 +25,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  BASE_APP_ENTITLEMENTS_PATH,
-  INHERIT_ENTITLEMENTS_PATH
-} from './lib/camera-extension-packaging.mjs'
-import {
   appSignatureFromCodesignDisplay,
   cameraExtensionLayout,
   cameraExtensionLayoutProblems,
@@ -43,6 +39,8 @@ import {
 } from './lib/camera-extension-identifiers.mjs'
 import { APP_NAME, EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
 import {
+  GPUI_APP_ENTITLEMENTS_PATH,
+  GPUI_INHERIT_ENTITLEMENTS_PATH,
   RUNTIME_SHADER_MARKER,
   entitlementProblems,
   gpuiCodeTargets,
@@ -151,8 +149,8 @@ function check(appPath, options) {
     problems.push(
       ...entitlementProblems({
         entries,
-        appKeys: plistKeys(path.join(root, BASE_APP_ENTITLEMENTS_PATH)),
-        inheritKeys: plistKeys(path.join(root, INHERIT_ENTITLEMENTS_PATH)),
+        appKeys: plistKeys(path.join(root, GPUI_APP_ENTITLEMENTS_PATH)),
+        inheritKeys: plistKeys(path.join(root, GPUI_INHERIT_ENTITLEMENTS_PATH)),
         restrictedKeys,
         profileEmbedded
       })
