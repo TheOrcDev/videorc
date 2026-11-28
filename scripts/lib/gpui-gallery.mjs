@@ -506,8 +506,9 @@ export function baselinePath(screen, look) {
  * heading starts with one of `screen.sections`, with its macOS cell.
  */
 export function rowsFor(parsed, screen) {
-  const rows = parsed.controls.filter((row) =>
-    screen.sections.some((prefix) => row.section.startsWith(prefix))
+  // A row straight under a ## heading has no ### section, so no screen's.
+  const rows = parsed.controls.filter(
+    (row) => row.section !== null && screen.sections.some((prefix) => row.section.startsWith(prefix))
   )
   const sections = [...new Set(rows.map((row) => row.section))]
   return {
