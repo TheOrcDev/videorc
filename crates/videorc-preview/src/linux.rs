@@ -109,24 +109,9 @@ impl Backing {
     }
 }
 
-/// What the presenter did with one frame.
-#[derive(Debug, Clone)]
-pub struct PresentReport {
-    pub frame_id: u64,
-    /// The thread picked the frame up.
-    pub started_at: Instant,
-    /// The buffer was committed to the server (`None`: nothing was shown,
-    /// the reason in `error`, or the child is hidden).
-    pub committed_at: Option<Instant>,
-    /// The ring's slot is no longer read: both routes copy it into a buffer
-    /// of the presenter's own before they answer. The lease goes once the
-    /// report arrives, never before.
-    pub released: bool,
-    /// Shown on screen (a hidden child acknowledges the frame and draws
-    /// nothing).
-    pub shown: bool,
-    pub error: Option<String>,
-}
+/// What the presenter did with one frame (shared with the Windows
+/// presenter, `crate::gpui_image`).
+pub use crate::cpu_frames::PresentReport;
 
 /// The window's native handles, as integers for the presenter thread.
 #[derive(Debug, Clone, Copy)]

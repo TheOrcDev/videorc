@@ -16,6 +16,10 @@
 //!   its own (a `wl_buffer`, or a frame of its MIT-SHM segment) and answers
 //!   once the copy is done. The lease is held until that answer, with no
 //!   deadline; the display server only ever reads the presenter's copies.
+//! - the Windows presenter (plan 260 B1, `crate::gpui_image`): the reader
+//!   copies the leased slot into the presenter's one-frame mailbox itself
+//!   and the answer comes back at once, so the lease goes as soon as the
+//!   copy is done; GPUI paints the mailbox's frame as an image.
 //!
 //! Either way a frame that was shown counts as presented in the feed's
 //! telemetry, which the first-frame and presenting contracts read
@@ -98,6 +102,27 @@ fn stale_handover(retired: Option<u64>, generation: u64) -> bool {
     retired == Some(generation)
 }
 
+/// What a presenter did with one frame (Linux's child surface, or the
+/// Windows presenter's GPUI image).
+#[derive(Debug, Clone)]
+pub struct PresentReport {
+    pub frame_id: u64,
+    /// The presenter picked the frame up.
+    pub started_at: Instant,
+    /// The frame went to the screen's side (Linux: the buffer committed to
+    /// the server; Windows: the copy in the mailbox with a redraw asked
+    /// for). `None`: nothing was shown, the reason in `error`.
+    pub committed_at: Option<Instant>,
+    /// The ring's slot is no longer read: every presenter copies it into a
+    /// buffer of its own before it answers. The lease goes once the report
+    /// arrives, never before.
+    pub released: bool,
+    /// Shown on screen (a hidden or unplaced slot acknowledges the frame and
+    /// draws nothing).
+    pub shown: bool,
+    pub error: Option<String>,
+}
+
 /// What the thread asks the session for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuRequest {
@@ -111,27 +136,19 @@ pub enum CpuRequest {
 pub struct CpuSinks {
     /// The texture route's sink (the UI draws the frame).
     pub texture: Option<TextureSink>,
-    /// Plan 220 S4.2c: the Linux presenter (the display server draws it).
-    #[cfg(target_os = "linux")]
-    pub presenter: Option<crate::linux::PresenterClient>,
+    /// Plan 220 S4.2c: the Linux presenter (the display server draws it);
+    /// plan 260 B1: the Windows presenter (GPUI paints it as an image).
+    pub presenter: Option<crate::CpuPresenterClient>,
 }
 
 impl CpuSinks {
     pub fn is_empty(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.texture.is_none() && self.presenter.is_none()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.texture.is_none()
-        }
+        self.texture.is_none() && self.presenter.is_none()
     }
 
     /// What the surface's status names as the backing: the presenter's
-    /// surface when one shows, else Slint's image.
+    /// surface when one shows, else the UI's image.
     fn backing(&self) -> PreviewSurfaceBacking {
-        #[cfg(target_os = "linux")]
         if let Some(presenter) = &self.presenter {
             return presenter.backing().protocol();
         }
@@ -521,6 +538,12 @@ impl Reader {
                 .presenter
                 .as_ref()
                 .map(|presenter| presenter.present(leased.slot(), leased_id));
+            // B1: the Windows presenter copies the slot here, on this
+            // thread, and answers at once.
+            #[cfg(not(target_os = "linux"))]
+            let image = self.sinks.presenter.as_ref().map(|presenter| {
+                presenter.present(leased.pixels(), width, height, stride, leased_id)
+            });
             let mut shown = false;
             let mut commit_at: Option<Instant> = None;
             if let Some(sink) = self.sinks.texture.clone() {
@@ -582,35 +605,12 @@ impl Reader {
             #[cfg(target_os = "linux")]
             if let Some(native) = native {
                 match self.await_native(&native, leased_id) {
-                    NativeAnswer::Report(report) => match (report.committed_at, report.error) {
-                        (Some(at), None) if report.shown => {
+                    NativeAnswer::Report(report) => {
+                        if let Some(at) = self.note_report(report, leased_id) {
                             shown = true;
                             commit_at = commit_at.or(Some(at));
-                            if let Ok(mut t) = self.telemetry.lock() {
-                                t.layer_presented += 1;
-                                t.layer_delivered += 1;
-                                t.cpu_present_to_release_ms =
-                                    report.released.then(|| at.elapsed().as_secs_f64() * 1000.0);
-                            }
                         }
-                        // Hidden or unplaced: acknowledged, not drawn.
-                        // Neither a present nor a drop; a frame the texture
-                        // route bound still counts. The presenter holds it,
-                        // so showing the presenter now shows this frame.
-                        (Some(_), None) => {
-                            if let Ok(mut t) = self.telemetry.lock() {
-                                t.layer_delivered += 1;
-                            }
-                        }
-                        (_, error) => {
-                            if let Ok(mut t) = self.telemetry.lock() {
-                                t.dropped += 1;
-                                t.last_error = Some(error.unwrap_or_else(|| {
-                                    format!("the presenter showed nothing for frame {leased_id}")
-                                }));
-                            }
-                        }
-                    },
+                    }
                     NativeAnswer::Gone => {
                         if let Ok(mut t) = self.telemetry.lock() {
                             t.dropped += 1;
@@ -628,6 +628,13 @@ impl Reader {
                         return PresentExit::Stopped;
                     }
                 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if let Some(report) = image
+                && let Some(at) = self.note_report(report, leased_id)
+            {
+                shown = true;
+                commit_at = commit_at.or(Some(at));
             }
             // The upload's staging copy is done and the presenter no longer
             // reads the slot: it goes back to the writer.
@@ -674,6 +681,41 @@ impl Reader {
                 );
             }
             last_id = leased_id;
+        }
+    }
+
+    /// Counts a presenter's answer for one frame; the commit time when the
+    /// frame was shown.
+    fn note_report(&self, report: PresentReport, frame_id: u64) -> Option<Instant> {
+        match (report.committed_at, report.error) {
+            (Some(at), None) if report.shown => {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.layer_presented += 1;
+                    t.layer_delivered += 1;
+                    t.cpu_present_to_release_ms =
+                        report.released.then(|| at.elapsed().as_secs_f64() * 1000.0);
+                }
+                Some(at)
+            }
+            // Hidden or unplaced: acknowledged, not drawn. Neither a present
+            // nor a drop; a frame the texture route bound still counts. The
+            // presenter holds it, so showing the presenter now shows this
+            // frame.
+            (Some(_), None) => {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.layer_delivered += 1;
+                }
+                None
+            }
+            (_, error) => {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.dropped += 1;
+                    t.last_error = Some(error.unwrap_or_else(|| {
+                        format!("the presenter showed nothing for frame {frame_id}")
+                    }));
+                }
+                None
+            }
         }
     }
 
