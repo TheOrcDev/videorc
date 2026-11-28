@@ -1,0 +1,76 @@
+{
+  "description": "Which Windows verbatim paths (\\\\?\\X:\\...) lose their prefix. One list for the backend (resource_authority.rs), app-core (resources/capability.rs) and Electron main (resource-capabilities.ts). The limit is MAX_PATH counted in UTF-16 code units (what Windows counts), never UTF-8 bytes. An input is a list of parts: a string, or {\"repeat\": text, \"times\": n}. strip true: the answer is the input without its first four characters; false: the input unchanged.",
+  "maxStandardPathUnits": 260,
+  "cases": [
+    { "name": "plain drive path", "input": ["\\\\?\\C:\\Users\\alice\\clip.mp4"], "strip": true },
+    {
+      "name": "lower-case drive",
+      "input": ["\\\\?\\f:\\videorc\\apps\\desktop\\resources\\sounds\\starter\\airhorn.wav"],
+      "strip": true
+    },
+    { "name": "already plain", "input": ["C:\\Users\\alice\\clip.mp4"], "strip": false },
+    {
+      "name": "exactly 260 units, ASCII",
+      "input": ["\\\\?\\C:\\", { "repeat": "a", "times": 248 }, "\\clip.mp4"],
+      "strip": true
+    },
+    {
+      "name": "261 units, ASCII",
+      "input": ["\\\\?\\C:\\", { "repeat": "a", "times": 249 }, "\\clip.mp4"],
+      "strip": false
+    },
+    {
+      "name": "212 units but 612 UTF-8 bytes (refused by a byte count)",
+      "input": ["\\\\?\\C:\\", { "repeat": "文", "times": 200 }, "\\clip.mp4"],
+      "strip": true
+    },
+    {
+      "name": "exactly 260 units of CJK",
+      "input": ["\\\\?\\C:\\", { "repeat": "文", "times": 248 }, "\\clip.mp4"],
+      "strip": true
+    },
+    {
+      "name": "261 units of CJK",
+      "input": ["\\\\?\\C:\\", { "repeat": "文", "times": 249 }, "\\clip.mp4"],
+      "strip": false
+    },
+    {
+      "name": "exactly 260 units with astral characters (2 units each)",
+      "input": ["\\\\?\\C:\\", { "repeat": "😀", "times": 124 }, "\\clip.mp4"],
+      "strip": true
+    },
+    {
+      "name": "262 units with astral characters (only 137 characters)",
+      "input": ["\\\\?\\C:\\", { "repeat": "😀", "times": 125 }, "\\clip.mp4"],
+      "strip": false
+    },
+    { "name": "UNC", "input": ["\\\\?\\UNC\\server\\share\\file.mp4"], "strip": false },
+    {
+      "name": "volume GUID",
+      "input": ["\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x"],
+      "strip": false
+    },
+    {
+      "name": "GLOBALROOT",
+      "input": ["\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x"],
+      "strip": false
+    },
+    { "name": "dot segment", "input": ["\\\\?\\C:\\a\\.\\b.mp4"], "strip": false },
+    { "name": "dot-dot segment", "input": ["\\\\?\\C:\\a\\..\\b.mp4"], "strip": false },
+    { "name": "trailing dot", "input": ["\\\\?\\C:\\clips\\take.mp4."], "strip": false },
+    {
+      "name": "segment ending in a space",
+      "input": ["\\\\?\\C:\\clips \\take.mp4"],
+      "strip": false
+    },
+    { "name": "trailing space", "input": ["\\\\?\\C:\\clips\\take "], "strip": false },
+    { "name": "forward slash inside", "input": ["\\\\?\\C:\\a/b.mp4"], "strip": false },
+    { "name": "forward slash after the drive", "input": ["\\\\?\\C:/x"], "strip": false },
+    { "name": "forward slash in the prefix", "input": ["\\\\?/C:\\x"], "strip": false },
+    { "name": "drive only", "input": ["\\\\?\\C:"], "strip": false },
+    { "name": "drive-relative", "input": ["\\\\?\\C:foo"], "strip": false },
+    { "name": "prefix only", "input": ["\\\\?\\"], "strip": false },
+    { "name": "prefix twice", "input": ["\\\\?\\\\\\?\\C:\\x"], "strip": false },
+    { "name": "digit drive", "input": ["\\\\?\\1:\\x"], "strip": false }
+  ]
+}
