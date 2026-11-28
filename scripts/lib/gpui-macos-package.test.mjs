@@ -26,6 +26,12 @@ import {
 } from './gpui-macos-package.mjs'
 
 const app = '/x/Videorc.app'
+// The module joins with node:path, so inputs are built the same way and the
+// relative paths read back with '/' whatever the host: on Windows a '/'
+// literal next to a joined '\' path breaks both the lookups and the depth
+// ordering (main was red on Windows at 1038aa260).
+const inApp = (...parts) => path.join(app, ...parts)
+const relativeInApp = (file) => path.relative(app, file).split(path.sep).join('/')
 const repoRoot = path.resolve(import.meta.dirname, '..', '..')
 const keysOf = (relative) =>
   entitlementKeysFromPlistXml(readFileSync(path.join(repoRoot, relative), 'utf8')).sort()
@@ -41,11 +47,11 @@ describe('the GPUI macOS package', () => {
     const nested = gpuiNestedCodePaths({
       appPath: app,
       walked: [
-        { path: `${app}/Contents/Resources/ffmpeg/bin/ffmpeg`, kind: 'mach-o' },
-        { path: `${app}/Contents/Frameworks/X.framework`, kind: 'framework' }
+        { path: inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffmpeg'), kind: 'mach-o' },
+        { path: inApp('Contents', 'Frameworks', 'X.framework'), kind: 'framework' }
       ],
       helpersPresent: ['videorc-backend', 'videorc-mcp']
-    }).map((entry) => path.relative(app, entry.path))
+    }).map((entry) => relativeInApp(entry.path))
     assert.deepEqual(nested, [
       'Contents/Resources/ffmpeg/bin/ffmpeg',
       'Contents/MacOS/videorc-backend',
@@ -56,8 +62,8 @@ describe('the GPUI macOS package', () => {
 
   it('reads the app through its bundle and only the helpers that are there', () => {
     const present = new Set([
-      `${app}/Contents/MacOS/videorc-backend`,
-      `${app}/Contents/Resources/ffmpeg/bin/ffprobe`
+      inApp('Contents', 'MacOS', 'videorc-backend'),
+      inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffprobe')
     ])
     const targets = gpuiCodeTargets(app, { exists: (file) => present.has(file) })
     assert.deepEqual(
