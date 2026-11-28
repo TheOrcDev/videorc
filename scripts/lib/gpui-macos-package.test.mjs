@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+
+import { infoPlistValues } from './gpui-macos-bundle.mjs'
+import {
+  dmgCreateArgs,
+  dmgFileName,
+  entitlementProblems,
+  gpuiCodeTargets,
+  gpuiLayoutProblems,
+  gpuiNestedCodePaths,
+  infoPlistProblems,
+  runtimeShaderProblems,
+  signatureFromDisplay,
+  signatureProblems,
+  signingIdentity
+} from './gpui-macos-package.mjs'
+
+const app = '/x/Videorc.app'
+const BASE = ['allow-jit', 'camera', 'mic']
+const RESTRICTED = ['system-extension.install', 'application-groups']
+
+describe('the GPUI macOS package', () => {
+  it('signs the helpers beside the app before anything else Electron would walk, inside out', () => {
+    const nested = gpuiNestedCodePaths({
+      appPath: app,
+      walked: [
+        { path: `${app}/Contents/Resources/ffmpeg/bin/ffmpeg`, kind: 'mach-o' },
+        { path: `${app}/Contents/Frameworks/X.framework`, kind: 'framework' }
+      ],
+      helpersPresent: ['videorc-backend', 'videorc-mcp']
+    }).map((entry) => path.relative(app, entry.path))
+    assert.deepEqual(nested, [
+      'Contents/Resources/ffmpeg/bin/ffmpeg',
+      'Contents/MacOS/videorc-backend',
+      'Contents/MacOS/videorc-mcp',
+      'Contents/Frameworks/X.framework'
+    ])
+  })
+
+  it('reads the app through its bundle and only the helpers that are there', () => {
+    const present = new Set([
+      `${app}/Contents/MacOS/videorc-backend`,
+      `${app}/Contents/Resources/ffmpeg/bin/ffprobe`
+    ])
+    const targets = gpuiCodeTargets(app, { exists: (file) => present.has(file) })
+    assert.deepEqual(
+      targets.map((target) => [target.label, target.role]),
+      [
+        ['Contents/MacOS/Videorc', 'app'],
+        ['Contents/MacOS/videorc-backend', 'helper'],
+        ['Contents/Resources/ffmpeg/bin/ffprobe', 'helper']
+      ]
+    )
+    assert.equal(targets[0].path, app)
+    assert.deepEqual(
+      gpuiLayoutProblems(app, { exists: () => false }).length,
+      4,
+      'Info.plist, the app, the backend and the bundled backgrounds'
+    )
+  })
+
+  it('signs ad hoc unless an identity is named', () => {
+    assert.equal(signingIdentity(undefined), '-')
+    assert.equal(signingIdentity(''), '-')
+    assert.equal(signingIdentity('-'), '-')
+    assert.equal(signingIdentity('ABC123'), 'ABC123')
+  })
+
+  it("passes the bundle script's own Info.plist and names what a wrong one lacks", () => {
+    assert.deepEqual(
+      infoPlistProblems(infoPlistValues({ version: '0.38.0' }), { version: '0.38.0' }),
+      []
+    )
+    const wrong = { ...infoPlistValues({ version: '0.37.0' }), CFBundleURLTypes: [] }
+    delete wrong.NSCameraUsageDescription
+    const problems = infoPlistProblems(wrong, { version: '0.38.0' })
+    assert.ok(problems.some((line) => line.includes('CFBundleShortVersionString')))
+    assert.ok(problems.some((line) => line.includes('NSCameraUsageDescription')))
+    assert.ok(problems.some((line) => line.includes('videorc://')))
+  })
+
+  it("reads a linker's ad hoc signature as unsigned, and a real one with its runtime", () => {
+    const linker =
+      'CodeDirectory v=20400 size=10 flags=0x20002(adhoc,linker-signed) hashes=1\nSignature=adhoc'
+    assert.equal(signatureFromDisplay(linker).signed, false)
+    const adhoc =
+      'CodeDirectory v=20500 size=10 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc'
+    assert.deepEqual(signatureFromDisplay(adhoc), {
+      signed: true,
+      adhoc: true,
+      runtime: true,
+      authority: null,
+      teamId: null
+    })
+    const developerId =
+      'CodeDirectory v=20500 size=10 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: X (T)\nTeamIdentifier=T'
+    assert.equal(signatureFromDisplay(developerId).adhoc, false)
+    assert.equal(signatureFromDisplay(developerId).teamId, 'T')
+    assert.equal(signatureFromDisplay('code object is not signed at all').signed, false)
+  })
+
+  it('wants every code object signed by one identity with the hardened runtime', () => {
+    const entry = (label, signature) => ({ label, signature })
+    const unsigned = { signed: false, adhoc: false, runtime: false, authority: null }
+    const good = { signed: true, adhoc: true, runtime: true, authority: null }
+    assert.equal(
+      signatureProblems({ signatures: [entry('a', unsigned)], verifyOk: false }).length,
+      1
+    )
+    assert.deepEqual(
+      signatureProblems({
+        signatures: [entry('a', unsigned)],
+        verifyOk: false,
+        allowUnsigned: true
+      }),
+      []
+    )
+    assert.deepEqual(
+      signatureProblems({ signatures: [entry('a', good), entry('b', good)], verifyOk: true }),
+      []
+    )
+    const problems = signatureProblems({
+      signatures: [
+        entry('a', good),
+        entry('b', { ...good, runtime: false }),
+        entry('c', unsigned),
+        entry('d', { signed: true, adhoc: false, runtime: true, authority: 'Developer ID' })
+      ],
+      verifyOk: false
+    })
+    assert.equal(problems.length, 4, problems.join('\n'))
+  })
+
+  it('keeps the restricted camera keys on the main executable, and only with the profile', () => {
+    const check = (entries, profileEmbedded = false) =>
+      entitlementProblems({
+        entries,
+        appKeys: BASE,
+        inheritKeys: BASE,
+        restrictedKeys: RESTRICTED,
+        profileEmbedded
+      })
+    assert.deepEqual(
+      check([
+        { label: 'app', role: 'app', keys: BASE },
+        { label: 'backend', role: 'helper', keys: BASE }
+      ]),
+      []
+    )
+    assert.deepEqual(
+      check([{ label: 'app', role: 'app', keys: [...BASE, ...RESTRICTED] }], true),
+      []
+    )
+    assert.equal(
+      check([{ label: 'app', role: 'app', keys: [...BASE, ...RESTRICTED] }], false).length,
+      1
+    )
+    assert.equal(
+      check([{ label: 'backend', role: 'helper', keys: [...BASE, RESTRICTED[0]] }]).length,
+      2
+    )
+    assert.equal(check([{ label: 'backend', role: 'helper', keys: ['camera'] }]).length, 1)
+  })
+
+  it('fails a release on a runtime_shaders build and only notes it otherwise', () => {
+    assert.equal(runtimeShaderProblems({ carriesShaderSource: true, release: true }).length, 1)
+    assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: true, release: false }), [])
+    assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: false, release: true }), [])
+  })
+
+  it("names the DMG as Electron's and makes it compressed and read-only", () => {
+    assert.equal(dmgFileName({ version: '0.38.0', arch: 'arm64' }), 'Videorc-0.38.0-mac-arm64.dmg')
+    const args = dmgCreateArgs({ stagingDir: '/s', volumeName: 'Videorc 0.38.0', output: '/o.dmg' })
+    assert.deepEqual(args.slice(0, 1), ['create'])
+    assert.ok(args.includes('UDZO'))
+    assert.equal(args.at(-1), '/o.dmg')
+  })
+})
