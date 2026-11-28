@@ -66,14 +66,59 @@ describe('the bridge build', () => {
   })
 
   it('never takes an override that is not on this computer, and says so', () => {
+    // A release's marker with an override that is not a loopback address: the
+    // GPUI app's own feed, the override ignored.
     const bridge = bridgeFeedSelection({
-      env: { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'https://example.com/feed/' },
+      env: { [UPDATE_FEED_URL_ENV]: 'https://example.com/feed/' },
       resourcesPath: '/r',
-      fileExists: NO_FILES
+      fileExists: MARKED
     })
     expect(bridge?.urls.primary).toBe(GPUI_PRIMARY_UPDATE_FEED_URL)
     expect(bridge?.local).toBe(false)
     expect(bridge?.ignoredOverride).toBe(true)
+  })
+
+  // B5 (#2596 review): the variable alone must never make a bridge.
+  it('is not made by VIDEORC_UPDATE_BRIDGE=1 alone, in any packaged build', () => {
+    for (const env of [
+      { [BRIDGE_ENV]: '1' },
+      // With an override that is not on this computer: still nothing, and never
+      // the production GPUI feed.
+      { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'https://www.videorc.com/api/updates/gpui/' },
+      { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'http://user@127.0.0.1:9000/' },
+      { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: 'http://127.0.0.1:9000/feed?x=1' },
+      { [BRIDGE_ENV]: '1', [UPDATE_FEED_URL_ENV]: '   ' }
+    ]) {
+      expect(
+        bridgeFeedSelection({ env, resourcesPath: '/r', fileExists: NO_FILES }),
+        JSON.stringify(env)
+      ).toBeNull()
+    }
+  })
+
+  it('never reaches the production GPUI feed without the release’s marker', () => {
+    for (const value of [undefined, '1', '0', 'true']) {
+      for (const override of [undefined, 'http://127.0.0.1:9000/', 'https://example.com/']) {
+        const env: NodeJS.ProcessEnv = {}
+        if (value !== undefined) env[BRIDGE_ENV] = value
+        if (override !== undefined) env[UPDATE_FEED_URL_ENV] = override
+        const bridge = bridgeFeedSelection({ env, resourcesPath: '/r', fileExists: NO_FILES })
+        expect(bridge?.urls.primary, JSON.stringify(env)).not.toBe(GPUI_PRIMARY_UPDATE_FEED_URL)
+        expect(bridge?.urls.mirror, JSON.stringify(env)).not.toBe(GPUI_MIRROR_UPDATE_FEED_URL)
+        if (bridge) expect(bridge.local, JSON.stringify(env)).toBe(true)
+      }
+    }
+  })
+
+  it('a rehearsal with the marker and a loopback override reads the local feed', () => {
+    const bridge = bridgeFeedSelection({
+      env: { [UPDATE_FEED_URL_ENV]: 'http://localhost:9000/f' },
+      resourcesPath: '/r',
+      fileExists: MARKED
+    })
+    expect(bridge?.local).toBe(true)
+    expect(bridge?.source).toBe('marker')
+    expect(bridge?.urls.primary).toBe('http://localhost:9000/f/')
   })
 })
 
@@ -195,6 +240,10 @@ describe('a normal Electron release build', () => {
       'scripts',
       '.github',
       'apps/desktop/electron-builder.yml',
+      // Every other place a build can put a file in the app's resources.
+      'apps/desktop/electron-builder.windows-unsigned.cjs',
+      'apps/desktop/electron-builder.windows-signed.cjs',
+      'apps/desktop/scripts',
       'apps/desktop/package.json',
       'apps/desktop/build-resources',
       'package.json',

@@ -25,7 +25,10 @@ export const GPUI_MIRROR_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/
 
 /** A file the bridge release's packaging puts in the app's resources folder. */
 export const BRIDGE_MARKER_FILE = 'bridge-to-gpui'
-/** A rehearsal or a dev run turns the bridge on without the marker file. */
+/**
+ * A rehearsal turns the bridge on without the marker file, but only together
+ * with a loopback `VIDEORC_UPDATE_FEED_URL`: alone it does nothing.
+ */
 export const BRIDGE_ENV = 'VIDEORC_UPDATE_BRIDGE'
 /** A feed on this computer, for a rehearsal (the same variable the GPUI app reads). */
 export const UPDATE_FEED_URL_ENV = 'VIDEORC_UPDATE_FEED_URL'
@@ -89,24 +92,28 @@ export function bridgeFeedSelection(options: {
   const fileExists = options.fileExists ?? existsSync
   const marked = fileExists(join(options.resourcesPath, BRIDGE_MARKER_FILE))
   const requested = options.env[BRIDGE_ENV] === '1'
-  if (!marked && !requested) {
+  const override = options.env[UPDATE_FEED_URL_ENV]?.trim()
+  const local = override ? localUpdateFeedBase(override) : null
+  // The variable alone never makes a bridge (#2596 review, B5): it would turn
+  // any packaged Electron build on a machine that carries it (a machine-wide
+  // launchctl or shell variable) into a reader of the production GPUI feed. A
+  // rehearsal names its feed too, and only a loopback one counts, so the
+  // request can never reach videorc.com.
+  if (!marked && !(requested && local)) {
     return null
   }
-  const override = options.env[UPDATE_FEED_URL_ENV]?.trim()
-  if (override) {
-    const base = localUpdateFeedBase(override)
-    if (base) {
-      return {
-        urls: { primary: base, mirror: base },
-        source: marked ? 'marker' : 'env',
-        local: true,
-        ignoredOverride: false
-      }
+  if (local) {
+    return {
+      urls: { primary: local, mirror: local },
+      source: marked ? 'marker' : 'env',
+      local: true,
+      ignoredOverride: false
     }
   }
+  // Only the release's marker gets here: the GPUI app's own feed.
   return {
     urls: { ...GPUI_UPDATE_FEED_URLS },
-    source: marked ? 'marker' : 'env',
+    source: 'marker',
     local: false,
     ignoredOverride: Boolean(override)
   }
