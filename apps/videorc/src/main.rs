@@ -520,6 +520,9 @@ fn main() -> Result<()> {
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);
+        // P1510: macOS's spelling for every text field's right-click menu.
+        #[cfg(target_os = "macos")]
+        videorc_kit::input::text_menu::set_spelling(Rc::new(platform::macos::spelling::MacSpelling), cx);
         // Classic scroll bars take a gutter, as the native ones do in
         // Electron; overlay ones (the default) don't.
         #[cfg(target_os = "macos")]
