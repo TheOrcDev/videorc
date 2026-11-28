@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { UPDATE_FEED_URLS } from './updater-mirror'
 import type { UpdateFeedRoute } from './updater-mirror'
 
 // The bridge build (plan 260 S5.5): the last Electron release, which hands every
@@ -108,5 +109,23 @@ export function bridgeFeedSelection(options: {
     source: marked ? 'marker' : 'env',
     local: false,
     ignoredOverride: Boolean(override)
+  }
+}
+
+/**
+ * The feed a check reads and whether it is pinned in code (so no
+ * `app-update.yml` is needed). `updater.ts` asks this for every check.
+ *
+ * A build that is not the bridge gets **Electron's own `UPDATE_FEED_URLS`, the
+ * very same object**, and is pinned exactly when the Windows pilot pins it:
+ * what it did before the bridge existed.
+ */
+export function updaterFeed(
+  bridge: BridgeFeedSelection | null,
+  pilotFeedActive: boolean
+): { urls: Record<UpdateFeedRoute, string>; pinned: boolean } {
+  return {
+    urls: bridge?.urls ?? UPDATE_FEED_URLS,
+    pinned: pilotFeedActive || bridge !== null
   }
 }
