@@ -156,6 +156,13 @@ export const CAPTURE_DECAY_RETENTION_POINTS = Object.freeze([
   })
 ])
 
+/** The retention points with evidence: the GPUI presenter reports no import counters. */
+export function retentionPointsFor({ appOwnsSurface = false } = {}) {
+  return appOwnsSurface
+    ? CAPTURE_DECAY_RETENTION_POINTS.filter((point) => point.id !== 'nativePreviewPresenterImports')
+    : CAPTURE_DECAY_RETENTION_POINTS
+}
+
 export const CAPTURE_DECAY_RELEASE_ENV = Object.freeze({
   VIDEORC_SOAK_REAL_SOURCES: '0',
   VIDEORC_SOAK_CAMERA_ID: '',
@@ -348,6 +355,11 @@ export function captureDecaySoakConfig({ env = {}, argv = [] } = {}) {
 
 export function captureDecayEvidenceGates({ env = {}, sampleSeconds = 2 } = {}) {
   return {
+    // The GPUI app owns its preview surface (soakPreviewOwnership). Its presenter
+    // reports no IOSurface import counters, so that one retention point has no
+    // evidence on GPUI; the compositor and encoder points are the backend's and
+    // are judged as ever.
+    appOwnsSurface: env.VIDEORC_SOAK_APP_OWNS_SURFACE === '1',
     requireNativePreview: env.VIDEORC_SOAK_REQUIRE_NATIVE_PREVIEW === '1',
     requirePresenterAdvancement: env.VIDEORC_SOAK_REQUIRE_PRESENTER_ADVANCEMENT === '1',
     requireMetalCompositor: env.VIDEORC_SOAK_REQUIRE_METAL_COMPOSITOR === '1',
@@ -1095,7 +1107,7 @@ export function evaluateCaptureDecayEvidence({
     }
   }
 
-  const retentionPointList = CAPTURE_DECAY_RETENTION_POINTS.map((point) =>
+  const retentionPointList = retentionPointsFor(gates).map((point) =>
     summarizeRetentionPoint(samples, point, gates.surfaceSlopeMinimumMinutes)
   )
   const positiveRetentionPoints = new Set(['metalTargetRingSlots'])
@@ -1213,14 +1225,65 @@ export function nativeRetentionSnapshot(stats, surfaceStatus) {
   )
 }
 
-export function retentionTeardownFailures(stats, surfaceStatus) {
+/**
+ * Who owns the preview surface while the soak runs. On Electron the soak
+ * creates the backend's native surface itself and destroys it at the end. The
+ * GPUI app owns its own surface: it registers it with the backend when its
+ * preview connects (the backend's `preview.surface.status` reads live,
+ * `native-surface` over `cametal-layer`, with presentFps), so the soak neither
+ * creates nor destroys one, never asks the Electron host to drain commands,
+ * and leaves the app's surface up when the capture graph stops.
+ */
+export function soakPreviewOwnership({ gpui = false } = {}) {
+  return {
+    appOwnsSurface: gpui,
+    createsSurface: !gpui,
+    destroysSurface: !gpui,
+    drainsHostCommands: !gpui,
+    // Electron's soak keeps the page's own preview off so the backend's surface
+    // is the only presenter; the GPUI preview is the app's and stays on.
+    disablesAutoPreview: !gpui
+  }
+}
+
+/**
+ * Is the app-owned surface presenting? The GPUI soak waits for this before it
+ * starts the capture graph: live, native-surface over cametal-layer, and a
+ * presenter that advances.
+ */
+export function appSurfaceReadyFailures(surfaceStatus) {
+  const failures = []
+  if (surfaceStatus?.state !== 'live') {
+    failures.push(
+      `the app's preview surface is ${surfaceStatus?.state ?? 'unavailable'}, expected live`
+    )
+  }
+  if (surfaceStatus?.transport !== 'native-surface') {
+    failures.push(
+      `the app's preview transport is ${surfaceStatus?.transport ?? 'unavailable'}, expected native-surface`
+    )
+  }
+  if (surfaceStatus?.backing !== 'cametal-layer') {
+    failures.push(
+      `the app's preview backing is ${surfaceStatus?.backing ?? 'unavailable'}, expected cametal-layer`
+    )
+  }
+  if (!(Number(surfaceStatus?.presentFps) > 0)) {
+    failures.push(
+      `the app's preview presents ${surfaceStatus?.presentFps ?? 'no'} fps, expected a presenter that advances`
+    )
+  }
+  return failures
+}
+
+export function retentionTeardownFailures(stats, surfaceStatus, { appOwnsSurface = false } = {}) {
   const failures = []
   const snapshot = nativeRetentionSnapshot(stats, surfaceStatus)
-  for (const point of CAPTURE_DECAY_RETENTION_POINTS) {
+  for (const point of retentionPointsFor({ appOwnsSurface })) {
     const retained = snapshot[point.id]
     if (!nonNegativeFiniteNumber(retained?.liveCount)) {
       failures.push(`${point.label} teardown live-count evidence is unavailable`)
-    } else if (retained.liveCount !== 0) {
+    } else if (!appOwnsSurface && retained.liveCount !== 0) {
       failures.push(`${point.label} retained ${retained.liveCount} object(s) after teardown`)
     }
     if (
