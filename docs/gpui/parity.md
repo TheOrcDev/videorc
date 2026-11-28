@@ -701,19 +701,19 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P468 | "Rename…" | Opens the Rename scene dialog | `renderer/components/scene/scene-dialogs.tsx:286-292` | [ ] | [ ] | [ ] |
-| P469 | "Change screen…" | Opens the picker to change what the scene shows | `renderer/components/scene/scene-dialogs.tsx:293-300` | [ ] | [ ] | [ ] |
-| P470 | "Set key…" | Opens the Set key dialog for the scene's global key | `renderer/components/scene/scene-dialogs.tsx:301-306` | [ ] | [ ] | [ ] |
+| P468 | "Rename…" | Opens the Rename scene dialog | `renderer/components/scene/scene-dialogs.tsx:286-292` | [x] | [ ] | [ ] |
+| P469 | "Change screen…" | Opens the picker to change what the scene shows | `renderer/components/scene/scene-dialogs.tsx:293-300` | [x] | [ ] | [ ] |
+| P470 | "Set key…" | Opens the Set key dialog for the scene's global key | `renderer/components/scene/scene-dialogs.tsx:301-306` | [x] | [ ] | [ ] |
 | P471 | "Follow the app" / "Stop following" | Turns follow-front-window on or off for an app scene *(macOS only (app scenes, scene-picker-dialog.tsx:119-120))* | `renderer/components/scene/scene-dialogs.tsx:307-318` | [ ] | n/a | n/a |
-| P472 | "Save audio to scene" | Saves the current mic and system audio into the scene | `renderer/components/scene/scene-dialogs.tsx:319-333` | [ ] | [ ] | [ ] |
-| P473 | "Guests in the room…" | Opens the guest placement dialog | `renderer/components/scene/scene-dialogs.tsx:336-342` | [ ] | [ ] | [ ] |
-| P474 | "Duplicate" | Copies the scene to the end of the list | `renderer/components/scene/scene-dialogs.tsx:343-356` | [ ] | [ ] | [ ] |
-| P475 | "Delete" (destructive) | Opens Delete confirm; last scene and live scene are protected | `renderer/components/scene/scene-dialogs.tsx:357-366` | [ ] | [ ] | [ ] |
-| P476 | Dialog "Delete scene?" / "Delete scene" | Confirms the delete and names the next scene on stream | `renderer/components/scene/scene-dialogs.tsx:437-450, 260-269` | [ ] | [ ] | [ ] |
+| P472 | "Save audio to scene" | Saves the current mic and system audio into the scene | `renderer/components/scene/scene-dialogs.tsx:319-333` | [x] | [ ] | [ ] |
+| P473 | "Guests in the room…" | Opens the guest placement dialog | `renderer/components/scene/scene-dialogs.tsx:336-342` | [x] | [ ] | [ ] |
+| P474 | "Duplicate" | Copies the scene to the end of the list | `renderer/components/scene/scene-dialogs.tsx:343-356` | [x] | [ ] | [ ] |
+| P475 | "Delete" (destructive) | Opens Delete confirm; last scene and live scene are protected | `renderer/components/scene/scene-dialogs.tsx:357-366` | [x] | [ ] | [ ] |
+| P476 | Dialog "Delete scene?" / "Delete scene" | Confirms the delete and names the next scene on stream | `renderer/components/scene/scene-dialogs.tsx:437-450, 260-269` | [x] | [ ] | [ ] |
 | P477 | Dialog "Rename scene": "Name" input, "Cancel", "Rename" | Unique name, 1–80 chars; Enter submits; shows an inline error | `renderer/components/scene/scene-dialogs.tsx:533-598` | [ ] | [ ] | [ ] |
-| P478 | Dialog "Set key": "Key" recorder, "Done" | Records the scene's global shortcut, checks for conflicts | `renderer/components/scene/scene-dialogs.tsx:618-683` | [ ] | [ ] | [ ] |
+| P478 | Dialog "Set key": "Key" recorder, "Done" | Records the scene's global shortcut, checks for conflicts | `renderer/components/scene/scene-dialogs.tsx:618-683` | [x] | [ ] | [ ] |
 | P479 | Set key Wayland warning alert | Says global keys don't work in this session *(Linux Wayland only)* | `renderer/components/scene/scene-dialogs.tsx:605-612, 648-652` | n/a | n/a | [ ] |
-| P480 | Dialog "Guests in the room": "Guests" segmented control ("Beside", "Below", "Over the scene"), "Cancel", "Save" | Sets where talk-show guests go | `renderer/components/scene/scene-dialogs.tsx:462-530; renderer/lib/scene-guest-roles.ts:26-30` | [ ] | [ ] | [ ] |
+| P480 | Dialog "Guests in the room": "Guests" segmented control ("Beside", "Below", "Over the scene"), "Cancel", "Save" | Sets where talk-show guests go | `renderer/components/scene/scene-dialogs.tsx:462-530; renderer/lib/scene-guest-roles.ts:26-30` | [x] | [ ] | [ ] |
 | P481 | Dialog "Resolve scene sources": "Camera" picker (none label "Off") | Picks a connected camera for the scene | `renderer/components/scene/scene-dialogs.tsx:721-730` | [ ] | [ ] | [ ] |
 | P482 | Resolve: "Screen / window" picker (none label "None"), searchable | Picks a connected screen or window | `renderer/components/scene/scene-dialogs.tsx:731-756` | [ ] | [ ] | [ ] |
 | P483 | Resolve: "Apply without background" / "Background omitted" toggle | Drops the scene's background when applying | `renderer/components/scene/scene-dialogs.tsx:757-765` | [ ] | [ ] | [ ] |
@@ -724,19 +724,19 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [ ] | [ ] | [ ] |
+| P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [x] | [ ] | [ ] |
 | P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [ ] | n/a | n/a |
 | P488 | Screen Recording permission alert | Shown when capture permission is missing | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [ ] | [ ] | [ ] |
 | P489 | Empty "Nothing matches “{q}”." | No search results | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [ ] | [ ] | [ ] |
-| P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [ ] | n/a | n/a |
+| P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [x] | n/a | n/a |
 | P491 | Apps loading "Finding your open apps…" | Shown while apps load *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:237-241` | [ ] | n/a | n/a |
 | P492 | Empty "No app windows found" + "Refresh" | No apps; Refresh asks again *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:242-253` | [ ] | n/a | n/a |
 | P493 | "A specific window" collapsible (window list) | Keeps one fixed window; Change screen only *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:270-278, 529-560` | [ ] | n/a | n/a |
-| P494 | "Displays" group (display cards with stills) | Picks a display | `renderer/components/scene/scene-picker-dialog.tsx:279-299` | [ ] | [ ] | [ ] |
+| P494 | "Displays" group (display cards with stills) | Picks a display | `renderer/components/scene/scene-picker-dialog.tsx:279-299` | [x] | [ ] | [ ] |
 | P495 | Empty "No displays found" | Says to connect a display or check Sources | `renderer/components/scene/scene-picker-dialog.tsx:281-285` | [ ] | [ ] | [ ] |
-| P496 | "Camera" group card "Camera only" / "No screen" | Scene with no screen | `renderer/components/scene/scene-picker-dialog.tsx:300-321` | [ ] | [ ] | [ ] |
+| P496 | "Camera" group card "Camera only" / "No screen" | Scene with no screen | `renderer/components/scene/scene-picker-dialog.tsx:300-321` | [x] | [ ] | [ ] |
 | P497 | Layout note "…uses {layout}, which shows no screen…" | Warns that the layout hides the chosen screen | `renderer/components/scene/scene-picker-dialog.tsx:323-330, 363-369` | [ ] | [ ] | [ ] |
-| P498 | "Cancel"; "Add scene" / "Add N scenes" / "Change screen" | Commits the picks; the disabled reason says what's missing | `renderer/components/scene/scene-picker-dialog.tsx:331-345` | [ ] | [ ] | [ ] |
+| P498 | "Cancel"; "Add scene" / "Add N scenes" / "Change screen" | Commits the picks; the disabled reason says what's missing | `renderer/components/scene/scene-picker-dialog.tsx:331-345` | [x] | [ ] | [ ] |
 
 ### Scene ⌘3: Layout section (components/tabs/layout-tab.tsx)
 
@@ -760,9 +760,9 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [ ] | [ ] | [ ] |
+| P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [x] | [ ] | [ ] |
 | P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [ ] | [ ] | [ ] |
-| P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [ ] | [ ] | [ ] |
+| P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [x] | [ ] | [ ] |
 | P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [ ] | [ ] | [ ] |
 | P516 | Click a source on the canvas | Selects it and turns on edit mode | `renderer/components/scene/scene-stage.tsx:1205-1213; renderer/components/tabs/layout-tab.tsx:1104-1111` | [ ] | [ ] | [ ] |
 | P517 | Drag a source (move) | Moves the source box; commits on release | `renderer/components/scene/scene-stage.tsx:727-797, 913-961` | [ ] | [ ] | [ ] |
@@ -797,8 +797,8 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P543 | Empty "Inspector" ("Click a source, an overlay or a banner…") | Shown when nothing is selected | `renderer/components/tabs/layout-tab.tsx:1196-1202` | [ ] | [ ] | [ ] |
-| P544 | "Visible in scene" switch | Shows or hides the source; locked while live | `renderer/components/tabs/layout-tab.tsx:1776-1803` | [ ] | [ ] | [ ] |
-| P545 | Full-canvas source compact panel | Says "Fills the whole canvas… Use Freeform…" | `renderer/components/tabs/layout-tab.tsx:1238-1266` | [ ] | [ ] | [ ] |
+| P544 | "Visible in scene" switch | Shows or hides the source; locked while live | `renderer/components/tabs/layout-tab.tsx:1776-1803` | [x] | [ ] | [ ] |
+| P545 | Full-canvas source compact panel | Says "Fills the whole canvas… Use Freeform…" | `renderer/components/tabs/layout-tab.tsx:1238-1266` | [x] | [ ] | [ ] |
 | P546 | "Screen size" slider (60–100%) | Sets the background's visibility around the screen | `renderer/components/scene/screen-size-field.tsx:11-12, 58-60; layout-tab.tsx:1260-1265` | [ ] | [ ] | [ ] |
 | P547 | "Placement" "Reset" button | Resets the source's transform | `renderer/components/tabs/layout-tab.tsx:1283-1302` | [ ] | [ ] | [ ] |
 | P548 | Placement description and lock reasons | Hint text, or "Position and size are locked…" / "…isn't available on this recording…" | `renderer/components/tabs/layout-tab.tsx:149-209` | [ ] | [ ] | [ ] |
@@ -874,16 +874,16 @@ until the runtime, visual and accessibility checks above can run.
 | P598 | Offline alert | Shown while reconnecting | `renderer/components/scene/banner-inspector.tsx:181` | [ ] | [ ] | [ ] |
 | P599 | "Loading banners…" | Shown before the list loads | `renderer/components/scene/banner-inspector.tsx:230-237` | [ ] | [ ] | [ ] |
 | P600 | Empty "No banners yet." + "Open Images" | Empty state | `renderer/components/scene/banner-inspector.tsx:238-246` | [ ] | [ ] | [ ] |
-| P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [ ] | [ ] | [ ] |
-| P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [ ] | [ ] | [ ] |
-| P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [ ] | [ ] | [ ] |
+| P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [x] | [ ] | [ ] |
+| P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [ ] | [ ] |
+| P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [ ] | [ ] |
 | P604 | HTML overlay status line | Page loading, failed or blocked network | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | [ ] |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [ ] | [ ] | [ ] |
-| P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [ ] | [ ] | [ ] |
+| P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [ ] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [ ] | [ ] | [ ] |
 | P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [ ] | [ ] | [ ] |
 | P609 | "Show every" (Off, 5/10/15/30 min) + "Repeats only while you're recording or live." | Repeat timer | `renderer/components/scene/banner-inspector.tsx:542-571; renderer/lib/banner-timing.ts:16-19` | [ ] | [ ] | [ ] |
-| P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [ ] | [ ] | [ ] |
+| P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [x] | [ ] | [ ] |
 | P611 | (Images page) "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106-135` | [ ] | [ ] | [ ] |
 | P612 | (Images page) row menu: "Show/Hide", "Place on Scene", "Rename…", "Move earlier" (⌥←), "Move later" (⌥→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305-337; renderer/lib/takeover-order.ts:6-7` | [ ] | [ ] | [ ] |
 | P613 | (Images page) drag reorder; inline rename (Enter / Escape) | Reorders and renames banners | `renderer/components/banners-section.tsx:165-177, 380-405` | [ ] | [ ] | [ ] |
@@ -907,7 +907,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P622 | Scene position keys 1–9 | Switch scenes from any app *(⌃⌥1–9 on macOS; Ctrl+Alt+Shift+1–9 on Windows and Linux)* | `shared/global-shortcuts.ts:24-33` | [ ] | [ ] | [ ] |
 | P623 | Custom per-scene key | Set via "Set key…" | `renderer/lib/scene-shortcuts.ts:43-44` | [ ] | [ ] | [ ] |
-| P624 | "Follow the app in front" switch | Puts the app's scene on stream when the app comes to front *(macOS only)* | `renderer/components/scene/follow-front-app-switch.tsx:15-35; renderer/components/scene-presets.tsx:166` | [ ] | n/a | n/a |
+| P624 | "Follow the app in front" switch | Puts the app's scene on stream when the app comes to front *(macOS only)* | `renderer/components/scene/follow-front-app-switch.tsx:15-35; renderer/components/scene-presets.tsx:166` | [x] | n/a | n/a |
 | P625 | Studio Scenes section (cards, "Edit scene", "Add scene…", "Studio orientation", ⌥← ⌥→ reorder) | Same scenes as cards on Studio | `renderer/components/scene-presets.tsx:116-268` | [ ] | [ ] | [ ] |
 
 ### Captions ⌘4 (components/tabs/captions-tab.tsx, components/captions/*)
