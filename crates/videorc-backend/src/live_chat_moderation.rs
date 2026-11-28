@@ -64,6 +64,9 @@ use crate::protocol::FeatureId;
 use crate::state::AppState;
 use crate::streaming::{StreamPlatform, stream_platform_label};
 
+// Plan 260 S1.1: these wire types live in `videorc-protocol` now.
+pub use videorc_protocol::live_chat_moderation::RemoveConfirmMode;
+
 /// Event name for every change of a `ModerationOperation`. Never a LAN event.
 pub const MODERATION_OPERATION_EVENT: &str = "liveChat.moderationOperation";
 
@@ -135,14 +138,6 @@ pub enum ModerationSource {
     /// the streamer's click on the removal card (YouTube API policy: express
     /// consent before a delete). Free, like `Manual`; no Buddy kill switch.
     Agent,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoveConfirmMode {
-    #[default]
-    Confirm,
-    Countdown,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2173,12 +2168,25 @@ mod tests {
         assert!(!pending.requires_explicit_confirm);
         assert_eq!(pending.confirm_by, None);
         assert!(pending.execute_at.is_some());
-        tokio::time::sleep(COUNTDOWN + Duration::from_millis(250)).await;
-        let stored = state
-            .database
-            .get_chat_moderation_operation(&pending.operation_id)
-            .unwrap()
-            .unwrap();
+        tokio::time::sleep(COUNTDOWN).await;
+        // The countdown fires on time, but the platform call that follows
+        // can take longer than any fixed margin on a busy CI runner (it was
+        // still Executing 250 ms later on macOS): wait for the outcome.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let stored = loop {
+            let stored = state
+                .database
+                .get_chat_moderation_operation(&pending.operation_id)
+                .unwrap()
+                .unwrap();
+            let settled = stored.phase != ModerationPhase::PendingConfirm
+                && stored.phase != ModerationPhase::Executing
+                && buffered_message(&state, &target.id).await.is_deleted;
+            if settled || tokio::time::Instant::now() >= deadline {
+                break stored;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(stored.phase, ModerationPhase::Removed);
         assert_eq!(script.hits.load(Ordering::SeqCst), 1);
         assert!(buffered_message(&state, &target.id).await.is_deleted);

@@ -1,3 +1,4 @@
+import { useLocalTime } from '@/lib/local-time'
 import { useId, useMemo, useState, type KeyboardEvent, type ReactElement } from 'react'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -401,6 +402,7 @@ function WebhookRow({
   onSendTest: () => void
   onRemove: () => void
 }): ReactElement {
+  useLocalTime()
   const deleted = webhook.lastError?.code === 'webhook-deleted'
   const failure = webhook.lastError ? discordErrorLine(webhook.lastError.code) : null
   const testFailure = test.kind === 'failed' ? test.error : null
@@ -458,7 +460,7 @@ function WebhookRow({
         </DisabledReason>
         <Button
           data-testid={`discord-webhook-remove-${webhook.id}`}
-          variant="ghost"
+          variant="outline"
           onClick={onRemove}
         >
           Remove
@@ -475,7 +477,7 @@ function ViewInDiscord({ url }: { url: string }): ReactElement {
     <Button
       className="before:hidden"
       size="xs"
-      variant="ghost"
+      variant="outline"
       onClick={() => void window.videorc.openOAuthUrl(url)}
     >
       View in Discord

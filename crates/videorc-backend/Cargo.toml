@@ -5,6 +5,10 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+# Plan 260 S1.1: the wire types, extracted from src/protocol.rs.
+videorc-protocol = { workspace = true }
+# Plan 260 S1.7: the CPU preview ring the backend writes (route (d)).
+videorc-preview-ring = { workspace = true }
 anyhow = "1.0"
 # Plan 190: optional here only for the `live-background-gl-check` feature; the
 # Linux target table below always enables them.
@@ -13,7 +17,10 @@ khronos-egl = { version = "6", features = ["dynamic"], optional = true }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
+# Zone rules for scheduled streams and the Pacific quota day, from the tz data
+# bundled into the binary on every OS (`tzdb.rs`). Bump jiff when IANA ships a
+# release that moves a zone people schedule in.
+jiff = { version = "1.0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 ed25519-dalek = "2"
 futures-util = "0.3"
 hmac = "0.12"
@@ -25,6 +32,15 @@ if-addrs = "0.15"
 # importer accepts PNG/JPG/WebP, so the backend must decode all three (pure-Rust
 # decoders; no native deps, Windows cross-check safe).
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+# Plan 260 S1.2 (plan 220 S1.2a): the overlay rasteriser (`overlay_raster/`).
+# parley lays text out over fontique's system fonts (fallback, colour emoji),
+# swash rasterises the glyphs (outlines, sbix/CBDT bitmaps, COLR), tiny-skia
+# draws the shapes. Pure Rust, no system library at build time.
+parley = "0.11.1"
+swash = "0.2.10"
+tiny-skia = "0.12.0"
+# The platforms' own marks on the highlight and milestone cards (SVG files).
+resvg = { version = "0.48.1", default-features = false }
 libc = "0.2"
 rayon = "1"
 rnnoise = { package = "rnnoise-rs", git = "https://github.com/TheOrcDev/rnnoise-rs", rev = "c915940e94e2ec1ca07a1af22c769a33c3fb1ce6", default-features = false }
@@ -53,23 +69,31 @@ uuid = { version = "1.19", features = ["v4"] }
 # point nowhere on a user's machine).
 webpki-root-certs = "1"
 
+# Plan 260 S1.8 (D9): the talk show's room from the backend, on the platforms
+# `build.rs` gives `backend_room` (keep the two lists the same).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+livekit = { version = "=0.12.0", default-features = false, features = ["tokio", "rustls-tls-native-roots"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.1"
 coreaudio = { package = "coreaudio-rs", version = "0.14.2" }
 dispatch2 = "0.3.1"
 objc2 = { version = "0.6.4", features = ["exception"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSColor", "NSGraphics", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat", "AVVideoSettings", "dispatch2", "objc2-core-media", "objc2-core-video"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFDate", "CFNumber", "CFRunLoop", "CFUUID"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVVideoSettings", "dispatch2", "objc2-core-media", "objc2-core-video"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFDate", "CFNumber", "CFRunLoop", "CFString", "CFUUID"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGWindow", "CGImage"] }
 # The device UID (`kAudioDevicePropertyDeviceUID`): what a saved microphone
 # is found by once CoreAudio hands it a new id (plan 254 S7).
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-audio-types", "AudioHardware"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 # `CMSimpleQueue` and `CMSync`: Videorc Camera's sink queue and host-clock PTS (plan 214 B4).
+# Plan 260 S1.2: the overlay rasteriser asks CoreText for the system UI font's
+# per-script fallback, as Chromium does (`overlay_raster/text.rs`).
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSimpleQueue", "CMSync", "CMTime", "objc2", "objc2-core-audio-types", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2-metal", "objc2-io-surface"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSValue", "NSNotification", "NSOperation", "block2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSValue", "NSNotification", "NSOperation", "block2"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["IOSurfaceRef", "IOSurfaceTypes", "libc", "objc2-core-foundation"] }
 # `objc2-core-foundation` exposes MTLCommandBuffer GPUStartTime/GPUEndTime: the
 # live background guard times its own command buffer with them (plan 190).
@@ -79,10 +103,17 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTCompressionProperties", "VTCompressionSession", "VTErrors", "VTSession", "block2", "objc2", "objc2-core-media", "objc2-core-video"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Plan 260 S1.2: fontique (through parley) loads fontconfig with dlopen, so the
+# overlay rasteriser links no system library.
+fontique = { version = "0.11.1", default-features = false, features = ["fontconfig-dlopen"] }
 # L4 portal screen capture (Plan 0006): org.freedesktop.portal.ScreenCast over
-# zbus, and the PipeWire stream the portal grants.
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast"] }
-pipewire = "0.10"
+# zbus, and the PipeWire stream the portal grants. `v0_3_49` gives
+# `Buffer::requested()`, the frames the Sounds monitor's playback quantum asks
+# for (plan 260 S1.3, `linux_sound_output.rs`); PipeWire 0.3.49 shipped in 2022.
+# `async-io`, not `tokio`: gpui-pre-linux (the GPUI app, built in the same
+# workspace) asks for ashpd with `async-io`, and ashpd refuses both at once.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 # Plan 190: the GLES live background renderer. EGL and GLES are loaded with
 # dlopen the first time a live background composes, so no system library is
 # linked and a machine without them shows the poster.
@@ -92,6 +123,13 @@ glow = "0.16"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
+# The talk show's room on Windows, behind the `windows-room` feature (off by
+# default, so the shipped Windows backend does not change). libwebrtc's MSVC
+# build is /MT, so a build with the feature must use the static CRT for the
+# whole binary: `RUSTFLAGS="-C target-feature=+crt-static"` (S0.8, issue
+# #2464). Without it the link stops with LNK2038 (`MT_StaticRelease` vs
+# `MD_DynamicRelease`).
+livekit = { version = "=0.12.0", default-features = false, features = ["tokio", "rustls-tls-native-roots"], optional = true }
 # Registered at startup so WER dumps crashes the in-process filter never sees.
 videorc-wer-helper = { path = "../videorc-wer-helper" }
 
@@ -104,6 +142,9 @@ buddy-pack-example = []
 # Plan 190: type-check the Linux GLES live background renderer on any OS
 # (`cargo check --features live-background-gl-check`). Linux always builds it.
 live-background-gl-check = ["dep:khronos-egl", "dep:glow"]
+# The talk show's room from the Windows backend (plan 260 S1.8, D9). Needs
+# `-C target-feature=+crt-static` (see the livekit dependency above).
+windows-room = ["dep:livekit"]
 
 # Plan 209 S4: the stdio bridge agent apps run. Named with a hyphen so the
 # shipped file is `videorc-mcp` (`videorc-mcp.exe` on Windows); the source

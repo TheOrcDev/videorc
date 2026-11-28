@@ -21015,7 +21015,11 @@ fn default_encoder_bridge_video_output_for_outputs(
     // (default 5MB probe starved the multi-input graph) and fifo-muxer-wrapped
     // per-target FLV outputs with an explicit FLV codec tag (tee forwards the
     // mpegts tag [27], which flv rejects). Annex-B stays reachable via
-    // VIDEORC_ENCODER_BRIDGE_VIDEO_OUTPUT for diagnosis.
+    // VIDEORC_ENCODER_BRIDGE_VIDEO_OUTPUT for diagnosis. Its takes still carry
+    // duplicate PTS by design (2026-11-28: 61-155 near-zero deltas per 10 s
+    // take, MPEG-TS none): the pipe writer drops each frame's VideoToolbox
+    // timing, so FFmpeg stamps a burst of frames with one read time. The native
+    // preview probes know this (`scripts/lib/bridge-output-timestamps.mjs`).
     default_encoder_bridge_video_output()
 }
 
@@ -39101,6 +39105,42 @@ mod tests {
             prepare_native_audio_source(&state, "warm-mismatch", &mut capture, &params).await;
         assert!(state.warm_microphone.is_armed_for(7));
         if let Some(prepared) = cold {
+            let _ = crate::fifo::cleanup(&prepared.fifo_path);
+        }
+    }
+
+    /// Plan 260 S1.3a (D2, owner 2026-11-09): with Keep microphone ready off
+    /// the standby feeds the idle meter only. Record closes it and opens the
+    /// device fresh, exactly as when nothing stood by.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepare_native_audio_source_opens_fresh_past_a_meter_only_standby() {
+        let state = test_state();
+        let params = base_params(true, false);
+        let meter = crate::audio::test_native_audio_source(audio_processing_settings(&params));
+        let meter_stats = meter.stats_handle();
+        state.warm_microphone.install_for_test(
+            4244,
+            crate::session_audio::InitialAudioSource::warm(meter),
+            true,
+        );
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacScreen { index: 0 },
+            camera_index: None,
+            microphone: Some(MicrophoneInput::CoreAudio {
+                device_id: 4244,
+                fifo_path: None,
+            }),
+        };
+        let fresh = prepare_native_audio_source(&state, "meter-only", &mut capture, &params).await;
+        assert!(
+            !state.warm_microphone.status().armed,
+            "Record closes the meter-only standby"
+        );
+        if let Some(prepared) = fresh {
+            assert!(
+                !Arc::ptr_eq(&prepared.source.stats_handle(), &meter_stats),
+                "the session never records through the meter's source"
+            );
             let _ = crate::fifo::cleanup(&prepared.fifo_path);
         }
     }

@@ -21,12 +21,6 @@ import {
 /** The pictures the popover's Images row shows before Choose image…. */
 const POPOVER_IMAGES = 3
 
-/**
- * The popover's body, shared by both looks (the Retro LCD trigger opens the
- * same picker): the live "What viewers see" picture, the tiles in three
- * groups, the blur caveat while a blur is picked, and the lock line
- * with Settings (the Scene page's Background section, the home).
- */
 export function CameraBackgroundPicker({
   control,
   onChooseImage,
@@ -67,7 +61,13 @@ export function CameraBackgroundPicker({
       <div className="flex items-center gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground">
         <LockIcon aria-hidden className="size-3.5 shrink-0" />
         <span className="min-w-0 flex-1">{CAMERA_BACKGROUND_LOCK_LINE}</span>
-        <Button size="xs" type="button" variant="ghost" onClick={onSettings}>
+        <Button
+          className="text-foreground"
+          size="xs"
+          type="button"
+          variant="outline"
+          onClick={onSettings}
+        >
           Settings
         </Button>
       </div>

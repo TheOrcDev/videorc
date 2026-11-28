@@ -29,6 +29,11 @@ use crate::videorc_api::{
     CAPTION_CHUNK_UPLOAD_TIMEOUT, CaptionChunkFailure, CaptionChunkResponse, VideorcApiClient,
 };
 
+// Plan 260 S1.1: these wire types live in `videorc-protocol` now.
+pub use videorc_protocol::captions::{
+    CaptionBurnTarget, CaptionOverlayPosition, CaptionStyleId, CaptionTextSize,
+};
+
 pub const CAPTION_SAMPLE_RATE: u32 = 16_000;
 pub const CAPTION_CHUNK_SECONDS: f64 = 3.0;
 /// Bounded frame queue between the realtime audio thread and the session task.
@@ -600,28 +605,6 @@ pub fn render_srt(chunks: &[CaptionChunkRecord]) -> String {
     srt
 }
 
-/// Caption text size for the burned copy (mirrors the renderer knob).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CaptionTextSize {
-    S,
-    #[default]
-    M,
-    L,
-}
-
-/// Visual preset captured with each session. The renderer owns the actual
-/// recipe, while Rust persists the stable identity for artifact/session parity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CaptionStyleId {
-    #[default]
-    Classic,
-    Glass,
-    LowerThird,
-    HighContrast,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptionStyleSnapshot {
@@ -667,29 +650,6 @@ pub fn caption_style_error_code(error: &anyhow::Error) -> &'static str {
         "captions-style-stale"
     } else {
         "captions-style-invalid"
-    }
-}
-
-/// Which caption products the user selected for this session. `Recording`
-/// means a non-destructive aligned `(captioned)` copy; the source recording is
-/// never a live burn target.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CaptionBurnTarget {
-    #[default]
-    Off,
-    Stream,
-    Recording,
-    Both,
-}
-
-impl CaptionBurnTarget {
-    pub fn burns_stream(self) -> bool {
-        matches!(self, CaptionBurnTarget::Stream | CaptionBurnTarget::Both)
-    }
-
-    pub fn requests_captioned_copy(self) -> bool {
-        matches!(self, CaptionBurnTarget::Recording | CaptionBurnTarget::Both)
     }
 }
 
@@ -1252,11 +1212,14 @@ pub fn build_caption_track_concat(cues: &[CaptionCue], blank_seq: u64) -> String
     list
 }
 
-/// Kick off the cue-frame render round-trip (R2): ask the renderer for one
-/// full-frame transparent PNG per cue (plus the blank gap frame), collect
-/// them under a request-unique private directory, and hand off to the overlay
-/// burn when complete. A watchdog degrades to SRT-only if frames don't
-/// arrive (renderer closed, error) — the session is never affected.
+/// Kick off the cue frames (R2): one full-frame transparent PNG per cue (plus
+/// the blank gap frame), collected under a request-unique private directory
+/// and handed to the overlay burn when complete. Since plan 260 S1.2e the
+/// backend draws them itself (`draw_caption_cue_frames`), from the cue text
+/// and the session's frozen caption style, with no round trip to a UI; a
+/// client's `captions.cues.submit` frame is still taken for one release. A
+/// watchdog degrades to SRT-only if frames stop arriving (a sick disk, an
+/// error); the session is never affected.
 pub async fn begin_caption_cue_render(
     state: &AppState,
     session_id: &str,
@@ -1264,7 +1227,7 @@ pub async fn begin_caption_cue_render(
     recording_path: &std::path::Path,
     artifact: &FinalizedCaptionArtifact,
 ) {
-    let request_id = match begin_caption_cue_render_with_preparer(
+    let job = match begin_caption_cue_render_with_preparer(
         state,
         session_id,
         ffmpeg_path,
@@ -1276,7 +1239,7 @@ pub async fn begin_caption_cue_render(
     )
     .await
     {
-        Ok(Some(request_id)) => request_id,
+        Ok(Some(job)) => job,
         Ok(None) => return,
         Err(error) => {
             let _ = crate::recording::emit_health_event(
@@ -1294,7 +1257,7 @@ pub async fn begin_caption_cue_render(
     // seconds in total. It only degrades when no new requested frame arrives
     // for the full inactivity interval.
     let watchdog_state = state.clone();
-    let watchdog_request = request_id.clone();
+    let watchdog_request = job.request_id.clone();
     tokio::spawn(async move {
         loop {
             let watchdog = {
@@ -1339,6 +1302,107 @@ pub async fn begin_caption_cue_render(
             return;
         }
     });
+    tokio::spawn(draw_caption_cue_frames(state.clone(), job));
+}
+
+/// The frames one cue render draws (plan 260 S1.2e): the blank gap frame,
+/// then each cue in order, on the session's output canvas in its frozen
+/// caption style. The cue text never leaves the backend.
+struct CaptionCueFrameJob {
+    request_id: String,
+    canvas: (u32, u32),
+    style: CaptionStyleSnapshot,
+    frames: Vec<(u64, String)>,
+}
+
+/// Draw each frame of a cue render off the async runtime and store it
+/// through the same fenced path a client's `captions.cues.submit` frame
+/// takes, so sign-out, the artifact generation and the watchdog hold it as
+/// they held the renderer's. A request that is gone (sign-out, the
+/// watchdog) ends the job; a frame that could not be drawn or stored ends it
+/// too, and the watchdog degrades to the SRT alone, as it did when a
+/// renderer stopped answering.
+async fn draw_caption_cue_frames(state: AppState, job: CaptionCueFrameJob) {
+    let CaptionCueFrameJob {
+        request_id,
+        canvas,
+        style,
+        frames,
+    } = job;
+    for (seq, text) in frames {
+        if !caption_cue_render_wants_frames(&state, &request_id).await {
+            return;
+        }
+        let drawn =
+            tokio::task::spawn_blocking(move || draw_caption_cue_frame(&text, canvas, style))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|drawn| drawn);
+        let bytes = match drawn {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    request_id,
+                    seq,
+                    "Could not draw a caption cue frame: {error:#}"
+                );
+                return;
+            }
+        };
+        match submit_caption_cue_frame_with_writer(
+            &state,
+            &request_id,
+            seq,
+            bytes,
+            |path, bytes| async move { tokio::fs::write(path, bytes).await },
+        )
+        .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::info!(request_id, seq, "Caption cue frames stopped: {error:#}");
+                return;
+            }
+        }
+    }
+}
+
+/// Whether a cue render still takes frames: still pending, not expiring,
+/// and no sign-out under way. Checked before each frame is drawn, so a
+/// sign-out stops the drawing of transcript text at once.
+async fn caption_cue_render_wants_frames(state: &AppState, request_id: &str) -> bool {
+    let coordinator = state.captions.lock().await;
+    !coordinator.privacy_teardown_in_progress
+        && coordinator
+            .pending_cue_renders
+            .get(request_id)
+            .is_some_and(|pending| !pending.cleanup_in_progress)
+}
+
+/// Blocking: the cue frame `renderCaptionCueFramePng` drew, as a PNG.
+fn draw_caption_cue_frame(
+    text: &str,
+    canvas: (u32, u32),
+    style: CaptionStyleSnapshot,
+) -> Result<Vec<u8>> {
+    use crate::overlay_raster::{self, OverlayState};
+
+    let frame = overlay_raster::caption_frame(
+        text,
+        canvas,
+        style.position,
+        style.text_size,
+        style.style_id,
+    );
+    let drawn = overlay_raster::render(&OverlayState::CaptionFrame(frame)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "A caption frame could not be drawn for a {}x{} canvas.",
+            canvas.0,
+            canvas.1
+        )
+    })?;
+    overlay_raster::encode_png(&drawn)
 }
 
 async fn begin_caption_cue_render_with_preparer<Prepare, PrepareFuture>(
@@ -1348,7 +1412,7 @@ async fn begin_caption_cue_render_with_preparer<Prepare, PrepareFuture>(
     recording_path: &std::path::Path,
     artifact: &FinalizedCaptionArtifact,
     prepare: Prepare,
-) -> Result<Option<String>>
+) -> Result<Option<CaptionCueFrameJob>>
 where
     Prepare: FnOnce(std::path::PathBuf, String) -> PrepareFuture,
     PrepareFuture: std::future::Future<Output = std::io::Result<()>>,
@@ -1434,27 +1498,22 @@ where
     coordinator
         .pending_cue_render_order
         .push_back(request_id.clone());
-    // Transcript-bearing emission is part of the same privacy-generation
-    // critical section as registration. Sign-out either observes and
-    // purges this request, or wins first and suppresses the event.
-    state.emit_event(
-        "captions.cues.render-request",
-        serde_json::json!({
-            "requestId": request_id,
-            "canvasWidth": artifact.style.output_width.max(2),
-            "canvasHeight": artifact.style.output_height.max(2),
-            "position": artifact.style.position,
-            "textSize": artifact.style.text_size,
-            "styleId": artifact.style.style_id,
-            "styleRevision": artifact.style.style_revision,
-            "blankSeq": CAPTION_BLANK_FRAME_SEQ,
-            "cues": cues
-                .iter()
-                .map(|cue| serde_json::json!({ "seq": cue.seq, "text": cue.text }))
-                .collect::<Vec<_>>(),
-        }),
-    );
-    Ok(Some(request_id))
+    // Plan 260 S1.2e: no `captions.cues.render-request` to a UI any more; the
+    // job is registered inside the same privacy-generation critical section,
+    // and each frame it draws is fenced again when it is stored, so sign-out
+    // either purges this request or wins first and nothing is drawn.
+    let frames = std::iter::once((CAPTION_BLANK_FRAME_SEQ, String::new()))
+        .chain(cues.into_iter().map(|cue| (cue.seq, cue.text)))
+        .collect();
+    Ok(Some(CaptionCueFrameJob {
+        request_id,
+        canvas: (
+            artifact.style.output_width.max(2),
+            artifact.style.output_height.max(2),
+        ),
+        style: artifact.style,
+        frames,
+    }))
 }
 
 fn caption_frame_request_dir(
@@ -1674,8 +1733,58 @@ fn cue_render_is_inactive(
     now.saturating_duration_since(last_progress_at) >= CAPTION_CUE_RENDER_INACTIVITY_TIMEOUT
 }
 
-/// One rendered cue frame from the renderer. Returns whether the request is
-/// now complete (which triggers the overlay burn).
+/// `captions.preview.render` (plan 260 S1.2e): the Captions page's preview,
+/// drawn by the cue frames' painter: the line at its place on a canvas of the
+/// page's preview size, in the style, size and position chosen. Text that is
+/// only spaces draws the transparent frame, as a blank cue does.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptionPreviewRenderParams {
+    pub text: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub position: CaptionOverlayPosition,
+    pub text_size: CaptionTextSize,
+    /// Missing: glass, the renderer's default.
+    #[serde(default)]
+    pub style_id: Option<CaptionStyleId>,
+}
+
+/// The longest line the preview draws (the bar keeps two lines and the tail).
+const CAPTION_PREVIEW_TEXT_MAX_CHARS: usize = 2000;
+
+pub async fn render_caption_preview(
+    params: CaptionPreviewRenderParams,
+) -> Result<crate::overlay_raster::OverlayPng> {
+    use crate::overlay_raster::{self, OverlayState, PAGE_SAMPLE_MAX_SIDE};
+
+    let side_ok = |side: u32| (2..=PAGE_SAMPLE_MAX_SIDE).contains(&side);
+    if !side_ok(params.canvas_width) || !side_ok(params.canvas_height) {
+        bail!(
+            "The caption preview's canvas must be 2 to {PAGE_SAMPLE_MAX_SIDE} pixels on each side."
+        );
+    }
+    if params.text.chars().count() > CAPTION_PREVIEW_TEXT_MAX_CHARS {
+        bail!(
+            "The caption preview's text is longer than {CAPTION_PREVIEW_TEXT_MAX_CHARS} characters."
+        );
+    }
+    let frame = overlay_raster::caption_frame(
+        &params.text,
+        (params.canvas_width, params.canvas_height),
+        params.position,
+        params.text_size,
+        params.style_id.unwrap_or(CaptionStyleId::Glass),
+    );
+    overlay_raster::render_png(OverlayState::CaptionFrame(frame))
+        .await?
+        .context("The caption preview could not be drawn.")
+}
+
+/// One rendered cue frame from a client: the renderer's path before plan 220
+/// S1.2e, still taken for one release (the backend draws the frames itself
+/// now, and a frame it already stored is not replaced). Returns whether the
+/// request is now complete (which triggers the overlay burn).
 pub async fn submit_caption_cue_frame(
     state: &AppState,
     request_id: &str,
@@ -2494,14 +2603,6 @@ const OVERLAY_MAX_WIDTH: u32 = 4096;
 const OVERLAY_MAX_HEIGHT: u32 = 2048;
 const OVERLAY_MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CaptionOverlayPosition {
-    Top,
-    #[default]
-    Bottom,
-}
-
 /// Where a composited overlay bitmap lands when its push carried no rect
 /// (older callers and smokes): one of the snap presets, resolved against the
 /// canvas orientation at blit time so a legacy push still clears the portrait
@@ -2672,6 +2773,135 @@ pub struct SetCaptionOverlayParams {
     pub style_revision: Option<u64>,
 }
 
+/// `captions.overlay.set` (plan 260 S1.2b): the caption line the backend
+/// draws for one leg at the canvas the renderer names (its burn-in target
+/// plan, unchanged), or, for one release, the bar the renderer rasterized
+/// itself (`pngBase64`, the path before S1.2b), installed as it was. Either
+/// way the bar lands in the same slot with the same placement and style
+/// revision check.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionOverlaySetRequest {
+    /// The renderer's own bar (before plan 260 S1.2b). Accepted for one
+    /// release; when present, the text fields are ignored.
+    #[serde(default)]
+    pub png_base64: Option<String>,
+    /// The caption line to draw. Required without `pngBase64`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Required with `text`.
+    #[serde(default)]
+    pub text_size: Option<CaptionTextSize>,
+    /// Missing: glass, the renderer painter's own default.
+    #[serde(default)]
+    pub style_id: Option<CaptionStyleId>,
+    /// The canvas the bar is drawn for (the leg's output size). Required with
+    /// `text`.
+    #[serde(default)]
+    pub canvas_width: Option<u32>,
+    #[serde(default)]
+    pub canvas_height: Option<u32>,
+    #[serde(default)]
+    pub position: CaptionOverlayPosition,
+    /// The captions rect for this target's orientation (plan 164): the bar
+    /// wraps to its width and is blitted inside it. Missing => the legacy
+    /// top/bottom bar snap for `position`.
+    #[serde(default)]
+    pub rect: Option<OverlayRect>,
+    #[serde(default)]
+    pub target: Option<CaptionOverlayTarget>,
+    #[serde(default)]
+    pub style_revision: Option<u64>,
+}
+
+/// The largest canvas side a caption bar is drawn for (8K).
+const CAPTION_CANVAS_MAX_SIDE: u32 = 7680;
+
+/// `captions.overlay.set`. With the line's text the backend draws the bar
+/// (`overlay_raster`, the renderer's painter in Rust) off the async runtime,
+/// then installs it as a PNG bar would be; with `pngBase64` the renderer's
+/// bar is installed as before.
+pub async fn set_caption_overlay(
+    slots: &CaptionOverlaySlots,
+    request: CaptionOverlaySetRequest,
+) -> Result<CaptionOverlayTargetsInfo> {
+    let CaptionOverlaySetRequest {
+        png_base64,
+        text,
+        text_size,
+        style_id,
+        canvas_width,
+        canvas_height,
+        position,
+        rect,
+        target,
+        style_revision,
+    } = request;
+    if let Some(png_base64) = png_base64.filter(|png| !png.trim().is_empty()) {
+        return install_caption_overlays(
+            slots,
+            SetCaptionOverlayParams {
+                png_base64,
+                position,
+                rect,
+                target,
+                style_revision,
+            },
+        );
+    }
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        bail!("captions.overlay.set needs the caption text (or, for one release, pngBase64).");
+    };
+    let Some(text_size) = text_size else {
+        bail!("captions.overlay.set needs textSize with the caption text.");
+    };
+    let canvas = match (canvas_width, canvas_height) {
+        (Some(width), Some(height))
+            if (1..=CAPTION_CANVAS_MAX_SIDE).contains(&width)
+                && (1..=CAPTION_CANVAS_MAX_SIDE).contains(&height) =>
+        {
+            (width, height)
+        }
+        _ => bail!(
+            "captions.overlay.set needs canvasWidth and canvasHeight (1 to {CAPTION_CANVAS_MAX_SIDE}) with the caption text."
+        ),
+    };
+    let style_id = style_id.unwrap_or(CaptionStyleId::Glass);
+    let prepared = tokio::task::spawn_blocking(move || {
+        draw_caption_bar(&text, canvas, text_size, style_id, rect)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("The caption bar drawing task failed: {error}"))??;
+    install_prepared_caption_overlays(
+        slots,
+        &prepared,
+        OverlayPlacement::new(rect, position),
+        target,
+        style_revision,
+    )
+}
+
+/// Blocking: the bar `renderCaptionOverlayPng` drew for this canvas.
+fn draw_caption_bar(
+    text: &str,
+    canvas: (u32, u32),
+    text_size: CaptionTextSize,
+    style_id: CaptionStyleId,
+    rect: Option<OverlayRect>,
+) -> Result<PreparedCaptionOverlay> {
+    use crate::overlay_raster::{self, OverlayState};
+
+    let bar = overlay_raster::caption_bar(text, canvas, text_size, style_id, rect);
+    let drawn = overlay_raster::render(&OverlayState::Caption(bar)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "The caption bar could not be drawn for a {}x{} canvas.",
+            canvas.0,
+            canvas.1
+        )
+    })?;
+    prepare_rgba_caption_overlay(drawn.width, drawn.height, drawn.rgba)
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearCaptionOverlayParams {
@@ -2776,11 +3006,23 @@ fn decode_caption_overlay(png_base64: &str) -> Result<PreparedCaptionOverlay> {
         .map_err(|_| anyhow::anyhow!("Caption overlay image could not be decoded."))?
         .into_rgba8();
     let (width, height) = image.dimensions();
+    prepare_rgba_caption_overlay(width, height, image.into_raw())
+}
+
+/// A straight-alpha RGBA bar (decoded from a PNG, or drawn by the backend)
+/// readied for both compositor pixel orders.
+pub(crate) fn prepare_rgba_caption_overlay(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<PreparedCaptionOverlay> {
     if width == 0 || height == 0 || width > OVERLAY_MAX_WIDTH || height > OVERLAY_MAX_HEIGHT {
         bail!("Caption overlay dimensions are out of range ({width}x{height}).");
     }
-
-    let rgba = Arc::new(image.into_raw());
+    if rgba.len() != width as usize * height as usize * 4 {
+        bail!("Caption overlay pixels do not match {width}x{height}.");
+    }
+    let rgba = Arc::new(rgba);
     let bgra = Arc::new(
         rgba.as_chunks::<4>()
             .0
@@ -2817,30 +3059,31 @@ pub fn install_caption_overlays(
     params: SetCaptionOverlayParams,
 ) -> Result<CaptionOverlayTargetsInfo> {
     let decoded = decode_caption_overlay(&params.png_base64)?;
-    let mut guard = slots.inner.lock().expect("caption overlay slots lock");
-    validate_overlay_style_revision(&guard, params.target, params.style_revision)?;
+    install_prepared_caption_overlays(
+        slots,
+        &decoded,
+        OverlayPlacement::new(params.rect, params.position),
+        params.target,
+        params.style_revision,
+    )
+}
 
-    if params
-        .target
-        .is_none_or(|target| target == CaptionOverlayTarget::Primary)
-    {
-        install_decoded_caption_overlay(
-            &mut guard.primary,
-            &decoded,
-            OverlayPlacement::new(params.rect, params.position),
-            params.style_revision,
-        );
+/// One bar, installed in the target it names (or both) after the style
+/// revision check, in one critical section: the PNG path and the drawn path.
+fn install_prepared_caption_overlays(
+    slots: &CaptionOverlaySlots,
+    prepared: &PreparedCaptionOverlay,
+    placement: OverlayPlacement,
+    target: Option<CaptionOverlayTarget>,
+    style_revision: Option<u64>,
+) -> Result<CaptionOverlayTargetsInfo> {
+    let mut guard = slots.inner.lock().expect("caption overlay slots lock");
+    validate_overlay_style_revision(&guard, target, style_revision)?;
+    if target.is_none_or(|target| target == CaptionOverlayTarget::Primary) {
+        install_decoded_caption_overlay(&mut guard.primary, prepared, placement, style_revision);
     }
-    if params
-        .target
-        .is_none_or(|target| target == CaptionOverlayTarget::Auxiliary)
-    {
-        install_decoded_caption_overlay(
-            &mut guard.auxiliary,
-            &decoded,
-            OverlayPlacement::new(params.rect, params.position),
-            params.style_revision,
-        );
+    if target.is_none_or(|target| target == CaptionOverlayTarget::Auxiliary) {
+        install_decoded_caption_overlay(&mut guard.auxiliary, prepared, placement, style_revision);
     }
     Ok(caption_overlay_targets_info(&guard))
 }
@@ -10464,7 +10707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_privacy_generation_cannot_publish_srt_or_renderer_cues() {
+    async fn stale_privacy_generation_cannot_publish_srt_or_draw_cues() {
         let root = std::env::temp_dir().join(format!(
             "videorc-caption-generation-{}",
             uuid::Uuid::new_v4().simple()
@@ -10491,9 +10734,8 @@ mod tests {
         assert!(!srt_path.exists());
         assert!(!frames_dir.exists());
         assert!(
-            std::iter::from_fn(|| events.try_recv().ok())
-                .all(|event| event.event != "captions.cues.render-request"),
-            "a request invalidated by sign-out generation must emit no cue text"
+            state.captions.lock().await.pending_cue_renders.is_empty(),
+            "a request invalidated by sign-out generation draws no cue text"
         );
 
         let current = FinalizedCaptionArtifact {
@@ -10507,14 +10749,88 @@ mod tests {
             "a current-generation SRT is fully published before write returns"
         );
         begin_caption_cue_render(&state, "current", "ffmpeg", &recording_path, &current).await;
-        let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
-        assert!(emitted.iter().any(|event| {
-            event.event == "captions.cues.render-request"
-                && event.payload["cues"][0]["text"] == "current cue"
-        }));
+        // Plan 260 S1.2e: the backend draws every frame itself (the blank gap
+        // frame and the cue) and hands the request to the burn; no cue text
+        // goes out to a UI.
+        let drawn_dir = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                {
+                    let coordinator = state.captions.lock().await;
+                    if coordinator.pending_cue_renders.is_empty()
+                        && let Some(task) = coordinator.caption_burn_tasks.first()
+                    {
+                        break task.frames_dir.clone();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the backend draws every frame of the current request");
+        // The cue's frame is named by its seq (the chunk's, 2 here).
+        let cue =
+            tiny_skia::Pixmap::decode_png(&tokio::fs::read(drawn_dir.join("2.png")).await.unwrap())
+                .expect("the cue frame is a PNG");
+        assert_eq!((cue.width(), cue.height()), (1_920, 1_080));
+        assert!(cue.pixels().iter().any(|pixel| pixel.alpha() == 255));
+        let blank = tiny_skia::Pixmap::decode_png(
+            &tokio::fs::read(drawn_dir.join(format!("{CAPTION_BLANK_FRAME_SEQ}.png")))
+                .await
+                .unwrap(),
+        )
+        .expect("the gap frame is a PNG");
+        assert_eq!((blank.width(), blank.height()), (1_920, 1_080));
+        assert!(blank.pixels().iter().all(|pixel| pixel.alpha() == 0));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| event.event != "captions.cues.render-request"),
+            "no cue text is sent to a UI to draw"
+        );
 
         shutdown_caption_artifacts(&state).await;
         let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    /// Plan 260 S1.2e: the Captions page's preview is the cue frames' painter
+    /// at the preview's canvas; it carries text, never pixels, and stays
+    /// inside the page sample's 4K bound.
+    #[tokio::test]
+    async fn the_captions_preview_is_the_cue_frame_painter_at_the_pages_canvas() {
+        use base64::Engine as _;
+        let params = |width: u32, extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "text": "Your words become clear, live captions.",
+                "canvasWidth": width,
+                "canvasHeight": 540,
+                "position": "bottom",
+                "textSize": "m",
+                "styleId": "classic"
+            });
+            if let (Some(object), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                object.extend(extra.clone());
+            }
+            serde_json::from_value::<CaptionPreviewRenderParams>(value)
+        };
+        let png = render_caption_preview(params(960, serde_json::json!({})).unwrap())
+            .await
+            .expect("the preview is drawn");
+        assert_eq!((png.width, png.height), (960, 540));
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&png.png_base64)
+            .unwrap();
+        let frame = tiny_skia::Pixmap::decode_png(&bytes).expect("a PNG");
+        assert!(frame.pixels().iter().any(|pixel| pixel.alpha() == 255));
+        assert_eq!(frame.pixel(480, 10).unwrap().alpha(), 0);
+
+        assert!(params(960, serde_json::json!({ "pngBase64": "iVBORw0KGgo=" })).is_err());
+        for width in [1, 5000] {
+            let error = render_caption_preview(params(width, serde_json::json!({})).unwrap())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("2 to 4096"), "{error:#}");
+        }
+        let long = params(960, serde_json::json!({ "text": "x".repeat(2001) })).unwrap();
+        assert!(render_caption_preview(long).await.is_err());
     }
 
     #[tokio::test]
@@ -12306,6 +12622,105 @@ mod tests {
         assert!(current_caption_overlay(&slot).is_none());
     }
 
+    /// Plan 260 S1.2b: the caption line `captions.overlay.set` now carries.
+    fn caption_line(target: CaptionOverlayTarget, style_revision: u64) -> CaptionOverlaySetRequest {
+        serde_json::from_value(serde_json::json!({
+            "text": "VIDEORC LIVE CAPTION RENDERER PROOF",
+            "textSize": "l",
+            "styleId": "high-contrast",
+            "canvasWidth": 640,
+            "canvasHeight": 360,
+            "position": "bottom",
+            "rect": { "x": 0.04, "y": 0.8, "w": 0.92, "h": 0.16 },
+            "target": match target {
+                CaptionOverlayTarget::Primary => "primary",
+                CaptionOverlayTarget::Auxiliary => "auxiliary",
+            },
+            "styleRevision": style_revision
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_backend_draws_the_caption_line_into_the_leg_it_names() {
+        let slots = new_caption_overlay_slots();
+        let info = set_caption_overlay(&slots, caption_line(CaptionOverlayTarget::Auxiliary, 3))
+            .await
+            .unwrap();
+        assert!(info.auxiliary.active);
+        assert!(!info.primary.active, "only the leg the line names");
+        // The bar the renderer's painter drew for this line on this canvas
+        // (the `caption-high-contrast-l-360p-live` golden is 549x86).
+        let bar = crate::overlay_raster::render(&crate::overlay_raster::OverlayState::Caption(
+            crate::overlay_raster::caption_bar(
+                "VIDEORC LIVE CAPTION RENDERER PROOF",
+                (640, 360),
+                CaptionTextSize::L,
+                CaptionStyleId::HighContrast,
+                Some(OverlayRect {
+                    x: 0.04,
+                    y: 0.8,
+                    w: 0.92,
+                    h: 0.16,
+                }),
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            (info.auxiliary.width, info.auxiliary.height),
+            (bar.width, bar.height)
+        );
+        let installed = current_caption_overlays(&slots).auxiliary.unwrap();
+        assert_eq!(installed.position(), CaptionOverlayPosition::Bottom);
+    }
+
+    #[tokio::test]
+    async fn a_drawn_caption_line_keeps_the_style_revision_check() {
+        let slots = new_caption_overlay_slots();
+        set_caption_overlay(&slots, caption_line(CaptionOverlayTarget::Primary, 9))
+            .await
+            .unwrap();
+        let stale = set_caption_overlay(&slots, caption_line(CaptionOverlayTarget::Primary, 8))
+            .await
+            .unwrap_err();
+        assert_eq!(caption_overlay_error_code(&stale), "captions-overlay-stale");
+    }
+
+    #[tokio::test]
+    async fn the_previous_releases_png_bar_is_still_installed() {
+        let slots = new_caption_overlay_slots();
+        let request: CaptionOverlaySetRequest = serde_json::from_value(serde_json::json!({
+            "pngBase64": encode_test_png(640, 100),
+            "position": "top",
+            "target": "primary",
+            "styleRevision": 1
+        }))
+        .unwrap();
+        let info = set_caption_overlay(&slots, request).await.unwrap();
+        assert_eq!((info.primary.width, info.primary.height), (640, 100));
+    }
+
+    #[tokio::test]
+    async fn a_caption_line_without_its_size_or_canvas_is_refused() {
+        let slots = new_caption_overlay_slots();
+        for missing in ["text", "textSize", "canvasWidth"] {
+            let mut value = serde_json::to_value(serde_json::json!({
+                "text": "Hello", "textSize": "m", "canvasWidth": 1280, "canvasHeight": 720,
+                "target": "primary", "styleRevision": 1
+            }))
+            .unwrap();
+            value.as_object_mut().unwrap().remove(missing);
+            let request: CaptionOverlaySetRequest = serde_json::from_value(value).unwrap();
+            let error = set_caption_overlay(&slots, request).await.unwrap_err();
+            assert_eq!(
+                caption_overlay_error_code(&error),
+                "captions-overlay-invalid",
+                "{missing}"
+            );
+        }
+        assert!(current_caption_overlays(&slots).primary.is_none());
+    }
+
     #[test]
     fn per_output_overlays_keep_distinct_4k_and_1080p_rasters() {
         let slots = new_caption_overlay_slots();
@@ -13114,6 +13529,10 @@ mod tests {
                 .iter()
                 .all(|event| event.event != "captions.cues.render-request"),
             "unpresented records never reach the compositor"
+        );
+        assert!(
+            state.captions.lock().await.pending_cue_renders.is_empty(),
+            "unpresented records draw no cue frame"
         );
         assert!(!recording_path.with_extension("captions-frames").exists());
         let _ = tokio::fs::remove_dir_all(root).await;

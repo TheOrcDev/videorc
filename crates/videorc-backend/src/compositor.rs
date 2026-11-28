@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, MissedTickBehavior, sleep};
 use uuid::Uuid;
 
+use crate::background_effects::{BackgroundPictureEffects, apply_background_picture_effects};
 use crate::banner_prepare::{
     BannerBitmap, BannerBitmapKey, BannerPrepareRequest, BannerPrepareService,
 };
@@ -71,13 +72,12 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeySpec, ChromaKeySpecks, PixelRect,
-    SceneCrop, SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
-    background_zoom_crop, camera_chroma_key, camera_mask, chroma_key_alpha_rgb,
-    chroma_key_despill_rgb, chroma_key_edge_despill_strength, chroma_key_edge_proximity,
-    chroma_key_reduction_level, chroma_key_speck_cell, contain_rect_pixels,
-    scene_crop_from_transform, scene_source_fit, scene_source_rect_pixels,
-    scene_source_render_transform,
+    BackgroundStage, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeySpec, ChromaKeySpecks,
+    ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask, SceneMaskTester,
+    SignedPixelRect, background_stage_margin, background_zoom_crop, camera_chroma_key, camera_mask,
+    chroma_key_alpha_rgb, chroma_key_edge_despill_rgb, chroma_key_reduction_level,
+    chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
+    scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
 };
 #[cfg(target_os = "macos")]
 pub use crate::source_mask::SourceMask;
@@ -3526,6 +3526,8 @@ struct CompositorImagePreparation {
     cache_key: String,
     image_path: String,
     cached: Option<CompositorImageSource>,
+    /// The scene background picture's grade; always `None` for other images.
+    effects: Option<BackgroundPictureEffects>,
     read_error_prefix: &'static str,
     missing_message: &'static str,
 }
@@ -6276,13 +6278,37 @@ impl CompositorRuntime {
                 scene
                     .background
                     .as_ref()
-                    .and_then(|background| {
-                        self.image_sources.get(&background_cache_key(background))
-                    })
+                    .and_then(|background| self.scene_background_image(background))
                     .and_then(CompositorImageSource::windows_image)
             })
             .collect();
         (takeover, backgrounds)
+    }
+
+    /// A leg's background picture. Only the primary scene's commit prepares
+    /// pictures, so a vertical scene whose grade changed first misses its
+    /// own key until the primary catches up; it then draws the primary's
+    /// picture of the same file (the previous grade, or the new one) rather
+    /// than none. A cached entry without pixels (a failed read) is no hit.
+    #[cfg(any(target_os = "windows", test))]
+    fn scene_background_image(
+        &self,
+        background: &EffectiveSceneBackground,
+    ) -> Option<&CompositorImageSource> {
+        let drawable = |key: String| {
+            self.image_sources.get(&key).filter(|source| {
+                source.bgra.is_some() && source.width.is_some() && source.height.is_some()
+            })
+        };
+        drawable(background_cache_key(background)).or_else(|| {
+            let primary = self.scene.as_ref()?.scene.as_ref()?.background.as_ref()?;
+            let same_picture = primary.asset_id == background.asset_id
+                && primary.managed_asset_path == background.managed_asset_path
+                && primary.live.is_none() == background.live.is_none();
+            same_picture
+                .then(|| drawable(background_cache_key(primary)))
+                .flatten()
+        })
     }
 
     #[cfg(any(target_os = "windows", test))]
@@ -6580,6 +6606,7 @@ fn compositor_image_preparations(
             cached: compositor
                 .image_sources
                 .source_for_path(&screen.id, &screen.image_path),
+            effects: None,
             read_error_prefix: "Could not read uploaded screen image",
             missing_message: "Uploaded screen image file is missing.",
         });
@@ -6597,6 +6624,7 @@ fn compositor_image_preparations(
                 .source_for_path(&cache_key, &background.managed_asset_path),
             cache_key,
             image_path: background.managed_asset_path.clone(),
+            effects: BackgroundPictureEffects::for_background(background),
             read_error_prefix: "Could not read background image",
             missing_message: "Background image file is missing.",
         });
@@ -6628,6 +6656,7 @@ fn prepare_compositor_image(preparation: CompositorImagePreparation) -> Composit
     let CompositorImagePreparation {
         image_path,
         cached,
+        effects,
         read_error_prefix,
         missing_message,
         ..
@@ -6643,6 +6672,9 @@ fn prepare_compositor_image(preparation: CompositorImagePreparation) -> Composit
             Ok((image, optimization_message)) => {
                 let (width, height) = image.dimensions();
                 let mut bgra = image.into_raw();
+                if let Some(effects) = effects {
+                    apply_background_picture_effects(&mut bgra, width, height, effects);
+                }
                 rgba_to_bgra_in_place(&mut bgra);
                 CompositorImageSource {
                     image_path,
@@ -7196,6 +7228,11 @@ async fn run_synthetic_compositor_loop(
                         },
                     )
                 });
+                // Plan 260 S1.7: the CPU preview ring's writer picks the
+                // newest program frame on its own thread; this never waits.
+                if published.primary_published {
+                    crate::preview_cpu_ring::notify_frame(&state);
+                }
                 // Adoption at the publish boundary uses the same recovery/
                 // health acknowledgements as the periodic maintenance path.
                 if let Some(change) = live_sources.pending_camera_change.take()
@@ -10178,7 +10215,7 @@ fn gpu_compositor_frame(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", backend_room))]
 // Placement is a flat description of one draw: geometry in, shader vec4s out.
 // Bundling the eight scalars into structs would add indirection at ~10 call
 // sites for no reuse.
@@ -14021,7 +14058,10 @@ fn blit_linear_rgba_to_yuv420p(
 ///
 /// Before the colour treatment, the speck cleanup drops tiny kept patches
 /// that keyed-out screen surrounds (`scene_geometry::ChromaKeySpecks`, the
-/// owner's blue mark on the screen of 2026-11-14).
+/// owner's blue mark on the screen of 2026-11-14), and the spill zone
+/// (`scene_geometry::ChromaKeySpillZone`) measures how near the keyed-out
+/// area each texel is, in cells that are a share of the camera frame, for
+/// the edge despill (the olive hair of 2026-11-26).
 ///
 /// The Metal compositor's key pass is this on the GPU; tests pin the two.
 struct KeyedLevelPlane {
@@ -14082,48 +14122,6 @@ impl KeyedLevelPlane {
                     *out = sum.map(|channel| channel / count.max(1.0));
                 }
             });
-        // Plan 233 D1 a: how keyed-out the picture is around each level
-        // texel, its alpha over the 5×5 binomial at the level's spacing
-        // (plan 229's kernel, separable; texels past the edge repeat the
-        // edge). The despill is stronger where that is low.
-        let clamped = |centre: usize, offset: usize, len: usize| {
-            (centre + offset).saturating_sub(2).min(len.max(1) - 1)
-        };
-        let mut across = vec![0.0f32; level_width * level_height];
-        across
-            .par_chunks_mut(level_width.max(1))
-            .enumerate()
-            .for_each(|(y, row)| {
-                for (x, out) in row.iter_mut().enumerate() {
-                    *out = CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, &weight)| {
-                            weight as f32
-                                * texels[y * level_width + clamped(x, offset, level_width)][3]
-                        })
-                        .sum::<f32>()
-                        / 16.0;
-                }
-            });
-        let mut blurred = vec![0.0f32; level_width * level_height];
-        blurred
-            .par_chunks_mut(level_width.max(1))
-            .enumerate()
-            .for_each(|(y, row)| {
-                for (x, out) in row.iter_mut().enumerate() {
-                    *out = CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, &weight)| {
-                            weight as f32
-                                * across[clamped(y, offset, level_height) * level_width + x]
-                        })
-                        .sum::<f32>()
-                        / 16.0;
-                }
-            });
-        drop(across);
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -14132,30 +14130,37 @@ impl KeyedLevelPlane {
             chroma_key_speck_cell(source.width, source.height, block as u32),
             |x, y| texels[y * level_width + x][3],
         );
+        // How near the keyed-out area each level texel is: the spill zone's
+        // cells, a share of the camera frame (the Metal pass's two spill
+        // kernels). The despill is stronger where that is high.
+        let spill_zone = ChromaKeySpillZone::find(
+            level_width,
+            level_height,
+            chroma_key_spill_cell(source.width, source.height, block as u32),
+            |x, y| texels[y * level_width + x][3],
+        );
         // Pass 2: the colour treatment on each level texel's average colour:
         // despill (Spill removal, or more next to the keyed-out area), then
         // the camera look.
         let spill_is_blue = spec.spill_is_blue();
         texels
             .par_iter_mut()
-            .zip(blurred.par_iter())
             .enumerate()
-            .for_each(|(index, (texel, &blurred_alpha))| {
+            .for_each(|(index, texel)| {
                 let alpha = texel[3];
-                if alpha <= 0.0
-                    || specks.drops(index % level_width.max(1), index / level_width.max(1))
-                {
+                let (x, y) = (index % level_width.max(1), index / level_width.max(1));
+                if alpha <= 0.0 || specks.drops(x, y) {
                     *texel = [0.0; 4];
                     return;
                 }
                 let colour =
                     [texel[0], texel[1], texel[2]].map(|channel| f64::from(channel / alpha));
-                let strength = chroma_key_edge_despill_strength(
-                    spec,
+                let colour = chroma_key_edge_despill_rgb(
+                    spill_is_blue,
+                    spec.spill,
+                    f64::from(spill_zone.proximity(x, y)),
                     colour,
-                    chroma_key_edge_proximity(f64::from(blurred_alpha)),
                 );
-                let colour = chroma_key_despill_rgb(spill_is_blue, strength, colour);
                 let colour = camera_look_rgb_f64(colour, look);
                 *texel = [
                     colour[0] as f32 * alpha,
@@ -14754,6 +14759,124 @@ fn source_pixel_len(source: &RgbaSource<'_>) -> usize {
 /// (no crop, fit, mirror or mask: the cloud scene renderer owns those),
 /// area-averaged to the logical size, as straight-alpha RGBA. `None` when the
 /// frame has no CPU bytes (a zero-copy capture) or the sizes are unusable.
+/// Plan 260 S1.8c: the scene background picture the program draws under the
+/// camera, with its decoded pixels from the compositor's own image cache
+/// (`true` when they are BGRA). `None` without a background, or before the
+/// picture is decoded.
+#[cfg(backend_room)]
+pub(crate) struct RoomBackground {
+    pub(crate) background: EffectiveSceneBackground,
+    pub(crate) pixels: Arc<Vec<u8>>,
+    pub(crate) size: (u32, u32),
+    pub(crate) bgra: bool,
+}
+
+#[cfg(backend_room)]
+impl CompositorRuntime {
+    pub(crate) fn room_background(&self) -> Option<RoomBackground> {
+        let background = self.scene.as_ref()?.scene.as_ref()?.background.as_ref()?;
+        let source = self.image_sources.source_for_path(
+            &background_cache_key(background),
+            &background.managed_asset_path,
+        )?;
+        let size = source.width.zip(source.height)?;
+        let (pixels, bgra) = match (source.bgra, source.rgba) {
+            (Some(bgra), _) => (bgra, true),
+            (None, Some(rgba)) => (rgba, false),
+            (None, None) => return None,
+        };
+        Some(RoomBackground {
+            background: background.clone(),
+            pixels,
+            size,
+            bgra,
+        })
+    }
+}
+
+/// Plan 260 S1.8c: the scene background at `out_width` x `out_height`, opaque
+/// RGBA, placed as the program places it (the same zoom crop and fit through
+/// `gpu_source_placement`), on `ground` where a fitted picture leaves bars.
+/// The program draws no blur, dim, saturation or vignette on this path, so
+/// neither does this.
+#[cfg(backend_room)]
+pub(crate) fn room_background_rgba(
+    room: &RoomBackground,
+    out_width: u32,
+    out_height: u32,
+    ground: u8,
+) -> Option<Vec<u8>> {
+    let (width, height) = room.size;
+    if width == 0
+        || height == 0
+        || out_width == 0
+        || out_height == 0
+        || room.pixels.len() < width as usize * height as usize * 4
+    {
+        return None;
+    }
+    let (dest, crop) = gpu_source_placement(
+        width,
+        height,
+        PixelRect {
+            x: 0,
+            y: 0,
+            width: out_width,
+            height: out_height,
+        },
+        matches!(room.background.fit, BackgroundFit::Fit),
+        background_zoom_crop(Some(&room.background)),
+        (0.0, 0.0),
+        out_width,
+        out_height,
+    )?;
+    // Fractions to whole pixels, within the side.
+    let edge = |fraction: f32, side: u32| ((fraction * side as f32).round() as u32).min(side);
+    // The source rectangle the crop keeps.
+    let (x0, y0) = (edge(crop[0], width), edge(crop[1], height));
+    let (x1, y1) = (
+        width - edge(crop[2], width).min(width - x0),
+        height - edge(crop[3], height).min(height - y0),
+    );
+    let (crop_width, crop_height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if crop_width == 0 || crop_height == 0 {
+        return None;
+    }
+    let mut cropped = Vec::with_capacity(crop_width as usize * crop_height as usize * 4);
+    for y in y0..y1 {
+        let start = (y as usize * width as usize + x0 as usize) * 4;
+        cropped.extend_from_slice(&room.pixels[start..start + crop_width as usize * 4]);
+    }
+    // Where it lands on the canvas.
+    let (dx, dy) = (edge(dest[0], out_width), edge(dest[1], out_height));
+    if dx >= out_width || dy >= out_height {
+        return None;
+    }
+    let dw = edge(dest[2], out_width).min(out_width - dx).max(1);
+    let dh = edge(dest[3], out_height).min(out_height - dy).max(1);
+    // A plain area resample: no key, a neutral look.
+    let mut plain = crate::protocol::default_layout_settings();
+    plain.camera_chroma_key_enabled = false;
+    plain.camera_look = crate::protocol::CameraLook::default();
+    let scaled = camera_role_rgba(&cropped, crop_width, crop_height, room.bgra, &plain, dw, dh)?;
+    let mut canvas = [ground, ground, ground, 255].repeat(out_width as usize * out_height as usize);
+    for row in 0..dh as usize {
+        let from = row * dw as usize * 4;
+        let to = ((dy as usize + row) * out_width as usize + dx as usize) * 4;
+        let source = &scaled[from..from + dw as usize * 4];
+        let target = &mut canvas[to..to + dw as usize * 4];
+        // A picture with transparency sits on the ground too.
+        for (out, pixel) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+            let alpha = u16::from(pixel[3]);
+            for (channel, value) in out[..3].iter_mut().zip(&pixel[..3]) {
+                *channel = ((u16::from(*value) * alpha + u16::from(ground) * (255 - alpha) + 127)
+                    / 255) as u8;
+            }
+        }
+    }
+    Some(canvas)
+}
+
 pub(crate) fn camera_role_rgba(
     bytes: &[u8],
     width: u32,
@@ -15113,7 +15236,10 @@ fn image_file_revision(path: &Path) -> Option<String> {
 }
 
 fn background_cache_key(background: &EffectiveSceneBackground) -> String {
-    format!("background:{}", background.asset_id)
+    let effects = BackgroundPictureEffects::for_background(background)
+        .map(|effects| effects.cache_key_suffix())
+        .unwrap_or_default();
+    format!("background:{}{effects}", background.asset_id)
 }
 
 fn image_cache_pinned_keys(snapshot: &CompositorSceneSnapshot) -> HashSet<String> {
@@ -17387,8 +17513,8 @@ mod tests {
 
     /// Plan 233 D1 a, on both paths: a green-tinted subject texel next to
     /// keyed-out texels loses its green, the same colour 20 texels inside
-    /// keeps it (only Spill removal applies), and the teal logo's colour is
-    /// unchanged anywhere. A 64×8 camera drawn 1:1 over a blue canvas: the
+    /// keeps it (only Spill removal applies; the 8-texel-high camera's spill
+    /// cell is one texel), and the teal logo's colour is unchanged anywhere. A 64×8 camera drawn 1:1 over a blue canvas: the
     /// screen in columns 0..=22, the subject from column 23 (the key's
     /// neighbourhood keys that column with the screen, so column 24 is the
     /// first kept one, next to the keyed-out area).
@@ -17452,8 +17578,9 @@ mod tests {
         let tinted_frame = frame(tinted);
         let teal_frame = frame(teal);
         let (edge, inside) = (cpu_green(&tinted_frame, 24), cpu_green(&tinted_frame, 44));
-        // Nearness 0.6 at the edge: 115 − 0.6 × 15 ≈ 106; inside only Spill
-        // removal: 115 − 0.1 × 15 ≈ 113.5. The chroma round trip costs ±2.
+        // At the edge green comes down to (red + blue) / 2: 115 → 85; inside
+        // only Spill removal: 115 − 0.1 × 15 ≈ 113.5. The chroma round trip
+        // costs ±2 (and the edge texel shares its 2×2 chroma sample).
         assert!(edge <= 109, "CPU: the edge texel keeps its green ({edge})");
         assert!(inside >= 111, "CPU: the inside texel lost green ({inside})");
         for x in [24, 44] {
@@ -17521,6 +17648,160 @@ mod tests {
             for x in [24, 44] {
                 let g = gpu_green(&teal_frame, x);
                 assert!((148..=152).contains(&g), "Metal: teal at {x} moved to {g}");
+            }
+        }
+    }
+
+    /// The owner's recording of 2026-11-26, on both paths: the screen's
+    /// green light turned the brown hair next to it olive (`(71,66,49)`,
+    /// green under red), and the old edge despill touched neither its colour
+    /// (green never above red) nor anything past two keyed texels. A
+    /// 640×360 camera drawn 1:1 (the full-frame draw, reduction level 0,
+    /// spill cell 5 texels): the screen in columns 0..=199 (column 200 keys
+    /// with it through the judge's neighbourhood), olive hair to 399, skin
+    /// after. Next to the edge the olive comes back to brown (green to the
+    /// average of red and blue, 60); 60 texels in it keeps its colour (66);
+    /// the skin is never touched.
+    #[test]
+    fn edge_despill_warms_olive_hair_next_to_the_screen_on_both_paths() {
+        let spec = chroma_key_test_spec();
+        let (width, height) = (640u32, 360u32);
+        let screen = [30u8, 150, 40];
+        let olive = [71u8, 66, 49];
+        let skin = [206u8, 148, 116];
+        let frame: Vec<u8> = (0..width * height)
+            .flat_map(|index| {
+                let rgb = match index % width {
+                    0..=199 => screen,
+                    200..=399 => olive,
+                    _ => skin,
+                };
+                [rgb[0], rgb[1], rgb[2], 255]
+            })
+            .collect();
+        let mut bytes = blue_yuv_canvas(width, height);
+        assert!(blit_rgba_to_yuv420p(
+            &RgbaSource {
+                bytes: &frame,
+                width,
+                height,
+                format: SourcePixelFormat::Rgba,
+            },
+            &mut bytes,
+            width,
+            height,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            SourceRenderOptions {
+                crop: SceneCrop::none(),
+                pan: (0.0, 0.0),
+                contain: false,
+                mirror_x: false,
+                mask: SceneMask::None,
+                chroma_key: Some(spec),
+                camera_look: crate::protocol::CameraLook::default(),
+                linear: true,
+            },
+        ));
+        // Canvas pixel (x, 180) on the CPU, read back through the chroma
+        // sample its 2×2 block wrote (x even, both texels in one zone).
+        let cpu_rgb = |x: u32| -> [u8; 3] {
+            let (w, h) = (width as usize, height as usize);
+            let row = 180usize;
+            let uv = w * h + (row / 2) * w.div_ceil(2) + (x as usize) / 2;
+            let (b, g, r) = crate::color::ycbcr_bt709_video_to_bgr(
+                bytes[row * w + x as usize],
+                bytes[uv],
+                bytes[uv + w.div_ceil(2) * h.div_ceil(2)],
+            );
+            [r, g, b]
+        };
+        let (edge, inside, skin_out) = (cpu_rgb(202), cpu_rgb(260), cpu_rgb(500));
+        assert!(
+            edge[1] <= 62,
+            "CPU: the olive next to the screen keeps its green {edge:?}"
+        );
+        assert!(
+            inside[1] >= 64,
+            "CPU: the olive 60 texels in lost green {inside:?}"
+        );
+        assert!(
+            skin_out[1].abs_diff(148) <= 2,
+            "CPU: the skin moved {skin_out:?}"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use crate::metal_compositor::{
+                GpuSource, GpuSourceKind, MetalSceneCompositor, SourceMask,
+            };
+            let Some(mut gpu) = MetalSceneCompositor::new() else {
+                eprintln!("skipping the Metal half: no Metal device available");
+                return;
+            };
+            let bgra: Vec<u8> = frame
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                .collect();
+            let px = gpu
+                .compose_bgra(
+                    width as usize,
+                    height as usize,
+                    [0.0, 0.0, 1.0, 1.0],
+                    &[GpuSource {
+                        kind: GpuSourceKind::Camera,
+                        bgra: &bgra,
+                        content_key: None,
+                        iosurface: None,
+                        pixel_buffer: None,
+                        texture: None,
+                        width: width as usize,
+                        height: height as usize,
+                        dest: [0.0, 0.0, 1.0, 1.0],
+                        crop: [0.0; 4],
+                        mirror: false,
+                        mask: SourceMask::None,
+                        blend: true,
+                        chroma_key: scene_chroma_key_into_metal(&spec),
+                        camera_look: None,
+                        corners: None,
+                        sampler: crate::metal_compositor::GpuSourceSampler::Scene,
+                        opacity: 1.0,
+                    }],
+                )
+                .expect("metal compose");
+            let gpu_rgb = |x: usize| -> [u8; 3] {
+                let at = (180 * width as usize + x) * 4;
+                [px[at + 2], px[at + 1], px[at]]
+            };
+            for x in [202usize, 203] {
+                let rgb = gpu_rgb(x);
+                assert!(
+                    rgb[1].abs_diff(60) <= 1,
+                    "Metal: the olive at {x} is {rgb:?}"
+                );
+            }
+            let olive_in = gpu_rgb(260);
+            assert!(
+                olive_in[1].abs_diff(66) <= 1,
+                "Metal: the olive 60 texels in is {olive_in:?}"
+            );
+            let skin_in = gpu_rgb(500);
+            assert!(
+                skin_in[1].abs_diff(148) <= 1,
+                "Metal: the skin is {skin_in:?}"
+            );
+            for (x, cpu) in [(202usize, edge), (260, inside), (500, skin_out)] {
+                let gpu = gpu_rgb(x);
+                for channel in 0..3 {
+                    assert!(
+                        gpu[channel].abs_diff(cpu[channel]) <= 4,
+                        "at {x}: CPU {cpu:?} vs Metal {gpu:?}"
+                    );
+                }
             }
         }
     }
@@ -17595,13 +17876,34 @@ mod tests {
             crate::windows_d3d11_compositor::windows_chroma_key_neighbourhood_params(),
             neighbourhood
         );
-        // Plan 233 D1 a: the edge despill's fade and gain.
+        // The edge despill's gain and spill cell.
         #[cfg(target_os = "macos")]
         {
-            let [fade, gain] = crate::scene_geometry::CHROMA_KEY_EDGE_DESPILL_PARAMS;
-            let mirrored = crate::metal_compositor::CHROMA_KEY_EDGE_DESPILL_PARAMS;
-            assert!((f64::from(mirrored[0]) - fade).abs() < 1e-6, "fade");
-            assert_eq!(mirrored[1..], [gain as f32, 0.0, 0.0], "gain");
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_EDGE_DESPILL_GAIN,
+                crate::scene_geometry::CHROMA_KEY_EDGE_DESPILL_PROXIMITY_GAIN as f32,
+                "gain"
+            );
+            for (width, height) in [
+                (3840, 2160),
+                (1920, 1080),
+                (1280, 720),
+                (1080, 1920),
+                (2160, 3840),
+                (2, 2),
+            ] {
+                for block in [1, 2, 4, 8, 32] {
+                    assert_eq!(
+                        crate::metal_compositor::gpu_chroma_key_spill_cell(width, height, block),
+                        crate::scene_geometry::chroma_key_spill_cell(
+                            width as u32,
+                            height as u32,
+                            block as u32
+                        ),
+                        "spill cell {width}x{height} at block {block}"
+                    );
+                }
+            }
         }
         // Plan 233: the reduction level, mirrored the same way.
         #[cfg(target_os = "macos")]
@@ -23211,6 +23513,188 @@ mod tests {
         assert_eq!(missing.image_cache.resident_bytes, 0);
         assert_eq!(missing.image_cache.misses, 2);
         assert_eq!(state.compositor.lock().await.image_sources.len(), 1);
+    }
+
+    fn graded_test_background(dim_percent: f64) -> EffectiveSceneBackground {
+        EffectiveSceneBackground {
+            asset_id: "background-graded".to_string(),
+            managed_asset_path: "/tmp/background-graded.png".to_string(),
+            fit: BackgroundFit::Fill,
+            scale: 100.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur_px: 0.0,
+            dim_percent,
+            saturation_percent: 100.0,
+            vignette_percent: 0.0,
+            visibility_percent: 20.0,
+            live: None,
+        }
+    }
+
+    #[test]
+    fn background_cache_key_changes_only_when_the_picture_grade_changes() {
+        let neutral = graded_test_background(0.0);
+        assert_eq!(
+            background_cache_key(&neutral),
+            "background:background-graded"
+        );
+        let mut moved = neutral.clone();
+        moved.scale = 150.0;
+        moved.visibility_percent = 0.0;
+        assert_eq!(background_cache_key(&moved), background_cache_key(&neutral));
+        let dimmed = graded_test_background(30.0);
+        let dimmed_more = graded_test_background(60.0);
+        assert_ne!(
+            background_cache_key(&dimmed),
+            background_cache_key(&neutral)
+        );
+        assert_ne!(
+            background_cache_key(&dimmed),
+            background_cache_key(&dimmed_more)
+        );
+        let mut live = dimmed.clone();
+        live.live = Some(crate::protocol::LiveBackgroundSpec {
+            id: crate::protocol::LiveBackgroundId::Silk,
+            look: "satin".to_string(),
+            motion: crate::protocol::LiveBackgroundMotion::Calm,
+        });
+        assert_eq!(background_cache_key(&live), "background:background-graded");
+    }
+
+    #[test]
+    fn prepared_background_picture_carries_its_grade_in_bgra() {
+        let image_path =
+            std::env::temp_dir().join(format!("videorc-graded-background-{}.png", Uuid::new_v4()));
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 50, 255]))
+            .save(&image_path)
+            .unwrap();
+        let prepare = |background: &EffectiveSceneBackground| {
+            prepare_compositor_image(CompositorImagePreparation {
+                role: CompositorImagePreparationRole::Background,
+                cache_key: background_cache_key(background),
+                image_path: image_path.to_string_lossy().into_owned(),
+                cached: None,
+                effects: BackgroundPictureEffects::for_background(background),
+                read_error_prefix: "Could not read background image",
+                missing_message: "Background image file is missing.",
+            })
+        };
+        let plain = prepare(&graded_test_background(0.0));
+        let dimmed = prepare(&graded_test_background(50.0));
+        let mut grey = graded_test_background(0.0);
+        grey.saturation_percent = 0.0;
+        let grey = prepare(&grey);
+        std::fs::remove_file(&image_path).ok();
+
+        assert_eq!(plain.state, "live");
+        assert_eq!(plain.bgra.as_deref().unwrap()[..4], [50, 100, 200, 255]);
+        assert_eq!(dimmed.bgra.as_deref().unwrap()[..4], [25, 50, 100, 255]);
+        // 0.2126 * 200 + 0.7152 * 100 + 0.0722 * 50 = 117.6
+        assert_eq!(grey.bgra.as_deref().unwrap()[..4], [118, 118, 118, 255]);
+    }
+
+    #[tokio::test]
+    async fn vertical_leg_keeps_a_background_while_its_regrade_is_unprepared() {
+        let state = test_state();
+        let layout = crate::protocol::default_layout_settings();
+        let image_path = std::env::temp_dir().join(format!(
+            "videorc-vertical-background-{}.png",
+            Uuid::new_v4()
+        ));
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 50, 255]))
+            .save(&image_path)
+            .unwrap();
+        let scene_with = |dim_percent: f64| {
+            let mut background = graded_test_background(dim_percent);
+            background.managed_asset_path = image_path.to_string_lossy().into_owned();
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None)
+                .scene
+                .unwrap();
+            scene.background = Some(background);
+            scene
+        };
+        let params = |revision: u64, scene: Scene| CompositorSceneUpdateParams {
+            transition_ms: None,
+            revision,
+            scene: Some(scene),
+            layout: layout.clone(),
+            active_screen: None,
+        };
+        let vertical_first_pixel = |compositor: &CompositorRuntime| {
+            let background = compositor
+                .simulcast_scene
+                .as_ref()
+                .and_then(|snapshot| snapshot.scene.as_ref())
+                .and_then(|scene| scene.background.as_ref())
+                .unwrap()
+                .clone();
+            compositor
+                .scene_background_image(&background)
+                .and_then(|source| source.bgra.as_deref().map(|bgra| bgra[..4].to_vec()))
+        };
+
+        update_compositor_scene(&state, params(1, scene_with(0.0))).await;
+        update_compositor_simulcast_scene(&state, params(1, scene_with(0.0))).await;
+        assert_eq!(
+            vertical_first_pixel(&*state.compositor.lock().await),
+            Some(vec![50, 100, 200, 255])
+        );
+
+        // The vertical leg's regrade lands before the primary prepares it.
+        update_compositor_simulcast_scene(&state, params(2, scene_with(50.0))).await;
+        assert_eq!(
+            vertical_first_pixel(&*state.compositor.lock().await),
+            Some(vec![50, 100, 200, 255]),
+            "the vertical leg draws the previous grade, never none"
+        );
+        update_compositor_scene(&state, params(2, scene_with(50.0))).await;
+        assert_eq!(
+            vertical_first_pixel(&*state.compositor.lock().await),
+            Some(vec![25, 50, 100, 255])
+        );
+
+        // The primary regrades first while the vertical leg still asks for
+        // the grade it had: still a picture.
+        update_compositor_scene(&state, params(3, scene_with(0.0))).await;
+        assert!(vertical_first_pixel(&*state.compositor.lock().await).is_some());
+
+        // A grade whose read failed while the file was gone stays cached
+        // without pixels; it must not hide the primary's restored picture.
+        let mut failed = scene_with(50.0);
+        if let Some(background) = failed.background.as_mut() {
+            background.vignette_percent = 30.0;
+            let mut compositor = state.compositor.lock().await;
+            compositor.image_sources.insert(
+                background_cache_key(background),
+                CompositorImageSource {
+                    image_path: background.managed_asset_path.clone(),
+                    file_revision: None,
+                    width: None,
+                    height: None,
+                    rgba: None,
+                    bgra: None,
+                    content_revision: 0,
+                    state: "source-missing".to_string(),
+                    message: Some("Background image file is missing.".to_string()),
+                },
+            );
+        }
+        update_compositor_simulcast_scene(&state, params(4, failed)).await;
+        assert_eq!(
+            vertical_first_pixel(&*state.compositor.lock().await),
+            Some(vec![50, 100, 200, 255]),
+            "a failed exact entry falls back to the primary's picture"
+        );
+
+        // A different picture is never borrowed from the primary.
+        let mut other = scene_with(50.0);
+        if let Some(background) = other.background.as_mut() {
+            background.asset_id = "another-picture".to_string();
+        }
+        update_compositor_simulcast_scene(&state, params(5, other)).await;
+        assert_eq!(vertical_first_pixel(&*state.compositor.lock().await), None);
+        std::fs::remove_file(&image_path).ok();
     }
 
     #[test]
@@ -29868,7 +30352,7 @@ mod live_background_metal_tests {
         }
 
         /// `ticks` loop ticks 100 ms apart from `from`, every live frame
-        /// read as `gpu_ms` (61 ticks span three of the guard's 2 s windows).
+        /// read as `gpu_ms` (81 ticks span four of the guard's 2 s windows).
         async fn run_timed(&mut self, sequence: &mut u64, from: Instant, ticks: u32, gpu_ms: f64) {
             self.run_spaced(sequence, from, ticks, Duration::from_millis(100), gpu_ms)
                 .await;
@@ -30398,12 +30882,13 @@ mod live_background_metal_tests {
         run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
-        run.run_timed(&mut sequence, start, 61, 10.0).await;
+        // 0 to 8.0 s: four windows over budget, two per step.
+        run.run_timed(&mut sequence, start, 81, 10.0).await;
         assert_eq!(
             run.slot.as_ref().map(|renderer| renderer.guard_level()),
             Some(crate::live_background::GuardLevel::Still)
         );
-        let later = start + Duration::from_secs(7);
+        let later = start + Duration::from_secs(9);
         let (recording_first, stream_first, _) = run.tick(sequence + 1, later).await;
         let (recording_later, stream_later, _) =
             run.tick(sequence + 2, later + Duration::from_secs(1)).await;
@@ -30431,7 +30916,7 @@ mod live_background_metal_tests {
     }
 
     /// Owner decision 2026-11-12: the poster is not for good. With no
-    /// takeover anywhere, 6 s of late ticks while the background costs 12 %
+    /// takeover anywhere, 8 s of late ticks while the background costs 12 %
     /// of a frame put it on its poster. After a quiet minute the same
     /// background moves again at half size on the recording and the stream,
     /// with the scratch it released back; a minute later it is at full size.
@@ -30449,9 +30934,9 @@ mod live_background_metal_tests {
         run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
-        // Ticks at 0 to 6.0 s, every one late.
+        // Ticks at 0 to 8.0 s, every one late.
         run.late = true;
-        run.run_timed(&mut sequence, start, 61, 2.0).await;
+        run.run_timed(&mut sequence, start, 81, 2.0).await;
         assert_eq!(run.guard_level(), Some(GuardLevel::Still));
         assert_eq!(
             run.live_drawing(),
@@ -30462,14 +30947,14 @@ mod live_background_metal_tests {
             )),
             "the poster, holding no scratch"
         );
-        // A tick a second, on time, at 7 to 68 s: the minute ends at 64 s.
+        // A tick a second, on time, at 9 to 70 s: the minute ends at 68 s.
         run.late = false;
         let second = Duration::from_secs(1);
-        run.run_spaced(&mut sequence, start + second * 7, 62, second, 0.5)
+        run.run_spaced(&mut sequence, start + second * 9, 62, second, 0.5)
             .await;
         assert_eq!(run.guard_level(), Some(GuardLevel::Half));
-        let (recording_first, stream_first, _) = run.tick(sequence + 1, start + second * 69).await;
-        let (recording_later, stream_later, _) = run.tick(sequence + 2, start + second * 70).await;
+        let (recording_first, stream_first, _) = run.tick(sequence + 1, start + second * 71).await;
+        let (recording_later, stream_later, _) = run.tick(sequence + 2, start + second * 72).await;
         sequence += 2;
         for (first, later, canvas, what) in [
             (
@@ -30489,11 +30974,11 @@ mod live_background_metal_tests {
             (LiveBackgroundRendering::Half, None)
         );
         assert!(drawing.2 > 0, "the scratch released at Still is back");
-        // One level per quiet period: full size at 124 s, not before.
-        run.run_spaced(&mut sequence, start + second * 71, 52, second, 0.5)
+        // One level per quiet period: full size at 128 s, not before.
+        run.run_spaced(&mut sequence, start + second * 73, 52, second, 0.5)
             .await;
-        assert_eq!(run.guard_level(), Some(GuardLevel::Half), "at 122 s");
-        run.run_spaced(&mut sequence, start + second * 123, 4, second, 0.5)
+        assert_eq!(run.guard_level(), Some(GuardLevel::Half), "at 124 s");
+        run.run_spaced(&mut sequence, start + second * 125, 4, second, 0.5)
             .await;
         assert_eq!(run.guard_level(), Some(GuardLevel::Full));
         let drawing = run.live_drawing().expect("the renderer reported");
@@ -30530,10 +31015,11 @@ mod live_background_metal_tests {
         assert!(std::ptr::eq(&*shared.texture, &*frame.texture));
         assert!(renderer.frame_at(start + Duration::from_nanos(1)).is_none());
         assert!(renderer.frame_at(start - Duration::from_nanos(1)).is_none());
-        // 10 ms per frame is 60 % of a 60 fps frame: the guard steps to Still.
+        // 10 ms per frame is 60 % of a 60 fps frame: the guard steps to Still
+        // (two windows to Half, two more to Still).
         renderer.inject_gpu_ms(Some(10.0));
         let mut still_at = None;
-        for tick in 1..260_u32 {
+        for tick in 1..600_u32 {
             let at = start + FRAME * tick;
             input.tick = LiveBackgroundTick::new(at, FRAME, false);
             if renderer.render(&input, (WIDTH, HEIGHT), None).is_none() {

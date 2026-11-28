@@ -32,7 +32,7 @@ export interface NotificationCenterProps {
   source: NotificationListSource
   /** A door was pressed: the list closes and the page takes over. */
   onClose: () => void
-  /** The line under the list (the quiet rule and its link). */
+  /** An optional line under the list. */
   footer?: ReactNode
 }
 
@@ -184,7 +184,7 @@ export function NotificationCenter({
             data-notification-clear-all=""
             size="xs"
             type="button"
-            variant="ghost"
+            variant="outline"
             onClick={() => source.clearAll()}
           >
             Clear all

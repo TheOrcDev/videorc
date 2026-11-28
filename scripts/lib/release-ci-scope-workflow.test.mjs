@@ -73,7 +73,8 @@ describe('release CI path-filter wiring', () => {
     assert.match(vitest, /shard: \[1, 2, 3, 4\]/)
     assert.match(vitest, /fail-fast: false/)
     assert.match(jsJob, /needs: \[scope, js-checks, js-build, js-node, js-vitest\]/)
-    assert.match(jsJob, /if: \$\{\{ always\(\) && needs\.scope\.result == 'success'/)
+    // #2271 lets superseded runs cancel without waiting for summary jobs.
+    assert.match(jsJob, /if: \$\{\{ !cancelled\(\) && needs\.scope\.result == 'success'/)
     assert.match(jsJob, /name: Require every JS gate job/)
     assert.match(jsJob, /node scripts\/vitest-shard-report\.mjs check/)
   })
@@ -162,7 +163,11 @@ describe('release CI path-filter wiring', () => {
       aggregator,
       /"\$RUST_RESULT" != success \] && ! \{ \[ "\$RUST_WANTED" = false \] && \[ "\$RUST_RESULT" = skipped \]; \}/
     )
-    assert.match(aggregator, /"\$JS_RESULT" != success \] \|\| \[ "\$VITEST_RESULT" != success/)
+    assert.match(aggregator, /JS_WANTED: \$\{\{ inputs\.js \}\}/)
+    assert.match(
+      aggregator,
+      /"\$JS_RESULT" != "\$expected" \] \|\| \[ "\$VITEST_RESULT" != "\$expected"/
+    )
     // S15: only an explicit rust: false skips the Rust job; releases keep it.
     assert.match(gates, /rust:\n\s+# Plan 242 S15[\s\S]*?type: boolean\n\s+default: true/)
     assert.match(rust, /if: \$\{\{ inputs\.rust \}\}/)
@@ -182,7 +187,10 @@ describe('release CI path-filter wiring', () => {
     assert.doesNotMatch(rust, /foreach \(\$filter in @\(/)
     assert.match(rust, /cargo test -p videorc-backend -- @filters/)
     assert.match(rust, /Source ownership filter selects no runnable test/)
-    assert.match(rust, /\$runnable = @\(\$all \| Where-Object \{ \$_\.Contains\(\$filter\) \}\)\.Count - @\(\$ignored/)
+    assert.match(
+      rust,
+      /\$runnable = @\(\$all \| Where-Object \{ \$_\.Contains\(\$filter\) \}\)\.Count - @\(\$ignored/
+    )
     assert.match(rust, /\$passed -ne \$expected/)
     assert.match(rust, /foreach \(\$pass in 1\.\.25\)/)
     // S6: the CI-only profile macOS and Linux CI use, and one cache key that

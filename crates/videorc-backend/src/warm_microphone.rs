@@ -16,6 +16,21 @@
 //! it as `audio.levels` (microphone only, no session) about 20 times a second,
 //! so the meter shows the microphone whenever Studio is open, not only during
 //! a session.
+//!
+//! Plan 260 S1.3a: the standing-by microphone is the only idle meter feed for a
+//! CoreAudio microphone (the renderer opens no microphone of its own). With
+//! Keep microphone ready off the renderer arms it meter-only (D2, owner
+//! 2026-11-09): `session.start` never takes that source; it drops it and opens
+//! the device fresh, exactly as before.
+//!
+//! Plan 260 S1.3 (Linux): a PipeWire microphone (`microphone:linux-pulse:*`)
+//! stands by too, through the same capture worker a Linux session records it
+//! with, and only ever for the idle meter: a session never takes it (it
+//! disarms the slot and opens its own worker, as before).
+//!
+//! Plan 260 S1.3 (Windows): a DirectShow microphone
+//! (`microphone:windows-dshow:*`) stands by the same way, through the capture
+//! worker a Windows session records it with, for the idle meter only.
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -29,8 +44,48 @@ use crate::protocol::{
 use crate::session_audio::InitialAudioSource;
 use crate::state::AppState;
 
+/// The microphone standing by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WarmDevice {
+    /// A CoreAudio device id (macOS).
+    CoreAudio(u32),
+    /// Plan 260 S1.3: a capture-worker microphone id (Linux's PipeWire
+    /// sources through pipewire-pulse, Windows' DirectShow microphones), for
+    /// the idle meter only.
+    Worker(String),
+}
+
+impl WarmDevice {
+    /// The device a renderer id names, where this platform's backend can
+    /// stand it by.
+    fn for_id(id: &str) -> Option<Self> {
+        if let Some(device_id) = parse_coreaudio_microphone_id(id) {
+            return Some(Self::CoreAudio(device_id));
+        }
+        let worker = (cfg!(target_os = "linux")
+            && crate::linux_pulse_audio::parse_linux_pulse_microphone_id(id).is_some())
+            || (cfg!(windows) && crate::audio::parse_windows_dshow_microphone_id(id).is_some());
+        worker.then(|| Self::Worker(id.to_string()))
+    }
+
+    fn coreaudio_id(&self) -> Option<u32> {
+        match self {
+            Self::CoreAudio(device_id) => Some(*device_id),
+            Self::Worker(_) => None,
+        }
+    }
+
+    /// For the log: "CoreAudio device 7", or the worker's id.
+    fn describe(&self) -> String {
+        match self {
+            Self::CoreAudio(device_id) => format!("CoreAudio device {device_id}"),
+            Self::Worker(id) => id.clone(),
+        }
+    }
+}
+
 pub struct WarmMicrophone {
-    device_id: u32,
+    device: WarmDevice,
     source: InitialAudioSource,
     armed_at: Instant,
     /// The configured gain, applied to standby meter readings only: the PCM
@@ -39,6 +94,9 @@ pub struct WarmMicrophone {
     /// The opening that installed this source; its standby meter runs while
     /// this source is the one in the slot.
     generation: u64,
+    /// Plan 260 S1.3a (D2): opened for the idle meter only. A session never
+    /// takes it (`take_for_capture` drops it and the session opens fresh).
+    meter_only: bool,
 }
 
 /// Plan 092: how often a standing-by warm microphone reports its level.
@@ -135,7 +193,7 @@ impl WarmMicrophoneSlot {
         match guard.as_ref() {
             Some(warm) => WarmMicrophoneStatus {
                 armed: true,
-                device_id: Some(warm.device_id),
+                device_id: warm.device.coreaudio_id(),
                 device_name: Some(warm.source.device_name()),
                 reason: None,
                 captured_frames: warm.source.stats_handle().captured_frames(),
@@ -158,23 +216,35 @@ impl WarmMicrophoneSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|warm| warm.device_id == device_id)
+            .is_some_and(|warm| warm.device == WarmDevice::CoreAudio(device_id))
     }
 
     /// Installs an opened source; a previous one is dropped (stopped).
     #[cfg(test)]
     pub fn install(&self, device_id: u32, source: InitialAudioSource) -> WarmMicrophoneStatus {
+        self.install_for_test(device_id, source, false)
+    }
+
+    /// `install`, choosing whether the source is the idle meter's only.
+    #[cfg(test)]
+    pub fn install_for_test(
+        &self,
+        device_id: u32,
+        source: InitialAudioSource,
+        meter_only: bool,
+    ) -> WarmMicrophoneStatus {
         let previous = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.replace(WarmMicrophone {
-                device_id,
+                device: WarmDevice::CoreAudio(device_id),
                 source,
                 armed_at: Instant::now(),
                 gain_db: 0.0,
                 generation: self.generation.load(Ordering::Acquire),
+                meter_only,
             })
         };
         drop(previous);
@@ -184,9 +254,10 @@ impl WarmMicrophoneSlot {
     fn install_if_current(
         &self,
         opening: &WarmOpenGuard<'_>,
-        device_id: u32,
+        device: WarmDevice,
         source: InitialAudioSource,
         gain_db: f32,
+        meter_only: bool,
     ) -> Option<WarmMicrophoneStatus> {
         let previous = {
             let mut slot = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -196,11 +267,12 @@ impl WarmMicrophoneSlot {
                 return None;
             }
             slot.replace(WarmMicrophone {
-                device_id,
+                device,
                 source,
                 armed_at: Instant::now(),
                 gain_db,
                 generation: opening.generation,
+                meter_only,
             })
         };
         drop(previous);
@@ -218,21 +290,34 @@ impl WarmMicrophoneSlot {
             .map(|warm| (warm.source.stats_handle(), warm.gain_db))
     }
 
-    /// Applies live gain/mute changes to the warm source of `device_id`.
+    /// Applies live gain/mute changes to the warm source of `device_id`, and
+    /// whether it is the idle meter's only (Keep microphone ready switched).
+    #[cfg(test)]
     pub fn update_processing_settings(
         &self,
         device_id: u32,
         settings: AudioProcessingSettings,
+        meter_only: bool,
+    ) -> bool {
+        self.update_settings_for(&WarmDevice::CoreAudio(device_id), settings, meter_only)
+    }
+
+    fn update_settings_for(
+        &self,
+        device: &WarmDevice,
+        settings: AudioProcessingSettings,
+        meter_only: bool,
     ) -> bool {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.as_mut() {
-            Some(warm) if warm.device_id == device_id => {
+            Some(warm) if warm.device == *device => {
                 // Standby PCM stays raw; the session bus owns gain/mute. Only
                 // the standby meter applies the gain.
                 warm.gain_db = settings.gain_db;
+                warm.meter_only = meter_only;
                 true
             }
             _ => false,
@@ -254,19 +339,30 @@ impl WarmMicrophoneSlot {
     /// Hands the warm source to a capture when it is the requested device,
     /// applying the session's processing settings. The slot is empty
     /// afterwards; the renderer re-arms once the session ends.
+    ///
+    /// Plan 260 S1.3a (D2): a meter-only source is never handed over. It
+    /// leaves the slot and closes here (its standby meter ends with it), and
+    /// None makes the session open the device fresh, exactly as it did when
+    /// Keep microphone ready was off and nothing stood by.
     pub fn take_for_capture(
         &self,
         device_id: u32,
         _settings: AudioProcessingSettings,
     ) -> Option<InitialAudioSource> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.as_ref()?.device_id != device_id {
+        let warm = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_ref()?.device != WarmDevice::CoreAudio(device_id) {
+                return None;
+            }
+            guard.take()?
+        };
+        if warm.meter_only {
+            drop(warm);
             return None;
         }
-        let warm = guard.take()?;
         Some(warm.source)
     }
 }
@@ -295,11 +391,7 @@ pub async fn arm_warm_microphone(
     {
         return refused("room-microphone-owned", None);
     }
-    let Some(device_id) = params
-        .microphone_id
-        .as_deref()
-        .and_then(parse_coreaudio_microphone_id)
-    else {
+    let Some(device) = params.microphone_id.as_deref().and_then(WarmDevice::for_id) else {
         return refused("not-coreaudio", None);
     };
     if crate::recording::native_microphone_disabled_for_smoke() {
@@ -310,6 +402,9 @@ pub async fn arm_warm_microphone(
         gain_db: params.microphone_gain_db,
         muted: params.microphone_muted,
     };
+    // Plan 260 S1.3: a capture-worker microphone stands by for the meter
+    // only; a session opens its own.
+    let meter_only = params.meter_only || matches!(device, WarmDevice::Worker(_));
     // Active-session admission precedes even an idempotent standby update.
     let work = state.ffmpeg_work.snapshot();
     if work.capture_active
@@ -323,7 +418,7 @@ pub async fn arm_warm_microphone(
     }
     if state
         .warm_microphone
-        .update_processing_settings(device_id, settings)
+        .update_settings_for(&device, settings, meter_only)
     {
         return state.warm_microphone.status();
     }
@@ -339,12 +434,27 @@ pub async fn arm_warm_microphone(
             None,
         );
     };
-    let source = match crate::session_audio::prepare_initial_native(device_id).await {
+    let opened = match &device {
+        WarmDevice::CoreAudio(device_id) => {
+            crate::session_audio::prepare_initial_native(*device_id).await
+        }
+        WarmDevice::Worker(id) => {
+            crate::session_audio::prepare_initial_adapter(
+                id.clone(),
+                crate::ffmpeg::resolve_ffmpeg_path(None),
+            )
+            .await
+        }
+    };
+    let source = match opened {
         Ok(source) => source,
         Err(error) => {
             state.emit_log(
                 "warn",
-                format!("Warm microphone could not open CoreAudio device {device_id}: {error}"),
+                format!(
+                    "Warm microphone could not open {}: {error}",
+                    device.describe()
+                ),
             );
             return refused("open-failed", Some(error.to_string()));
         }
@@ -360,18 +470,26 @@ pub async fn arm_warm_microphone(
         return refused("session-active", None);
     }
     let generation = opening.generation;
-    let Some(status) =
-        state
-            .warm_microphone
-            .install_if_current(&opening, device_id, source, settings.gain_db)
-    else {
+    let described = device.describe();
+    let Some(status) = state.warm_microphone.install_if_current(
+        &opening,
+        device,
+        source,
+        settings.gain_db,
+        meter_only,
+    ) else {
         return refused("superseded", None);
     };
     tokio::spawn(stream_standby_levels(state.clone(), generation));
     state.emit_log(
         "info",
         format!(
-            "Warm microphone armed: {} (CoreAudio device {device_id}).",
+            "Warm microphone armed{}: {} ({described}).",
+            if meter_only {
+                " for the meter only"
+            } else {
+                ""
+            },
             status.device_name.as_deref().unwrap_or("unknown device")
         ),
     );
@@ -446,8 +564,8 @@ mod tests {
         assert_eq!(installed.device_id, Some(7));
         assert!(slot.is_armed_for(7));
         assert!(!slot.is_armed_for(8));
-        assert!(slot.update_processing_settings(7, settings(3.0)));
-        assert!(!slot.update_processing_settings(8, settings(3.0)));
+        assert!(slot.update_processing_settings(7, settings(3.0), false));
+        assert!(!slot.update_processing_settings(8, settings(3.0), false));
 
         assert!(
             slot.take_for_capture(8, settings(0.0)).is_none(),
@@ -482,7 +600,7 @@ mod tests {
             "the warm source's own window"
         );
         assert_eq!(gain_db, 0.0);
-        assert!(slot.update_processing_settings(7, settings(6.0)));
+        assert!(slot.update_processing_settings(7, settings(6.0), false));
         assert_eq!(
             slot.standby_meter(generation).map(|(_, gain)| gain),
             Some(6.0)
@@ -523,6 +641,135 @@ mod tests {
         assert_eq!(silent.rms_db, crate::protocol::AUDIO_LEVEL_FLOOR_DB);
     }
 
+    /// Plan 260 S1.3a (D2, owner 2026-11-09): with Keep microphone ready
+    /// off, the standby microphone feeds the idle meter only. Record drops it
+    /// and opens the device fresh, as when nothing stood by.
+    #[test]
+    fn a_meter_only_standby_meters_but_is_never_handed_to_a_session() {
+        let slot = WarmMicrophoneSlot::default();
+        let warm = test_native_audio_source(settings(0.0));
+        let warm_stats = warm.stats_handle();
+        slot.install_for_test(7, InitialAudioSource::warm(warm), true);
+        let generation = slot.generation.load(Ordering::Acquire);
+        let (stats, _) = slot
+            .standby_meter(generation)
+            .expect("a meter-only source still meters");
+        assert!(Arc::ptr_eq(&stats, &warm_stats));
+        assert!(slot.status().armed);
+
+        assert!(
+            slot.take_for_capture(8, settings(0.0)).is_none(),
+            "another device leaves it standing by"
+        );
+        assert!(slot.status().armed);
+        assert!(
+            slot.take_for_capture(7, settings(0.0)).is_none(),
+            "a session opens the device fresh instead of taking the meter's source"
+        );
+        assert!(!slot.status().armed, "Record closes the meter-only source");
+        assert!(
+            slot.standby_meter(generation).is_none(),
+            "and its standby meter ends with it"
+        );
+    }
+
+    #[test]
+    fn keep_microphone_ready_switches_the_standing_source_in_place() {
+        let slot = WarmMicrophoneSlot::default();
+        let warm = test_native_audio_source(settings(0.0));
+        let warm_stats = warm.stats_handle();
+        slot.install_for_test(7, InitialAudioSource::warm(warm), true);
+        // Keep microphone ready switched on: the same source becomes Record's.
+        assert!(slot.update_processing_settings(7, settings(0.0), false));
+        let taken = slot
+            .take_for_capture(7, settings(0.0))
+            .expect("a ready microphone is handed over");
+        assert!(Arc::ptr_eq(&taken.stats_handle(), &warm_stats));
+
+        slot.install_for_test(
+            7,
+            InitialAudioSource::warm(test_native_audio_source(settings(0.0))),
+            false,
+        );
+        // And off again: Record no longer takes it.
+        assert!(slot.update_processing_settings(7, settings(0.0), true));
+        assert!(slot.take_for_capture(7, settings(0.0)).is_none());
+        assert!(!slot.status().armed);
+    }
+
+    #[test]
+    fn ids_name_the_microphone_this_platform_stands_by() {
+        assert_eq!(
+            WarmDevice::for_id("microphone:coreaudio:7"),
+            Some(WarmDevice::CoreAudio(7))
+        );
+        let pulse = crate::linux_pulse_audio::linux_pulse_microphone_id("alsa_input.usb-mic");
+        assert_eq!(
+            WarmDevice::for_id(&pulse),
+            cfg!(target_os = "linux").then(|| WarmDevice::Worker(pulse.clone())),
+            "a PipeWire microphone stands by on Linux only"
+        );
+        let dshow = "microphone:windows-dshow:4d6963726f70686f6e65204172726179";
+        assert_eq!(
+            WarmDevice::for_id(dshow),
+            cfg!(windows).then(|| WarmDevice::Worker(dshow.to_string())),
+            "a DirectShow microphone stands by on Windows only"
+        );
+        assert_eq!(WarmDevice::for_id("microphone:avfoundation:0"), None);
+        assert_eq!(WarmDevice::CoreAudio(7).describe(), "CoreAudio device 7");
+        assert_eq!(WarmDevice::Worker(pulse.clone()).coreaudio_id(), None);
+    }
+
+    #[test]
+    fn a_worker_microphone_meters_and_is_never_handed_to_a_session() {
+        let slot = WarmMicrophoneSlot::default();
+        let warm = test_native_audio_source(settings(0.0));
+        let warm_stats = warm.stats_handle();
+        let device = WarmDevice::Worker(crate::linux_pulse_audio::linux_pulse_microphone_id(
+            "alsa_input.usb-mic",
+        ));
+        let generation = slot.generation.load(Ordering::Acquire);
+        *slot.inner.lock().unwrap() = Some(WarmMicrophone {
+            device: device.clone(),
+            source: InitialAudioSource::warm(warm),
+            armed_at: Instant::now(),
+            gain_db: 0.0,
+            generation,
+            meter_only: true,
+        });
+        let status = slot.status();
+        assert!(status.armed);
+        assert_eq!(status.device_id, None, "only CoreAudio has a numeric id");
+        let (stats, _) = slot.standby_meter(generation).expect("it meters");
+        assert!(Arc::ptr_eq(&stats, &warm_stats));
+
+        // The gain follows the Studio's; another device's update misses it.
+        assert!(slot.update_settings_for(&device, settings(4.0), true));
+        let (_, gain_db) = slot.standby_meter(generation).unwrap();
+        assert!((gain_db - 4.0).abs() < f32::EPSILON);
+        assert!(!slot.update_settings_for(&WarmDevice::CoreAudio(7), settings(0.0), true));
+
+        // A session's take never finds it; the session's start disarms it.
+        assert!(slot.take_for_capture(7, settings(0.0)).is_none());
+        assert!(slot.status().armed);
+        assert!(slot.disarm());
+        assert!(slot.standby_meter(generation).is_none());
+    }
+
+    #[test]
+    fn meter_only_is_omitted_when_false_and_defaults_off() {
+        let params: WarmMicrophoneArmParams =
+            serde_json::from_str(r#"{"microphoneId":"microphone:coreaudio:7"}"#).unwrap();
+        assert!(!params.meter_only, "an older renderer's request hands over");
+        let wire = serde_json::to_value(&params).unwrap();
+        assert!(wire.get("meterOnly").is_none(), "{wire}");
+        let params: WarmMicrophoneArmParams =
+            serde_json::from_str(r#"{"microphoneId":"microphone:coreaudio:7","meterOnly":true}"#)
+                .unwrap();
+        assert!(params.meter_only);
+        assert_eq!(serde_json::to_value(&params).unwrap()["meterOnly"], true);
+    }
+
     #[test]
     fn install_replaces_and_disarm_releases() {
         let slot = WarmMicrophoneSlot::default();
@@ -555,6 +802,7 @@ mod tests {
                 microphone_id: Some("microphone:avfoundation:0".to_string()),
                 microphone_gain_db: 0.0,
                 microphone_muted: false,
+                meter_only: false,
             },
         )
         .await;
@@ -567,6 +815,7 @@ mod tests {
                 microphone_id: Some("microphone:coreaudio:99".to_string()),
                 microphone_gain_db: 0.0,
                 microphone_muted: false,
+                meter_only: true,
             },
         )
         .await;
@@ -634,7 +883,8 @@ mod tests {
                 WarmMicrophoneArmParams {
                     microphone_id: Some("microphone:coreaudio:99".into()),
                     microphone_gain_db: 0.0,
-                    microphone_muted: false
+                    microphone_muted: false,
+                    meter_only: false
                 }
             )
             .await
@@ -678,9 +928,10 @@ mod tests {
         assert!(
             slot.install_if_current(
                 &opening,
-                7,
+                WarmDevice::CoreAudio(7),
                 InitialAudioSource::warm(test_native_audio_source(settings(0.0))),
-                0.0
+                0.0,
+                false
             )
             .is_none()
         );

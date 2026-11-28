@@ -3,11 +3,17 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  RING_SQUARES,
+  SPARSE_RING_MOTION,
   afterTakeLiveBackgroundState,
+  busiestRingSquare,
   chromiumGpuDisabled,
   compositorDrawsNoLiveBackground,
   idlePreviewLiveBackgroundReporter,
   liveBackgroundSampleMismatches,
+  liveBackgroundContinuityFailures,
+  liveBackgroundTimingSummary,
+  parseLiveBackgroundGuardReport,
   proofSurfaceLiveBackgroundVerdict,
   sceneCarriesBackground,
   smokeMicrophoneEnv,
@@ -159,4 +165,126 @@ test('the synthetic microphone brings the flags that open it and give it a tone'
   assert.deepEqual(smokeMicrophoneEnv('darwin'), flags)
   assert.deepEqual(smokeMicrophoneEnv('win32'), flags)
   assert.deepEqual(smokeMicrophoneEnv('linux'), {})
+})
+
+test('the ring squares sit inside the stage margin, square on a 16:9 frame', () => {
+  for (const { name, rect } of RING_SQUARES) {
+    const inSideMargin = rect.x + rect.w <= 0.1 || rect.x >= 0.9
+    const inTopOrBottomMargin = rect.y + rect.h <= 0.1 || rect.y >= 0.9
+    assert(inSideMargin || inTopOrBottomMargin, `${name} is in the stage`)
+    assert(rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= 1 && rect.y + rect.h <= 1, name)
+    assert(Math.abs(rect.w * 16 - rect.h * 9) < 0.01, `${name} is not square`)
+  }
+  assert.equal(RING_SQUARES[0].name, 'left', "the smoke's long-standing square comes first")
+})
+
+// 2026-11-26: Ghost Fibers' dots left the left square black (0.00) while the
+// bottom-left one moved (0.70); a still margin measures 0.00-0.01.
+test('the busiest ring square judges a sparse background; a still ring still fails', () => {
+  const measured = (motions) =>
+    RING_SQUARES.map((square, index) => ({ ...square, motion: motions[index] ?? 0 }))
+  const dots = busiestRingSquare(measured([0, 0.01, 0, 0.53, 0, 0.1, 0.7, 0]))
+  assert.equal(dots.name, 'bottom-left')
+  assert(dots.motion > SPARSE_RING_MOTION)
+  const still = busiestRingSquare(measured([0, 0.01, 0, 0, 0.01, 0, 0, 0]))
+  assert(still.motion < SPARSE_RING_MOTION)
+  assert.equal(busiestRingSquare(measured([0.5, 0.5])).name, 'left', 'the first of a tie')
+  assert.equal(busiestRingSquare([{ name: 'x', motion: Number.NaN }]), null)
+})
+
+test('Q186 allows high p95 and Half recovery while rejecting any sampled poster', () => {
+  const sample = (rendering, p95Ms = 100) => ({ liveBackground: { rendering, p95Ms } })
+  assert.deepEqual(
+    liveBackgroundContinuityFailures([sample('shader'), sample('half'), sample('shader')]),
+    []
+  )
+  assert.deepEqual(liveBackgroundContinuityFailures([sample('half')]), [])
+  assert.equal(
+    liveBackgroundContinuityFailures([sample('shader'), sample('still'), sample('shader')]).length,
+    1
+  )
+  for (const rendering of ['poster', 'starting', undefined]) {
+    assert.equal(liveBackgroundContinuityFailures([sample(rendering)]).length, 1)
+  }
+  assert.equal(liveBackgroundContinuityFailures([{}]).length, 1)
+  assert.equal(liveBackgroundContinuityFailures([]).length, 1)
+})
+
+test('Q186 rejects a Still transition between polls even when shader status recovers', () => {
+  const samples = [{ liveBackground: { rendering: 'shader' } }]
+  assert.equal(
+    liveBackgroundContinuityFailures(samples, {
+      guardReports: [
+        { before: 'Half', after: 'Still' },
+        { before: 'Still', after: 'Full' }
+      ]
+    }).length,
+    1
+  )
+  assert.deepEqual(
+    liveBackgroundContinuityFailures(samples, {
+      guardReports: [
+        { before: 'Full', after: 'Half' },
+        { before: 'Half', after: 'Full' }
+      ]
+    }),
+    []
+  )
+})
+
+test('the explicit forced-still diagnostic retains its inverse rendering gate', () => {
+  assert.deepEqual(
+    liveBackgroundContinuityFailures([{ liveBackground: { rendering: 'still' } }], {
+      forced: true
+    }),
+    []
+  )
+  assert.equal(
+    liveBackgroundContinuityFailures([{ liveBackground: { rendering: 'shader' } }], {
+      forced: true
+    }).length,
+    1
+  )
+})
+
+test('guard log diagnostics preserve measured median and p95, including transition direction', () => {
+  const report = parseLiveBackgroundGuardReport(
+    '[backend:info] INFO live background Some(LiquidChrome) at 1920x1080: guard Full -> Half (median 4.12 ms, p95 4.55 ms, 120 frames, 7 late, frame 16.7 ms)'
+  )
+  assert.deepEqual(report, {
+    id: 'liquid-chrome',
+    width: 1920,
+    height: 1080,
+    before: 'Full',
+    after: 'Half',
+    p50Ms: 4.12,
+    p95Ms: 4.55,
+    frames: 120
+  })
+  assert.equal(parseLiveBackgroundGuardReport('unrelated median 9 ms'), null)
+  const missing = parseLiveBackgroundGuardReport(
+    'live background Some(Silk) at 1920x1080: guard Still -> Half (median NaN ms, p95 NaN ms, 0 frames'
+  )
+  assert.equal(missing.p50Ms, null)
+  assert.equal(missing.p95Ms, null)
+})
+
+test('timing summary is informational and never labels a median of p95 polls as p50', () => {
+  assert.deepEqual(liveBackgroundTimingSummary({ p95Ms: 4.5486 }, [], 2.75), {
+    p50Ms: null,
+    p50Source: 'unavailable: status exposes p95 only; no guard transition',
+    p95Ms: 4.5486,
+    p95Source: 'last status window',
+    referenceMs: 2.75,
+    timingGated: false
+  })
+  const summary = liveBackgroundTimingSummary(
+    { p95Ms: 9 },
+    [{ p50Ms: 3 }, { p50Ms: 4 }, { p50Ms: null }],
+    2.75
+  )
+  assert.equal(summary.p50Ms, 4)
+  assert.equal(summary.p50Source, 'last guard transition window')
+  assert.equal(summary.p95Ms, 9)
+  assert.equal(summary.timingGated, false)
 })

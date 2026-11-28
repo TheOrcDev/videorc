@@ -48,6 +48,7 @@ import {
   shotPath
 } from './rust-ui-baseline-manifest.mjs'
 import { UI_SWEEP_SIZES } from './ui-layout-check.mjs'
+import { galleryCloudStatus, galleryHostCameraOff } from './gallery-show-stage-fixtures.mjs'
 import { startFakeApiRouter } from './fake-api-router.mjs'
 import {
   AI_CAPABILITIES_PATH,
@@ -99,6 +100,16 @@ const dismiss = async () => {
 };
 `
 
+/**
+ * The launches a run needs: the signed-out parts together, then `buddy` on
+ * its own (it signs the launch in). One group when there is nothing to split.
+ */
+export function splitSignedInParts(parts) {
+  const signedOut = parts.filter((part) => part !== 'buddy')
+  if (!parts.includes('buddy') || signedOut.length === 0) return [parts]
+  return [signedOut, ['buddy']]
+}
+
 /** The screens (and states) a `--screens=` filter keeps. */
 function wanted(only, screen) {
   return !only || only.includes(screen)
@@ -113,6 +124,20 @@ export async function runBaseline({
   sizes = UI_SWEEP_SIZES,
   log = (line) => console.log(line)
 }) {
+  // The Buddy part signs the whole launch in (the mock Developer
+  // entitlement, below). Every other part is shot signed out on Basic, as
+  // the GPUI gallery runs, so Buddy gets a launch of its own: otherwise
+  // Captions, Library, the account menu and Community came out unlocked.
+  const split = splitSignedInParts(parts)
+  if (split.length > 1) {
+    const failures = []
+    for (const group of split) {
+      log(`-- launch: ${group.join(', ')}`)
+      const run = await runBaseline({ out, appCommit, only, looks, parts: group, sizes, log })
+      failures.push(...run.failures)
+    }
+    return { failures }
+  }
   mkdirSync(out, { recursive: true })
   const entriesFile = join(out, 'entries.jsonl')
   const missingFile = join(out, 'missing.jsonl')
@@ -131,7 +156,9 @@ export async function runBaseline({
   // (account.rs, videorc_api.rs): a release backend ignores both, so the
   // signed-in run would shoot a signed-out app, or reach the real service.
   if (signedIn && process.env.VIDEORC_DEV_BACKEND_PROFILE === 'release') {
-    throw new Error('The buddy part needs the debug backend: unset VIDEORC_DEV_BACKEND_PROFILE for it.')
+    throw new Error(
+      'The buddy part needs the debug backend: unset VIDEORC_DEV_BACKEND_PROFILE for it.'
+    )
   }
   const fakes = signedIn ? await startSignedInFakes(stateDir) : null
 
@@ -150,7 +177,11 @@ export async function runBaseline({
       VIDEORC_SMOKE_OUTPUT_DIR: join(base, 'scratch'),
       VIDEORC_USER_DATA_DIR: userDir,
       VIDEORC_DATABASE_PATH: join(userDir, 'videorc.sqlite3'),
-      ...(fakes ? { VIDEORC_MOCK_ACCOUNT: 'baseline', VIDEORC_API_BASE_URL: fakes.origin } : {})
+      // Signed out, a debug backend grants the Developer tier; force Basic,
+      // as the GPUI gallery does (VIDEORC_PREMIUM_FEATURES is downgrade-only).
+      ...(fakes
+        ? { VIDEORC_MOCK_ACCOUNT: 'baseline', VIDEORC_API_BASE_URL: fakes.origin }
+        : { VIDEORC_PREMIUM_FEATURES: 'basic' })
     },
     onLine: (line) => {
       const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(line)
@@ -440,6 +471,13 @@ const AVATAR_TABS = [
   ['Greetings', 'avatar-greetings']
 ]
 
+/** Avatar → Profile's scrolled states and their `scrollTop` (CSS px); the
+ * GPUI gallery's `avatar-profile-2` / `-3` scroll by the same amounts. */
+const AVATAR_PROFILE_SCROLLS = [
+  ['scroll-2', 600],
+  ['scroll-3', 1200]
+]
+
 async function shootIdle({ ctx, only, sizes, failed, missing }) {
   const tryStep = async (screen, state, work) => {
     if (!wanted(only, screen)) return
@@ -473,6 +511,15 @@ async function shootIdle({ ctx, only, sizes, failed, missing }) {
       await ctx.shoot('livestream-upcoming', 'default')
       await ctx.click('^Setup$', { selector: '[role=tab]' })
     })
+    // A destination's card open (the seeded, signed-out Twitch): its Stream
+    // quality control. The GPUI gallery's destinations-stream-quality.
+    await tryStep('livestream-setup', 'stream-quality', async () => {
+      await ctx.open('streaming')
+      await ctx.click('^Twitch$', { selector: '[aria-expanded]', how: 'click' })
+      await sleep(700)
+      await ctx.shoot('livestream-setup', 'stream-quality')
+      await ctx.click('^Twitch$', { selector: '[aria-expanded]', how: 'click' })
+    })
     for (const [label, screen] of SETTINGS_TABS) {
       await tryStep(screen, 'default', async () => {
         await ctx.open('settings')
@@ -497,6 +544,30 @@ async function shootIdle({ ctx, only, sizes, failed, missing }) {
         await sleep(800)
         await ctx.shoot(screen, 'default')
       })
+    }
+    // Avatar → Profile below the fold (the GPUI gallery's avatar-profile-2
+    // and -3): the page-tabs scroller at the same `scrollTop` the gallery
+    // scrolls the GPUI page to. 1280x800 only, the gallery's size.
+    if (ctx.size.width === 1280 && ctx.size.height === 800) {
+      for (const [state, top] of AVATAR_PROFILE_SCROLLS) {
+        await tryStep('avatar-profile', state, async () => {
+          await ctx.open('avatar')
+          await ctx.click('^Profile$', { selector: '[role=tab]', how: 'click', timeout: 30_000 })
+          await sleep(800)
+          await ctx.js(
+            `const scroller = await waitFor(() => document.querySelector('[data-slot=page-tabs-scroll]'), 'the page-tabs scroller');
+             scroller.scrollTop = ${top};
+             await sleep(600);
+             return scroller.scrollTop`
+          )
+          await ctx.shoot('avatar-profile', state)
+          await ctx.js(
+            `const scroller = document.querySelector('[data-slot=page-tabs-scroll]');
+             if (scroller) scroller.scrollTop = 0;
+             return true`
+          )
+        })
+      }
     }
     for (const [label, screen] of BUDDY_TABS) {
       await tryStep(screen, 'locked', async () => {
@@ -525,6 +596,11 @@ async function shootIdleStates({ ctx, tryStep, only, missing }) {
     await ctx.open('studio')
     await ctx.js(
       `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true })); await sleep(900); return true`
+    )
+    // Let go of ⌘ before the shot: a held ⌘ shows the sidebar's shortcut
+    // chips, which the GPUI gallery's palette (opened without a key) hasn't.
+    await ctx.js(
+      `document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta', metaKey: false, bubbles: true })); await sleep(300); return true`
     )
     await ctx.shoot('palette', 'open')
     await ctx.dismiss()
@@ -569,13 +645,6 @@ async function shootIdleStates({ ctx, tryStep, only, missing }) {
       )
       await ctx.shoot('toasts', type, { keepToasts: true })
     }
-  })
-  await tryStep('studio-retro', 'default', async () => {
-    await setGeneralSwitch(ctx, 'Retro LCD', true)
-    await ctx.open('studio')
-    await sleep(600)
-    await ctx.shoot('studio-retro', 'default')
-    await setGeneralSwitch(ctx, 'Retro LCD', false)
   })
   await tryStep('studio', 'chat-in-studio', async () => {
     await setGeneralSwitch(ctx, 'Chat in Studio', true)
@@ -622,6 +691,50 @@ async function shootIdleStates({ ctx, tryStep, only, missing }) {
     )
     await ctx.shoot('studio', 'vertical-leg')
     await setVerticalLeg(ctx, false)
+  })
+  // Plan 260 C4: Show stage gallery baselines (synthetic room; no LiveKit).
+  // open / screens / host-camera-off match the gallery's `scroll: { dy: 420 }`
+  // so Layout / Screens / People sit under the Program well on both sides.
+  for (const [state, kind, scrollDy] of [
+    ['closed', 'closed', 0],
+    ['open', 'open', 420],
+    ['screens', 'screens', 420],
+    ['host-camera-off', 'host-camera-off', 420]
+  ]) {
+    await tryStep('show-stage', state, async () => {
+      await ctx.dismiss()
+      await seedShowStage(ctx, kind)
+      await ctx.open('studio')
+      await sleep(800)
+      if (scrollDy > 0) {
+        await ctx.js(
+          `const well = await waitFor(
+             () => document.querySelector('[data-testid=show-stage-well],[data-testid=show-stage-root],[data-testid=preview-replaced-by-show-stage]'),
+             'the Show stage'
+           );
+           let scroller = well.parentElement;
+           while (scroller && !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) {
+             scroller = scroller.parentElement;
+           }
+           if (!scroller) throw new Error('no Show stage scroller');
+           scroller.scrollTop = ${scrollDy};
+           await sleep(600);
+           return scroller.scrollTop`
+        )
+      }
+      await ctx.shoot('show-stage', state)
+      await seedShowStage(ctx, null)
+    })
+  }
+  // Plan 260 C4: Guests ⌘7 with the same entitled/max CloudStatus as Show
+  // stage open (no LiveKit), so the gallery can pair against Electron.
+  await tryStep('guests', 'default', async () => {
+    await ctx.dismiss()
+    await seedShowStage(ctx, 'open')
+    await ctx.open('guests')
+    await sleep(800)
+    await ctx.shoot('guests', 'default')
+    await seedShowStage(ctx, null)
   })
   await tryStep('assets', 'kebab-menu', async () => {
     await ctx.open('assets')
@@ -814,6 +927,23 @@ async function stopSink(sink) {
       })
     })
   }
+}
+
+/** Plan 260 C4: synthetic talk-show CloudStatus for Show stage baselines. */
+async function seedShowStage(ctx, kind) {
+  if (kind == null) {
+    await ctx.js(
+      `if (!window.__videorcSmokeSeedShowStage) throw new Error('gallery Show stage seed missing');
+       return window.__videorcSmokeSeedShowStage(null)`
+    )
+    return
+  }
+  const status = galleryCloudStatus(kind)
+  const cameraOff = galleryHostCameraOff(kind)
+  await ctx.js(
+    `if (!window.__videorcSmokeSeedShowStage) throw new Error('gallery Show stage seed missing');
+     return window.__videorcSmokeSeedShowStage(${JSON.stringify(status)}, ${JSON.stringify({ cameraOff })})`
+  )
 }
 
 /** S3.1b: YouTube Vertical on (and the saved mode streaming) arms the
@@ -1067,7 +1197,7 @@ async function shootBuddy({ ctx, only, sizes, failed }) {
       await ctx.shoot('account-menu', 'signed-in')
       await ctx.dismiss()
     })
-    // Plan 239 moved avatar creation to the Avatar page (⌘8): onboarding is
+    // Plan 239 moved avatar creation to the Avatar page (⌘7, or ⌘8 with Guests): onboarding is
     // "New avatar…" on Profile, and the Alive creator replaces Profile.
     await tryStep('buddy-pet-creator', 'default', async () => {
       await ctx.open('avatar')

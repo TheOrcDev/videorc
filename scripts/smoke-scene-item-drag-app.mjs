@@ -27,7 +27,7 @@ import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import {
   createFreeformMouseSequence,
   freeformLiveSurfaceReady
@@ -39,6 +39,11 @@ import {
   normalizeToCanvas,
   overlayRectAsStage
 } from './lib/scene-item-drag-gate.mjs'
+import {
+  ONBOARDING_STORAGE_KEY,
+  seedUiSettingsJs,
+  UI_SETTINGS_READY_TIMEOUT_MS
+} from './lib/renderer-profile-seed.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -66,23 +71,23 @@ class Cdp {
       })
     })
   }
-  send(method, params = {}) {
+  send(method, params = {}, { timeoutMs = 15000 } = {}) {
     const id = ++this.serial
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`CDP ${method} timeout`))
-      }, 15000)
+      }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       this.socket.send(JSON.stringify({ id, method, params }))
     })
   }
-  async eval(expression) {
-    const result = await this.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true
-    })
+  async eval(expression, { timeoutMs } = {}) {
+    const result = await this.send(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true },
+      { timeoutMs }
+    )
     if (result.exceptionDetails)
       throw new Error(
         result.exceptionDetails.exception?.description ?? result.exceptionDetails.text
@@ -139,6 +144,22 @@ const png = spawnSync(
 )
 assert.equal(png.status, 0, `ffmpeg could not make the banner fixture: ${png.stderr}`)
 
+// The GPUI app (VIDEORC_APP=gpui): the same drags and gate through
+// `scene-stage-state` and `scene-stage-gesture` (scene-item-drag-gpui.mjs).
+if (smokeAppIsGpui()) {
+  const { runSceneItemDragGpui } = await import('./lib/scene-item-drag-gpui.mjs')
+  const code = await runSceneItemDragGpui({
+    outputDirectory,
+    stripPath,
+    timeoutMs,
+    report,
+    matchBudgetMs: MATCH_BUDGET_MS,
+    restBudgetMs: REST_BUDGET_MS
+  })
+  writeFileSync(join(outputDirectory, 'report.json'), JSON.stringify(report, null, 2))
+  process.exit(code)
+}
+
 let devtoolsUrl
 let cdp
 let backend
@@ -175,7 +196,10 @@ try {
   cdp = await Cdp.connect(target.webSocketDebuggerUrl)
   await cdp.send('Page.bringToFront')
   backend = await connectBackend(launched.connections['backend-ready'], timeoutMs)
-  await cdp.eval(`localStorage.setItem('videorc.onboardingComplete', 'creator-ux-v1')`)
+  // The window may still be hydrating its UI settings store: the seed waits.
+  await cdp.eval(seedUiSettingsJs({ [ONBOARDING_STORAGE_KEY]: 'creator-ux-v1' }), {
+    timeoutMs: UI_SETTINGS_READY_TIMEOUT_MS + 5000
+  })
   await cdp.eval(`(${installGestureEndRecorder.toString()})()`)
   // A cold dev server can still be transforming the lazy Sources tab here
   // (its fallback reads "Loading Sources…"): give it a few tries.

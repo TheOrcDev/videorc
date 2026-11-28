@@ -1,3 +1,4 @@
+import { formatLocal, LOCAL_DATE, useLocalTime } from '@/lib/local-time'
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 
 import { ChatPlatformIcon } from '@/components/chat-platform-icon'
@@ -121,6 +122,7 @@ export function PersonCardBody({
   /** Something about the community changed (a list may refresh). */
   onChanged?: () => void
 }): ReactElement {
+  useLocalTime()
   const [person, setPerson] = useState<CommunityPerson | null>(null)
   const [loadError, setLoadError] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -351,7 +353,7 @@ export function PersonCardBody({
                   {linkEventLabel(event.kind)} · {event.accountKey.split(':')[0]}
                 </span>
                 <time className="shrink-0 tabular-nums" dateTime={event.at}>
-                  {new Date(event.at).toLocaleDateString()}
+                  {formatLocal(Date.parse(event.at), LOCAL_DATE)}
                 </time>
               </li>
             ))}
@@ -391,7 +393,7 @@ export function PersonCardBody({
             disabled={!known || hasX || busy !== null}
             size="xs"
             type="button"
-            variant="ghost"
+            variant="outline"
             onClick={() => setView('link')}
           >
             <LinkIcon aria-hidden data-icon="inline-start" />
@@ -522,7 +524,7 @@ function AccountsList({
               disabled={busy}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => onSplit(account)}
             >
               Not the same
@@ -562,7 +564,7 @@ function SuggestionRow({
         <Button disabled={busy} size="xs" type="button" variant="outline" onClick={onAccept}>
           Same person
         </Button>
-        <Button disabled={busy} size="xs" type="button" variant="ghost" onClick={onDismiss}>
+        <Button disabled={busy} size="xs" type="button" variant="outline" onClick={onDismiss}>
           Not the same
         </Button>
       </div>

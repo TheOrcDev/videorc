@@ -8,9 +8,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
+import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
+const gpuiApp = process.env.VIDEORC_APP === 'gpui'
 const settleMs = Number(process.env.VIDEORC_PREVIEW_SCENE_COMMIT_SETTLE_MS ?? 800)
 const outputDirectory = join(tmpdir(), `videorc-preview-scene-commit-${Date.now()}`)
 mkdirSync(outputDirectory, { recursive: true })
@@ -75,36 +77,16 @@ try {
   )
   assertCameraShapeCommit({ compositor: shapeCompositor, surface: shapeSurface, highRevision })
 
-  const marginValue = 18
-  await smokeCommand(smoke, 'open-layout-tab')
-  const marginInputResult = await smokeCommand(smoke, 'eval-js', {
-    code: `
-      const camera = document.querySelector('[data-videorc-stage-source="source:camera"]')
-      camera?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1 }))
-      camera?.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }))
-      camera?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-
-      const input = document.querySelector('input[aria-label="Margin value"]')
-      if (!input) return { ok: false, reason: 'margin input missing' }
-
-      input.focus()
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-      setter?.call(input, '${marginValue}')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      input.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        bubbles: true,
-        cancelable: true
-      }))
-      input.blur()
-      await sleep(${settleMs})
-      return { ok: true, value: input.value }
-    `
-  })
+  let marginValue = 18
+  const marginInputResult = gpuiApp
+    ? await setGpuiMargin(smoke, marginValue)
+    : await setElectronMargin(smoke, marginValue)
   if (marginInputResult?.ok === false) {
     throw new Error(`Margin input was not available: ${JSON.stringify(marginInputResult)}`)
   }
+  // GPUI's slider lands on the step nearest the press.
+  if (gpuiApp && typeof marginInputResult?.value === 'number') marginValue = marginInputResult.value
+  if (gpuiApp) console.log(`Margin set to ${marginInputResult.value} by ${marginInputResult.via}.`)
   const marginCompositor = await waitForCompositorCameraMargin(
     ws,
     marginValue,
@@ -159,6 +141,161 @@ try {
     // Best-effort cleanup.
   }
   await launched.stop()
+}
+
+/** Electron: the Layout tab's Margin number field, through the page. */
+async function setElectronMargin(smoke, marginValue) {
+  await smokeCommand(smoke, 'open-layout-tab')
+  return smokeCommand(smoke, 'eval-js', {
+    code: `
+      const camera = document.querySelector('[data-videorc-stage-source="source:camera"]')
+      camera?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1 }))
+      camera?.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }))
+      camera?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+
+      const input = document.querySelector('input[aria-label="Margin value"]')
+      if (!input) return { ok: false, reason: 'margin input missing' }
+
+      input.focus()
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+      setter?.call(input, '${marginValue}')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        bubbles: true,
+        cancelable: true
+      }))
+      input.blur()
+      await sleep(${settleMs})
+      return { ok: true, value: input.value }
+    `
+  })
+}
+
+/**
+ * GPUI: the Scene page's Margin is a slider (0–96, step 1) whose node takes
+ * no focus from a pointer click, so the press lands on its track at the
+ * wanted fraction (the 16 px thumb travels the track less its width). A
+ * pointer press rounds to a step near the wanted one: the answer is the
+ * margin the compositor committed. With a slider that focuses on a press
+ * (kit #2350) the keys set it exactly instead.
+ */
+async function setGpuiMargin(smoke, wanted) {
+  const ui = createUiDriver(smoke, { app: 'gpui' })
+  const margin = { role: 'slider', name: 'Margin' }
+  await ui.openTab('layout', { waitFor: margin })
+  // Scroll the slider into the top of the window by wheeling over a node in
+  // its own column (the inspector scrolls apart from the lead column; the
+  // window's centre may be over the other one). The window's node carries
+  // no bounds, so "in view" is a band any window size shows.
+  const inView = (bounds) => bounds && bounds.y >= 96 && bounds.y + bounds.height <= 520
+  let node = await ui.waitFor(margin)
+  for (let turn = 0; turn < 16 && node.bounds && !inView(node.bounds); turn += 1) {
+    const anchor = columnAnchor(await ui.tree(), node.bounds)
+    if (!anchor) break
+    await ui.scroll(anchor, { dy: node.bounds.y < 96 ? -200 : 200 })
+    await sleep(200)
+    node = await ui.waitFor(margin)
+  }
+  if (!inView(node.bounds)) {
+    return {
+      ok: false,
+      reason: `the Margin slider stayed out of view: ${JSON.stringify(node.bounds)}`
+    }
+  }
+  const bounds = node.bounds
+  if (!bounds) return { ok: false, reason: 'the Margin slider has no bounds' }
+  const thumb = 16
+  const before = (await request(ws, timeoutMs, 'compositor.status')).sceneLayout?.cameraMargin
+  // The keyboard path: a press on the thumb where it stands focuses the
+  // slider (kit #2350) without moving it, then Home and one arrow at a time
+  // land on the value exactly. A build whose slider takes no focus from a
+  // press falls back to pressing the track at the wanted fraction.
+  if (typeof before === 'number') {
+    await ui.clickAt(
+      bounds.x + thumb / 2 + (bounds.width - thumb) * (before / 96),
+      bounds.y + bounds.height / 2
+    )
+    await sleep(200)
+    if ((await ui.waitFor(margin)).focused) {
+      await ui.press('Home')
+      let value = before
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        value = (await request(ws, timeoutMs, 'compositor.status')).sceneLayout?.cameraMargin
+        if (value === wanted) return { ok: true, value, via: 'keys' }
+        await ui.press(typeof value === 'number' && value > wanted ? 'ArrowLeft' : 'ArrowRight')
+        await sleep(120)
+      }
+      return { ok: false, reason: `the Margin slider's keys left it at ${value}, wanted ${wanted}` }
+    }
+  }
+  await ui.clickAt(
+    bounds.x + thumb / 2 + (bounds.width - thumb) * (wanted / 96),
+    bounds.y + bounds.height / 2
+  )
+  let value = before
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    value = (await request(ws, timeoutMs, 'compositor.status')).sceneLayout?.cameraMargin
+    if (typeof value === 'number' && value !== before) break
+    await sleep(100)
+  }
+  if (typeof value !== 'number' || value === before || Math.abs(value - wanted) > 4) {
+    return {
+      ok: false,
+      reason: `the Margin slider committed ${value} (was ${before}), wanted about ${wanted}`
+    }
+  }
+  return { ok: true, value, via: 'press' }
+}
+
+/** A labelled node in view in the same column as `target`, as a driver
+ * selector, to wheel over. */
+function columnAnchor(tree, target) {
+  let found = null
+  const walk = (node) => {
+    if (found || !node) return
+    const b = node.bounds
+    if (
+      b &&
+      node.label &&
+      node.role &&
+      Math.abs(b.x - target.x) < 48 &&
+      b.y >= 96 &&
+      b.y + b.height <= 520
+    ) {
+      found = { role: node.role, name: node.label }
+      return
+    }
+    for (const child of node.children ?? []) walk(child)
+  }
+  walk(tree)
+  return found
+}
+
+/**
+ * The preview surface's scene. GPUI's preview presents the compositor's own
+ * frames and keeps no revision of its own (`preview-surface-scene-state`
+ * answers null), so its revision is the frame the compositor rendered, its
+ * shapes the compositor's sources, and its status the surface's.
+ */
+async function surfaceSceneState(smoke) {
+  const state = await smokeCommand(smoke, 'preview-surface-scene-state')
+  if (!gpuiApp) return state
+  const [compositor, surfaceStatus] = await Promise.all([
+    request(ws, timeoutMs, 'compositor.status'),
+    smokeCommand(smoke, 'native-preview-surface-status')
+  ])
+  return {
+    ...state,
+    sceneRevision: compositor.frameSceneRevision ?? compositor.sceneRevision ?? null,
+    sourceShapes: Object.fromEntries(
+      (compositor.sceneSources ?? []).map((source) => [source.id, source.shape ?? null])
+    ),
+    surfaceStatus
+  }
 }
 
 async function waitForSurfaceLive(smoke) {
@@ -243,7 +380,7 @@ async function waitForSurfaceRevision(smoke, revision) {
   let last = null
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    last = await smokeCommand(smoke, 'preview-surface-scene-state')
+    last = await surfaceSceneState(smoke)
     if (last.sceneRevision === revision) {
       return last
     }
@@ -260,7 +397,7 @@ async function waitForSurfaceCameraShape(smoke, shape, revision) {
   let last = null
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    last = await smokeCommand(smoke, 'preview-surface-scene-state')
+    last = await surfaceSceneState(smoke)
     if (last.sceneRevision === revision && last.cameraShape === shape) {
       return last
     }

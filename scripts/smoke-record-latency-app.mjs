@@ -30,7 +30,7 @@ import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { parseArgs } from 'node:util'
 
-import { launchDevApp, repoRoot } from './lib/app-launcher.mjs'
+import { launchDevApp, repoRoot, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { describeNotifications, READ_NOTIFICATIONS_CODE } from './lib/notifications-smoke.mjs'
 import { siblingFfprobePath } from './lib/ffmpeg-sibling-paths.mjs'
 import {
@@ -64,7 +64,7 @@ import {
   analyzeStartupResolution,
   writeStartupReports
 } from './lib/startup-resolution-analyzer.mjs'
-import { RELOAD_KEEPING_SEED_JS } from './lib/renderer-profile-seed.mjs'
+import { RELOAD_KEEPING_SEED_JS, UI_SETTINGS_READY_JS } from './lib/renderer-profile-seed.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 import { removeProfileDir } from './lib/profile-dir-removal.mjs'
 import {
@@ -151,6 +151,9 @@ const enforce = args.enforce
 const systemAudio = args['system-audio']
 const replayBuffer = !args['no-replay-buffer']
 const realScreen = args['real-screen']
+// Plan 260 Phase 3: VIDEORC_APP=gpui drives the GPUI app; its seed, clip buffer and
+// failure readout go through the Studio smoke handler instead of eval-js.
+const gpuiApp = smokeAppIsGpui()
 if (realScreen && process.platform !== 'win32') fail('--real-screen is Windows only')
 // The Windows budgets are calibrated on the test pattern (CPU compositor).
 if (realScreen && enforce) fail('--real-screen is report-only; drop --enforce')
@@ -198,19 +201,39 @@ function log(message) {
 }
 
 /**
- * The renderer keeps its capture config in localStorage (lib/capture.ts
- * STORAGE_KEYS.captureConfig) and merges it over the defaults on load. Seed the
+ * The renderer keeps its capture config in the UI settings store (lib/capture.ts
+ * STORAGE_KEYS.captureConfig, plan 220 S1.4b) and merges it over the defaults on load. Seed the
  * requested video profile and reload so the Record path uses it.
  */
 async function seedRendererVideoProfile(smoke) {
+  if (gpuiApp) {
+    // The GPUI app: the same seed through the Studio smoke handler, which
+    // merges it over the capture config; no reload is needed.
+    await requestSmokeCommand(
+      smoke,
+      'studio-capture-configure',
+      {
+        config: {
+          video: videoProfile,
+          layout: { layoutPreset: 'screen-only' },
+          recordEnabled: true,
+          streamEnabled: false,
+          ...(systemAudio ? { audio: { systemAudioEnabled: true } } : {})
+        }
+      },
+      { timeoutMs }
+    )
+    return
+  }
   await requestSmokeCommand(
     smoke,
     'eval-js',
     {
       code: `
+        const settings = await ${UI_SETTINGS_READY_JS};
         const key = 'videorc.captureConfig';
         let current = {};
-        try { current = JSON.parse(localStorage.getItem(key) ?? '{}') ?? {}; } catch {}
+        try { current = JSON.parse(settings.getItem(key) ?? '{}') ?? {}; } catch {}
         // Screen-only scene: the dev app has no camera permission grant and the
         // renderer auto-selects the first listed camera, which would make the
         // start preflight refuse ("camera preview source produced no frames")
@@ -220,7 +243,7 @@ async function seedRendererVideoProfile(smoke) {
         const layout = { ...(current.layout ?? {}), layoutPreset: 'screen-only' };
         const seeded = { ...current, video: params.video, layout, recordEnabled: true, streamEnabled: false };
         if (params.systemAudio) seeded.audio = { ...(current.audio ?? {}), systemAudioEnabled: true };
-        localStorage.setItem(key, JSON.stringify(seeded));
+        settings.setItem(key, JSON.stringify(seeded));
         ${RELOAD_KEEPING_SEED_JS}
         return true;
       `,
@@ -244,6 +267,38 @@ async function selectRealScreen(smoke) {
   const picked = selectWindowsHideScreen(devices?.devices ?? [])
   if (picked.skip) fail(`BLOCKED: --real-screen needs a DXGI display: ${picked.skip.reason}`)
   const screen = picked.screen
+  if (gpuiApp) {
+    // The GPUI app: the same picks through the Studio smoke handler.
+    await requestSmokeCommand(
+      smoke,
+      'select-camera-device',
+      { off: true, settleMs: 0 },
+      { timeoutMs }
+    )
+    await requestSmokeCommand(
+      smoke,
+      'select-screen-device',
+      { sourceId: screen.id, settleMs: 0 },
+      { timeoutMs }
+    )
+    await requestSmokeCommand(
+      smoke,
+      'select-layout-preset',
+      { preset: 'screen-only', settleMs: 0 },
+      { timeoutMs }
+    )
+    const state = await requestSmokeCommand(smoke, 'studio-scenes-state', {}, { timeoutMs })
+    const visual = state?.visual
+    if (
+      visual?.screenId !== screen.id ||
+      visual?.windowId ||
+      visual?.cameraOff !== true ||
+      visual?.layoutPreset !== 'screen-only'
+    ) {
+      fail(`could not select ${screen.id} on the GPUI app: ${JSON.stringify(visual)}`)
+    }
+    return screen
+  }
   const evaluate = async (code) => {
     const response = await requestSmokeCommand(smoke, 'eval-js', { code }, { timeoutMs })
     return response && typeof response === 'object' && 'result' in response
@@ -296,6 +351,15 @@ async function selectRealScreen(smoke) {
 
 /** Best-effort: the renderer's visible start-failure copy, for diagnostics. */
 async function describeRendererFailure(smoke) {
+  if (gpuiApp) {
+    try {
+      const state = await requestSmokeCommand(smoke, 'studio-state', {}, { timeoutMs: 5000 })
+      const said = [state?.startFailure, state?.lastError].filter(Boolean)
+      return said.length > 0 ? ` The Studio says: ${said.join(' | ')}` : ''
+    } catch {
+      return ''
+    }
+  }
   try {
     const response = await requestSmokeCommand(
       smoke,
@@ -594,16 +658,27 @@ try {
   // The Output switch's own path, through the renderer's smoke hook: on at
   // the measured length (the default already armed it), or off for the bare
   // baseline.
-  await waitForRendererHook(smoke, '__videorcSmokeSetReplayBuffer', { timeoutMs })
-  const switched = await requestSmokeCommand(
-    smoke,
-    'eval-js',
-    {
-      code: `return window.__videorcSmokeSetReplayBuffer?.(${replayBuffer}, ${REPLAY_BUFFER_SECONDS}) ?? null`
-    },
-    { timeoutMs }
-  )
-  if (switched?.result !== true) fail('the renderer has no clip buffer smoke hook')
+  if (gpuiApp) {
+    const armed = await requestSmokeCommand(
+      smoke,
+      'studio-replay-buffer',
+      { armed: replayBuffer, seconds: REPLAY_BUFFER_SECONDS },
+      { timeoutMs }
+    )
+    if (armed?.armed !== replayBuffer)
+      fail(`the clip buffer did not switch: ${JSON.stringify(armed)}`)
+  } else {
+    await waitForRendererHook(smoke, '__videorcSmokeSetReplayBuffer', { timeoutMs })
+    const switched = await requestSmokeCommand(
+      smoke,
+      'eval-js',
+      {
+        code: `return window.__videorcSmokeSetReplayBuffer?.(${replayBuffer}, ${REPLAY_BUFFER_SECONDS}) ?? null`
+      },
+      { timeoutMs }
+    )
+    if (switched?.result !== true) fail('the renderer has no clip buffer smoke hook')
+  }
   if (replayBuffer) {
     await waitForReplayBufferOn('the first buffer-only session')
     log(`clip buffer on (${REPLAY_BUFFER_SECONDS} s); every Record hands over from it`)

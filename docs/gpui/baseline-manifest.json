@@ -12,7 +12,7 @@
     "account-menu",
     "health",
     "studio",
-    "studio-retro",
+    "show-stage",
     "stream-manager",
     "scene",
     "sources",
@@ -20,6 +20,7 @@
     "livestream-upcoming",
     "livestream-discord",
     "go-live",
+    "guests",
     "output",
     "library",
     "library-player",
@@ -65,7 +66,7 @@
     }
   ],
   "notes": [
-    "Pages and page tabs are shot at 960x660, 1100x720 and 1280x800; menus, dialogs, the palette, toasts, Retro LCD, Chat in Studio, the live states and first run at 1280x800; the Stream Manager at 420x640, 700x640, 900x640 and 1100x700; Captions and Notes at their default frames. Sizes are CSS pixels: the PNGs are 2x.",
+    "Pages and page tabs are shot at 960x660, 1100x720 and 1280x800; menus, dialogs, the palette, toasts, Chat in Studio, the live states and first run at 1280x800; the Stream Manager at 420x640, 700x640, 900x640 and 1100x700; Captions and Notes at their default frames. Sizes are CSS pixels: the PNGs are 2x.",
     "Increase Contrast (prefers-contrast: more, by CDP media emulation) is shot over both themes. Every shot is Page.captureScreenshot of the window page, so the native window frame and traffic lights are not in it.",
     "The profile is the test pattern with the camera and the microphone off, the Demo scene working, and three saved scenes: Talking head and Side by side need a camera, so they read \"Resolve sources\". The clips ring is off. Destinations hold fake keys; the on-air shot streams only to a local RTMP sink.",
     "Not fixed between runs: Library session names, dates and thumbnails (two real 3 s test-pattern recordings), the Schedule dialog clock, the recording and on-air timers, and any host notice the app raises.",
@@ -651,6 +652,54 @@
       "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
     },
     {
+      "screen": "avatar-profile",
+      "state": "scroll-2",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "avatar-profile/scroll-2-1280x800-dark.png",
+      "bytes": 195009,
+      "sha256": "ad6a7e3153978ae0aed07f84b982b10a57665a20308d3915386ffba46e1196e1",
+      "appCommit": "2b4c9389948de0fa92f21c1712632e4457a922d1"
+    },
+    {
+      "screen": "avatar-profile",
+      "state": "scroll-2",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "avatar-profile/scroll-2-1280x800-light.png",
+      "bytes": 194022,
+      "sha256": "73a41f84ce1affab4583364737eaea43ee86b792c1f1906772d263ed2253cf24",
+      "appCommit": "2b4c9389948de0fa92f21c1712632e4457a922d1"
+    },
+    {
+      "screen": "avatar-profile",
+      "state": "scroll-3",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "avatar-profile/scroll-3-1280x800-dark.png",
+      "bytes": 339827,
+      "sha256": "e30d28f6f5a7cd5184aa39e50baef04ef4e4c8e7db4c7cf9ff9901d4bc1595dd",
+      "appCommit": "2b4c9389948de0fa92f21c1712632e4457a922d1"
+    },
+    {
+      "screen": "avatar-profile",
+      "state": "scroll-3",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "avatar-profile/scroll-3-1280x800-light.png",
+      "bytes": 341662,
+      "sha256": "0d2ddcf7a321627212d1f415033201577c92b189ec22b615abbf35c94534f218",
+      "appCommit": "2b4c9389948de0fa92f21c1712632e4457a922d1"
+    },
+    {
       "screen": "buddy-chat",
       "state": "locked",
       "theme": "dark",
@@ -946,9 +995,9 @@
       "width": 1100,
       "height": 720,
       "path": "buddy-clean-cut/locked-1100x720-dark-contrast.png",
-      "bytes": 145154,
-      "sha256": "a6b1d4a1a109a02b00a4d9965659d4cf4ef40d989e85c8674948f1f6a94cfab8",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 175508,
+      "sha256": "6b3d43988b5bfcbc8a7ae1fbc9c7930ffac6a355901347b3b9dc82d7a3c08415",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -958,9 +1007,9 @@
       "width": 1100,
       "height": 720,
       "path": "buddy-clean-cut/locked-1100x720-dark.png",
-      "bytes": 143435,
-      "sha256": "2ef1f0ac18c988cf12304705d31e666aebe3a42781ceaf3cfc7793535536ccc4",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 172980,
+      "sha256": "a784cec7087ebe815a3b53edae0a0c8c17373d2ccea00ccf029086fae907ee38",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -970,9 +1019,9 @@
       "width": 1100,
       "height": 720,
       "path": "buddy-clean-cut/locked-1100x720-light-contrast.png",
-      "bytes": 143920,
-      "sha256": "daaaff745650d4b60f8eae3b37d934b40287ca8842fcfe30292c688e24533f37",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 174154,
+      "sha256": "96bc0713c1f58ade87b0217e8c45e24eec0c181fd9bc3b3500e1629739564bc9",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -982,9 +1031,9 @@
       "width": 1100,
       "height": 720,
       "path": "buddy-clean-cut/locked-1100x720-light.png",
-      "bytes": 143035,
-      "sha256": "e68fafa55ba0b6b431dfbe61916e8952e1485aa6fcf6f6280e70a91654124e74",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 172490,
+      "sha256": "23a319d083d9650d111bd3a53ad63c1a97fa38bc3204b099cc93e0b061ccc275",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -994,9 +1043,9 @@
       "width": 1280,
       "height": 800,
       "path": "buddy-clean-cut/locked-1280x800-dark-contrast.png",
-      "bytes": 147202,
-      "sha256": "ff76b7abed7703726a68e2ef2f5defc3bb3208e45fa65f1c52376a49d1ed12df",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 176831,
+      "sha256": "12db223c4c0d9d636b1da7b7ca5a71c0564501939e870630521f4abce7ca4ab3",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1006,9 +1055,9 @@
       "width": 1280,
       "height": 800,
       "path": "buddy-clean-cut/locked-1280x800-dark.png",
-      "bytes": 145465,
-      "sha256": "80aa10f8ee2d19293b4467fb962176dd3ba63dc51d0e5c887ed47a604aa78de5",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 174363,
+      "sha256": "3bcfe1a6288334d0fc246b6fb3e8f971d1b718d3bfdee8be427f656790f4ab32",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1018,9 +1067,9 @@
       "width": 1280,
       "height": 800,
       "path": "buddy-clean-cut/locked-1280x800-light-contrast.png",
-      "bytes": 145868,
-      "sha256": "9ee5ae8eeb38b8aa75137fd92b24177be967b7e2cf776ae2b7a17931726c86e3",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 175435,
+      "sha256": "e8f81791eaa8da15e04728d9b39f944926d3946f6c088919a3ba3cdb24d1e0c8",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1030,9 +1079,9 @@
       "width": 1280,
       "height": 800,
       "path": "buddy-clean-cut/locked-1280x800-light.png",
-      "bytes": 145190,
-      "sha256": "ff1aa8d7c2a469570d344228c09f3fefa55f084f21eb9f29d969ea6e6fababb4",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 173987,
+      "sha256": "dd3bc51d1163d9158055383d5825fdb4ffe9ccbdd52ba5dca6645353d20c7c20",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1042,9 +1091,9 @@
       "width": 960,
       "height": 660,
       "path": "buddy-clean-cut/locked-960x660-dark-contrast.png",
-      "bytes": 141532,
-      "sha256": "3b0dbb0cd73ee3015c0935c230afaa0205b1bed2113b52b0cb8378f1c20bf651",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 170358,
+      "sha256": "626cb6225d4f01d78c207f5024f02af44ed8bd9b0b35777374f7e8df04215367",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1054,9 +1103,9 @@
       "width": 960,
       "height": 660,
       "path": "buddy-clean-cut/locked-960x660-dark.png",
-      "bytes": 139740,
-      "sha256": "0cad6738b904c2d465e19031ea855f397d4cf08617aec1b38a3b6f330ca05d98",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 167926,
+      "sha256": "a90e77624522a0aa1c4c2a2ef4eceed34fcb8bd173d78852b61a22ef3be161ca",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1066,9 +1115,9 @@
       "width": 960,
       "height": 660,
       "path": "buddy-clean-cut/locked-960x660-light-contrast.png",
-      "bytes": 140309,
-      "sha256": "060ccc3c76240e68957923cbe0dafd3995a070570974465e108081e163ebb978",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 169170,
+      "sha256": "6e6b4b6e0c2a14ddd14b9971ab22aece4fda837d5f4718d6446801b4952e845c",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -1078,9 +1127,9 @@
       "width": 960,
       "height": 660,
       "path": "buddy-clean-cut/locked-960x660-light.png",
-      "bytes": 139326,
-      "sha256": "d59b9e26cbf57730112dcfd9befd487cf927a60700366596ba1527b10c4b41ec",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 167554,
+      "sha256": "b0037a772547b2d24db82f2b8f4d907550a047fdee19e96a5c55dd4359d6a81c",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "buddy-clean-cut",
@@ -3154,9 +3203,9 @@
       "width": 1280,
       "height": 800,
       "path": "library-player/default-1280x800-dark-contrast.png",
-      "bytes": 200909,
-      "sha256": "34fb9d8110eaa28a25af77ea29c144d4c69db35d4194af406bdf0bfbfab6fc3e",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 226064,
+      "sha256": "70b50ce316170014b5827993d4708bf592716e75d057427ba56f8a59cf6b56ee",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library-player",
@@ -3166,9 +3215,9 @@
       "width": 1280,
       "height": 800,
       "path": "library-player/default-1280x800-dark.png",
-      "bytes": 222682,
-      "sha256": "23e7adeaf3fae3e7cdd9fd682605dd82ad7aa670014a428ef4c177f0cab1da4c",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 222293,
+      "sha256": "ea89c7d1f6a8dece9009a407d9f078c91d27f493f0f8e8f8b7c6be9533c72db8",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library-player",
@@ -3178,9 +3227,9 @@
       "width": 1280,
       "height": 800,
       "path": "library-player/default-1280x800-light-contrast.png",
-      "bytes": 210304,
-      "sha256": "db5e40b57503d10f76e937fa0b65a6e5e66e5e5f1c9022e48aaab5adb22f5daf",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 235171,
+      "sha256": "1589ff8745383f8924a78284d462ac69efca6aef326f97010c59e221f79271ab",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library-player",
@@ -3190,9 +3239,9 @@
       "width": 1280,
       "height": 800,
       "path": "library-player/default-1280x800-light.png",
-      "bytes": 232854,
-      "sha256": "62b15322ad100856cee49de866948a2fcb24758b415a9ff5c9b79d37c171d059",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 232180,
+      "sha256": "a19d5bcef079dc9a0f61b0f873cdf707212d653075cd2269274efccaf8f0029a",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3202,9 +3251,9 @@
       "width": 1100,
       "height": 720,
       "path": "library/default-1100x720-dark-contrast.png",
-      "bytes": 179774,
-      "sha256": "db025dd0c63066e928c5936322136b510a2d095750fe5c4316a201d2f09b6c9c",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 161518,
+      "sha256": "39ed3876c38b1da94bf990e8a4a3443feb37f4274746aa537e0c06de345bca0b",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3214,9 +3263,9 @@
       "width": 1100,
       "height": 720,
       "path": "library/default-1100x720-dark.png",
-      "bytes": 177458,
-      "sha256": "f0dce4d38bd8a6d5179d5961ba5eb6605f2bc30b7e537bad6245b808cefe1dff",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 159381,
+      "sha256": "9bf7b187e42c47068bd6dc4b6f48c10e261756c46b38ea76d92ad831b5fe0c67",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3226,9 +3275,9 @@
       "width": 1100,
       "height": 720,
       "path": "library/default-1100x720-light-contrast.png",
-      "bytes": 178320,
-      "sha256": "aa57d658c51df93f7133a64ece98ab58807336ba3e3ff540bd79ab3ab4efd61b",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 160330,
+      "sha256": "5c795cfa0767f7339d877d8d07742a23c7d1a6033add90b17f987ff9730506dc",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3238,9 +3287,9 @@
       "width": 1100,
       "height": 720,
       "path": "library/default-1100x720-light.png",
-      "bytes": 176725,
-      "sha256": "99d9033274ba811f778ad84be136eabeab422e14513ecd26d5a15d2583d31172",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 158988,
+      "sha256": "1840240dce59501c27d55777f6739533c6c3b096b25aa0d55fcdb4015c9355fd",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3250,9 +3299,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/default-1280x800-dark-contrast.png",
-      "bytes": 193498,
-      "sha256": "0767c599612daf6cee822ce0fbf31d57ba5e0d450c3b7830cf0a9fe55c3bcf54",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 171746,
+      "sha256": "24542e94440b83458c358d35e5f0a2aaaf80a18474634db69ca9074156294828",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3262,9 +3311,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/default-1280x800-dark.png",
-      "bytes": 191390,
-      "sha256": "490218d7082b9d48ab46834fc6dede99df932d3fb8b3504200da0c15382fb001",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 169819,
+      "sha256": "57a482a98753ffbf40d71173d5ce63f4595f6df271aabbefd6ce19dfb91ff5c4",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3274,9 +3323,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/default-1280x800-light-contrast.png",
-      "bytes": 192016,
-      "sha256": "d9f2031ba37b098faedad5a744d448ae35ffe6bd0c3ff5d4bbf725d8636a267e",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 170621,
+      "sha256": "758e9d7d0caeff550055221a494881a5382b346e637133ee8eeaa153466e6eee",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3286,9 +3335,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/default-1280x800-light.png",
-      "bytes": 190483,
-      "sha256": "f91303b7b47f8725a6cf133e3906389820ab443b49eb2f836ca24eb2b9e5cb3f",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 169282,
+      "sha256": "cdee087f154f41a218d44e9f19b71f985998cace88f6940486fef49974d183b5",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3298,9 +3347,9 @@
       "width": 960,
       "height": 660,
       "path": "library/default-960x660-dark-contrast.png",
-      "bytes": 160186,
-      "sha256": "248f4afb63aee217cce01bac265d8fc30869dbb84f3519a0640e34b006ee276b",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 150777,
+      "sha256": "838118ca9eedd172e26efbd4a6da6244c4008161562638bc6a8757c76f7fd4ca",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3310,9 +3359,9 @@
       "width": 960,
       "height": 660,
       "path": "library/default-960x660-dark.png",
-      "bytes": 158153,
-      "sha256": "14f204735fa4735ec8a0adf51772c4cfdec803361867dc4bb30ff8e4dec64823",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 147619,
+      "sha256": "eb2b6c0b31f1ecb6d3fb9b109bc97046cd5ab92839d4ea9e80b678b66cdcac66",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3322,9 +3371,9 @@
       "width": 960,
       "height": 660,
       "path": "library/default-960x660-light-contrast.png",
-      "bytes": 158923,
-      "sha256": "8aa6746ad837c77dcf7d9b4a800b000e27c516265e928fefdb978be2d8ed3c19",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 149627,
+      "sha256": "1109f988699d553e544046f91505ba0352b6453e4acb309701550cd6adb12256",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3334,9 +3383,9 @@
       "width": 960,
       "height": 660,
       "path": "library/default-960x660-light.png",
-      "bytes": 157188,
-      "sha256": "cbb1f01dddfebb0c8019d4d94aef53ef317934da0c57f57c63fa8eb897e2f0e9",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 148241,
+      "sha256": "c9ff8f433bf6432dbdc76ac74a610a0d826b57e28ccd00778520212c0c6b19ef",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3346,9 +3395,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/kebab-menu-1280x800-dark-contrast.png",
-      "bytes": 225833,
-      "sha256": "0d2b2ec425192653d061161a3599fde108494a9d8bfe1dc13ee9e40440ff1bf0",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 209531,
+      "sha256": "ffbf400bdd2e7af92fe7c7758eaa1b2ea2a3bebef9ee1fe77661e3914a7e688b",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3358,9 +3407,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/kebab-menu-1280x800-dark.png",
-      "bytes": 223352,
-      "sha256": "6e062c267a25759a11ab2b296a55c377490696be6493cd5f96baa3f38934ae58",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 207282,
+      "sha256": "c1432e1dfdf80b861872049c46549a8cac9e72a525cac2a1a0e252053aecbd2b",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3370,9 +3419,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/kebab-menu-1280x800-light-contrast.png",
-      "bytes": 230130,
-      "sha256": "5a558a307f5f7b51ac3628e4c93f943aaebd48500b3adf33556ce1639d51fc69",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 213591,
+      "sha256": "562e82f599792b839912b834da969bc0e7174bcf47fdb64e20352d225b710bd2",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "library",
@@ -3382,9 +3431,9 @@
       "width": 1280,
       "height": 800,
       "path": "library/kebab-menu-1280x800-light.png",
-      "bytes": 228578,
-      "sha256": "f05d9e639d406658f12fe5f1868e10fe27d623de97c416a42984590e20ab1256",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+      "bytes": 212161,
+      "sha256": "5339e429702de061ff2aa19d986ca22fcf120ddb97d491b4f91efeaa2f908a74",
+      "appCommit": "94793b26ad615c0ae8091c1cd4bb0eb9607e1889"
     },
     {
       "screen": "livestream-discord",
@@ -3673,6 +3722,30 @@
       "bytes": 194966,
       "sha256": "c04ffaa0ebdc23671147e7baec658e27b786977ceb98a8b1da5d2e925baefa96",
       "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+    },
+    {
+      "screen": "livestream-setup",
+      "state": "stream-quality",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "livestream-setup/stream-quality-1280x800-dark.png",
+      "bytes": null,
+      "sha256": null,
+      "appCommit": null
+    },
+    {
+      "screen": "livestream-setup",
+      "state": "stream-quality",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "livestream-setup/stream-quality-1280x800-light.png",
+      "bytes": null,
+      "sha256": null,
+      "appCommit": null
     },
     {
       "screen": "livestream-upcoming",
@@ -5835,54 +5908,6 @@
       "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
     },
     {
-      "screen": "studio-retro",
-      "state": "default",
-      "theme": "dark",
-      "contrast": "more",
-      "width": 1280,
-      "height": 800,
-      "path": "studio-retro/default-1280x800-dark-contrast.png",
-      "bytes": 360280,
-      "sha256": "f5c237975a652e265af49eacb226848383d8a2fcaf43a0bb4137bf2aa0afd264",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
-    },
-    {
-      "screen": "studio-retro",
-      "state": "default",
-      "theme": "dark",
-      "contrast": "normal",
-      "width": 1280,
-      "height": 800,
-      "path": "studio-retro/default-1280x800-dark.png",
-      "bytes": 355062,
-      "sha256": "bbd5e371e86a46e2d72f8ca06e89d8c9bb276812e4d04bcd100302cc051f0c98",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
-    },
-    {
-      "screen": "studio-retro",
-      "state": "default",
-      "theme": "light",
-      "contrast": "more",
-      "width": 1280,
-      "height": 800,
-      "path": "studio-retro/default-1280x800-light-contrast.png",
-      "bytes": 324260,
-      "sha256": "04f8bebc6a1ee83bd7369fb109b88325093b1fd343c6c336561b672836f2f9a8",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
-    },
-    {
-      "screen": "studio-retro",
-      "state": "default",
-      "theme": "light",
-      "contrast": "normal",
-      "width": 1280,
-      "height": 800,
-      "path": "studio-retro/default-1280x800-light.png",
-      "bytes": 320833,
-      "sha256": "afa40b1ef71f6182f31cfb16ea2ce550ea1916309c4420bfbd3397557b150901",
-      "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
-    },
-    {
       "screen": "studio",
       "state": "chat-in-studio",
       "theme": "dark",
@@ -6457,6 +6482,102 @@
       "bytes": 256045,
       "sha256": "cdf5336f5a2864bba496ff968c4b8d9fa8fef8780c5f6cd56877b9d0aea9ff08",
       "appCommit": "2857b0207a3437ab5072e87932afd3f7e93e0928"
+    },
+    {
+      "screen": "show-stage",
+      "state": "closed",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/closed-1280x800-dark.png",
+      "bytes": 255255,
+      "sha256": "59b19f06348f611619c59e6c17c1d7419d6af93322e8e40143370a7f77443cb0",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "closed",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/closed-1280x800-light.png",
+      "bytes": 250065,
+      "sha256": "0e21bf4358ad14dda1a1afe4ddc5830af93498f49f417b53b5adc84416abf541",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "host-camera-off",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/host-camera-off-1280x800-dark.png",
+      "bytes": 228415,
+      "sha256": "04f9e1a18b1fef5a471724a4cdf25c3397c2210614cb497d23215ba12fe00e57",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "host-camera-off",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/host-camera-off-1280x800-light.png",
+      "bytes": 227461,
+      "sha256": "a18feefc6fc33fa71e754211095d6bbfe2e1d62743807b5a4e9c28704a76440e",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "open",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/open-1280x800-dark.png",
+      "bytes": 228426,
+      "sha256": "1f600f8043e01761e40810e09bbce888de13fc6edfed1e5fae4f0c358d27a3e5",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "open",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/open-1280x800-light.png",
+      "bytes": 227465,
+      "sha256": "79e6b452576b4903db98596f50e399b8b5a8e3e87bb2dd19cbcae4ec6328cc0e",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "screens",
+      "theme": "dark",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/screens-1280x800-dark.png",
+      "bytes": 228390,
+      "sha256": "2ce517d63969de74f8a0e74387802ecdd09bfce474c47f261aeeca34f6e96775",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
+    },
+    {
+      "screen": "show-stage",
+      "state": "screens",
+      "theme": "light",
+      "contrast": "normal",
+      "width": 1280,
+      "height": 800,
+      "path": "show-stage/screens-1280x800-light.png",
+      "bytes": 227465,
+      "sha256": "79e6b452576b4903db98596f50e399b8b5a8e3e87bb2dd19cbcae4ec6328cc0e",
+      "appCommit": "5e8bf932808efea78e1ce26094e92fa654da4ea0"
     }
   ],
   "missing": []

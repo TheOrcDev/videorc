@@ -107,3 +107,96 @@ export function smokeMicrophoneEnv(platform) {
     ? { VIDEORC_CAPTION_CONTRACT_TEST: '1', VIDEORC_LIVE_SOURCE_SWITCH_TEST: '1' }
     : {}
 }
+
+/**
+ * Squares around the stage margin (Visibility 20: 10 % a side), each square
+ * on a 16:9 frame. The first is the smoke's long-standing ring square. A
+ * sparse background (Ghost Fibers' dots on black, 2026-11-26) can leave any
+ * one of them black for a whole take, so a still-looking ring is judged on
+ * the busiest square before it fails.
+ */
+export const RING_SQUARES = Object.freeze([
+  { name: 'left', rect: { x: 0.015, y: 0.4, w: 0.06, h: 0.1067 } },
+  { name: 'right', rect: { x: 0.925, y: 0.4, w: 0.06, h: 0.1067 } },
+  { name: 'top', rect: { x: 0.4775, y: 0.01, w: 0.045, h: 0.08 } },
+  { name: 'bottom', rect: { x: 0.4775, y: 0.91, w: 0.045, h: 0.08 } },
+  { name: 'top-left', rect: { x: 0.01, y: 0.01, w: 0.045, h: 0.08 } },
+  { name: 'top-right', rect: { x: 0.945, y: 0.01, w: 0.045, h: 0.08 } },
+  { name: 'bottom-left', rect: { x: 0.01, y: 0.91, w: 0.045, h: 0.08 } },
+  { name: 'bottom-right', rect: { x: 0.945, y: 0.91, w: 0.045, h: 0.08 } }
+])
+
+/**
+ * A square's mean frame-to-frame change (64 × 64, five a second) above which
+ * a sparse ring moves. A still margin measures 0.00–0.01; Ghost Fibers' dots
+ * in their busiest square 0.53–0.76 on the takes that failed the old check.
+ */
+export const SPARSE_RING_MOTION = 0.3
+
+/** The busiest of `[{name, rect, motion}]`: the first of the highest. */
+export function busiestRingSquare(measured) {
+  let busiest = null
+  for (const square of measured) {
+    if (!Number.isFinite(square.motion)) continue
+    if (!busiest || square.motion > busiest.motion) busiest = square
+  }
+  return busiest
+}
+
+/** Q186: timing is diagnostic; an animated Half is allowed, a poster is not. */
+export function liveBackgroundContinuityFailures(
+  samples,
+  { forced = false, guardReports = [] } = {}
+) {
+  const allowed = forced ? ['still'] : ['shader', 'half']
+  const failures = []
+  if (samples.length === 0) failures.push('no live background samples')
+  for (const [index, sample] of samples.entries()) {
+    if (!allowed.includes(sample.liveBackground?.rendering)) {
+      failures.push(
+        `sample ${index} left ${allowed.join('/')}: ${JSON.stringify(sample.liveBackground)}`
+      )
+    }
+  }
+  if (
+    !forced &&
+    guardReports.some(({ before, after }) => before === 'Still' || after === 'Still')
+  ) {
+    failures.push('the guard reached Still (poster), even if it later recovered')
+  }
+  return failures
+}
+
+/** Existing backend transition logs carry p50; the pinned status protocol only has p95. */
+export function parseLiveBackgroundGuardReport(line) {
+  const match =
+    /live background (?:Some\()?([A-Za-z]+)\)? at (\d+)x(\d+): guard (Full|Half|Still) -> (Full|Half|Still) \(median ([\d.]+|NaN) ms, p95 ([\d.]+|NaN) ms, (\d+) frames/.exec(
+      line
+    )
+  if (!match) return null
+  return {
+    id: match[1].replace(/[A-Z]/g, (letter, index) => (index ? '-' : '') + letter.toLowerCase()),
+    width: Number(match[2]),
+    height: Number(match[3]),
+    before: match[4],
+    after: match[5],
+    p50Ms: Number.isFinite(Number(match[6])) ? Number(match[6]) : null,
+    p95Ms: Number.isFinite(Number(match[7])) ? Number(match[7]) : null,
+    frames: Number(match[8])
+  }
+}
+
+/** Do not manufacture a median from p95 polls; name unavailable diagnostics explicitly. */
+export function liveBackgroundTimingSummary(liveBackground, guardReports, referenceMs) {
+  const report = guardReports.findLast((item) => item.p50Ms !== null)
+  return {
+    p50Ms: report?.p50Ms ?? null,
+    p50Source: report
+      ? 'last guard transition window'
+      : 'unavailable: status exposes p95 only; no guard transition',
+    p95Ms: Number.isFinite(liveBackground?.p95Ms) ? liveBackground.p95Ms : null,
+    p95Source: 'last status window',
+    referenceMs,
+    timingGated: false
+  }
+}

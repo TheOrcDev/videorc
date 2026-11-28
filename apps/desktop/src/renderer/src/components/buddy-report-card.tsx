@@ -1,3 +1,4 @@
+import { useLocalTime } from '@/lib/local-time'
 import {
   AlertIcon,
   type AppIcon,
@@ -78,6 +79,7 @@ export function BuddyReportCard({
   sessionId: string | null
   onSessionChange: (sessionId: string | null) => void
 }): ReactElement {
+  useLocalTime()
   const { sessions, cohostSettings, cohostGate } = useStudioCore()
   const [markersOpen, setMarkersOpen] = useState(false)
   const newestId = useMemo(() => newestStreamedSessionId(sessions), [sessions])
@@ -111,7 +113,7 @@ export function BuddyReportCard({
               <Button
                 data-testid="buddy-report-markers"
                 type="button"
-                variant="ghost"
+                variant="outline"
                 onClick={() => setMarkersOpen(true)}
               >
                 <MarkerIcon data-icon="inline-start" />
@@ -675,7 +677,7 @@ function ReportList<T>({
           className="w-fit"
           size="xs"
           type="button"
-          variant="ghost"
+          variant="outline"
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? 'Show fewer' : `Show all ${items.length}`}

@@ -8,34 +8,78 @@ name: CI
 # the release job and in local `pnpm smoke:local-gates`.
 
 on:
+  # Verify an exact branch head while its PR stays draft.
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     # PRs into spikes/gpui (plan 260 throwaway spikes) build nothing this
     # workflow checks, so they skip it.
     branches: [main]
+  pull_request_target:
+    # Trusted metadata-only cleanup; never check out a PR's code with this token.
+    types: [synchronize, closed]
+    branches: [main]
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request_target' && format('cleanup-pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  retire-obsolete-pr-runs:
+    name: Retire obsolete PR runs
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Check out trusted default-branch cleanup code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Cancel obsolete CI runs, including queued always summaries
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { cancelObsoletePullRequestRuns } = await import(
+              `${process.env.GITHUB_WORKSPACE}/scripts/lib/ci-run-cleanup.mjs`
+            )
+            const cancelled = await cancelObsoletePullRequestRuns({
+              github,
+              ...context.repo,
+              pullNumber: context.payload.pull_request.number
+            })
+            core.info(`Cancelled ${cancelled.length} obsolete PR runs: ${cancelled.join(', ')}`)
+
   scope:
     name: Change scope
+    if: github.event_name != 'pull_request_target'
     uses: ./.github/workflows/ci-change-scope.yml
 
   rust:
     name: Rust (test + clippy + fmt)
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.macos_rust == 'true' }}
+    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.macos_rust == 'true' }}
     runs-on: macos-15
     # Every run on main since plan 172 was cancelled at the 75-minute limit
     # while rustc was still compiling the backend *test* binary at the
     # workspace dev opt-level 2 (one ~24k-line main.rs, full debuginfo, on a
     # 3-core runner). The test/sentinel builds below compile the backend crate
     # itself at opt-level 0 with line tables only (dependencies keep opt 2),
-    # which is a correctness gate, not a perf gate. 70 min is a hard ceiling:
-    # the steps before the test compile take ~13 min, the compile up to 45.
-    timeout-minutes: 70
+    # which is a correctness gate, not a perf gate. Busy runners still hit the
+    # Compile tests *step* at 45 (PRs #1756, #1771, #1839) with no test
+    # failures — only a cold or contended compile. Run 45832014444 compiled
+    # successfully in 51 min, then hit the old 75 min job ceiling during
+    # passing tests after Plan 260 and both clippy passes took another 19 min.
+    # Allow those gates plus the 90 min compile, 15 min test and 15 min
+    # camera-extension step budgets: run 46028817304 (main e6999334c) spent
+    # 18 min before Compile tests, so 150 leaves room for the post steps.
+    timeout-minutes: 150
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -67,6 +111,12 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
+          # Stable across stacked PR branches and the sentinel job below.
+          # Without shared-key, rust-cache folds `github.job` into the key; the
+          # sentinel already restored `shared-key: rust`, so this job never
+          # saved under the key the sentinel looked for, and stacked branches
+          # that never finished a save kept compiling deps cold.
+          shared-key: rust
           # The job never finished, so the cache was never saved and every run
           # rebuilt every dependency cold. Save the deps even on failure.
           cache-on-failure: true
@@ -102,6 +152,17 @@ jobs:
       - name: Format check
         run: cargo fmt --check --all
 
+      - name: Plan 260 crates (clippy + test)
+        # Check the new crates before the slower backend gates so a lint
+        # failure does not wait for two backend clippy builds.
+        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
+        # backend, the addon and the WER helper, which have their own steps).
+        # A lane that fills one of them is linted and tested here with no
+        # workflow edit.
+        run: |
+          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
+          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
+
       - name: Clippy
         # --all-targets lints the test code too (#1070).
         run: cargo clippy -p videorc-backend --all-targets -- -D warnings
@@ -116,8 +177,12 @@ jobs:
         # Split from the run so a slow compile and a hung test are told apart.
         # It takes 23-30 min on most runs; on a slow runner (Clippy at 9 min
         # instead of 6) it ran past 35 twice on 2026-11-16 with a full cache
-        # hit, while the same crate's Linux compile held at 9 min.
-        timeout-minutes: 45
+        # hit, while the same crate's Linux compile held at 9 min. Busy
+        # stacked-branch runners later hit the old 45-minute step timeout
+        # (#1756, #1771, #1839) with no failing tests — raise with the job.
+        # 2026-11-27: main and #2440 hit the 55 min limit still compiling
+        # (run 46028817304, no test failures) as Plan 260 grew the workspace.
+        timeout-minutes: 90
         run: cargo test -p videorc-backend --no-run
 
       - name: Test
@@ -142,9 +207,11 @@ jobs:
     # tests instead of after them, and runs for app-only pull requests too.
     name: macOS app sentinel
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.macos_sentinel == 'true' }}
+    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.macos_sentinel == 'true' && needs.scope.outputs.electron_tests == 'true' }}
     runs-on: macos-15
-    timeout-minutes: 20
+    # 2026-11-27: the backend build alone hit its 15 min step limit on busy
+    # runners (#2477, #2525 runs); 30 min build + boot/sentinel fits in 40.
+    timeout-minutes: 40
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -189,7 +256,7 @@ jobs:
         # The sentinel launches the dev app through `cargo run`. Build the
         # exact binary first so its 120-second readiness budget measures app
         # startup rather than a cold Rust binary link on the macOS runner.
-        timeout-minutes: 15
+        timeout-minutes: 30
         run: cargo build -p videorc-backend --bin videorc-backend
 
       - name: Install dependencies
@@ -213,14 +280,14 @@ jobs:
   rust-skip:
     name: Rust (test + clippy + fmt)
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.macos_rust != 'true' }}
+    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || needs.scope.outputs.macos_rust != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Skip hosted macOS Rust gates for an allow-listed docs or version-only change
+      - name: Skip hosted macOS Rust gates for a draft or scoped change
         run: |
           echo "Skipped the hosted macOS Rust job for a ${{ needs.scope.outputs.kind }} change set."
-          echo "Ordinary code PRs still run the identical rust job on macos-15."
+          echo "Ready code PRs still run the Rust job on macos-15."
 
   # Plan 242 S8: the JS gates run as parallel jobs. `js` keeps the old check
   # name and only requires them plus the shard coverage proof. Release reuse
@@ -265,7 +332,7 @@ jobs:
   js-build:
     name: JS build and asset budget
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' }}
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.electron_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -296,7 +363,7 @@ jobs:
   js-node:
     name: Node logic tests
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' }}
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.electron_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -327,7 +394,7 @@ jobs:
   js-vitest:
     name: Desktop tests (${{ matrix.shard }}/4)
     needs: scope
-    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' }}
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.js == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.electron_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -376,7 +443,7 @@ jobs:
   js:
     name: JS (format + lint + tests)
     needs: [scope, js-checks, js-build, js-node, js-vitest]
-    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.js == 'true' }}
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.js == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -386,11 +453,18 @@ jobs:
           BUILD: ${{ needs.js-build.result }}
           NODE_TESTS: ${{ needs.js-node.result }}
           VITEST: ${{ needs.js-vitest.result }}
+          ELECTRON_WANTED: ${{ needs.scope.outputs.electron_tests == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
         run: |
           echo "checks=$CHECKS build=$BUILD node=$NODE_TESTS vitest=$VITEST"
-          for result in "$CHECKS" "$BUILD" "$NODE_TESTS" "$VITEST"; do
-            if [ "$result" != success ]; then
-              echo "Every JS gate job must succeed."
+          if [ "$CHECKS" != success ]; then
+            echo "JS audit, format, lint and typecheck must succeed."
+            exit 1
+          fi
+          expected=skipped
+          if [ "$ELECTRON_WANTED" = true ]; then expected=success; fi
+          for result in "$BUILD" "$NODE_TESTS" "$VITEST"; do
+            if [ "$result" != "$expected" ]; then
+              echo "Electron gate result must be $expected for this change."
               exit 1
             fi
           done
@@ -404,6 +478,7 @@ jobs:
           node-version: '24.6.0'
 
       - name: Download shard reports
+        if: ${{ needs.js-vitest.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           pattern: vitest-shard-*
@@ -411,6 +486,7 @@ jobs:
           merge-multiple: true
 
       - name: Every desktop test file ran exactly once
+        if: ${{ needs.js-vitest.result == 'success' }}
         run: node scripts/vitest-shard-report.mjs check "$RUNNER_TEMP"/vitest-shards/*.json
 
       - name: Recorded test times from this run

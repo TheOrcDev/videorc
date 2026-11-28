@@ -20,7 +20,7 @@ import { DevicePicker } from '@/components/device-picker'
 import { GroupedList } from '@/components/list-row'
 import { PanelSection } from '@/components/panel-section'
 import { SourceControlRow, SourceFacts, SourceItem } from '@/components/sources/source-item'
-import { StudioLookContext } from '@/components/lcd-panel'
+
 import { MicLevelMeter } from '@/components/studio/mic-level-meter'
 import { SourceSwitchStatus } from '@/components/studio/source-switch-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -28,8 +28,8 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { MuteToggle } from '@/components/ui/channel-toggle'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
-import { SettingsRow } from '@/components/ui/field'
 import { Fader, FaderRange, FaderThumb, FaderTrack } from '@/components/ui/fader'
+import { SettingsRow } from '@/components/ui/field'
 import { Mixer, MixerChannels } from '@/components/ui/mixer'
 import {
   ParameterSlider,
@@ -41,11 +41,11 @@ import {
   ParameterSliderReset,
   type ParameterChangeReason
 } from '@/components/ui/parameter-slider'
-import { Switch } from '@/components/ui/switch'
 import { ShortcutTooltip } from '@/components/ui/shortcut-tooltip'
+import { Switch } from '@/components/ui/switch'
 import { useWorkspaceNav } from '@/components/workspace-nav'
-import { useSectionFocus } from '@/hooks/use-section-focus'
 import { AudioConfigProvider } from '@/hooks/use-audio-config'
+import { useSectionFocus } from '@/hooks/use-section-focus'
 import { useSoundboard } from '@/hooks/use-soundboard'
 import { useStudioCore } from '@/hooks/use-studio'
 import {
@@ -61,11 +61,11 @@ import {
   type MicrophoneNoiseSuppression
 } from '@/lib/backend'
 import {
-  MICROPHONE_SYNC_OFFSET_MAX_MS,
-  MICROPHONE_SYNC_OFFSET_MIN_MS,
   applyAudioSyncRecommendation,
   audioSyncCalibrationState,
   buildMicrophoneSources,
+  MICROPHONE_SYNC_OFFSET_MAX_MS,
+  MICROPHONE_SYNC_OFFSET_MIN_MS,
   microphonePickerDevices,
   normalizeMicrophoneSyncOffsetMs,
   parseAudioSyncRecommendationJson,
@@ -82,23 +82,26 @@ import {
 } from '@/lib/mic-meter-input'
 import type { MicStreamFailureReason } from '@/lib/mic-stream'
 import { microphoneIndicatorCopy, platformCopy } from '@/lib/platform-copy'
-import { isCoreAudioMicrophoneId } from '@/lib/warm-microphone-gate'
-import { takeoverMicrophoneStatus, useTakeoverMicrophoneHold } from '@/lib/takeover-microphone'
-import type { MicMonitorState } from '@/lib/state-labels'
 import {
   microphoneStatus,
   selectedDeviceStatus,
   systemAudioStatus,
   type SourceStatus
 } from '@/lib/source-status'
+import type { MicMonitorState } from '@/lib/state-labels'
 import {
-  SYSTEM_AUDIO_IDLE_LINE,
-  systemAudioRowDevice,
   requestSystemAudioResume,
+  SYSTEM_AUDIO_IDLE_LINE,
   systemAudioIssueCopy,
+  systemAudioRowDevice,
+  systemAudioRowNeedsPermission,
+  systemAudioRowView,
+  systemAudioRowWorking,
   systemAudioSwitchView,
   type SystemAudioSwitchView
 } from '@/lib/system-audio'
+import { takeoverMicrophoneStatus, useTakeoverMicrophoneHold } from '@/lib/takeover-microphone'
+import { isCoreAudioMicrophoneId } from '@/lib/warm-microphone-gate'
 
 // Plan 173: the Sources page's Audio column. Microphone, System audio and the
 // soundboard's Sounds (plan 189) are SourceItems (the shape every Sources row
@@ -218,19 +221,21 @@ export function SourcesAudioMixer(): ReactElement {
   const microphoneId = captureConfig.sources.microphoneId
   const setAudio = (update: (current: AudioSettings) => AudioSettings): void =>
     setCaptureConfig((current) => ({ ...current, audio: update(current.audio) }))
-  const systemAudio = systemAudioSwitchView({
-    device: systemAudioRowDevice(deviceList, platform),
-    requested: audio.systemAudioEnabled,
-    sessionActive: isSessionActive,
-    audioBusActive,
-    confirmed: systemAudioConfirmed,
-    joining: systemAudioJoining,
-    issue: systemAudioIssue
-  })
+  const systemAudio = systemAudioRowView(
+    systemAudioSwitchView({
+      device: systemAudioRowDevice(deviceList, platform),
+      requested: audio.systemAudioEnabled,
+      sessionActive: isSessionActive,
+      audioBusActive,
+      confirmed: systemAudioConfirmed,
+      joining: systemAudioJoining,
+      issue: systemAudioIssue
+    }),
+    audio.systemAudioEnabled
+  )
 
   return (
-    // Retro LCD (plan 197) draws every level here on the LCD screen.
-    <StudioLookContext.Provider value={settings.retroLcdStudio === true ? 'lcd' : 'default'}>
+    <>
       <PanelSection
         description={
           microphone.processingDetail
@@ -373,7 +378,7 @@ export function SourcesAudioMixer(): ReactElement {
           </MixerChannels>
         </Mixer>
       </PanelSection>
-    </StudioLookContext.Provider>
+    </>
   )
 }
 
@@ -739,18 +744,21 @@ export function SystemAudioSettings({
   onResume: () => void
 }): ReactElement {
   // Without Screen Recording the chip's line says so and the page's alert
-  // has the fix (plan 174 C-8): no second recovery here.
+  // has the fix (plan 174 C-8): no second recovery here. The chip shows only
+  // while the switch is on (owner, 2026-11-27): off is the row alone.
+  const needsPermission = systemAudioRowNeedsPermission(view)
+  const working = systemAudioRowWorking(view)
   const issueCopy = view.permissionRequired
     ? null
     : view.issue
       ? systemAudioIssueCopy(view.issue, platform ?? (macOS ? 'darwin' : undefined))
       : null
   const issueAction = view.permissionRequired ? null : view.issue === 'unavailable' && macOS ? (
-    <Button className="-ml-2" size="xs" variant="ghost" onClick={onOpenPermissions}>
+    <Button className="text-foreground" size="xs" variant="outline" onClick={onOpenPermissions}>
       Open Permissions
     </Button>
   ) : view.issue === 'echo' ? (
-    <Button className="-ml-2" size="xs" variant="ghost" onClick={onResume}>
+    <Button className="text-foreground" size="xs" variant="outline" onClick={onResume}>
       Resume
     </Button>
   ) : null
@@ -773,7 +781,7 @@ export function SystemAudioSettings({
         data-section-focus="sources-system-audio"
         data-videorc-system-audio-settings=""
         defaultMoreOpen={defaultMoreOpen}
-        disabled={view.permissionRequired}
+        disabled={needsPermission}
         icon={DesktopIcon}
         id="system-audio"
         more={
@@ -807,11 +815,13 @@ export function SystemAudioSettings({
           </>
         }
         moreLabel="More System audio settings"
-        status={systemAudioStatus(view, sessionActive)}
+        status={
+          view.permissionRequired && !view.checked ? null : systemAudioStatus(view, sessionActive)
+        }
         title="System audio"
       >
         <SourceFacts>Everything your {computer} plays, except Videorc.</SourceFacts>
-        {view.checked ? (
+        {working ? (
           <>
             {meterHasNoReading(meter) ? (
               // No dead meter. The level exists while a recording, livestream
@@ -828,18 +838,14 @@ export function SystemAudioSettings({
                 />
               </div>
             )}
-            <SystemAudioGainFader
-              disabled={view.permissionRequired}
-              gainDb={gainDb}
-              onGainChange={onGainChange}
-            />
+            <SystemAudioGainFader gainDb={gainDb} onGainChange={onGainChange} />
           </>
         ) : null}
         {issueCopy ? (
           <Alert data-videorc-system-audio-issue={view.issue ?? undefined} variant="warning">
             <AlertTitle>{issueCopy}</AlertTitle>
             {issueAction ? (
-              <AlertDescription className="pt-1">{issueAction}</AlertDescription>
+              <AlertDescription className="pt-1.5">{issueAction}</AlertDescription>
             ) : null}
           </Alert>
         ) : null}

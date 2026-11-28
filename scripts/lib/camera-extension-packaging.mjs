@@ -35,7 +35,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 
 import {
   CAMERA_EXTENSION_BUILD_DIR,
@@ -444,15 +444,17 @@ export async function embedCameraExtension({
   log = console.log,
   run = defaultRun,
   fs = defaultFs,
-  now = new Date()
+  now = new Date(),
+  // The app's own keys, and where the generated app plist goes: Electron's
+  // by default; the GPUI app passes its own (plan 260 S5.1a).
+  baseEntitlementsPath = BASE_APP_ENTITLEMENTS_PATH,
+  generatedEntitlementsPath = GENERATED_APP_ENTITLEMENTS_PATH
 }) {
   const identifiers = loadCameraExtensionIdentifiers(repoRoot, { readFile: fs.readFile })
-  const baseEntitlements = parsePlistXml(
-    fs.readFile(join(repoRoot, BASE_APP_ENTITLEMENTS_PATH), 'utf8')
-  )
-  const generatedPath = join(repoRoot, GENERATED_APP_ENTITLEMENTS_PATH)
+  const baseEntitlements = parsePlistXml(fs.readFile(join(repoRoot, baseEntitlementsPath), 'utf8'))
+  const generatedPath = join(repoRoot, generatedEntitlementsPath)
   const writeAppEntitlements = (entitlements) => {
-    fs.mkdir(join(repoRoot, CAMERA_EXTENSION_BUILD_DIR))
+    fs.mkdir(dirname(generatedPath))
     fs.writeFile(generatedPath, plistXml(entitlements))
   }
 

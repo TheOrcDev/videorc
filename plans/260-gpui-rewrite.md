@@ -45,6 +45,12 @@ The owner's answers, the same day:
   (ui.videorc.com is kept and gains a GPUI flavour) changed
   ([Owner decisions](#owner-decisions)). Owed before the switch: the
   hardware under [D8](#owner-decisions).
+- **Update 2026-11-28 (owner go to finish):** three decisions change how
+  the work is merged and what the switch waits for: [D14](#owner-decisions)
+  (local proof replaces GitHub CI for merging), [D15](#owner-decisions)
+  (the switch does not wait for the cloud comparison checks, the HTML
+  banner page host or the S7a/S13a re-spec) and [D16](#owner-decisions)
+  (GPUI shows an honest state for an HTML banner until the host ships).
 - **What it is:** one Rust desktop app on GPUI, Zed's GPU-accelerated UI
   framework, that replaces the Electron shell (`apps/desktop`: main
   process, React renderer, preload) on macOS, Windows and Linux, and looks,
@@ -391,7 +397,9 @@ and Library playback come from the backend through the same element (plan
   costs nothing.
 - **Liquid Chrome needs more than GPUI draws.** Five-stop linear fills,
   radial beads and the metallic red Record are beyond `linear_gradient`'s
-  two stops. Routes, to be judged by eye in S0.4: stacked two-stop bands
+  two stops. **S0.4 took the raster route (the owner, 2026-11-24;
+  [results](#s04-results-on-macos-2026-11-24-lane-l3)).** The routes judged
+  by eye in S0.4: stacked two-stop bands
   clipped to the control (GPUI's content mask is rectangular, so rounded
   ends need care); chrome rasterised once per size and scale with
   tiny-skia into an image with corner radii; or a multi-stop gradient
@@ -551,6 +559,12 @@ rules. The system web view was measured and rejected (sheared CSS 3D, no
 WebM alpha; `videorc-rust:docs/rust-ui/spike-html-banners.md:218-260`). GPUI's
 `NativeView` can show a `WKWebView`, but banners are drawn offscreen for
 the compositor, not shown in the UI, so it does not change this answer.
+
+**Switch scope (D15, D16; owner, 2026-11-28).** The CEF page host is a
+follow-up after the switch, not a blocker. Until it ships, an HTML banner
+in the GPUI app shows an honest state ("HTML banners come in a later
+update"), built from kit components in both themes, instead of failing
+silently or being dropped on import.
 
 ### Windows, menus and the shell
 
@@ -795,7 +809,7 @@ platform. S0.8 and S0.9 inform the plan and do not gate it.
 | S0.1 | macOS preview with the real backend: `videorc-preview`'s presenter in a `NativeView`, the IOSurface ring at 4K60, docked and floating, editor handles over the video | This Mac: a quiet machine and an unoccluded window; one build slot for the backend | L1 | Diagnose · `fable-5.1` · 9 | Plan 220's week-1 lines pass for 10 min at 4K60: zero CPU copies, present p95 ≤ 20 ms, still frame ≤ 3 % CPU, live ≤ 10 %, ≤ 2 ms GPU per frame, floating window out of capture; and the editor overlay adds ≤ 1 % CPU while idle |
 | S0.2a | GPUI on Windows: the frame spike, then routes (a), (b) and (d) in one process with synthetic frames | Both contributors' PCs | W (WC-0.1 to WC-0.4) | Contributors; reviewed as Diagnose · `fable-5.1` · 9 | The testing plan's S0.2a checks on both PCs; the patch sizes of (a) and (b) |
 | S0.2b | The backend hands its preview over on Windows: a DirectComposition surface handle for (a), shared NT-handle textures with a keyed mutex for (b), the shared-memory ring for (d), and the lease message that names them | This Mac (`pnpm check:windows`); run on a contributor's PC | L2 | Implementation · `fable-5.1` · 9 | Windows CI green; a contributor's spike receives frames by each route |
-| S0.2c | Routes (a) to (d) measured with the real backend at 4K60 | Both contributors' PCs | W (WC-0.5) | Contributors | Numbers per route on both PCs against S0.1's lines, reviewed by the owner; the owner takes D12 |
+| S0.2c | Routes (a) to (d) measured with the real backend's display-capture session at 1440p60 and 4K30 (the hand-over refuses 4K60 and a test pattern; (d) uses the spike's producer until the backend writes the ring) | Both contributors' PCs | W (WC-0.5) | Contributors | Numbers per route on both PCs against S0.1's lines, reviewed by the owner; the owner takes D12 |
 | S0.3 | Linux preview: the Wayland subsurface and the X11 child under GPUI's wgpu window | ogre (Hyprland, and one X11 session) | L5 | Diagnose · `fable-5.1` · 8 | It presents below GPUI content at the camera's rate on both sessions, within S0.1's CPU lines; GNOME and KDE wait for the second box (a Phase 4 gate, not this one) |
 | S0.4 | Liquid Chrome in GPUI: Button (every variant), Switch, Slider, the Record button, a pane with sidebar and toolbar, in dark, light and Increase Contrast | This Mac, in `~/gpui-scratch` (its warm target needs no slot); the same spike on Windows and ogre | L3 (+ W WC-0.6, L5) | UI/Product Design · `opus-5.5` · 9 | Side-by-side shots against Electron; the owner judges macOS equal by eye (D3); the Windows (DirectWrite) and Linux shots show nothing the owner rejects |
 | S0.5 | Text: IME (Japanese, Chinese) on each platform, colour emoji, font fallback, selectable text, tabular numbers, a 10,000-row chat with inline animated WebP emotes | This Mac; W (WC-0.7); ogre (fcitx5 on Wayland, XIM on X11) | L4 (+ W, L5) | Implementation · `fable-5.1` · 8 | Scrolls at 60 fps with ≤ 100 MB extra and first paint ≤ 100 ms; IME commits correctly on each platform; the gaps are listed against D13 |
@@ -806,6 +820,47 @@ platform. S0.8 and S0.9 inform the plan and do not gate it.
 | S0.10 | The Electron baseline: screenshots of every window, page, tab and dialog in three appearances, per platform; idle and live cost of Electron's processes | This Mac (the dev app's backend build takes a slot); W (the current Windows Alpha); ogre (the Linux Alpha) | L6 (+ W, L5) | Implementation · `gpt-6.1-sol` · 8 | The archive exists outside the repo with its manifest committed (plan 220 S0.1 reused) |
 | S0.11 | The parity list from the code: `docs/gpui/parity.md`, one line per control, a column per platform | Docs only, no build | L6 | Research · `gpt-6.1-sol` · 8 | Every row of [What parity means](#what-parity-means) expanded; its Windows column is the testing plan's checklist |
 | S0.12 | The spikes branch: `spikes/gpui` in `TheOrcDev/videorc` with a spikes workspace, S0.0's spike as the model, the `summary.json` format and a README per spike | This Mac, no slot | L6 | Implementation · `gpt-6.1-sol` · 7 | A contributor can clone it, build the model and see the summary format; nothing reaches `main` |
+
+#### S0.4 results on macOS (2026-11-24, lane L3)
+
+**The owner judged the macOS look equal to Electron on 2026-11-24: D3's
+look passes on macOS.** Side-by-side sheets of the spike
+(`~/gpui-scratch/spike-liquid-chrome`, `gpui-pre` 0.3.14 with
+`runtime_shaders`) against a static build of the real components, in dark,
+light and Increase Contrast, two rounds. Evidence:
+`~/cloud-test/reports/2026-11-23-plan-260/s0-4/` (`comparison.html`,
+`NOTES.md`). The Windows (WC-0.6) and Linux (L5) shots are still owed for
+the rest of S0.4's line.
+
+- **Metal: the raster route.** Each multi-stop fill and bead is rasterised
+  once per size and scale (resvg) into an image with the corner radii; the
+  light and shade lines stay GPUI quads. The kit takes this route; the
+  stacked two-stop bands were the other candidate.
+- **The kit owns the window frame.** Every kit window uses a transparent
+  title bar (`appears_transparent: true`) with the traffic lights at
+  (14, 13), as `window-glass.ts` places them, over the window's own solid
+  (#070707 dark, #FAFAFA light). GPUI's default title bar is AppKit's grey
+  strip (#212324, dark even in the light theme): round 1's "header is a
+  different colour" was that strip, so no kit window uses it.
+- **Medium (500) is SF Medium.** Unpatched, GPUI reads Core Text's weight
+  on font-kit's scale (SF Medium comes out as 530), so 500 matches Regular.
+  The first GPUI patch (a fourth is a STOP): our pinned copy of only
+  `gpui-pre-apple` 0.3.14 reads the weight on Apple's `NSFontWeight` scale
+  (+55 −1, through `[patch.crates-io]`, as D1 says; the patch file and the
+  upstream draft are in the evidence). The owner opens the upstream PR to
+  Zed; drop the patch when a `gpui-pre` release carries it.
+- **The chromatic button's ring turns on GPUI's animation clock** (SVG
+  sprites under `with_timed_transformation`, so the view is not rebuilt per
+  frame; reduced motion stops it; a minimized window costs nothing). **The
+  owner capped it at 60 fps** (`with_max_fps(60.)`). In front, at 120 Hz on
+  the M4: 5.6–5.7 % of a core and 69–70 ms of GPU per second at 60 fps,
+  against 6.8 % and 128 ms at 120 fps, and 24.4 % when the page redraws
+  every frame. The GPU cost is GPUI redrawing the whole window (about 1 ms
+  per frame at 3024×1770), so other motion at the same time adds little.
+- **Disabled controls are pre-blended over the solid.** GPUI fades each
+  primitive on its own where Chromium fades the control as one group, so
+  the kit blends a disabled control's colours over the ground instead of
+  using `opacity`.
 
 #### S0.9 results on macOS (2026-11-24, lane L4)
 
@@ -859,7 +914,8 @@ on ogre.
 | Start-up, launch to the first frame with content (measured from outside: the nested compositor's client list, then `grim` frames), **4 GHz** | GPUI `spike-text` (10,000-row chat) **351 to 355 ms** (3 rounds); `spike-desktop` 370 to 371 ms (3). Electron, the Linux Alpha on a fresh isolated profile, **1,429 and 1,701 ms** (2 rounds) |
 | The same, **800 MHz** | GPUI `spike-text` 1.50 to 1.67 s (5), `spike-desktop` 1.63 to 1.69 s (4); Electron 6.72 to 6.87 s (3) |
 | `backend.ready` | Electron spawns the backend 539 to 548 ms after launch at 4 GHz and it is ready 94 to 107 ms later (634 to 654 ms after launch); at 800 MHz 2.51 to 2.62 s and 2.60 to 2.70 s. A GPUI app spawns it first thing in `main`, so about 0.5 s earlier at 4 GHz |
-| Bump | Not rehearsed on Linux: the macOS count covers the shared code, and the Linux-only spike code (the preview presenter, `os.rs`) uses only `raw-window-handle` and `Window` |
+| Bump, one week (0.3.13 → 0.3.14), all six spike crates, `cargo check` on Linux | **0 lines break** (macOS's 2 are `gpui::NativeView`, macOS only); 240 s cold at 800 MHz |
+| Bump, one month (0.3.10 → 0.3.14) | **5 lines break**, the same 5 as macOS: the input element copied from GPUI's own example (`TextElement` no longer an `IntoElement` under 0.3.10's `Element` trait). The Linux-only code (the preview presenter in `spike-linux-preview`, `spike-desktop`'s Linux `os.rs`, `spike-a11y`) compiled unchanged against both |
 
 - Start-up passes S0.9's line on Linux too: GPUI shows content about 4x
   sooner than Electron at either clock (about 1.1 to 1.3 s sooner at 4 GHz).
@@ -879,18 +935,156 @@ contributor's PC (the testing plan's Phase 1 row).
 | # | Slice | Lane | Done when |
 | --- | --- | --- | --- |
 | S1.0 | The workspace scaffold: the root `Cargo.toml` members and `[workspace.dependencies]` for every crate this plan adds (empty crates, each with a README naming its lane), so no later lane edits the root manifest | L2 | CI green on all three platforms; each new crate compiles empty |
-| S1.1 | `videorc-protocol` extracted from `protocol.rs`; `backend.ts` generated | L2 | Contract tests and `protocol-fixtures/` pass on both sides; Windows and Linux CI compile |
+| S1.1 | `videorc-protocol` extracted from `protocol.rs` (moved to L4, approved 2026-11-24, while L2 runs S0.2b: S1.1a the Rust extraction, the backend's behaviour identical and its tests the proof; S1.1b `backend.ts` generated); later protocol changes stay with L2 | L4 | Contract tests and `protocol-fixtures/` pass on both sides; Windows and Linux CI compile |
 | S1.2 | Stream graphics in the backend (captions, chat box, cards, Sidekick bubble) | L2 | Golden images match the renderer's within a threshold and by eye; `smoke:captions-live`, `smoke:comment-highlight-stream` and a record-plus-stream smoke pass on macOS and on a contributor's PC |
 | S1.3 | Meters from `audio.levels`; the monitor, clicks and chime from the backend | L2 | `smoke:soundboard`, `smoke:system-audio` and the mixer tests pass on macOS and on a contributor's PC; the meter, monitor, click and chime paths use no getUserMedia or AudioContext (the room microphone keeps its renderer graph, `lib/room-microphone-source.ts:257`, until S1.8 moves rooms) |
 | S1.4 | UI settings into `app_settings`, with a one-time migration | L2 | `smoke:first-run` and `smoke:scene-presets` pass on a profile from the previous release |
 | S1.5 | Main's side jobs to the backend: avatar/emote/GIF cache, comments history, thumbnails, agent config writes, OBS import | L2 | Their tests move with them; main owns none of them |
-| S1.6a–f | `videorc-app-core` lands and catches up, one area per slice: session and Studio; scenes, sources and the editor; live, destinations, Go Live, cloud; guests and rooms; Sidekick, Avatar, chat, notifications; Library, Settings, first run | L7 | Each area's drift list is empty, its core tests pass, and the smokes it can run headless pass |
+| S1.6s | `videorc-app-core`'s shell lands from `videorc-rust` (moved to L4, approved 2026-11-24): the app log, crash log and restart policy; then the process launch, paths, the ledger and the supervisor; then the typed client (after S1.1); then `desktop/` (one instance, deep links, permissions, global shortcuts, the menu model, the sleep guard, Videorc Camera). Module paths stay as in `videorc-rust`, so L1's `videorc-preview` (S1.7) compiles unchanged; L1's S1.7b waits on the logger, the supervisor and the client | L4 | Each part's tests pass; its drift against Electron main (`backend-log-file.ts`, `backend-crash-log.ts`, the supervisor in `index.ts`, `backend-bootstrap.ts`, `backend-isolation.ts`) is checked and listed in its PR |
+| S1.6a–f | `videorc-app-core` lands and catches up, one area per slice: session and Studio; scenes, sources and the editor; live, destinations, Go Live, cloud; guests and rooms; Sidekick, Avatar, chat, notifications; Library, Settings, first run (S1.6f moved to L4, 2026-11-24: `nav` first, then Settings, then Library, stubbing what it needs from S1.6a–e behind small traits) | L7 (S1.6e: L6, 2026-11-24; S1.6f: L4) | Each area's drift list is empty, its core tests pass, and the smokes it can run headless pass |
 | S1.7 | `videorc-preview`, `-gpu-import` and `-preview-ring` land (L1); `-updater` and `-page-host` land (L2) | L1, L2 | Their tests pass on all three CI platforms |
 | S1.8 | Rooms in the backend (D9) | L2 | The room spike's checks pass from Electron with the backend publishing; `livekit-client` leaves the renderer |
 
 Routes: S1.2, S1.3, S1.6a, S1.6d and S1.8 touch recording, audio or rooms:
 Implementation · `fable-5.1` · 9. The rest: Implementation · `gpt-6.1-sol`
 · 8.
+
+#### S1.8 cut (L2, 2026-11-24)
+
+Today the renderer holds the only host connection (`lib/talk-show-room.ts`
+and its publishers, about 6,500 lines), and the backend publishes nothing.
+Guest media never enters the backend compositor: the runner (node shows) or
+the program page (managed shows) composes and records in the cloud. Guest
+media reaches the desktop only for the Show stage, the guest captions mix
+and the Program monitor. S1.8 moves this in five slices, each shippable with
+the renderer still working until its part switches:
+
+| # | Slice | Done when |
+| --- | --- | --- |
+| S1.8a | The backend joins the room as `host:<showId>` with no media: `room_token` stays in the backend, and the reconnect, backoff and duplicate-host rules and the client state move with it (no more `cloud.room.client.report`). Behind a switch; the renderer still publishes | Against a local `livekit-server` with a browser guest: join, a dropped network and rejoin, a take-over from another device; `cloud.state`'s client state matches what the renderer showed |
+| S1.8b | Data and byte streams: the stage, screen privacy and its acks, latency (from RTC stats), overlays (the `cloud.room.overlay` hop goes away), and the scene, graphics, avatar, avatar motion, HTML manifest and capability topics; `cloud.presentation.accepted` handled in-process | The protocol fixtures and a program-page run where the graphics, scene and avatar apply; the renderer publishers deleted |
+| S1.8c | Host media from the backend: camera (keyed by the compositor, replacing `talk-show-camera-effects`), microphone (the native processed PCM), screen through the privacy still, aux and system audio, the HTML sheet track; host speech tapped natively | The room spike's checks from Electron with the backend publishing; a guest sees and hears the host; codecs and simulcast as today (VP8, 180p/360p/720p; screen one layer at 4 Mbps; aux stereo RED 128 kbps) |
+| S1.8d | Subscriptions back as preview feeds: guests' and the runner's return video, guest audio played natively, the guest captions mix in-process, the Program monitor and Videorc Camera from native frames (the `/room-program-camera/frames` upload goes away) | The stage shows the guests, the monitor switch changes the subscriptions, captions still arrive |
+| S1.8e | The renderer side removed: `talk-show-room.ts` and its dependents, the alpha fixtures, main's room IPC bridges; `use-talk-show-room` a view of status and events | `livekit-client` gone from `package.json` and the bundle; the talk-show smokes pass |
+
+The SDK is a macOS dependency first (`[target.'cfg(target_os = "macos")']`):
+S0.8 measured +22.9 MB raw (+6.7 MB xz) on arm64, and the Windows
+cross-build fails in `webrtc-sys`'s C++ bridge, with the native Windows and
+Linux builds still owed (a contributor's PC; L5 on ogre). Windows and Linux
+keep the renderer's room, as D9's fallback allows, until those builds pass;
+then the dependency widens and their renderer path goes in S1.8e. Traps
+from S0.8: `-ObjC` on macOS, `TrackPublished` only after the join, and the
+release strip on this Mac.
+
+Content and delivery (decided 2026-11-24): S1.8b moves the delivery only.
+The graphics content is the backend's already (`cloud.graphics.snapshot`);
+the avatar and scene content stay built where they are today (the avatar
+raster and its atlas, `renderCloudAvatar`; the scene adapter and its
+background pictures) and reach the backend through `cloud.room.avatar.set`
+and `cloud.room.scene.commit`. The backend owns the per-page delivery,
+leases, acknowledgements, references and the status on
+`cloud.room.presentation`; the avatar motion comes straight from its own
+`cohost.pet.animator`. The content builders move to `videorc-app-core` in
+Phase 2/3: the GPUI app builds the same content in Rust and sends it the
+same way.
+The avatar's motion model (`MotionProducer`, `shared/cloud-avatar-motion.ts`)
+stays in the renderer too and hands each message to the backend through
+`cloud.room.avatar.motion`; the backend picks the pages that animate and
+sends it on the motion topic. The model moves to `videorc-app-core` with the
+builders, with parity fixtures generated from its TypeScript tests then.
+The HTML layers' manifest names the sheet video track (its `trackSid`,
+generation, size and frame rate), so it moves with that track in S1.8c,
+not S1.8b.
+
+S1.8c's parts, each its own PR (the backend already makes most of this
+media for the renderer's bridges; S1.8c points it at the room instead):
+c1 the microphone (`room_microphone.rs`'s processed tap, 48 kHz mono, into
+a native audio source; settings through `cloud.room.microphone.set`, in the
+bridge's own shape); c2 the camera (the compositor's camera role, VP8,
+simulcast 180p/360p under 720p; its device and effects through
+`cloud.room.camera.set`, the same parameter type); c3 the screen behind the
+privacy still, with its privacy topics and acknowledgements; c4 the aux
+track (soundboard and System audio, stereo, RED, 128 kbps, `AUX_TRACK_NAME`),
+the audio routing topic, and the room's microphone taken from the session's
+own microphone while this Mac records or streams (the c1 tap refuses to
+open while native capture owns the device, and a host recording while in a
+room is the normal talk-show case); c5 the HTML layers' sheet track and its manifest; c6 the
+latency reports from RTC stats. With c2 and c3 the scene adapter's
+readiness checks and the cards for the avatar's motion read the backend's
+room. c4b, after c4: the stage's hand-picked screen or window shares into
+the room through a second capture (c3 shares only the scene's own screen,
+the one the preview runs; today's room shares any picked source).
+S1.8d's parts (cut 2026-11-24; the renderer reads remote tracks in one
+place, `#publish()`, plus audio playback, the captions mix and the latency
+sampler): d1 the backend subscribes as the renderer did (every guest
+publication, the runner only with the Program monitor), decodes each remote
+video track (`NativeVideoStream`) into a latest-frame store served at
+`/room/remote/latest.bmp` (the `/preview/camera/latest.bmp` pattern) and
+reports the people (camera, screen, mic muted, camera off, speaking,
+quality) on `cloud.room.presentation`'s media entry; d2 the Studio's stage,
+guest cards and Program monitor draw those frames when the backend holds the
+room; d3 guest audio played natively with echo cancellation (S1.3b's
+CoreAudio output generalised to a pushed mix, LiveKit's libwebrtc APM, the
+guest mix as the far end, every room microphone frame through it), stacked
+on S1.3b; d4 the guest captions mix in-process (on-stage, unmuted guest
+microphones from `NativeAudioStream`, into the `cloud.speech.guests.*`
+path without the round trip); d5 the Program monitor's return audio
+through d3's output behind its Listen toggle. The Videorc Camera's room
+program (`/room-program-camera/frames`, a DOM raster of the managed-show
+Program preview, off in production) keeps its renderer producer, now
+drawing d2's frames, until Phase 2's GPUI program view composes it
+natively.
+c6 (latency) moved after S1.8d (decided 2026-11-24): the host's samples of
+the guests' tracks as it receives them need S1.8d's subscriptions, so the
+join is ported once, complete, with no partial reports.
+
+**Blockers for turning the backend's room on by default** (until both
+land, the switch `VIDEORC_BACKEND_ROOM` stays a dev switch):
+
+- c4's session microphone: without it the room has no microphone while
+  this Mac records.
+- c4b's hand-picked screen or window: without it the stage's picker shares
+  only the scene's own screen, a parity gap with today's room.
+- Echo cancellation (S1.8d, decided 2026-11-24, option B): the backend
+  plays the guests itself (S1.3b's CoreAudio monitor output on macOS; L5's
+  PipeWire and L6's WASAPI outputs later) and runs LiveKit's own libwebrtc
+  `AudioProcessingModule` (`livekit::webrtc::native::apm`, no new
+  dependency): the guest mix as the far end, every room microphone frame
+  (own tap or session tap) through it before it is published. Without it a
+  host on speakers echoes the guests back; today's room has the browser's.
+Accepted until Phase 2 (decided 2026-11-24, #1895): subscription grants
+are identity-scoped (LiveKit's Rust SDK has no session field), with review
+option D (no grant without a receipt current for the participant's present
+session; every connect revokes in the same update) and a persistent deny
+for any identity the host removes or blocks, kept until the host admits it
+again. The remaining sub-second window between a replacement's connect and
+D's revoke is accepted. Per-join guest identities (guest id plus a nonce,
+minted by the web) are a candidate cross-repo plan, not scheduled: about 35
+web files and the desktop treat the LiveKit identity as the guest id.
+
+**Owner decision 2026-11-26 (Q174, #2282): match Electron, guests too.**
+This reverses #1895's guest scope. A visible participant (its token is not
+`hidden`: the runner, a guest) takes the host's base media (camera,
+microphone, screen) without a receipt, as Electron's renderer room grants
+every visible participant; a replacement session under a visible identity
+keeps its base media through D's revoke. Receipts current for the present
+session still gate the auxiliary track, the HTML sheets, the program-audio
+routing (`videorc.audio-routing.v1`) and every grant to a hidden page; a
+removed or blocked identity takes nothing, visible or not, until it is
+admitted again (and a status without a room lifts no removal). Why: the
+node runner cannot send a receipt (no `canPublishData`), so under D a
+backend-hosted show never went live (`smoke:cloud-talk-show:backend-host`,
+#2283). Independent review G6y5d: equal to or stricter than Electron for
+every participant kind.
+
+- Every live guest page sends media-v2 receipts. Since Q174 a guest takes
+  the host's base media without one; the receipt still earns the auxiliary
+  track (and a program page's routing and sheets). Checked 2026-11-24 on
+  web main `f084d2ae`: the guest page
+  (`components/guest/use-guest-connection.ts`) sends a v2 capability on
+  connect and with every 10 s heartbeat. Before the switch, confirm again on
+  the web's main and that no older guest page can still be served (a
+  deploy's cached chunk).
 
 ### Phase 2: the shell, on all three platforms
 
@@ -913,6 +1107,32 @@ Implementation · `fable-5.1` · 9. The rest: Implementation · `gpt-6.1-sol`
 Routes: Orchestrator · `fable-5.1` · 10 for S2.1, S2.3a, S2.5; UI/Product
 Design · `opus-5.5` · 9 for S2.2a–d; Implementation · `gpt-6.1-sol` · 8 for
 S2.4 and S2.6a; S2.3c and S2.6c: Implementation · `fable-5.1` · 8.
+
+**S2.3a, from S0.1 (2026-11-23).** S0.1 passed every line with plan 220's
+element unchanged
+([`spikes/gpui/spike-preview-backend`](https://github.com/TheOrcDev/videorc/pull/1718)).
+It found one gap S2.3a closes: after a surface is destroyed and created again
+(the suspend path, `preview.surface.destroy` then `create`), `main`'s backend
+refuses every lease until a fresh scene commit, and the element only gets
+there through its watchdog's resync-scene step, 4.6 to 5.2 s later. The lease
+loop re-commits the scene itself right after `preview.surface.create`, and
+S2.3a's GPUI `probe:preview-lifecycle` asserts frames within one second of
+the new surface. Hosting under GPUI: a layer-hosting `NSView` (flipped root
+layer) goes to `NativeView`, the element attaches to that view's handle, and
+its `CAMetalLayer` gets an autoresizing mask and the slot's corner radius.
+
+**S2.3a and D11 autosave (from L7's S1.6b part 3b,
+[#1784](https://github.com/TheOrcDev/videorc/pull/1784)).** The preview
+feed's idle scene reload confirms the working setup, as Electron's
+`loadScene` does (`persistWorkingVisual`). `videorc-preview` stays free of
+the Studio: the call lives in the app's preview glue
+(`apps/videorc/src/preview/`), where the Studio's scene is fed to
+`SceneFeed::following`. It reads `Studio::scene_reload_mark()` when it
+publishes a request, keeps that mark with the request, and from the feed's
+`on_committed` hook (which hands over the committed `SceneConfigParams`)
+calls `Studio::note_scene_reloaded(mark, layout, sources, background)`. A
+reload a scene key or switch overtook saves nothing, because the mark no
+longer matches.
 
 ### Phase 3: screens to parity on all three platforms
 
@@ -947,7 +1167,12 @@ and Guests take `fable-5.1`.
 - **Linux** (L5, about 8 slices, with plan 257's beta work): the first run
   on Wayland and X11, the desktop entry and deep links, packages, every
   screen. _Done when:_ plan 257's matrix passes with the GPUI app on its
-  Tier 1 boxes (ogre and the second box).
+  Tier 1 boxes (ogre and the second box), and the shipping blockers below
+  are merged.
+  - **Linux shipping blockers** (each holds the Linux gate until it merges;
+    remove a row once it does):
+    - None open. #1914 (the X11 presenter's teardown, bounded from outside)
+      merged as e0e3a9cc1.
 - **macOS** (L4): the remaining OS rows found by the screens.
 
 Routes: the first run on each machine and the preview: `fable-5.1` · 9;
@@ -969,6 +1194,14 @@ signed builds, Electron and GPUI back to back (the owner on macOS, the
 contributors on Windows, ogre on Linux); S5.4 the opt-in beta on all three
 at once (it may start without the room, D9); S5.5 the bridge release on all
 three. About 14 slices. Every release slice: Release · `fable-5.1` · 10.
+
+**Not blocking the switch (D15, 2026-11-28):** the cloud comparison checks
+of `smoke:cloud-parity` (the other cloud smokes already pass on GPUI), the
+HTML banner page host (D16 gives the honest state meanwhile) and the S7a
+and S13a re-spec (those two slices qualify bridges into Electron's
+renderer that the GPUI backend room does not have). Everything else in
+Phase 4 and Phase 5, the soak runs and the Windows proof on real PCs still
+block it.
 
 ### Phase 6: delete Electron
 
@@ -994,12 +1227,12 @@ extra and are not counted.
 | Lane | Owns (only this lane edits these) | Machine | Build weight |
 | --- | --- | --- | --- |
 | L1 Preview | `crates/videorc-preview` (except its Linux files), `-gpu-import`, `-preview-ring`; `apps/videorc/src/preview/`; the screens in L1's row of Phase 3 | This Mac | Heavy once per phase (S0.1's backend build, a cold target), then light |
-| L2 Backend and contracts | `crates/videorc-backend`, `crates/videorc-protocol`, `crates/videorc-updater`, `crates/videorc-page-host`, the generated `backend.ts`, the root `Cargo.toml` and `Cargo.lock` (S1.0 and bumps only), the release scripts | This Mac | Heavy: every slice compiles the backend |
+| L2 Backend and contracts | `crates/videorc-backend`, `crates/videorc-protocol` (its extraction, S1.1, by L4), `crates/videorc-updater`, `crates/videorc-page-host`, the generated `backend.ts`, the root `Cargo.toml` and `Cargo.lock` (S1.0 and bumps only), the release scripts | This Mac | Heavy: every slice compiles the backend |
 | L3 Kit | videorc-ui's `gpui/`, `scripts/build-theme.mjs` and registry files; `crates/videorc-kit`; `scripts/sync-ui.mjs` and `scripts/lib/ui-registry.mjs`; the design skill; L3's screens | This Mac | Light: a warm GPUI target, no backend |
-| L4 Shell and OS | `apps/videorc/src/main.rs`, `app/`, `platform/mod.rs`, `platform/macos/`; L4's screens; macOS packaging | This Mac | Light, except S0.9 and release builds |
+| L4 Shell and OS | `apps/videorc/src/main.rs`, `app/`, `platform/mod.rs`, `platform/macos/`; `videorc-app-core`'s shell modules (`src/log.rs`, `crash_log.rs`, `restart.rs`, `process.rs`, `paths.rs`, `ledger.rs`, `supervisor.rs`, `client/`, `desktop/`, `nav.rs`; moved from L7, approved 2026-11-24) and S1.6f's Library, Settings and first-run modules (moved from L7, 2026-11-24); L4's screens; macOS packaging | This Mac | Light, except S0.9 and release builds |
 | L5 Linux | `apps/videorc/src/platform/linux/`, `crates/videorc-preview/src/linux*`, Linux packaging; every Linux pass | ogre: one Rust build at a time under `~/linux-beta/ogre-rust.lock`, `cargo -j3` | Its own machine |
 | L6 Harness and parity | `scripts/lib/app-launcher.mjs`, `scripts/lib/ui-driver*.mjs`, the smoke scripts as they move, `apps/videorc/src/smoke/`, `docs/gpui/`, the baseline archive, the `spikes/gpui` branch | This Mac | Light; S0.10's dev-app build takes a slot |
-| L7 Core | `crates/videorc-app-core`; L7's screens | This Mac | Light: app-core does not compile the backend |
+| L7 Core | `crates/videorc-app-core` except L4's shell modules; L7's screens | This Mac | Light: app-core does not compile the backend |
 | W Windows (extra) | `apps/videorc/src/platform/windows/`, the GPUI Windows patch crates, the Windows installer; their spikes on `spikes/gpui` | Two contributors' PCs | Theirs |
 
 ### What each lane does next
@@ -1009,21 +1242,21 @@ extra and are not counted.
 - **L1:** S0.1 → S1.7 (its crates) → [Phase 0 gate] → S2.3a → Studio
   preview and session → the Scene editor (two) → Library (two); reviews
   S2.3b.
-- **L2:** S1.0 → S0.2b → S1.1 → S0.8 → S1.2 → S1.3 → S1.4 → S1.5 → S1.7
+- **L2:** S1.0 → S0.2b → [S1.1, by L4] → S0.8 → S1.2 → S1.3 → S1.4 → S1.5 → S1.7
   (its crates) → S1.8 → backend fixes the screens find → S5.2 → S5.0 on
   macOS.
 - **L3:** S0.4 → [the owner's look, D3] → S2.2a's token output (plain
   JavaScript in `build-theme.mjs`, no GPUI) → [Phase 0 gate] → the rest of
   S2.2a → S2.2b → S2.2c (a few PRs)
   → S2.2d → L3's screens.
-- **L4:** S0.7 → S0.5 → S0.6 → S0.9 → [gate] → S2.1 → S2.6a → L4's screens
+- **L4:** S0.7 → S0.5 → S0.6 → S0.9 → [S1.0] S1.6s (the logger, crash log and supervisor first, for L1's S1.7b; the client after [S1.1]) → S1.6f → [gate] → S2.1 → S2.6a → L4's screens
   → S5.1a.
 - **L5:** S0.3 → the Linux halves of S0.4 to S0.7, S0.9 and S0.10 → [gate]
   → S2.3c → S2.6c → each screen's Linux pass → Phase 4's Linux slices →
   S5.0 and S5.1c on Linux.
-- **L6:** S0.12 → S0.11 → S0.10 → [S2.1] S2.5 → each screen's smokes →
-  S5.0's parity file.
-- **L7:** [S1.1] S1.6a → b → c → d → e → f → [S2.1] S2.4 → L7's screens.
+- **L6:** S0.12 → S0.11 → S0.10 → S1.6e (from L7) → [S2.1] S2.5 → each
+  screen's smokes → S5.0's parity file.
+- **L7:** [S1.1] S1.6a → b → c → d → [S2.1] S2.4 → L7's screens. (S1.6e, Sidekick, Avatar, chat and notifications, moved to L6 on 2026-11-24, in `crates/videorc-app-core`'s `chat`, `buddy`, `stream_manager` and `notices` modules; S1.6f, Library, Settings and first run, to L4. Where they need the Studio, they use a small trait that S1.6a's Studio implements.)
 - **W:** WC-0.1 → WC-0.2 to WC-0.4 and WC-0.5's route (c) → [S0.2b] WC-0.5
   → the owner takes D12 → [S2.1, S2.3a] WC-2.x → WC-3.x → WC-4.x → WC-5.1.
 
@@ -1084,8 +1317,26 @@ busy in each window.
 ### Merging without blocking
 
 - One slice, one small PR to `main` (under about 800 changed lines,
-  generated files aside). A lane's agent merges its own PR once CI is
-  green and its review route has passed: squash, never `--admin`.
+  generated files aside).
+- **The merge gate since 2026-11-28 (D14): local proof, not GitHub CI.**
+  `main` has no required status checks, only the "Require PRs for main"
+  ruleset, so a PR merges with `gh pr merge N --squash --match-head-commit
+  <sha>`; never `--admin`, never `--auto`. The author proves the PR
+  locally at its exact head and writes `LOCAL-GREEN <sha>: <what ran>` on
+  its MERGE QUEUE line: `pnpm format:check`, `pnpm lint` and `pnpm
+  test:scripts` for every PR (plus `pnpm typecheck` when TypeScript
+  changed and the desktop tests for desktop changes); for Rust,
+  `cargo fmt --check --all`, the Plan 260 clippy with `-D warnings`, the
+  touched crates' tests (backend tests only through the sentinel's
+  admission) and a GPUI build; a Windows-only change tries `cargo check
+  --target x86_64-pc-windows-msvc -p <crate>` and says "not compiled for
+  Windows" when the Mac cannot; a behaviour change runs its smoke or
+  probe on the app. The steward merges a PR whose queue line has
+  LOCAL-GREEN at its current head and that merges with no conflicts; a
+  moved head needs a fresh LOCAL-GREEN. The sentinel keeps building and
+  launch-checking `main`, and after each batch of merges a lane runs the
+  local gates on `main`. Builds use the build slot at
+  `CARGO_BUILD_JOBS=4 nice -n 10`.
 - Every file has one owner lane (the table above). A change a lane needs in
   a file it doesn't own is a small PR by the owning lane first: protocol
   changes by L2, kit changes by L3 in videorc-ui. The shared files (root
@@ -1170,8 +1421,9 @@ recommended; the rest are the recommended defaults.
 - **D3. The look's building blocks. Decided 2026-11-23: Videorc's own kit
   over gpui-kit's unstyled `gpui-base`,** borrowing gpui-component's input,
   editor, virtual list and table where `gpui-base` has none, built after
-  the owner has judged S0.4's look. **And, the owner's note: the kit is the
-  GPUI flavour of videorc-ui** (ui.videorc.com), beside the React
+  the owner has judged S0.4's look (macOS judged equal on 2026-11-24,
+  [S0.4's results](#s04-results-on-macos-2026-11-24-lane-l3)). **And, the
+  owner's note: the kit is the GPUI flavour of videorc-ui** (ui.videorc.com), beside the React
   components, with the same names, tokens and design language, published
   and synced as [The GPUI flavour of videorc-ui](#the-gpui-flavour-of-videorc-ui-d3-d10)
   describes.
@@ -1230,6 +1482,20 @@ recommended; the rest are the recommended defaults.
   text, and screen-reader names on every control are required on all three
   platforms; spellcheck in the chat composer and Notes waits for a
   follow-up (no Rust toolkit has it; Electron gets it from Chromium).
+
+- **D14. How a PR merges. Decided 2026-11-28: local proof replaces GitHub
+  CI.** The owner: "Don't wait for CI builds on GitHub. Forget about
+  GitHub. Do tests your way so you can see that it is working, and push it
+  through." The rule is under [Merging without
+  blocking](#merging-without-blocking).
+- **D15. What the switch waits for. Decided 2026-11-28:** it does not wait
+  for the 31 cloud comparison checks, the HTML banner page host (CEF) or
+  the S7a/S13a re-spec; they are follow-ups. Phase 4 and Phase 5 (minus
+  those), the soak runs and the Windows proof on real PCs still block it.
+  The owner runs the releases.
+- **D16. The honest HTML-banner state. Decided 2026-11-28:** until the page
+  host ships, the GPUI app shows "HTML banners come in a later update" for
+  an HTML banner (kit components, no text links, both themes).
 
 ## Questions for the owner
 

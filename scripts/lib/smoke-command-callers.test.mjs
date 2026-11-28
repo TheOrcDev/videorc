@@ -15,6 +15,22 @@ const securitySourcePath = join(
   'smoke-command-security.ts'
 )
 const mainSourcePath = join(repoRoot, 'apps', 'desktop', 'src', 'main', 'index.ts')
+const gpuiStudioSourcePath = join(
+  repoRoot,
+  'crates',
+  'videorc-app-core',
+  'src',
+  'smoke',
+  'studio.rs'
+)
+const gpuiCommandsSourcePath = join(
+  repoRoot,
+  'crates',
+  'videorc-app-core',
+  'src',
+  'smoke',
+  'commands.rs'
+)
 
 test('the maintained preview-lifecycle probe uses its supported gate argument', () => {
   const packageDocument = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
@@ -121,7 +137,30 @@ test('the server allowlist covers literal commands used by smoke callers and nam
     )
   }
 
-  const unlisted = [...callers.keys()].filter((command) => !allowed.has(command)).sort()
+  // Smokes that also drive the GPUI app (plan 260) send its Studio handler's
+  // own commands from their `gpuiApp` branches. Those are served by
+  // videorc-app-core's STUDIO_SMOKE_COMMANDS, never by Electron's server.
+  const gpuiStudioBlock = readFileSync(gpuiStudioSourcePath, 'utf8').match(
+    /STUDIO_SMOKE_COMMANDS: &\[&str\] = &\[([\s\S]*?)\];/
+  )
+  assert.ok(gpuiStudioBlock, 'Could not locate STUDIO_SMOKE_COMMANDS.')
+  const gpuiStudio = new Set(
+    [...gpuiStudioBlock[1].replace(/\/\/.*$/gm, '').matchAll(/"([^"]+)"/g)].map((match) => match[1])
+  )
+  // The same for the GPUI app's own window commands (APP_WINDOW_COMMANDS,
+  // e.g. `notifications-state`), which only its window handlers serve.
+  const gpuiWindowBlock = readFileSync(gpuiCommandsSourcePath, 'utf8').match(
+    /APP_WINDOW_COMMANDS: &\[&str\] = &\[([\s\S]*?)\];/
+  )
+  assert.ok(gpuiWindowBlock, 'Could not locate APP_WINDOW_COMMANDS.')
+  const gpuiWindow = new Set(
+    [...gpuiWindowBlock[1].replace(/\/\/.*$/gm, '').matchAll(/"([^"]+)"/g)].map((match) => match[1])
+  )
+  const unlisted = [...callers.keys()]
+    .filter(
+      (command) => !allowed.has(command) && !gpuiStudio.has(command) && !gpuiWindow.has(command)
+    )
+    .sort()
   assert.deepEqual(
     unlisted,
     [],
@@ -208,6 +247,40 @@ function collectLiteralCommands(commands, path, source, pattern) {
     }
   }
 }
+
+// Plan 220 S1.4b.2: the renderer's UI settings seam refuses a write until the
+// window's store holds its snapshot, and smokes seed right after launch or a
+// reload, while it is still hydrating (smoke:agent-mcp, smoke:buddy-act and
+// smoke:record-latency failed at step 1). Every seed gets the seam through
+// the shared wait in lib/renderer-profile-seed.mjs; a script only reads it
+// directly (a poll: before the snapshot every key reads null).
+test('every UI settings seed waits for the window store before it writes', () => {
+  const seedHelper = join(scriptsRoot, 'lib', 'renderer-profile-seed.mjs')
+  const direct = []
+  const unawaited = []
+  for (const path of scriptFiles()) {
+    if (path === seedHelper) continue
+    const source = readFileSync(path, 'utf8')
+    for (const match of source.matchAll(/__videorcUiSettings(.{0,10})/g)) {
+      if (!/^\?\.getItem\(/.test(match[1])) {
+        direct.push(`${relativeScriptPath(path)}:${lineNumber(source, match.index)}`)
+      }
+    }
+    for (const match of source.matchAll(
+      /(.{0,8})\$\{(UI_SETTINGS_READY_JS|uiSettingsReadyJs\()/g
+    )) {
+      if (!/\bawait\s+$/.test(match[1])) {
+        unawaited.push(`${relativeScriptPath(path)}:${lineNumber(source, match.index)}`)
+      }
+    }
+  }
+  assert.deepEqual(
+    direct,
+    [],
+    'Write through seedUiSettingsJs, reloadKeepingSeedJs or `await ${UI_SETTINGS_READY_JS}` (scripts/lib/renderer-profile-seed.mjs), never window.__videorcUiSettings itself.'
+  )
+  assert.deepEqual(unawaited, [], 'The UI settings wait is a promise: await it.')
+})
 
 function scriptFiles(directory = scriptsRoot) {
   const paths = []

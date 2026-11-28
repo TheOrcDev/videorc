@@ -1,0 +1,1306 @@
+//! The Studio's smoke commands on the GPUI app (plan 260 Phase 3, L6): what
+//! Electron's smokes reach through the renderer, here on the core's Studio.
+//! Only the smoke command server ever calls them.
+//!
+//! - `enable-synthetic-source {settleMs?}`: the Sources page's development
+//!   switch, the test pattern, on (Electron clicks the same switch).
+//! - `studio-state`: the session, the connection and the test pattern.
+//! - `studio-record {timeoutMs?}`: Record, answered once the take runs.
+//! - `studio-stop {timeoutMs?}`: Stop, answered once the session ended.
+//! - `studio-capture-configure {config}`: `config` merged over the capture
+//!   config (Electron's smokes seed `videorc.captureConfig` and reload).
+//! - `studio-replay-buffer {armed, seconds?}`: the clip buffer armed for
+//!   this run with a shorter ring, never saved
+//!   (`__videorcSmokeSetReplayBuffer`).
+//! - `select-screen-device {sourceId?}`, `select-camera-device {cameraId?,
+//!   off?}`: the Sources page's pickers (`__videorcSmokeSelectScreen`,
+//!   `__videorcSmokeSelectFirstCamera`); without an id, the first available
+//!   ScreenCaptureKit screen or window, or the first available camera.
+//! - `select-layout-preset {preset}`: the Scene page's layout button.
+//! - The saved scenes (`__videorcSmokeScenePresets`): `studio-scenes-state`,
+//!   `studio-scene-save {name, updateId?}` (the look on stream, then on
+//!   stream as that scene), `studio-scene-apply {id}`, `studio-scene-delete
+//!   {id}`, `studio-scene-layout {patch}` (`applyCameraPreset`) and
+//!   `studio-scene-background {background}` (a saved background or `null`).
+//! - smart-scenes' (plan 260 Phase 3): `studio-scene-insert {scenes,
+//!   afterId?, windowHints?}` and `studio-scene-edit {scene, windowHint?}`
+//!   (v2 scenes as stored), `studio-scene-move {id, toIndex}`,
+//!   `studio-shortcut {action}` (a scene key, not waited for),
+//!   `studio-privacy-state`, `studio-privacy-add-app {bundleId, name}` and
+//!   `studio-screen-privacy {hidden}` (Hide screen as the streamer's own).
+//!   `studio-scene-apply {id, wait: false}` answers at once.
+//!
+//! The rest of [`STUDIO_COMMANDS`](super::STUDIO_COMMANDS) answer "not
+//! supported" by name until they land here.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+
+use super::{CommandFuture, SmokeCommandHandler};
+use crate::desktop::global_shortcuts::scene_for_action;
+use crate::editor::inspector::camera_shape_patch;
+use crate::scenes::model::SavedScene;
+use crate::scenes::section::scene_slot_accelerator;
+use crate::scenes::store::normalize_scene;
+use crate::scenes::v2::Scene;
+use crate::scenes::view::scene_from_saved;
+use crate::studio::families::add_password_manager;
+use crate::studio::source_selection::SourceKind;
+use crate::studio::{Connection, StudioSnapshot};
+use crate::{BackendClient, SessionPhase, StartOutcome, Studio};
+use videorc_protocol::{Device, DeviceKind, DeviceStatus};
+
+/// The commands this handler takes.
+pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
+    "enable-synthetic-source",
+    "gallery-seed-show-stage",
+    "gallery-seed-vertical-stream",
+    "scheduled-state",
+    "scheduled-mutate",
+    "studio-go-live",
+    "studio-microphone-mute",
+    "select-camera-device",
+    "select-camera-shape",
+    "select-microphone-device",
+    "select-layout-preset",
+    "select-screen-device",
+    "preview-surface-scene-state",
+    "studio-capture-configure",
+    "studio-performance-check",
+    "studio-record",
+    "studio-replay-buffer",
+    "studio-room-fixture-devices",
+    "studio-privacy-add-app",
+    "studio-privacy-state",
+    "studio-put-setting",
+    "studio-scene-apply",
+    "studio-scene-background",
+    "studio-scene-delete",
+    "studio-scene-edit",
+    "studio-scene-insert",
+    "studio-scene-layout",
+    "studio-scene-move",
+    "studio-scene-save",
+    "studio-scenes-state",
+    "studio-screen-privacy",
+    "studio-shortcut",
+    "studio-state",
+    "studio-stop",
+];
+
+/// The concrete Studio the app runs (`Studio<BackendClient>`).
+pub type AppStudio = Studio<BackendClient>;
+
+/// Electron's `enable-synthetic-source` settle after the switch flips.
+const DEFAULT_SETTLE_MS: u64 = 600;
+/// How long the switch may take to read back on (Electron's 5 s).
+const SWITCH_WAIT: Duration = Duration::from_secs(5);
+/// How long a settings write waits for the first `ui.settings.get`.
+const SETTINGS_WAIT: Duration = Duration::from_secs(30);
+/// How long a take may take to start or stop by default.
+const DEFAULT_SESSION_WAIT_MS: u64 = 30_000;
+/// The longest wait a smoke may ask for.
+const MAX_WAIT_MS: u64 = 5 * 60_000;
+
+pub struct StudioSmoke {
+    studio: Arc<AppStudio>,
+}
+
+impl StudioSmoke {
+    pub fn new(studio: Arc<AppStudio>) -> Self {
+        Self { studio }
+    }
+}
+
+fn millis(params: &Map<String, Value>, key: &str, default: u64) -> u64 {
+    params
+        .get(key)
+        .and_then(Value::as_u64)
+        .unwrap_or(default)
+        .min(MAX_WAIT_MS)
+}
+
+fn test_pattern(snapshot: &StudioSnapshot) -> bool {
+    snapshot.settings.capture.sources.test_pattern
+}
+
+fn session_active(phase: SessionPhase) -> bool {
+    !matches!(phase, SessionPhase::Idle | SessionPhase::Failed)
+}
+
+/// `studio-state`'s answer.
+pub fn state_json(snapshot: &StudioSnapshot) -> Value {
+    let session = &snapshot.session;
+    json!({
+        "connection": match &snapshot.connection {
+            Connection::Waiting => json!({ "state": "waiting" }),
+            Connection::Connected { pid } => json!({ "state": "connected", "pid": pid }),
+            Connection::Disconnected { reason } => {
+                json!({ "state": "disconnected", "reason": reason })
+            }
+        },
+        "bootstrapped": snapshot.bootstrapped,
+        "phase": format!("{:?}", session.phase).to_lowercase(),
+        "status": serde_json::to_value(&session.status).unwrap_or(Value::Null),
+        "startPending": session.start_pending,
+        "stopPending": session.stop_pending,
+        "startFailure": session.start_failure.as_ref().map(|failure| format!("{failure:?}")),
+        "testPattern": test_pattern(snapshot),
+        // The microphone's mute as its controls show it (Electron's
+        // `outputFacts().microphoneMuted`, which the cloud-parity controls
+        // case waits on after each lane).
+        "microphoneMuted": snapshot.settings.capture.audio.microphone_muted,
+        "lastError": snapshot.last_error,
+        // The Clips ring as the Output page reads it, so a smoke whose ring
+        // never settles can say why (a block or a wait).
+        "clips": {
+            "on": snapshot.clips.on,
+            "armed": snapshot.clips.armed,
+            "running": snapshot.clips.running,
+            "state": serde_json::to_value(snapshot.clips.state).unwrap_or(Value::Null),
+            "blockedReason": snapshot.clips.blocked_reason,
+            "waitReason": snapshot.clips.wait_reason,
+        },
+    })
+}
+
+/// The device a picker takes: `id` when given (it must be available), else
+/// the first available one `default` accepts.
+pub fn pick_device<'a>(
+    devices: &'a [Device],
+    kinds: &[DeviceKind],
+    id: Option<&str>,
+    default: impl Fn(&Device) -> bool,
+) -> Option<&'a Device> {
+    let available =
+        |device: &&Device| kinds.contains(&device.kind) && device.status == DeviceStatus::Available;
+    match id {
+        Some(id) => devices
+            .iter()
+            .filter(available)
+            .find(|device| device.id == id),
+        None => devices
+            .iter()
+            .filter(available)
+            .find(|device| default(device)),
+    }
+}
+
+/// What the Studio shows now: its sources and its layout preset.
+fn sources_json(snapshot: &StudioSnapshot) -> Value {
+    let sources = &snapshot.settings.capture.sources;
+    json!({
+        "screenId": sources.screen_id,
+        "windowId": sources.window_id,
+        "cameraId": sources.camera_id,
+        "cameraOff": snapshot.settings.capture_doc["sources"]["cameraOff"].as_bool().unwrap_or(false),
+        "testPattern": sources.test_pattern,
+        "layoutPreset": serde_json::to_value(&snapshot.settings.capture.layout.layout_preset)
+            .unwrap_or(Value::Null),
+        "video": {
+            "width": snapshot.settings.capture.video.width,
+            "height": snapshot.settings.capture.video.height,
+            "fps": snapshot.settings.capture.video.fps,
+        },
+    })
+}
+
+/// `preview-surface-scene-state` on GPUI: the scene the Studio committed,
+/// which the preview shows (Electron's native surface scene). The GPUI app
+/// keeps no separate surface revision, so `sceneRevision` is the backend's
+/// to read (`compositor.status`).
+pub fn surface_scene_json(snapshot: &StudioSnapshot) -> Value {
+    let scene = snapshot.sources.scene.as_ref();
+    let ids = |visible_only: bool| -> Vec<String> {
+        scene
+            .map(|scene| {
+                scene
+                    .sources
+                    .iter()
+                    .filter(|source| !visible_only || source.visible)
+                    .map(|source| source.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    json!({
+        "sceneRevision": null,
+        "layoutPreset": serde_json::to_value(&snapshot.settings.capture.layout.layout_preset)
+            .unwrap_or(Value::Null),
+        "cameraShape": snapshot.settings.capture_doc["layout"]["cameraShape"],
+        "sourceIds": ids(false),
+        "visibleSourceIds": ids(true),
+        "proofWindowVisible": false,
+    })
+}
+
+/// The platform's name as Electron spells it (`process.platform`).
+fn node_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+/// `studio-scenes-state`'s answer.
+pub fn scenes_json(snapshot: &StudioSnapshot) -> Value {
+    let view = &snapshot.scenes;
+    let shortcuts = snapshot.settings.studio.global_shortcuts();
+    let keys: Vec<Value> = view
+        .scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            json!({
+                "id": scene.id,
+                "key": (index < 9).then(|| {
+                    scene_slot_accelerator(Some(&shortcuts), index + 1, Some(node_platform()))
+                }),
+            })
+        })
+        .collect();
+    json!({
+        // smart-scenes: the stored v2 scenes, the working picture as the
+        // capture config holds it, and each scene's position key.
+        "library": view
+            .library
+            .as_ref()
+            .map(|library| library.scenes.iter().map(Scene::to_json).collect::<Vec<_>>()),
+        "working": {
+            "sources": snapshot.settings.capture_doc["sources"],
+            "layout": snapshot.settings.capture_doc["layout"],
+        },
+        "keys": keys,
+        "loaded": view.loaded,
+        "readOnly": view.read_only,
+        "error": view.error,
+        "onStreamId": view.on_stream_id,
+        "pendingSceneId": view.pending_scene_id,
+        "modified": view.saved_scene_modified,
+        "scenes": view.scenes.iter().map(|scene| json!({
+            "id": scene.id,
+            "name": scene.name,
+            "visual": scene.visual,
+        })).collect::<Vec<_>>(),
+        "visual": sources_json(snapshot),
+    })
+}
+
+fn text_param<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+/// `patch` merged over `target`: objects key by key, anything else replaced.
+pub fn merge_json(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target), Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge_json(target.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+        (target, patch) => *target = patch.clone(),
+    }
+}
+
+/// Waits until `done` holds for the Studio's snapshot, or says what it saw.
+async fn wait_for(
+    mut snapshots: watch::Receiver<StudioSnapshot>,
+    wait: Duration,
+    what: &str,
+    done: impl Fn(&StudioSnapshot) -> bool,
+) -> Result<StudioSnapshot, String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        {
+            let snapshot = snapshots.borrow_and_update();
+            if done(&snapshot) {
+                return Ok(snapshot.clone());
+            }
+        }
+        match tokio::time::timeout_at(deadline, snapshots.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(format!("The Studio stopped before {what}.")),
+            Err(_) => {
+                let snapshot = snapshots.borrow();
+                return Err(format!(
+                    "Timed out after {} ms waiting for {what}: {}",
+                    wait.as_millis(),
+                    state_json(&snapshot)
+                ));
+            }
+        }
+    }
+}
+
+impl StudioSmoke {
+    /// Waits until `ui.settings.get` has answered: before that a settings
+    /// write is refused (`ui-settings-not-hydrated`), and a smoke sent at
+    /// launch would race it.
+    async fn settings_ready(&self) -> Result<(), String> {
+        if self.studio.snapshot().settings.hydrated {
+            return Ok(());
+        }
+        wait_for(
+            self.studio.watch(),
+            SETTINGS_WAIT,
+            "the UI settings to load",
+            |snapshot| snapshot.settings.hydrated,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn enable_synthetic_source(&self, params: Map<String, Value>) -> Result<Value, String> {
+        self.settings_ready().await?;
+        let settle = Duration::from_millis(millis(&params, "settleMs", DEFAULT_SETTLE_MS));
+        let snapshot = self.studio.snapshot();
+        if test_pattern(&snapshot) {
+            tokio::time::sleep(settle).await;
+            return Ok(json!({ "enabled": true, "alreadyEnabled": true }));
+        }
+        // The switch is disabled while a session runs (`SyntheticView`).
+        if session_active(snapshot.session.phase) {
+            return Err("Synthetic source toggle is disabled.".to_string());
+        }
+        self.studio
+            .set_test_pattern(true)
+            .await
+            .map_err(|error| format!("The test pattern did not turn on: {error}"))?;
+        wait_for(
+            self.studio.watch(),
+            SWITCH_WAIT,
+            "the synthetic source",
+            test_pattern,
+        )
+        .await
+        .map_err(|_| "Timed out enabling synthetic source.".to_string())?;
+        tokio::time::sleep(settle).await;
+        Ok(json!({ "enabled": true }))
+    }
+
+    async fn record(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", DEFAULT_SESSION_WAIT_MS));
+        match self.studio.start_recording().await {
+            StartOutcome::Started => {}
+            StartOutcome::Refused { message } => {
+                return Err(format!("Record was refused: {message}"));
+            }
+            StartOutcome::Busy => {
+                return Err("Record: a session is active or a start is in flight.".to_string());
+            }
+        }
+        let snapshot = wait_for(self.studio.watch(), wait, "the take to run", |snapshot| {
+            snapshot.session.phase == SessionPhase::Recording
+        })
+        .await?;
+        Ok(json!({ "started": true, "state": state_json(&snapshot) }))
+    }
+
+    async fn stop(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", DEFAULT_SESSION_WAIT_MS));
+        if !self.studio.stop().await {
+            return Err(format!(
+                "Stop failed: {}",
+                state_json(&self.studio.snapshot())
+            ));
+        }
+        let snapshot = wait_for(
+            self.studio.watch(),
+            wait,
+            "the session to end",
+            |snapshot| !session_active(snapshot.session.phase),
+        )
+        .await?;
+        Ok(json!({ "stopped": true, "state": state_json(&snapshot) }))
+    }
+}
+
+impl StudioSmoke {
+    async fn capture_configure(&self, params: Map<String, Value>) -> Result<Value, String> {
+        self.settings_ready().await?;
+        let patch = params
+            .get("config")
+            .filter(|config| config.is_object())
+            .cloned()
+            .ok_or_else(|| "studio-capture-configure needs a config object.".to_string())?;
+        self.studio
+            .update_capture_config(|config| merge_json(config, &patch))
+            .await
+            .map_err(|error| format!("The capture config was not saved: {error}"))?;
+        Ok(json!({ "configured": true, "state": state_json(&self.studio.snapshot()) }))
+    }
+
+    /// `studio-put-setting {key, value}`: one field of the Studio's settings
+    /// (`videorc.settings`) through the Studio's own write, as the renderer's
+    /// `setSettings(current => ({...current, [key]: value}))`. A write from
+    /// outside the app (`ui.settings.set`) is overwritten by the next one the
+    /// Studio makes from what it holds.
+    async fn put_setting(&self, params: Map<String, Value>) -> Result<Value, String> {
+        self.settings_ready().await?;
+        let key = text_param(&params, "key")
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| "studio-put-setting needs a key.".to_string())?
+            .to_string();
+        let value = params
+            .get("value")
+            .cloned()
+            .ok_or_else(|| "studio-put-setting needs a value.".to_string())?;
+        self.studio
+            .update_studio_settings(|settings| settings.set(&key, value.clone()))
+            .await
+            .map_err(|error| format!("The setting was not saved: {}", error.message))?;
+        Ok(json!({ "key": key, "value": value }))
+    }
+
+    /// `__videorcSmokeScenePresets.roomFixtureDevices()` with
+    /// `roomNativeMicrophone(nativeMicrophone)`: the DEV fixture camera and
+    /// microphone (the backend's synthetic `u32::MAX` one, and its alternate,
+    /// when `nativeMicrophone`), seeded into every device list.
+    fn room_fixture_devices(&self, params: &Map<String, Value>) -> Value {
+        let native = params.get("nativeMicrophone").and_then(Value::as_bool) != Some(false);
+        let device = |id: &str, name: &str, kind: DeviceKind| Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            id: id.to_string(),
+            name: name.to_string(),
+            kind,
+            status: DeviceStatus::Available,
+            detail: None,
+            width: None,
+            height: None,
+        };
+        let mut fixtures = vec![
+            device("parity-camera", "Parity camera", DeviceKind::Camera),
+            device(
+                if native {
+                    "microphone:coreaudio:4294967295"
+                } else {
+                    "parity-microphone"
+                },
+                "Parity microphone",
+                DeviceKind::Microphone,
+            ),
+        ];
+        if native {
+            fixtures.push(device(
+                "microphone:coreaudio:4294967294",
+                "Alternate parity microphone",
+                DeviceKind::Microphone,
+            ));
+        }
+        let ids: Vec<String> = fixtures.iter().map(|device| device.id.clone()).collect();
+        self.studio.seed_room_fixture_devices(fixtures);
+        json!({ "seeded": ids })
+    }
+
+    /// Plan 260 C4: synthetic talk-show room for the screen gallery.
+    async fn gallery_seed_show_stage(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let kind = text_param(&params, "kind").unwrap_or("open");
+        let kind = crate::studio::gallery_show_stage::GalleryShowStage::parse(kind)
+            .ok_or_else(|| {
+                format!(
+                    "gallery-seed-show-stage kind must be none, closed, open, screens or host-camera-off (got {kind})."
+                )
+            })?;
+        self.studio.seed_gallery_show_stage(kind).await;
+        Ok(json!({
+            "seeded": true,
+            "kind": kind.as_str(),
+            "previewReplaced": !matches!(
+                kind,
+                crate::studio::gallery_show_stage::GalleryShowStage::None
+                    | crate::studio::gallery_show_stage::GalleryShowStage::Closed
+            ),
+        }))
+    }
+
+    /// Plan 260 C4: arm YouTube Vertical so the Studio's Vertical stream
+    /// slot shows (as the Electron baseline's `setVerticalLeg`).
+    async fn gallery_seed_vertical_stream(
+        &self,
+        params: Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.settings_ready().await?;
+        let on = params.get("on").and_then(Value::as_bool).unwrap_or(true);
+        self.studio
+            .update_capture_config(|config| {
+                if let Some(obj) = config.as_object_mut() {
+                    obj.insert("streamEnabled".into(), json!(on));
+                }
+                if let Some(streaming) = config.get_mut("streaming").and_then(|v| v.as_object_mut())
+                {
+                    streaming.insert("enabled".into(), json!(on));
+                    if let Some(targets) =
+                        streaming.get_mut("targets").and_then(|v| v.as_array_mut())
+                    {
+                        for target in targets.iter_mut() {
+                            let id = target.get("id").and_then(|v| v.as_str());
+                            if id == Some("youtube-vertical")
+                                && let Some(entry) = target.as_object_mut()
+                            {
+                                entry.insert("enabled".into(), json!(on));
+                            }
+                        }
+                        let enabled: Vec<Value> = targets
+                            .iter()
+                            .filter(|t| t.get("enabled").and_then(|v| v.as_bool()) == Some(true))
+                            .filter_map(|t| t.get("id").cloned())
+                            .collect();
+                        streaming.insert("enabledTargetIds".into(), json!(enabled));
+                    }
+                }
+            })
+            .await
+            .map_err(|error| format!("Vertical stream seed failed: {error}"))?;
+        Ok(json!({ "seeded": true, "on": on }))
+    }
+
+    /// `studio-performance-check {displayWidth?, displayHeight?}`: "Check
+    /// this computer" as the Output page starts it (`requestPerformanceCheck`
+    /// through `Studio::run_performance_check`, the Clips ring stepping
+    /// aside). It answers once the run is asked for; the smoke follows
+    /// `performance.check.progress` / `.completed` from the backend.
+    fn performance_check(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let side = |key: &str| params.get(key).and_then(Value::as_u64).map(|v| v as u32);
+        let display = side("displayWidth").zip(side("displayHeight"));
+        let snapshot = self.studio.snapshot();
+        let separate = snapshot.settings.capture_doc["separateSourceRecordings"]["enabled"]
+            .as_bool()
+            .unwrap_or(false);
+        let run = crate::studio::performance_check::ceiling(
+            &snapshot.settings.capture.video,
+            display,
+            separate,
+        );
+        let answer = json!({
+            "started": true,
+            "ceilingWidth": run.ceiling_width,
+            "ceilingHeight": run.ceiling_height,
+            "ceilingFps": run.ceiling_fps,
+        });
+        let studio = self.studio.clone();
+        tokio::spawn(async move {
+            if let Err(error) = studio.run_performance_check(run).await {
+                // The smoke's own output: it names a check that never completes.
+                eprintln!("[smoke] studio-performance-check: {error}");
+            }
+        });
+        Ok(answer)
+    }
+
+    fn replay_buffer(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let armed = params
+            .get("armed")
+            .or_else(|| params.get("enabled"))
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "studio-replay-buffer needs armed: true or false.".to_string())?;
+        let seconds = params
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .map(|seconds| seconds.clamp(1, 3600) as u32);
+        self.studio.set_clips_for_run(armed, seconds);
+        Ok(json!({ "armed": armed, "seconds": seconds }))
+    }
+}
+
+impl StudioSmoke {
+    /// The device list, once `devices.list` answered, waiting up to `wait`
+    /// for a device `pick` accepts.
+    async fn wait_for_device(
+        &self,
+        wait: Duration,
+        what: &str,
+        pick: impl Fn(&[Device]) -> Option<Device>,
+    ) -> Result<Device, String> {
+        let snapshot = wait_for(self.studio.watch(), wait, what, |snapshot| {
+            snapshot.sources.devices_known && pick(&snapshot.sources.devices.devices).is_some()
+        })
+        .await?;
+        pick(&snapshot.sources.devices.devices).ok_or_else(|| format!("{what}: none."))
+    }
+
+    async fn select_screen(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", 15_000));
+        let settle = Duration::from_millis(millis(&params, "settleMs", 1000));
+        let wanted = text_param(&params, "sourceId").map(str::to_string);
+        let what = match &wanted {
+            Some(id) => format!("Screen source {id} is not available to select"),
+            None => "No available ScreenCaptureKit screen/window source to select".to_string(),
+        };
+        let device = self
+            .wait_for_device(wait, &what, |devices| {
+                pick_device(
+                    devices,
+                    &[DeviceKind::Screen, DeviceKind::Window],
+                    wanted.as_deref(),
+                    |device| device.id.contains("screencapturekit") || !cfg!(target_os = "macos"),
+                )
+                .cloned()
+            })
+            .await
+            .map_err(|_| format!("{what}."))?;
+        // A real screen replaces the test pattern, as Electron's hook does.
+        if test_pattern(&self.studio.snapshot()) {
+            self.studio
+                .set_test_pattern(false)
+                .await
+                .map_err(|error| format!("The test pattern did not turn off: {error}"))?;
+        }
+        self.studio
+            .select_source_device(SourceKind::Capture, Some(&device.id))
+            .await?;
+        tokio::time::sleep(settle).await;
+        let kind = if device.kind == DeviceKind::Window {
+            "window"
+        } else {
+            "screen"
+        };
+        Ok(json!({ "id": device.id, "kind": kind }))
+    }
+
+    async fn select_camera(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", 10_000));
+        let settle = Duration::from_millis(millis(&params, "settleMs", 600));
+        if params.get("off").and_then(Value::as_bool) == Some(true) {
+            self.studio
+                .select_source_device(SourceKind::Camera, None)
+                .await?;
+            tokio::time::sleep(settle).await;
+            return Ok(json!({ "cameraId": null, "cameraOff": true }));
+        }
+        let wanted = text_param(&params, "cameraId").map(str::to_string);
+        let device = self
+            .wait_for_device(wait, "No camera device available to select", |devices| {
+                pick_device(devices, &[DeviceKind::Camera], wanted.as_deref(), |_| true).cloned()
+            })
+            .await
+            .map_err(|_| "No camera device available to select.".to_string())?;
+        self.studio
+            .select_source_device(SourceKind::Camera, Some(&device.id))
+            .await?;
+        tokio::time::sleep(settle).await;
+        Ok(json!({ "cameraId": device.id }))
+    }
+
+    /// The microphone switched the way its picker switches it, live in a
+    /// session (Electron's `roomMicrophoneSelect`: `switchSourceDeviceLive`).
+    /// `{microphoneId?}` picks that one, else the first; `{off: true}` picks
+    /// none.
+    async fn select_microphone(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", 10_000));
+        let settle = Duration::from_millis(millis(&params, "settleMs", 600));
+        if params.get("off").and_then(Value::as_bool) == Some(true) {
+            self.studio
+                .select_source_device(SourceKind::Microphone, None)
+                .await?;
+            tokio::time::sleep(settle).await;
+            return Ok(json!({ "microphoneId": null }));
+        }
+        let wanted = text_param(&params, "microphoneId").map(str::to_string);
+        let device = self
+            .wait_for_device(wait, "No microphone available to select", |devices| {
+                pick_device(
+                    devices,
+                    &[DeviceKind::Microphone],
+                    wanted.as_deref(),
+                    |_| true,
+                )
+                .cloned()
+            })
+            .await
+            .map_err(|_| "No microphone available to select.".to_string())?;
+        self.studio
+            .select_source_device(SourceKind::Microphone, Some(&device.id))
+            .await?;
+        tokio::time::sleep(settle).await;
+        Ok(json!({ "microphoneId": device.id }))
+    }
+
+    /// The microphone row's mute (Electron's `microphone('mute' |
+    /// 'unmute')`: `requestRemoteMicrophoneMute`). `{muted: bool}`; answers
+    /// whether it landed, refusing by name when it didn't.
+    async fn microphone_mute(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let muted = params
+            .get("muted")
+            .and_then(Value::as_bool)
+            .ok_or("studio-microphone-mute needs muted (true or false).")?;
+        if !self.studio.request_microphone_mute(muted).await {
+            return Err(format!(
+                "The microphone {} did not land (the session refused it, or its state is unknown).",
+                if muted { "mute" } else { "unmute" }
+            ));
+        }
+        Ok(json!({ "muted": muted }))
+    }
+
+    async fn select_camera_shape(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let shape = text_param(&params, "shape").unwrap_or("circle").to_string();
+        let settle = Duration::from_millis(millis(&params, "settleMs", DEFAULT_SETTLE_MS));
+        let patch = camera_shape_patch(&shape);
+        if !self.studio.apply_camera_preset(patch, false).await {
+            return Err(format!("Could not apply camera shape {shape}."));
+        }
+        let shown = |snapshot: &StudioSnapshot| {
+            snapshot.settings.capture_doc["layout"]["cameraShape"].as_str() == Some(shape.as_str())
+        };
+        if !shown(&self.studio.snapshot()) {
+            wait_for(
+                self.studio.watch(),
+                SWITCH_WAIT,
+                &format!("camera shape {shape} to become active"),
+                shown,
+            )
+            .await?;
+        }
+        tokio::time::sleep(settle).await;
+        Ok(json!({
+            "shape": shape,
+            "pressed": true,
+            "editModeActivated": false,
+            "label": shape,
+        }))
+    }
+
+    async fn select_layout_preset(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let preset = text_param(&params, "preset")
+            .unwrap_or("screen-only")
+            .to_string();
+        let settle = Duration::from_millis(millis(&params, "settleMs", 600));
+        let shown = |snapshot: &StudioSnapshot| {
+            serde_json::to_value(&snapshot.settings.capture.layout.layout_preset).ok()
+                == Some(Value::String(preset.clone()))
+        };
+        if !shown(&self.studio.snapshot()) {
+            // A 9:16 layout needs the 9:16 orientation first, as Electron's
+            // command switches it before it presses the button.
+            let vertical = preset.starts_with("vertical-");
+            if !self.studio.apply_layout_preset(&preset).await
+                && !(self.studio.switch_orientation(vertical).await
+                    && self.studio.apply_layout_preset(&preset).await)
+            {
+                // Electron's words: a layout it knows but won't take is
+                // disabled; a name it doesn't know isn't found.
+                let known = serde_json::from_value::<videorc_protocol::LayoutPreset>(
+                    Value::String(preset.clone()),
+                )
+                .is_ok();
+                return Err(if known {
+                    format!("Layout preset {preset} is disabled.")
+                } else {
+                    format!("Could not find layout preset {preset}.")
+                });
+            }
+            wait_for(
+                self.studio.watch(),
+                SWITCH_WAIT * 2,
+                &format!("layout preset {preset} to become active"),
+                shown,
+            )
+            .await?;
+        }
+        tokio::time::sleep(settle).await;
+        Ok(json!({ "preset": preset, "pressed": true, "disabled": false }))
+    }
+
+    async fn scene_save(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let name = text_param(&params, "name")
+            .ok_or("studio-scene-save needs a name.")?
+            .to_string();
+        let update = text_param(&params, "updateId").map(str::to_string);
+        let snapshot = self.studio.snapshot();
+        let library = snapshot
+            .scenes
+            .library
+            .as_ref()
+            .ok_or("The scene library has not loaded.")?;
+        if snapshot.scenes.read_only {
+            return Err("The scene library is read-only.".into());
+        }
+        let template_id = update.as_deref().unwrap_or(&library.on_stream_id);
+        let template = library
+            .scenes
+            .iter()
+            .find(|scene| scene.id == template_id)
+            .or_else(|| library.scenes.first())
+            .ok_or("There is no scene to save from.")?;
+        if update.is_some() && template.id != template_id {
+            return Err(format!("No scene {template_id} to update."));
+        }
+        let visual = self
+            .studio
+            .working_scene_visual()
+            .ok_or("The look on stream cannot be saved yet.")?;
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let id = update
+            .clone()
+            .unwrap_or_else(|| format!("scene-{}", uuid::Uuid::new_v4()));
+        let saved = SavedScene {
+            id: id.clone(),
+            name,
+            created_at: if update.is_some() {
+                template.created_at.clone()
+            } else {
+                now.clone()
+            },
+            updated_at: now,
+            visual,
+            audio: update.as_ref().and(template.audio.clone()),
+            cloud: update.as_ref().and(template.cloud.clone()),
+        };
+        let scene = scene_from_saved(&saved, template);
+        let stored = if update.is_some() {
+            self.studio.edit_scene(&scene, None).await
+        } else {
+            self.studio
+                .insert_scenes(&[scene], None, &std::collections::HashMap::new())
+                .await
+        };
+        if !stored {
+            return Err(format!(
+                "The scene was not saved: {}",
+                self.studio.snapshot().last_error.unwrap_or_default()
+            ));
+        }
+        let applied = self.studio.apply_saved_scene_by_id(&id).await;
+        Ok(json!({ "id": id, "saved": true, "applied": applied }))
+    }
+
+    async fn scene_apply(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let id = text_param(&params, "id")
+            .ok_or("studio-scene-apply needs an id.")?
+            .to_string();
+        if params.get("wait").and_then(Value::as_bool) == Some(false) {
+            // smart-scenes' timed switches: the request time is the caller's,
+            // and the apply runs on.
+            let studio = self.studio.clone();
+            tokio::spawn(async move {
+                studio.apply_saved_scene_by_id(&id).await;
+            });
+            return Ok(json!({ "requested": true }));
+        }
+        let wait = Duration::from_millis(millis(&params, "timeoutMs", DEFAULT_SESSION_WAIT_MS));
+        if !self.studio.apply_saved_scene_by_id(&id).await {
+            return Err(format!(
+                "Scene {id} did not go on stream: {}",
+                self.studio.snapshot().last_error.unwrap_or_default()
+            ));
+        }
+        let snapshot = wait_for(
+            self.studio.watch(),
+            wait,
+            "the scene on stream",
+            |snapshot| {
+                snapshot.scenes.on_stream_id.as_deref() == Some(id.as_str())
+                    && snapshot.scenes.pending_scene_id.is_none()
+            },
+        )
+        .await?;
+        Ok(json!({ "applied": true, "state": scenes_json(&snapshot) }))
+    }
+
+    async fn scene_delete(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let id = text_param(&params, "id").ok_or("studio-scene-delete needs an id.")?;
+        if !self.studio.delete_scene(id).await {
+            return Err(format!("Scene {id} was not deleted."));
+        }
+        Ok(json!({ "deleted": true, "state": scenes_json(&self.studio.snapshot()) }))
+    }
+
+    async fn scene_layout(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let patch = params
+            .get("patch")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or("studio-scene-layout needs a patch object.")?;
+        if !self.studio.apply_camera_preset(patch, false).await {
+            return Err("The layout change was refused.".into());
+        }
+        Ok(json!({ "applied": true, "state": scenes_json(&self.studio.snapshot()) }))
+    }
+
+    async fn scene_background(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let background = match params.get("background") {
+            None | Some(Value::Null) => None,
+            Some(background) if background.is_object() => Some(background),
+            Some(_) => return Err("studio-scene-background takes an object or null.".into()),
+        };
+        if !self.studio.set_working_background(background).await {
+            return Err("The background did not apply.".into());
+        }
+        Ok(json!({ "applied": true, "state": scenes_json(&self.studio.snapshot()) }))
+    }
+}
+
+/// `studio-privacy-state`'s answer: the saved privacy settings.
+fn privacy_json(snapshot: &StudioSnapshot) -> Value {
+    serde_json::to_value(&snapshot.settings.families.privacy).unwrap_or(Value::Null)
+}
+
+fn scenes_param(params: &Map<String, Value>, key: &str) -> Result<Vec<Scene>, String> {
+    let raw: Vec<&Value> = match params.get(key) {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(item @ Value::Object(_)) => vec![item],
+        _ => return Err(format!("{key} must be a scene or a list of scenes.")),
+    };
+    raw.into_iter()
+        .map(|item| normalize_scene(item).map_err(|reason| format!("{key}: {reason}")))
+        .collect()
+}
+
+impl StudioSmoke {
+    async fn scene_insert(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let scenes = scenes_param(&params, "scenes")?;
+        let hints: std::collections::HashMap<String, String> = params
+            .get("windowHints")
+            .and_then(Value::as_object)
+            .map(|hints| {
+                hints
+                    .iter()
+                    .filter_map(|(id, hint)| Some((id.clone(), hint.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !self
+            .studio
+            .insert_scenes(&scenes, text_param(&params, "afterId"), &hints)
+            .await
+        {
+            return Err(format!(
+                "The scenes were not added: {}",
+                self.studio.snapshot().last_error.unwrap_or_default()
+            ));
+        }
+        Ok(json!({ "inserted": scenes.len(), "state": scenes_json(&self.studio.snapshot()) }))
+    }
+
+    async fn scene_edit(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let scene = scenes_param(&params, "scene")?
+            .into_iter()
+            .next()
+            .ok_or("studio-scene-edit needs a scene.")?;
+        if !self
+            .studio
+            .edit_scene(&scene, text_param(&params, "windowHint"))
+            .await
+        {
+            return Err(format!("Scene {} was not saved.", scene.id));
+        }
+        Ok(json!({ "edited": true, "state": scenes_json(&self.studio.snapshot()) }))
+    }
+
+    async fn scene_move(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let id = text_param(&params, "id").ok_or("studio-scene-move needs an id.")?;
+        let to = params
+            .get("toIndex")
+            .and_then(Value::as_u64)
+            .ok_or("studio-scene-move needs toIndex.")? as usize;
+        if !self.studio.move_scene(id, to).await {
+            return Err(format!("Scene {id} did not move."));
+        }
+        Ok(json!({ "moved": true, "state": scenes_json(&self.studio.snapshot()) }))
+    }
+
+    /// A scene key as the global shortcut runs it; answered at once, the
+    /// switch runs on (a key press never waits for its scene).
+    fn shortcut(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let action = text_param(&params, "action")
+            .ok_or("studio-shortcut needs an action.")?
+            .to_string();
+        // The microphone's global key (`apps/videorc/src/app/hotkeys.rs`
+        // `"mic-toggle"`, Electron's `shortcut('mic-toggle')`): the same
+        // toggle the key runs.
+        if action == "mic-toggle" {
+            let studio = self.studio.clone();
+            tokio::spawn(async move {
+                studio
+                    .set_microphone_muted(crate::studio::MicrophoneMode::Toggle)
+                    .await;
+            });
+            return Ok(json!({ "action": action }));
+        }
+        let snapshot = self.studio.snapshot();
+        let ids: Vec<&str> = snapshot
+            .scenes
+            .scenes
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        let id = scene_for_action(&action, &ids, snapshot.scenes.on_stream_id.as_deref())
+            .ok_or_else(|| format!("studio-shortcut: {action} names no scene."))?;
+        let studio = self.studio.clone();
+        let scene = id.clone();
+        tokio::spawn(async move {
+            studio.apply_saved_scene_by_id(&scene).await;
+        });
+        Ok(json!({ "action": action, "sceneId": id }))
+    }
+
+    async fn privacy_add_app(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let bundle =
+            text_param(&params, "bundleId").ok_or("studio-privacy-add-app needs a bundleId.")?;
+        let name = text_param(&params, "name").unwrap_or(bundle);
+        let current = self.studio.snapshot().settings.families.privacy.clone();
+        let next = add_password_manager(&current, bundle, name);
+        self.studio
+            .set_privacy_settings(&next)
+            .await
+            .map_err(|error| format!("The password manager was not added: {error}"))?;
+        Ok(privacy_json(&self.studio.snapshot()))
+    }
+
+    /// Hide screen and Show screen as the streamer's own (`reason: you`).
+    async fn screen_privacy(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let hidden = params
+            .get("hidden")
+            .and_then(Value::as_bool)
+            .ok_or("studio-screen-privacy needs hidden: true or false.")?;
+        let backend = self.studio.backend();
+        let answer = if hidden {
+            backend
+                .request(
+                    "screen.hide",
+                    json!({ "reason": crate::protocol::ScreenPrivacyReason::You }),
+                )
+                .await
+        } else {
+            backend.request("screen.show", Value::Null).await
+        };
+        answer.map_err(|error| format!("Hide screen: {error}"))
+    }
+}
+
+impl SmokeCommandHandler for StudioSmoke {
+    fn handles(&self, command: &str) -> bool {
+        STUDIO_SMOKE_COMMANDS.contains(&command)
+    }
+
+    fn run<'a>(&'a self, command: &'a str, params: Map<String, Value>) -> CommandFuture<'a> {
+        Box::pin(async move {
+            match command {
+                "enable-synthetic-source" => self.enable_synthetic_source(params).await,
+                "gallery-seed-show-stage" => self.gallery_seed_show_stage(params).await,
+                "gallery-seed-vertical-stream" => self.gallery_seed_vertical_stream(params).await,
+                "scheduled-state" => Ok(scheduled_state_json(&self.studio.scheduled_now())),
+                "scheduled-mutate" => {
+                    let action = params
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .ok_or("scheduled-mutate needs an action.")?;
+                    let fields = params
+                        .get("params")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .ok_or("scheduled-mutate needs object params.")?;
+                    self.studio
+                        .scheduled_mutate(action, fields)
+                        .await
+                        .map_err(|error| format!("{error}"))
+                }
+                "studio-go-live" => {
+                    match params
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("state")
+                    {
+                        "open" => self.studio.open_go_live().await,
+                        "confirm" => self.studio.confirm_go_live().await,
+                        "cancel" => self.studio.cancel_go_live().await,
+                        "state" => {}
+                        _ => {
+                            return Err(
+                                "studio-go-live action must be open, confirm, cancel or state."
+                                    .into(),
+                            );
+                        }
+                    }
+                    let state = self.studio.go_live_now();
+                    Ok(json!({ "open": state.open, "pending": state.pending,
+                        "session": state_json(&self.studio.snapshot()),
+                        "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
+                }
+                "studio-state" => Ok(state_json(&self.studio.snapshot())),
+                "studio-record" => self.record(params).await,
+                "studio-stop" => self.stop(params).await,
+                "studio-capture-configure" => self.capture_configure(params).await,
+                "studio-replay-buffer" => self.replay_buffer(params),
+                "studio-room-fixture-devices" => Ok(self.room_fixture_devices(&params)),
+                "studio-put-setting" => self.put_setting(params).await,
+                "studio-performance-check" => self.performance_check(params),
+                "select-screen-device" => self.select_screen(params).await,
+                "select-camera-device" => self.select_camera(params).await,
+                "select-microphone-device" => self.select_microphone(params).await,
+                "studio-microphone-mute" => self.microphone_mute(params).await,
+                "select-camera-shape" => self.select_camera_shape(params).await,
+                "select-layout-preset" => self.select_layout_preset(params).await,
+                "studio-scenes-state" => Ok(scenes_json(&self.studio.snapshot())),
+                "preview-surface-scene-state" => Ok(surface_scene_json(&self.studio.snapshot())),
+                "studio-scene-save" => self.scene_save(params).await,
+                "studio-scene-apply" => self.scene_apply(params).await,
+                "studio-scene-delete" => self.scene_delete(params).await,
+                "studio-scene-layout" => self.scene_layout(params).await,
+                "studio-scene-background" => self.scene_background(params).await,
+                "studio-scene-insert" => self.scene_insert(params).await,
+                "studio-scene-edit" => self.scene_edit(params).await,
+                "studio-scene-move" => self.scene_move(params).await,
+                "studio-shortcut" => self.shortcut(params),
+                "studio-privacy-state" => Ok(privacy_json(&self.studio.snapshot())),
+                "studio-privacy-add-app" => self.privacy_add_app(params).await,
+                "studio-screen-privacy" => self.screen_privacy(params).await,
+                other => Err(format!("The Studio smoke handler does not take {other}.")),
+            }
+        })
+    }
+}
+
+/// Only the saved-event selection needed by the smoke, never ingest keys,
+/// account credentials or arbitrary capture settings.
+fn scheduled_selection_json(capture: &Value) -> Value {
+    let targets: Vec<_> = capture["streaming"]["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|target| {
+            json!({ "id": target["id"], "enabled": target["enabled"],
+            "scheduledEventId": target["scheduledEventId"] })
+        })
+        .collect();
+    json!({ "streamEnabled": capture["streamEnabled"], "streaming": {
+        "enabled": capture["streaming"]["enabled"], "targets": targets } })
+}
+
+/// The renderer hook's fields, read from the same owner as Upcoming.
+fn scheduled_state_json(state: &crate::studio::scheduled::ScheduledState) -> Value {
+    json!({ "events": state.events, "capabilities": state.capabilities,
+        "busy": state.pending, "loading": !state.loaded, "refreshing": state.refreshing,
+        "error": state.error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_live_smoke_exposes_selection_without_stream_credentials() {
+        let capture = json!({ "streamEnabled": true, "microphoneId": "private-device",
+            "streaming": { "enabled": true, "targets": [{ "id": "youtube", "enabled": true,
+                "scheduledEventId": "show", "streamKey": "secret-key", "serverUrl": "private-url" }] } });
+        let selection = scheduled_selection_json(&capture);
+        assert_eq!(
+            selection,
+            json!({ "streamEnabled": true, "streaming": { "enabled": true,
+            "targets": [{ "id": "youtube", "enabled": true, "scheduledEventId": "show" }] } })
+        );
+        for private in ["private-device", "secret-key", "private-url"] {
+            assert!(!selection.to_string().contains(private));
+        }
+    }
+
+    #[test]
+    fn scheduled_snapshot_keeps_loading_pending_and_provider_errors() {
+        let mut state = crate::studio::scheduled::ScheduledState::default();
+        assert_eq!(scheduled_state_json(&state)["loading"], true);
+        state.loaded = true;
+        state.pending.push("show-1".into());
+        state.refreshing = true;
+        state.error = Some("Provider revision conflict".into());
+        let before = state.clone();
+        let answer = scheduled_state_json(&state);
+        assert_eq!(answer["loading"], false);
+        assert_eq!(answer["busy"], json!(["show-1"]));
+        assert_eq!(answer["refreshing"], true);
+        assert_eq!(answer["error"], "Provider revision conflict");
+        assert_eq!(
+            state, before,
+            "a smoke read must not refresh or mutate Upcoming"
+        );
+    }
+
+    #[test]
+    fn it_takes_only_studio_commands() {
+        for command in STUDIO_SMOKE_COMMANDS {
+            assert!(super::super::STUDIO_COMMANDS.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_patch_merges_objects_and_replaces_the_rest() {
+        let mut config = json!({"video": {"fps": 30, "width": 1920}, "recordEnabled": false});
+        merge_json(
+            &mut config,
+            &json!({"video": {"fps": 60}, "recordEnabled": true, "layout": {"layoutPreset": "screen-only"}}),
+        );
+        assert_eq!(
+            config,
+            json!({
+                "video": {"fps": 60, "width": 1920},
+                "recordEnabled": true,
+                "layout": {"layoutPreset": "screen-only"}
+            })
+        );
+    }
+
+    fn device(id: &str, kind: &str, status: &str) -> Device {
+        serde_json::from_value(json!({"id": id, "name": id, "kind": kind, "status": status}))
+            .expect("a device")
+    }
+
+    #[test]
+    fn a_picker_takes_the_named_device_or_the_first_available_one() {
+        let devices = vec![
+            device("camera:busy", "camera", "unavailable"),
+            device("camera:a", "camera", "available"),
+            device("screen:screencapturekit:1", "screen", "available"),
+            device("window:screencapturekit:9", "window", "permission-required"),
+        ];
+        let camera = pick_device(&devices, &[DeviceKind::Camera], None, |_| true);
+        assert_eq!(camera.map(|device| device.id.as_str()), Some("camera:a"));
+        assert!(
+            pick_device(&devices, &[DeviceKind::Camera], Some("camera:busy"), |_| {
+                true
+            })
+            .is_none()
+        );
+        let screens = [DeviceKind::Screen, DeviceKind::Window];
+        let screen = pick_device(&devices, &screens, None, |device| {
+            device.id.contains("screencapturekit")
+        });
+        assert_eq!(
+            screen.map(|device| device.id.as_str()),
+            Some("screen:screencapturekit:1")
+        );
+        assert!(
+            pick_device(
+                &devices,
+                &screens,
+                Some("window:screencapturekit:9"),
+                |_| true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn waits_are_capped() {
+        let mut params = Map::new();
+        params.insert("timeoutMs".into(), json!(u64::MAX));
+        assert_eq!(millis(&params, "timeoutMs", 1), MAX_WAIT_MS);
+        assert_eq!(millis(&Map::new(), "settleMs", 600), 600);
+    }
+
+    #[test]
+    fn only_idle_and_failed_are_not_a_running_session() {
+        assert!(!session_active(SessionPhase::Idle));
+        assert!(!session_active(SessionPhase::Failed));
+        assert!(session_active(SessionPhase::Starting));
+        assert!(session_active(SessionPhase::Recording));
+        assert!(session_active(SessionPhase::Stopping));
+    }
+}

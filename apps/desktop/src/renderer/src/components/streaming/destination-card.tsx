@@ -1,3 +1,4 @@
+import { useLocalTime } from '@/lib/local-time'
 import { StreamQualityControl } from './stream-quality-control'
 import { streamQualityOverride } from '@/lib/output-quality'
 import {
@@ -257,6 +258,7 @@ export function DestinationCard({
   onAuthorizeXLive: () => Promise<void>
   onSelectYouTubeChannel: (channelId: string, accountId?: string) => Promise<void>
 }): ReactElement {
+  useLocalTime()
   const fullUrl = target.urlMode === 'full-url'
   const nativeDestination = target.platform !== 'custom'
   const platformName = metadataPlatformLabel(target.platform)
@@ -684,7 +686,7 @@ export function DestinationCard({
                   <Button
                     className="w-fit"
                     disabled={disabled}
-                    variant="ghost"
+                    variant="outline"
                     onClick={() => void onRestorePreviousStreamKey(target.id)}
                   >
                     <ResetIcon />
@@ -1216,7 +1218,7 @@ function OAuthAccountPanel({
           </Button>
         ) : null}
         {shared ? null : (
-          <Button disabled={disabled} variant="ghost" onClick={() => setDisconnectOpen(true)}>
+          <Button disabled={disabled} variant="outline" onClick={() => setDisconnectOpen(true)}>
             <SignOutIcon data-icon="inline-start" weight="bold" />
             Disconnect
           </Button>
@@ -1340,7 +1342,7 @@ function OAuthAccountPanel({
             </Badge>
             <Button
               disabled={disabled || xNativeCapabilityLoading}
-              variant="ghost"
+              variant="outline"
               onClick={() => void onRefreshXNativeCapability(account.accountId)}
             >
               <SyncIcon data-icon="inline-start" weight="bold" />

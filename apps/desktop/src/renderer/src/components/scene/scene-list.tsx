@@ -67,7 +67,7 @@ export function SceneList({
             className={cn(sceneEditMode && 'invisible')}
             data-testid="scene-edit"
             disabled={sceneEditMode}
-            variant="ghost"
+            variant="outline"
             onClick={onEditScene}
           >
             {EDIT_SCENE_LABEL}
@@ -124,7 +124,12 @@ export function SceneList({
       {/* Why some scenes can't be chosen, once, under the list (D9), as in Studio. */}
       <SceneGalleryReason
         action={
-          <Button size="xs" variant="ghost" onClick={() => openWorkspaceTab('sources')}>
+          <Button
+            className="text-foreground"
+            size="xs"
+            variant="outline"
+            onClick={() => openWorkspaceTab('sources')}
+          >
             Open Sources
           </Button>
         }

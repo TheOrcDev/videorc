@@ -24,9 +24,10 @@ import {
   statSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 
 import './smoke-env.mjs'
+import { requireAppRunLock } from './app-run-lock.mjs'
 import {
   acquireHostSmokeLock,
   waitForHostMemory,
@@ -349,6 +350,51 @@ function smokeEnvValue(env, name) {
 }
 
 /**
+ * Plan 260 S2.5 (from plan 220 S2.5b): which app the launcher runs.
+ * `VIDEORC_APP=electron` (the default, also when unset or empty) is the dev
+ * chain; `VIDEORC_APP=gpui` is the GPUI app (`apps/videorc`, plan 260 S2.1).
+ * It is the one switch every launcher-based smoke honours. Any other value is
+ * refused by name rather than silently running Electron.
+ */
+export function smokeAppKind(env = process.env) {
+  const value = env.VIDEORC_APP
+  if (value === undefined || value === '' || value === 'electron') return 'electron'
+  if (value === 'gpui') return 'gpui'
+  throw new Error(
+    `VIDEORC_APP must be "electron" (the default) or "gpui", not ${JSON.stringify(value)}.`
+  )
+}
+
+/** Whether the smokes drive the GPUI app (`VIDEORC_APP=gpui`). */
+export function smokeAppIsGpui(env = process.env) {
+  return smokeAppKind(env) === 'gpui'
+}
+
+/**
+ * Why `launchDevApp` must not start the app `VIDEORC_APP` names, or null.
+ * Both apps launch now (plan 260 Phase 3 gave the GPUI app its path); an
+ * unknown `VIDEORC_APP` still throws in `smokeAppKind`. Pure for the unit
+ * test.
+ */
+export function smokeAppLaunchRefusal(env = {}, processEnv = process.env) {
+  smokeAppKind({ ...processEnv, ...env })
+  return null
+}
+
+/**
+ * The GPUI app's dev binary (`cargo build -p videorc-app`), in the profile
+ * the backend is built in, so the app finds its backend beside it.
+ * VIDEORC_GPUI_APP_BINARY names a prebuilt one instead (the compile
+ * sentinel's `~/cloud-test/gpui-builds/latest/Videorc`, its backend beside
+ * it), and then nothing is built.
+ */
+export function gpuiAppBinaryPath({ env = process.env, platform = process.platform } = {}) {
+  if (env?.VIDEORC_GPUI_APP_BINARY) return env.VIDEORC_GPUI_APP_BINARY
+  const profile = env?.VIDEORC_DEV_BACKEND_PROFILE === 'release' ? 'release' : 'debug'
+  return join(repoRoot, 'target', profile, platform === 'win32' ? 'Videorc.exe' : 'Videorc')
+}
+
+/**
  * Launch the dev app and resolve with the parsed handshake connections.
  *
  * @param {object} options
@@ -367,12 +413,14 @@ function smokeEnvValue(env, name) {
  */
 // Environment the backend honours only in debug builds (`cfg!(debug_assertions)`):
 // the fake API origins (discord_announce/client.rs, youtube_quota.rs,
-// videorc_api.rs) and the mock account (account.rs). A release dev backend
-// ignores them: it sends the smoke's fixture webhook, token or calls to the
-// real service instead of the local fake, or runs signed out.
+// videorc_api.rs, and chat_images.rs's fake chat image CDN) and the mock
+// account (account.rs). A release dev backend ignores them: it sends the
+// smoke's fixture webhook, token or calls to the real service (or fetches the
+// real chat image CDNs) instead of the local fake, or runs signed out.
 export const DEBUG_ONLY_BACKEND_ENV = Object.freeze({
   VIDEORC_DISCORD_API_BASE_URL: 'calls the real service',
   VIDEORC_YOUTUBE_API_BASE_URL: 'calls the real service',
+  VIDEORC_CHAT_IMAGE_FAKE_ORIGIN: 'fetches the real chat image CDNs',
   VIDEORC_API_BASE_URL: 'calls the real Videorc API',
   VIDEORC_MOCK_ACCOUNT: 'runs signed out'
 })
@@ -408,6 +456,7 @@ export async function prepareSmokeLaunch({
     }
   },
   buildSlot = withBuildSlot,
+  appRunLock = requireAppRunLock,
   hostLock = acquireHostSmokeLock,
   memory = waitForHostMemory,
   live = waitWhileVideorcLive
@@ -415,6 +464,8 @@ export async function prepareSmokeLaunch({
   const options = { env, log: onLine }
   await live(options)
   if (dev && env.VIDEORC_SMOKE_SKIP_PREBUILD !== '1') await buildSlot(prebuild, options)
+  // Built before it is taken: never compile while holding the app-run lock.
+  await appRunLock({ env, lane: env.VIDEORC_LANE || basename(process.argv[1] ?? 'smoke') })
   await hostLock(options)
   await memory(options)
 }
@@ -429,13 +480,19 @@ export async function launchDevApp({
   skipPrebuild = false,
   spawnSpec: requestedSpawnSpec
 } = {}) {
+  const appRefusal = smokeAppLaunchRefusal(env)
+  if (appRefusal) return Promise.reject(new Error(appRefusal))
   const fakeOriginRefusal = requestedSpawnSpec ? null : releaseBackendFakeOriginRefusal(env)
   if (fakeOriginRefusal) return Promise.reject(new Error(fakeOriginRefusal))
   // `skipPrebuild`: the caller built the backend already (`prebuildDevBackend`,
   // the cloud smoke); the host lock, the memory wait and the live wait still
   // run.
+  // A prebuilt GPUI app (VIDEORC_GPUI_APP_BINARY) needs no cargo build.
+  const prebuiltGpui =
+    smokeAppIsGpui({ ...process.env, ...env }) &&
+    Boolean({ ...process.env, ...env }.VIDEORC_GPUI_APP_BINARY)
   await prepareSmokeLaunch({
-    dev: !launchViaMacosLaunchServices && !requestedSpawnSpec && !skipPrebuild,
+    dev: !launchViaMacosLaunchServices && !requestedSpawnSpec && !skipPrebuild && !prebuiltGpui,
     env: { ...process.env, ...env },
     onLine
   })
@@ -447,6 +504,11 @@ export async function launchDevApp({
     let launchPollTimer = null
     const recentOutput = []
     const childEnv = smokeAppEnv(env)
+    // GPUI publishes backend-ready through its smoke server, unlike Electron's
+    // main process. Backend-only smokes need that server for the same handshake.
+    if (smokeAppIsGpui(childEnv) && requiredMarkers.includes('backend-ready')) {
+      childEnv.VIDEORC_SMOKE_COMMAND_SERVER ??= '1'
+    }
     const spawnSpec = launchViaMacosLaunchServices
       ? macosLaunchServicesAppSpawnSpec({
           ...requestedSpawnSpec,
@@ -1111,6 +1173,16 @@ function exactPidIsAlive(pid) {
 }
 
 export function devAppSpawnSpec({ env, platform = process.platform } = {}) {
+  if (smokeAppIsGpui({ ...process.env, ...env })) {
+    // The binary itself, not `cargo run`: the prebuild built it with the
+    // backend, and the profile directory reaches the app through
+    // VIDEORC_USER_DATA_DIR in `env`.
+    return {
+      command: gpuiAppBinaryPath({ env: { ...process.env, ...env }, platform }),
+      args: [],
+      options: devAppSpawnOptions({ env, platform })
+    }
+  }
   if (platform === 'win32') {
     return {
       command: env?.ComSpec || process.env.ComSpec || 'cmd.exe',
@@ -1165,9 +1237,17 @@ export function devBackendPrebuildSpec({ env = process.env, platform = process.p
   // Mirrors the desktop main process: VIDEORC_DEV_BACKEND_PROFILE=release
   // makes `pnpm dev` run the optimized backend (Plan 0005).
   const release = env?.VIDEORC_DEV_BACKEND_PROFILE === 'release'
+  // VIDEORC_APP=gpui: the GPUI app builds with its backend, in one cargo run.
+  const gpui = smokeAppIsGpui({ ...process.env, ...env })
   return {
     command: platform === 'win32' ? 'cargo.exe' : 'cargo',
-    args: ['build', ...(release ? ['--release'] : []), '-p', 'videorc-backend'],
+    args: [
+      'build',
+      ...(release ? ['--release'] : []),
+      '-p',
+      'videorc-backend',
+      ...(gpui ? ['-p', 'videorc-app'] : [])
+    ],
     cwd: repoRoot,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : defaultTimeoutMs
   }

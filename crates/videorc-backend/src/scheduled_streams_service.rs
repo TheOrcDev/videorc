@@ -9,10 +9,11 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde_json::{Value, json};
 
-/// Local X account id used only by the scheduling smoke fixture. Declared in
-/// every build: release code names it in a branch that only debug builds can
-/// take (the loopback `smoke_api_base` is debug-only), and a debug-only const
-/// broke `cargo build --release`.
+/// Local X account id used only by the scheduling smokes' fixture. Declared in
+/// every build (a debug-only const once broke `cargo build --release`); every
+/// use is debug-only now (`x_smoke_fixture_api` in main.rs), so release
+/// builds allow it unused.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub const X_SMOKE_ACCOUNT_ID: &str = "scheduled-smoke-x";
 
 pub enum ProviderApi {
@@ -189,12 +190,24 @@ pub async fn dispatch(state: &AppState, method: &str, params: Value) -> Result<V
             )?);
         }
         "resolveTime" => {
-            let utc = resolve_time(
+            return Ok(serde_json::to_value(resolve_local_time(
                 params["localStart"].as_str().unwrap_or(""),
                 params["timeZone"].as_str().unwrap_or(""),
                 params["offsetChoice"].as_str(),
-            )?;
-            return Ok(json!({"startUtc":utc.to_rfc3339()}));
+                params["plannedEndLocal"].as_str(),
+            )?)?);
+        }
+        "zoneOffsets" => {
+            let zones: Vec<String> = serde_json::from_value(params["timeZones"].clone())
+                .context("Time zones required")?;
+            if zones.len() > 1_000 {
+                bail!("Too many time zones.");
+            }
+            let at = match params["atUtc"].as_str() {
+                Some(at) => chrono::DateTime::parse_from_rfc3339(at)?.with_timezone(&Utc),
+                None => Utc::now(),
+            };
+            return Ok(json!({ "offsets": zone_offsets(&zones, at) }));
         }
         "candidates" => {
             let event = state
@@ -530,25 +543,8 @@ fn hydrate_requested_metadata(event: &mut ScheduledStreamEvent, current: &Value)
         .pointer("/snippet/scheduledStartTime")
         .and_then(Value::as_str)
     {
-        let utc = chrono::DateTime::parse_from_rfc3339(start)?;
-        let zone: chrono_tz::Tz = event.requested.time_zone.parse()?;
-        event.requested.local_start = utc
-            .with_timezone(&zone)
-            .format("%Y-%m-%dT%H:%M")
-            .to_string();
-        let local = utc.with_timezone(&zone).naive_local();
-        event.requested.offset_choice = match chrono::TimeZone::from_local_datetime(&zone, &local) {
-            chrono::LocalResult::Ambiguous(earlier, _) => Some(
-                if earlier.with_timezone(&Utc) == utc.with_timezone(&Utc) {
-                    "earlier"
-                } else {
-                    "later"
-                }
-                .into(),
-            ),
-            _ => None,
-        };
-        event.start_utc = utc.with_timezone(&Utc).to_rfc3339();
+        let utc = chrono::DateTime::parse_from_rfc3339(start)?.with_timezone(&Utc);
+        apply_remote_start(event, utc)?;
     }
     Ok(())
 }
@@ -1145,21 +1141,18 @@ fn x_candidates(
         .collect())
 }
 
+/// The platform's start, as the event's own wall time. An instant the
+/// platform still holds as last confirmed keeps the saved wall time: it is
+/// what the streamer typed, and an event sent with older tz data (or whose
+/// Fix time was refused) must keep it until it is repaired
+/// (`misresolved_time`), not take the platform's wrong hour. Call it before
+/// `confirmed` replaces the snapshot.
 fn apply_remote_start(event: &mut ScheduledStreamEvent, utc: chrono::DateTime<Utc>) -> Result<()> {
-    let zone: chrono_tz::Tz = event.requested.time_zone.parse()?;
-    event.requested.local_start = local_wall_time(utc, &event.requested.time_zone)?;
-    let local = utc.with_timezone(&zone).naive_local();
-    event.requested.offset_choice = match chrono::TimeZone::from_local_datetime(&zone, &local) {
-        chrono::LocalResult::Ambiguous(earlier, _) => Some(
-            if earlier.with_timezone(&Utc) == utc {
-                "earlier"
-            } else {
-                "later"
-            }
-            .into(),
-        ),
-        _ => None,
-    };
+    let unchanged = event.platform_start_utc() == Some(utc);
+    if !unchanged {
+        event.requested.local_start = local_wall_time(utc, &event.requested.time_zone)?;
+        event.requested.offset_choice = offset_choice_at(utc, &event.requested.time_zone)?;
+    }
     event.start_utc = utc.to_rfc3339();
     Ok(())
 }
@@ -1180,7 +1173,15 @@ fn hydrate_x(event: &mut ScheduledStreamEvent, current: &Value) -> Result<()> {
                 .with_timezone(&Utc);
         apply_remote_start(event, utc)?;
     }
-    if let Some(end) = current["scheduled_end_ms"].as_str() {
+    // Like the start: an end X still holds as confirmed keeps the saved wall time.
+    if let Some(end) = current["scheduled_end_ms"].as_str()
+        && !(event.requested.planned_end_local.is_some()
+            && event
+                .confirmed
+                .as_ref()
+                .and_then(|confirmed| confirmed["scheduled_end_ms"].as_str())
+                == Some(end))
+    {
         let utc = chrono::DateTime::parse_from_rfc3339(&scheduled_x::rfc3339_from_epoch_ms(end)?)?
             .with_timezone(&Utc);
         event.requested.planned_end_local = Some(local_wall_time(utc, &event.requested.time_zone)?);
@@ -1241,6 +1242,54 @@ fn x_source_id_slots(event: &mut ScheduledStreamEvent) -> Vec<&mut String> {
         }
     }
     slots
+}
+
+/// A scheduled X broadcast takes no category when it is made or started,
+/// so the saved one goes on with `PUT /2/broadcasts/:id` once it is live.
+/// Best effort: a category never fails the activation, and one X no longer
+/// lists is left out.
+async fn attach_x_live_category(state: &AppState, api: &XScheduledBroadcasts, broadcast_id: &str) {
+    let Some(category) = state
+        .database
+        .stream_metadata_draft()
+        .ok()
+        .as_ref()
+        .and_then(crate::x_live::x_live_category)
+    else {
+        return;
+    };
+    if crate::x_live::cached_live_categories(&api.credentials.user_id)
+        .is_some_and(|known| !known.iter().any(|listed| listed.id == category))
+    {
+        tracing::info!(
+            category = %category,
+            "scheduled X broadcast: X no longer lists the saved live category; left out"
+        );
+        return;
+    }
+    let changes = crate::x_live::XBroadcastChanges {
+        title: None,
+        live_category_id: Some(category.clone()),
+    };
+    match crate::x_live::update_broadcast(
+        &api.client,
+        &api.credentials,
+        &api.base,
+        broadcast_id,
+        &changes,
+    )
+    .await
+    {
+        Ok(updated) => tracing::info!(
+            category = ?updated.live_category_id,
+            "scheduled X broadcast: live category attached"
+        ),
+        Err(error) => tracing::warn!(
+            category = %category,
+            error = %error,
+            "scheduled X broadcast: live category not attached"
+        ),
+    }
 }
 
 /// Events saved before the `/2/sources` migration hold the old stream key
@@ -1745,6 +1794,7 @@ async fn execute_x(
             }
         }
         let broadcast = broadcast.unwrap_or(Value::Null);
+        attach_x_live_category(state, api, &id).await;
         let share = broadcast["share_url"]
             .as_str()
             .filter(|url| !url.is_empty())
@@ -2035,7 +2085,7 @@ mod tests {
             crate::storage::Database::open_in_memory_for_tests(),
         )
     }
-    fn event() -> ScheduledStreamEvent {
+    pub(super) fn event() -> ScheduledStreamEvent {
         ScheduledStreamEvent::draft(
             uuid::Uuid::new_v4().to_string(),
             "youtube",
@@ -2945,6 +2995,7 @@ mod x_tests {
         schedules: Vec<Value>,
         source_active: bool,
         lose_create: bool,
+        reject_update: bool,
         counter: usize,
     }
 
@@ -3053,6 +3104,9 @@ mod x_tests {
                     None => (StatusCode::NOT_FOUND, axum::Json(json!({}))).into_response(),
                 }
             }
+            ("PUT", ["2", "broadcasts", "scheduled", _]) if fixture.reject_update => {
+                problem(StatusCode::BAD_REQUEST, "Rejected by the fixture.")
+            }
             ("PUT", ["2", "broadcasts", "scheduled", id]) => {
                 if body["scheduled_end_ms"].is_null() || body["scheduled_broadcast_id"].is_null() {
                     return (
@@ -3101,6 +3155,13 @@ mod x_tests {
             ("GET", ["2", "broadcasts", id]) => ok(
                 json!({"data":{"id":id,"broadcast_id":id,"media_key":format!("28_2116610227978326{:03}", id.len()),"state":"RUNNING","share_url":format!("https://x.com/i/broadcasts/{id}")}}),
             ),
+            ("PUT", ["2", "broadcasts", id]) => ok(json!({"data":{
+                "id":id,
+                "broadcast_id":id,
+                "state":"RUNNING",
+                "share_url":format!("https://x.com/i/broadcasts/{id}"),
+                "live_category_id":body["live_category_id"]
+            }})),
             ("PUT", ["2", "broadcasts", id, "state"]) => {
                 if body != json!({"state":"END"}) {
                     return problem(StatusCode::BAD_REQUEST, "Send exactly {\"state\":\"END\"}.");
@@ -3169,6 +3230,53 @@ mod x_tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn hydrate_keeps_the_typed_wall_time_while_the_platform_instant_is_unchanged() {
+        // Sent with tz 2025b: 10:00 in Vancouver went out an hour late.
+        let mut youtube = super::tests::event();
+        youtube.requested.time_zone = "America/Vancouver".into();
+        youtube.requested.local_start = "2026-12-15T10:00".into();
+        youtube.start_utc = "2026-12-15T18:00:00+00:00".into();
+        let remote = json!({"snippet": {"scheduledStartTime": "2026-12-15T18:00:00Z"}});
+        hydrate_requested_metadata(&mut youtube, &remote).unwrap();
+        assert_eq!(youtube.requested.local_start, "2026-12-15T10:00");
+        assert!(misresolved_time(&youtube).is_some());
+        // Moved on YouTube: the new instant is read in the bundled tz data.
+        let moved = json!({"snippet": {"scheduledStartTime": "2026-12-15T20:00:00Z"}});
+        hydrate_requested_metadata(&mut youtube, &moved).unwrap();
+        assert_eq!(youtube.requested.local_start, "2026-12-15T13:00");
+        assert_eq!(youtube.requested.offset_choice, None);
+        assert!(misresolved_time(&youtube).is_none());
+
+        let mut x = x_event();
+        x.requested.time_zone = "America/Vancouver".into();
+        x.requested.local_start = "2026-12-15T10:00".into();
+        x.requested.planned_end_local = Some("2026-12-15T12:00".into());
+        x.start_utc = "2026-12-15T18:00:00+00:00".into();
+        let start_ms = "1797357600000"; // 2026-12-15T18:00:00Z
+        let end_ms = "1797364800000"; // 2026-12-15T20:00:00Z
+        x.confirmed = Some(json!({"scheduled_start_ms": start_ms, "scheduled_end_ms": end_ms}));
+        hydrate_x(
+            &mut x,
+            &json!({"scheduled_start_ms": start_ms, "scheduled_end_ms": end_ms}),
+        )
+        .unwrap();
+        assert_eq!(x.requested.local_start, "2026-12-15T10:00");
+        assert_eq!(
+            x.requested.planned_end_local.as_deref(),
+            Some("2026-12-15T12:00")
+        );
+        hydrate_x(
+            &mut x,
+            &json!({"scheduled_start_ms": start_ms, "scheduled_end_ms": "1797368400000"}),
+        )
+        .unwrap();
+        assert_eq!(
+            x.requested.planned_end_local.as_deref(),
+            Some("2026-12-15T14:00")
+        );
     }
 
     fn x_mutation(event: &ScheduledStreamEvent) -> Mutation {
@@ -3415,6 +3523,111 @@ mod x_tests {
     }
 
     #[tokio::test]
+    async fn fix_time_resends_the_typed_time_and_clears_the_flag() {
+        let (api, fixture, handle) = x_fixture().await;
+        let state = super::tests::state();
+        let mut draft = x_event();
+        draft.requested.time_zone = "America/Vancouver".into();
+        draft.requested.local_start = "2035-01-01T10:00".into();
+        draft.requested.planned_end_local = Some("2035-01-01T12:00".into());
+        let (mut event, m, mut op) = reserve(&state, draft);
+        execute_x(&state, "schedule", &m, &mut event, &mut op, &api, |_, _| {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        state
+            .database
+            .checkpoint_scheduled_operation(&event, &op, true)
+            .unwrap();
+        // Sent with tz 2025b, which still had Vancouver on UTC-8 in January:
+        // X holds 18:00Z to 20:00Z.
+        event.start_utc = "2035-01-01T18:00:00+00:00".into();
+        {
+            let confirmed = event.confirmed.as_mut().unwrap();
+            confirmed["scheduled_start_ms"] = json!("2051287200000");
+            confirmed["scheduled_end_ms"] = json!("2051294400000");
+            let mut data = fixture.lock().unwrap();
+            data.schedules[0]["scheduled_start_ms"] = json!("2051287200000");
+            data.schedules[0]["scheduled_end_ms"] = json!("2051294400000");
+        }
+        let flagged = event.clone().public().times.unwrap().repair.unwrap();
+        assert_eq!(flagged.part, RepairPart::Start);
+        assert_eq!(
+            flagged.corrected_utc.as_deref(),
+            Some("2035-01-01T17:00:00Z")
+        );
+
+        // X refuses the first Fix time: the flag and the typed time stay,
+        // through a refresh of what X still holds.
+        fixture.lock().unwrap().reject_update = true;
+        let mut fix = x_mutation(&event);
+        fix.metadata = Some(event.requested.clone());
+        let mut attempt = event.clone();
+        attempt.start_utc = attempt.requested.validate_for("x", false).unwrap();
+        let (mut attempt, mut op, _) = state
+            .database
+            .begin_scheduled_operation(attempt, &fix, "update")
+            .unwrap();
+        assert!(
+            execute_x(
+                &state,
+                "update",
+                &fix,
+                &mut attempt,
+                &mut op,
+                &api,
+                |_, _| { Ok(()) }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            misresolved_time(&attempt).map(|flag| flag.part),
+            Some(RepairPart::Start)
+        );
+        let held = fixture.lock().unwrap().schedules[0].clone();
+        hydrate_x(&mut attempt, &held).unwrap();
+        assert_eq!(attempt.requested.local_start, "2035-01-01T10:00");
+        assert!(misresolved_time(&attempt).is_some());
+        fixture.lock().unwrap().reject_update = false;
+        state
+            .database
+            .checkpoint_scheduled_operation(&attempt, &op, true)
+            .unwrap();
+        let mut event = attempt;
+
+        // Fix time again: the saved metadata, unchanged, through the update.
+        let mut fix = x_mutation(&event);
+        fix.metadata = Some(event.requested.clone());
+        event.start_utc = event.requested.validate_for("x", false).unwrap();
+        let (mut event, mut op, _) = state
+            .database
+            .begin_scheduled_operation(event, &fix, "update")
+            .unwrap();
+        execute_x(&state, "update", &fix, &mut event, &mut op, &api, |_, _| {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        {
+            let data = fixture.lock().unwrap();
+            let put = data
+                .calls
+                .iter()
+                .rfind(|(method, path, _)| {
+                    method == "PUT" && path.contains("/broadcasts/scheduled/")
+                })
+                .unwrap();
+            assert_eq!(put.2["scheduled_start_ms"], "2051283600000"); // 17:00Z
+            assert_eq!(put.2["scheduled_end_ms"], "2051290800000"); // 19:00Z
+        }
+        assert!(misresolved_time(&event).is_none());
+        assert!(event.public().times.unwrap().repair.is_none());
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn x_prepare_reads_the_owned_source_and_release_preserves_the_schedule() {
         let (api, fixture, handle) = x_fixture().await;
         let state = super::tests::state();
@@ -3552,6 +3765,43 @@ mod x_tests {
         let data = fixture.lock().unwrap();
         assert_eq!(data.schedules.len(), 1);
         assert_eq!(data.sources.len(), 1);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_started_x_schedule_gets_the_saved_live_category() {
+        let (api, fixture, handle) = x_fixture().await;
+        let state = super::tests::state();
+        // Nothing saved: nothing is sent.
+        attach_x_live_category(&state, &api, "sched2").await;
+        assert!(
+            !fixture
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(method, _, _)| method == "PUT")
+        );
+        let mut draft = state.database.stream_metadata_draft().unwrap();
+        let x = draft
+            .target_overrides
+            .iter_mut()
+            .find(|target| target.platform == StreamPlatform::X)
+            .unwrap();
+        x.x_category_id = Some("gaming".into());
+        x.x_category_name = Some("Gaming".into());
+        state.database.save_stream_metadata_draft(draft).unwrap();
+        attach_x_live_category(&state, &api, "sched2").await;
+        let data = fixture.lock().unwrap();
+        let puts: Vec<_> = data
+            .calls
+            .iter()
+            .filter(|(method, _, _)| method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1, "/2/broadcasts/sched2");
+        assert_eq!(puts[0].2, json!({"live_category_id":"gaming"}));
+        drop(data);
         handle.abort();
     }
 

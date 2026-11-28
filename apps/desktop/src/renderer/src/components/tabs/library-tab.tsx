@@ -1,3 +1,4 @@
+import { useLocalTime } from '@/lib/local-time'
 import {
   CameraIcon,
   ChatIcon,
@@ -599,7 +600,10 @@ export function LibraryTab({
                 <DeleteIcon data-icon="inline-start" />
                 Delete
               </Button>
-              <Button variant="ghost" onClick={() => setSelection({ selected: [], anchor: null })}>
+              <Button
+                variant="outline"
+                onClick={() => setSelection({ selected: [], anchor: null })}
+              >
                 Clear selection
               </Button>
               {bulkHoldReason ? (
@@ -761,7 +765,7 @@ export function LibraryTab({
                     <Button
                       disabled={sessionsLoadingMore}
                       size="xs"
-                      variant="ghost"
+                      variant="outline"
                       onClick={() => void loadMoreSessions()}
                     >
                       {sessionsLoadingMore ? 'Loading…' : 'Load more'}
@@ -924,6 +928,7 @@ function LibraryRow({
   onRename: () => void
   onDelete: () => void
 }): ReactElement {
+  useLocalTime()
   const { recording } = useStudioRecordingState()
   const { sessionDetails, loadSessionDetails } = useStudioCore()
   // A Record press the backend refused leaves a failed row whose file never

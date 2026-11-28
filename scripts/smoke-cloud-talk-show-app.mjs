@@ -14,7 +14,14 @@ import { homedir, tmpdir } from 'node:os'
 import { connect as netConnect, createServer as createNetServer } from 'node:net'
 import { join, resolve } from 'node:path'
 
-import { launchDevApp, prebuildDevBackend, repoRoot, smokeAppEnv } from './lib/app-launcher.mjs'
+import {
+  launchDevApp,
+  prebuildDevBackend,
+  repoRoot,
+  smokeAppEnv,
+  smokeAppIsGpui
+} from './lib/app-launcher.mjs'
+import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { parsePtsTimes } from './lib/cloud-solo-gates.mjs'
 import {
   evaluateCloudTalkShowReport,
@@ -35,6 +42,13 @@ import {
 } from './lib/fake-cloud-web.mjs'
 import { evaluateTapAfterLegsEnd, startRtmpTap } from './lib/rtmp-tap.mjs'
 import { roomFixtureDevicesSource } from './lib/room-fixture-devices.mjs'
+import { centreMeanLuma, fetchRoomRemoteFrame } from './lib/room-remote-frame.mjs'
+import {
+  linuxRoomMicrophoneId,
+  linuxRoomToneArgs,
+  loadLinuxRoomMicrophone,
+  unloadLinuxRoomMicrophone
+} from './lib/room-linux-microphone.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -97,8 +111,9 @@ const pythonPath = process.env.VIDEORC_SMOKE_PYTHON_PATH ?? 'python3'
 const outputDirectory = resolve(
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-cloud-talk-show-${Date.now()}`)
 )
+const gpuiApp = smokeAppIsGpui()
 const stateRoot = join(outputDirectory, 'app-state')
-const appDataDir = join(stateRoot, 'app-data')
+const appDataDir = join(stateRoot, gpuiApp ? 'user-data' : 'app-data')
 const userDataDir = join(stateRoot, 'user-data')
 const nodeRoot = join(outputDirectory, 'node')
 const mediaDir = join(outputDirectory, 'media')
@@ -118,11 +133,48 @@ const livekitKeys = { apiKey: 'devkey', apiSecret: `smoke-${Math.random().toStri
 // A guest at 523 Hz read -19 to -27 dB in Solo (run 3, 2026-11-09) though the
 // runner never subscribes to a backstage guest (`room.rs` wanted_sources);
 // one at 659 Hz never rose above -43 dB.
+/** The fake microphone file's length, longer than any run (see the aevalsrc below). */
+const FAKE_MICROPHONE_SECONDS = 300
 const PEOPLE = {
   host: { name: 'Host', color: '40C0FF', tone: 440 },
   ada: { name: 'Ada', color: 'C02020', tone: 1100 },
   bo: { name: 'Bo', color: 'F0F060', tone: 1500 }
 }
+// Plan 260 L1: who holds the host seat. `VIDEORC_CLOUD_TALK_HOST=backend`
+// (`smoke:cloud-talk-show:backend-host`) runs the same 13 steps with the
+// BACKEND in the room as `host:<show>`, the path the GPUI app takes
+// (`VIDEORC_ROOM_HOST=backend`). Chromium's fake devices exist only in the
+// renderer, so the backend's room takes its debug fixtures, made from the
+// host's own colour and tone: a flat camera (`VIDEORC_ROOM_CAMERA_FIXTURE`)
+// in place of the preview camera, and the synthetic microphone
+// (`microphone:coreaudio:4294967295`, `VIDEORC_CAPTION_CONTRACT_TEST`)
+// playing the host's tone bursts (`VIDEORC_ROOM_MICROPHONE_FIXTURE_HZ`)
+// through the room microphone bridge. The Electron renderer still runs: it
+// is the Studio, and it stays out of the room once `cloud.room.owner` says
+// the backend holds the seat.
+const hostMode =
+  process.env.VIDEORC_CLOUD_TALK_HOST ??
+  (gpuiApp || process.env.VIDEORC_ROOM_HOST === 'backend' ? 'backend' : 'renderer')
+if (hostMode !== 'renderer' && hostMode !== 'backend') {
+  throw new Error(`VIDEORC_CLOUD_TALK_HOST is renderer or backend, not ${hostMode}`)
+}
+if (gpuiApp && hostMode !== 'backend') {
+  throw new Error('The GPUI talk-show smoke requires the backend host seat.')
+}
+const backendHosts = hostMode === 'backend'
+/**
+ * The backend host's microphone. macOS: the synthetic CoreAudio device
+ * (`CAPTION_CONTRACT_TEST_DEVICE_ID`), the DEV catalog's in native microphone
+ * mode. Linux has no such device: the smoke loads a PulseAudio source and plays
+ * the host's tone wav into it (`room-linux-microphone.mjs`).
+ */
+const linuxBackendHost = backendHosts && process.platform === 'linux'
+const SYNTHETIC_MICROPHONE_ID = linuxBackendHost
+  ? linuxRoomMicrophoneId()
+  : 'microphone:coreaudio:4294967295'
+let linuxRoomMicrophoneLoaded = false
+/** The camera the GPUI host's Studio names (`seedHostDevices`). */
+let hostCameraId = 'parity-camera'
 const CONTROL_TONE = 2200
 const PROBE_WIDTH = 320
 const PROBE_HEIGHT = 180
@@ -142,6 +194,8 @@ const eventTexts = []
 const receivers = []
 const taps = []
 const browsers = []
+/** Every guest page, for the evidence `saveGuestEvidence` writes. */
+const guestPages = []
 const report = {
   startedAt: new Date(startedAtMs).toISOString(),
   outputDirectory,
@@ -175,7 +229,6 @@ let agent = null
 let fakeS3 = null
 let s3Dir = null
 let s3Credentials = null
-let livekit = null
 let runnerLogPath = null
 let exitCode = 1
 
@@ -194,6 +247,11 @@ try {
   const livekitClientEsm = resolveLivekitClientEsm()
   log(`runner checkout ${cloudDir}; Chrome ${chrome}`)
   await prebuildBackendOrThrow(process.env)
+  // Built; from here the run drives the app, and only one such run at a time.
+  await requireAppRunLock({
+    lane: 'cloud-talk-show',
+    onWait: (owner) => log(`waiting for the app-run lock held by ${owner?.lane ?? 'another run'}`)
+  })
 
   // 2. Ports: every listener per run, but LiveKit's RTC ports are fixed.
   const ports = {
@@ -251,7 +309,10 @@ try {
         '-f',
         'lavfi',
         '-i',
-        `aevalsrc=if(lt(mod(t\\,0.5)\\,0.25)\\,0.5*sin(2*PI*${person.tone}*t)\\,0):s=48000:d=4`,
+        // Long enough that Chrome's fake microphone never loops during a run:
+        // at each 4 s loop of a short file the guest's tone lost 3 to 13 dB for
+        // a 1.5 s tone window (seen on ogre), which the gate read as a mix fault.
+        `aevalsrc=if(lt(mod(t\\,0.5)\\,0.25)\\,0.5*sin(2*PI*${person.tone}*t)\\,0):s=48000:d=${FAKE_MICROPHONE_SECONDS}`,
         '-ac',
         '1',
         '-c:a',
@@ -264,7 +325,7 @@ try {
   }
 
   // 4. LiveKit, loopback only, with this run's key pair.
-  livekit = startChild('livekit-server', livekitPath, [
+  startChild('livekit-server', livekitPath, [
     '--dev',
     '--bind',
     '127.0.0.1',
@@ -444,13 +505,46 @@ try {
     VIDEORC_APP_DATA_DIR: appDataDir,
     VIDEORC_USER_DATA_DIR: userDataDir,
     VIDEORC_SMOKE_FAKE_MEDIA_VIDEO: media.host.y4m,
-    VIDEORC_SMOKE_FAKE_MEDIA_AUDIO: media.host.wav
+    VIDEORC_SMOKE_FAKE_MEDIA_AUDIO: media.host.wav,
+    // An explicit choice: a shell's own VIDEORC_ROOM_HOST never decides it.
+    VIDEORC_ROOM_HOST: backendHosts ? 'backend' : '',
+    ...(backendHosts
+      ? {
+          VIDEORC_ROOM_CAMERA_FIXTURE: `1280x720:${PEOPLE.host.color}`,
+          VIDEORC_CAPTION_CONTRACT_TEST: '1',
+          VIDEORC_ROOM_MICROPHONE_FIXTURE_HZ: String(PEOPLE.host.tone)
+        }
+      : {})
+  }
+  report.hostMode = hostMode
+  log(
+    backendHosts
+      ? `the backend hosts the room on its fixtures: #${PEOPLE.host.color} and ${PEOPLE.host.tone} Hz bursts`
+      : 'the renderer hosts the room on Chromium fake devices'
+  )
+  if (linuxBackendHost) {
+    // The host's tone, as a Pulse source, before the backend lists devices.
+    loadLinuxRoomMicrophone()
+    linuxRoomMicrophoneLoaded = true
+    startChild('host-tone', ffmpegPath, linuxRoomToneArgs(media.host.wav))
+    log('the host microphone is the Pulse source videorc_room_host_mic (the host tone looped)')
   }
   let launch = await launchApp(appEnv, 1)
   launched = launch.launched
   backend = launch.backend
   collected = launch.collected
   await seedHostDevices(launch.smoke)
+  // `VIDEORC_CLOUD_TALK_THEME=light|dark`: the GPUI app's look for window
+  // shots (its `ui-appearance` command; the Electron renderer ignores it).
+  if (process.env.VIDEORC_CLOUD_TALK_THEME && process.env.VIDEORC_APP === 'gpui') {
+    await requestSmokeCommand(
+      launch.smoke,
+      'ui-appearance',
+      { theme: process.env.VIDEORC_CLOUD_TALK_THEME },
+      { timeoutMs: 15_000 }
+    )
+  }
+  await checkSeatHolder('before-open')
   await waitForCloudStatus(
     backend,
     (status) => status.entitled === true && status.settings?.enabled === true,
@@ -493,7 +587,7 @@ try {
         backend,
         (status) => status.room?.client === 'connected',
         40_000,
-        'the renderer to join the room'
+        `the ${hostMode} to join the room`
       )
       const hostIn = await waitFor(
         () => {
@@ -510,6 +604,7 @@ try {
       report.room.hostJoined = true
       report.room.hostParticipant = hostIn
       report.measured.roomOpenToHostSeenSeconds = secondsBetween(openAtMs, Date.now())
+      await checkSeatHolder('open')
       const status = await request(backend, 10_000, 'cloud.status', {})
       report.room.localProblem = status.room?.message ?? null
       log(
@@ -545,7 +640,23 @@ try {
     const requestEvents = await waitFor(
       () => (collected.roomRequests.length >= 2 ? collected.roomRequests : null),
       30_000,
-      'the cloud.room.requests events for both guests'
+      'the cloud.room.requests events for both guests',
+      250,
+      () => {
+        // What the desktop's own socket did receive, by event name.
+        const counts = {}
+        for (const text of collected.raw) {
+          const name = (() => {
+            try {
+              return JSON.parse(text).event
+            } catch {
+              return 'unparsed'
+            }
+          })()
+          counts[name] = (counts[name] ?? 0) + 1
+        }
+        return JSON.stringify({ received: counts, requests: collected.roomRequests.length })
+      }
     )
     report.guests.requestEvents = requestEvents.map((event) => event.name)
     const letInAtMs = {}
@@ -599,9 +710,6 @@ try {
   })
   const hostIdentity = `host:${showId}`
   const identityOf = { host: hostIdentity, ada: guests.ada.guestId, bo: guests.bo.guestId }
-  const lumaOf = Object.fromEntries(
-    Object.entries(identityOf).map(([key, identity]) => [identity, media[key].luma])
-  )
   const tonesByKey = {
     host: PEOPLE.host.tone,
     ada: PEOPLE.ada.tone,
@@ -707,6 +815,19 @@ try {
     4,
     'Every layout composes to the receiver (tile probes) with the on-stage tones in the mix',
     async () => {
+      // `VIDEORC_CLOUD_TALK_OWN_CAMERA=1` (GPUI, a debug backend with
+      // `VIDEORC_FIXTURE_CAMERA`): the Studio's camera is the fixture camera,
+      // so its preview runs and the host's own tile has a picture to draw.
+      if (process.env.VIDEORC_CLOUD_TALK_OWN_CAMERA === '1' && gpuiApp) {
+        const hex = Buffer.from('videorc-fixture-camera').toString('hex')
+        await requestSmokeCommand(
+          launch.smoke,
+          'select-camera-device',
+          { cameraId: `camera:avfoundation-native:${hex}`, settleMs: 1_500 },
+          { timeoutMs: 20_000 }
+        )
+        await sleep(3_000)
+      }
       for (const [index, phase] of phases.entries()) {
         const setAtMs = Date.now()
         if (phase.stage) {
@@ -819,6 +940,103 @@ try {
           )
         }
       }
+    }
+  )
+
+  // --- 5. The backend's room hands the pictures back ----------------------------
+  // Plan 260 S1.8d: with the backend in the room it subscribes to every guest
+  // and, behind the Program monitor, to the runner's return, and serves the
+  // latest frame of each at /room/remote/latest.bmp. The guests are solid
+  // colours, so their returned pictures say who arrived; the monitor's picture
+  // is the program the runner composed, judged by its tile plan like a receiver.
+  await scenario(
+    5,
+    "The Program monitor: the guests' pictures and the runner's return come back to the backend",
+    async () => {
+      if (!backendHosts) {
+        report.monitor = { skipped: true, reason: 'the renderer hosts this run' }
+        log('[monitor] skipped: the renderer holds the room, so no frames come back to the backend')
+        return
+      }
+      const connection = launched?.connections?.['backend-ready']
+      if (!connection) throw new Error('the backend connection is unavailable for the monitor step')
+      const tolerance = 18
+      const guestPictures = {}
+      for (const key of ['ada', 'bo']) {
+        const picture = await waitFor(
+          async () => {
+            const got = await fetchRoomRemoteFrame(connection, {
+              identity: identityOf[key],
+              source: 'camera'
+            })
+            if (got.status !== 200) return null
+            const luma = centreMeanLuma(got.plane)
+            return Math.abs(luma - media[key].luma) <= tolerance
+              ? {
+                  luma: Math.round(luma * 10) / 10,
+                  width: got.plane.width,
+                  height: got.plane.height
+                }
+              : null
+          },
+          20_000,
+          `the returned picture of ${PEOPLE[key].name} (luma ${media[key].luma})`,
+          500
+        )
+        guestPictures[key] = { expected: media[key].luma, ...picture }
+      }
+      // Before the monitor is on, the runner's return is not subscribed.
+      const before = await fetchRoomRemoteFrame(connection, { source: 'monitor' })
+      const asked = await request(backend, timeoutMs, 'cloud.room.monitor.set', {
+        enabled: true,
+        listen: false
+      })
+      const onStage = Object.fromEntries(
+        [hostIdentity, identityOf.ada].map((identity) => [
+          identity,
+          identity === hostIdentity ? media.host.luma : media.ada.luma
+        ])
+      )
+      const program = await waitFor(
+        async () => {
+          const got = await fetchRoomRemoteFrame(connection, { source: 'monitor' })
+          if (got.status !== 200) return null
+          const latest = latestStageTiles(readText(runnerLogPath))
+          if (!latest) return null
+          const verdict = evaluateTilePlan({
+            frame: got.plane,
+            canvas: latest.canvas,
+            tiles: latest.tiles,
+            expected: onStage
+          })
+          return verdict.ok ? { verdict, width: got.plane.width, height: got.plane.height } : null
+        },
+        30_000,
+        'the Program monitor to show the host and Ada',
+        500
+      )
+      await request(backend, timeoutMs, 'cloud.room.monitor.set', { enabled: false })
+      report.monitor = {
+        skipped: false,
+        guests: guestPictures,
+        monitorBeforeOn: before.status,
+        askedOk: asked !== undefined,
+        program: {
+          ok: program.verdict.ok,
+          width: program.width,
+          height: program.height,
+          probes: program.verdict.probes
+        }
+      }
+      log(
+        `[monitor] guests back: ${Object.entries(guestPictures)
+          .map(([key, picture]) => `${key} ${picture.luma}/${picture.expected}`)
+          .join(', ')}; program ${program.width}x${program.height}: ${program.verdict.probes
+          .map(
+            (probe) => `${probe.identity.slice(0, 10)}=${probe.measured}/${probe.expected ?? '-'}`
+          )
+          .join(' ')}`
+      )
     }
   )
 
@@ -1191,7 +1409,7 @@ try {
           backend,
           (status) => status.room?.client === 'connected',
           40_000,
-          'the renderer to rejoin the room'
+          `the ${hostMode} to rejoin the room`
         )
         const back = await waitFor(
           () => {
@@ -1206,6 +1424,7 @@ try {
         )
         report.resume.hostBack = true
         report.resume.resumeToHostBackSeconds = secondsBetween(resumeAtMs, Date.now())
+        await checkSeatHolder('resume')
         report.resume.peopleAfter = back.participants.filter(
           (p) => !p.identity.startsWith('runner:')
         ).length
@@ -1414,6 +1633,118 @@ async function launchApp(env, attempt) {
  * or resumes (`roomFixtureDevicesSource`).
  */
 async function seedHostDevices(smoke) {
+  if (gpuiApp) {
+    // Through the Studio: a `ui.settings.set` from here is overwritten by the
+    // Studio's next settings write, made from what it holds.
+    await requestSmokeCommand(
+      smoke,
+      'studio-put-setting',
+      { key: 'keepMicrophoneWarm', value: false },
+      { timeoutMs: 15_000 }
+    )
+    // `roomFixtureDevices` with the native microphone, as the renderer seeds
+    // them: without them in the device list, Sources clears the synthetic
+    // microphone as unavailable before the room reads it.
+    await requestSmokeCommand(
+      smoke,
+      'studio-room-fixture-devices',
+      { nativeMicrophone: true },
+      { timeoutMs: 15_000 }
+    )
+    // The room's picture is the backend's fixture (VIDEORC_ROOM_CAMERA_FIXTURE),
+    // but the Studio still needs a camera it can list to turn the room camera
+    // on: a name the device list lacks is dropped from its view, so on Linux
+    // the host names the first camera the backend lists.
+    hostCameraId = 'parity-camera'
+    if (linuxBackendHost) {
+      const listed = await request(backend, 15_000, 'devices.list', { ffmpegPath })
+      const camera = (listed?.devices ?? []).find(
+        (device) => device.kind === 'camera' && device.status === 'available'
+      )
+      if (!camera) {
+        throw new Error(
+          'The backend lists no available camera; the Linux room smoke needs one (a V4L2 device) for the Studio to turn the room camera on.'
+        )
+      }
+      hostCameraId = camera.id
+    }
+    await requestSmokeCommand(
+      smoke,
+      'studio-capture-configure',
+      {
+        config: {
+          sources: {
+            cameraId: hostCameraId,
+            cameraOff: false,
+            microphoneId: SYNTHETIC_MICROPHONE_ID,
+            microphoneOff: false
+          },
+          audio: {
+            microphoneGainDb: 0,
+            microphoneNoiseSuppression: 'off',
+            microphoneSyncOffsetMs: 0,
+            microphoneMuted: false
+          }
+        }
+      },
+      { timeoutMs: 15_000 }
+    )
+    let lastSaved = null
+    await waitFor(
+      async () => {
+        const snapshot = await request(backend, 15_000, 'ui.settings.get', {
+          keys: ['videorc.captureConfig', 'videorc.settings']
+        })
+        lastSaved = snapshot.entries
+        const rawSavedSettings = snapshot.entries?.['videorc.settings']
+        const savedSettings =
+          typeof rawSavedSettings === 'string' ? JSON.parse(rawSavedSettings) : rawSavedSettings
+        const raw = snapshot.entries?.['videorc.captureConfig']
+        const config = typeof raw === 'string' ? JSON.parse(raw) : raw
+        if (savedSettings && savedSettings.keepMicrophoneWarm !== false) {
+          // The app writes its own settings once it has settled (the warm
+          // microphone default comes back, seen on Linux), so the write above
+          // can be overwritten: put it again until it stays.
+          await request(backend, 15_000, 'ui.settings.set', {
+            put: {
+              'videorc.settings': JSON.stringify({ ...savedSettings, keepMicrophoneWarm: false })
+            }
+          })
+          return false
+        }
+        return (
+          savedSettings?.keepMicrophoneWarm === false &&
+          config?.sources?.cameraId === hostCameraId &&
+          // The Studio reads a missing off flag as on (`cameraOff` unwrap_or
+          // false); the saved config may omit it rather than write false.
+          !config.sources.cameraOff &&
+          config.sources.microphoneId === SYNTHETIC_MICROPHONE_ID &&
+          !config.sources.microphoneOff &&
+          config.audio?.microphoneMuted === false &&
+          config.audio.microphoneGainDb === 0 &&
+          config.audio.microphoneNoiseSuppression === 'off' &&
+          config.audio.microphoneSyncOffsetMs === 0
+        )
+      },
+      15_000,
+      'the Studio to save the room fixture sources and audio',
+      100
+    ).catch((error) => {
+      log(`DIAG saved settings: ${JSON.stringify(lastSaved).slice(0, 4000)}`)
+      throw error
+    })
+    // What the Studio holds after its own reconcile against the device list:
+    // the room's camera.set follows it, so a missing camera names itself here.
+    const studioState = await requestSmokeCommand(smoke, 'studio-state', {}, { timeoutMs: 15_000 })
+    const listed = await request(backend, 15_000, 'devices.list', { ffmpegPath })
+    const cameras = (listed?.devices ?? [])
+      .filter((device) => device.kind === 'camera')
+      .map((device) => `${device.id} (${device.status ?? '?'})`)
+    log(
+      `Studio sources: camera ${JSON.stringify(studioState?.sources?.cameraId ?? null)}, off ${studioState?.sources?.cameraOff}; devices.list cameras: ${cameras.join(', ') || 'none'}`
+    )
+    return
+  }
   const evalJs = async (code) =>
     (await requestSmokeCommand(smoke, 'eval-js', { code }, { timeoutMs: 15_000 }))?.result
   await waitFor(
@@ -1425,12 +1756,28 @@ async function seedHostDevices(smoke) {
     "the renderer's smoke hooks",
     250
   )
+  if (backendHosts) {
+    // The backend's room opens the microphone Sources names by its native id:
+    // native microphone mode makes the DEV catalog's microphone the
+    // synthetic one, which plays the host's tone. Nothing warm holds it,
+    // and the tone reaches the room at its own level (no gain, offset or
+    // noise suppression on a test tone).
+    await evalJs(
+      'window.__videorcSmokeScenePresets.roomNativeMicrophone(true); window.__videorcSmokeScenePresets.setSettings(current => ({ ...current, keepMicrophoneWarm: false })); return true'
+    )
+  }
   await evalJs(roomFixtureDevicesSource())
+  const microphoneId = backendHosts ? SYNTHETIC_MICROPHONE_ID : 'parity-microphone'
+  if (backendHosts) {
+    await evalJs(
+      "const seam = window.__videorcSmokeScenePresets; const config = seam.streamingState().captureConfig; seam.configure({ audio: { ...config.audio, microphoneGainDb: 0, microphoneNoiseSuppression: 'off', microphoneSyncOffsetMs: 0, microphoneMuted: false } }); return true"
+    )
+  }
   // Sources names the fixture camera and microphone before the room reads them.
   await waitFor(
     () =>
       evalJs(
-        "const s = window.__videorcSmokeScenePresets.streamingState().captureConfig.sources; return s.cameraId === 'parity-camera' && s.microphoneId === 'parity-microphone'"
+        `const s = window.__videorcSmokeScenePresets.streamingState().captureConfig.sources; return s.cameraId === 'parity-camera' && s.microphoneId === ${JSON.stringify(microphoneId)}`
       ),
     15_000,
     'Sources to name the fixture camera and microphone',
@@ -1438,7 +1785,33 @@ async function seedHostDevices(smoke) {
   )
 }
 
+/**
+ * Plan 260 L1: who holds the host seat (`cloud.room.owner`) is who this run
+ * says hosts. The renderer asks before it starts a room client of its own,
+ * and stays out when the backend holds the seat; a renderer that raced in
+ * first would take the seat from the backend (a duplicate identity), which
+ * this names instead of a missing camera.
+ */
+async function checkSeatHolder(moment) {
+  const owner = await request(backend, 10_000, 'cloud.room.owner')
+  const holder = owner?.backend ? 'backend' : 'renderer'
+  report.room.seatHolder = { ...report.room.seatHolder, [moment]: holder }
+  log(`[seat] the ${holder} holds the host seat at ${moment}`)
+  if (holder !== hostMode) {
+    throw new Error(
+      `the ${holder} holds the host seat at ${moment}; this run is ${hostMode}-hosted`
+    )
+  }
+}
+
 async function prebuildBackendOrThrow(env, onLine = log) {
+  // A prebuilt GPUI app (VIDEORC_GPUI_APP_BINARY, its backend beside it) needs
+  // no cargo build, as launchDevApp already treats it: compiling here would
+  // rebuild both crates in the checkout while the app-run lock is held.
+  if (gpuiApp && { ...process.env, ...env }.VIDEORC_GPUI_APP_BINARY) {
+    onLine('[smoke:prebuild] skipped: prebuilt GPUI app (VIDEORC_GPUI_APP_BINARY)')
+    return
+  }
   const failure = await prebuildDevBackend({ env, onLine })
   if (failure) throw new Error(failure)
 }
@@ -1630,6 +2003,33 @@ function latestRoom(watch) {
 
 // --- The guests: headless Chrome through playwright-core -----------------------------
 
+/**
+ * Each guest's browser console, page events and camera-encoder stats, into the
+ * output directory (a layout that fails because a guest's picture stopped
+ * needs to know whether the guest stopped sending). Evidence, never a gate.
+ */
+async function saveGuestEvidence() {
+  for (const { label, page, consoleLog, startedAt } of guestPages) {
+    try {
+      writeFileSync(
+        join(outputDirectory, `guest-${label}-console.log`),
+        `${consoleLog.join('\n')}\n`
+      )
+      const inPage = await page.evaluate(() => ({
+        events: window.__guest?.events ?? [],
+        stats: window.__guestStats ?? [],
+        userAgent: navigator.userAgent
+      }))
+      writeFileSync(
+        join(outputDirectory, `guest-${label}-page.json`),
+        JSON.stringify({ startedAtMs: startedAt, ...inPage }, null, 1)
+      )
+    } catch (error) {
+      log(`guest ${label}'s evidence was not saved: ${error?.message ?? error}`)
+    }
+  }
+}
+
 async function openGuest(chrome, files, { url, label }) {
   const { chromium } = await import('playwright-core')
   const browser = await chromium.launch({
@@ -1642,15 +2042,23 @@ async function openGuest(chrome, files, { url, label }) {
       `--use-file-for-fake-audio-capture=${files.wav}`,
       '--autoplay-policy=no-user-gesture-required',
       '--disable-background-timer-throttling',
-      '--disable-renderer-backgrounding'
+      '--disable-renderer-backgrounding',
+      // For experiments: more Chrome flags for the guests, space separated.
+      ...(process.env.VIDEORC_SMOKE_GUEST_CHROME_ARGS?.split(/\s+/).filter(Boolean) ?? [])
     ]
   })
   browsers.push({ label, browser })
   const context = await browser.newContext({ permissions: ['camera', 'microphone'] })
   const page = await context.newPage()
   const consoleLog = []
-  page.on('console', (message) => consoleLog.push(`${message.type()}: ${message.text()}`))
-  page.on('pageerror', (error) => consoleLog.push(`pageerror: ${error.message}`))
+  const startedAt = Date.now()
+  page.on('console', (message) =>
+    consoleLog.push(`+${Date.now() - startedAt} ms ${message.type()}: ${message.text()}`)
+  )
+  page.on('pageerror', (error) =>
+    consoleLog.push(`+${Date.now() - startedAt} ms pageerror: ${error.message}`)
+  )
+  guestPages.push({ label, page, consoleLog, startedAt })
   await page.goto(url, { waitUntil: 'load', timeout: 30_000 })
   return { browser, page, consoleLog }
 }
@@ -2069,6 +2477,7 @@ function waitForExit(child, ms) {
 }
 
 async function cleanup() {
+  await saveGuestEvidence()
   for (const { browser } of browsers) {
     await browser.close().catch(() => {})
   }
@@ -2106,6 +2515,7 @@ async function cleanup() {
   for (const entry of [...children].reverse()) {
     await stopChild(entry)
   }
+  if (linuxRoomMicrophoneLoaded) unloadLinuxRoomMicrophone()
   for (const tap of taps) await tap.close().catch(() => {})
   if (web) await web.close().catch(() => {})
 }

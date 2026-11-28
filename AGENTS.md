@@ -33,7 +33,7 @@ Use the smallest gate that proves the change, then run the broader gate before h
 - Pre-push hook: `pnpm install` points git at `.githooks/`, whose `pre-push` runs format, lint and typecheck on what the push changes (plan 242 S20). Fix what it reports; `--no-verify` is for an emergency, never to get past a red check.
 - JS production advisory audit: `pnpm audit:js`
 - Node logic tests: `pnpm test:scripts`
-- UI registry drift (files synced from `@videorc`, `apps/desktop/ui-registry.json`; needs the network): `pnpm ui:check`
+- UI registry drift (needs the network): `pnpm ui:check`. It checks both flavours: React files synced from `@videorc` into `apps/desktop` (`apps/desktop/ui-registry.json`), and GPUI files synced from `@videorc-gpui` into `crates/videorc-kit` (`crates/videorc-kit/ui-registry.json`, plan 260), whose GPUI pin must also be the registry's. `--flavour react|gpui` checks one.
 - Desktop unit tests: `pnpm --filter @videorc/desktop test`
 - Desktop build: `pnpm build`
 - Preview lifecycle probe: `pnpm probe:preview-lifecycle`
@@ -46,7 +46,7 @@ Use the smallest gate that proves the change, then run the broader gate before h
 - Linux FFmpeg provisioning (Linux x64 only): `pnpm ffmpeg:fetch:linux`
 - Linux in-app encoder bridge, one backend, no host gate (Linux box only): `VIDEORC_LINUX_H264_ENCODER=openh264 VIDEORC_MATRIX_ONLY=1080p30 VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS=1 VIDEORC_SMOKE_FFMPEG_PATH=$PWD/vendor/ffmpeg/linux-x64/bin/ffmpeg node scripts/smoke-recording-matrix-app.mjs`
 - Linux L1.5 named-box acceptance (both backends): `pnpm smoke:linux-encoder-acceptance` with the tester env from `docs/linux-dev-loop.md`
-- Videorc Cloud, against the real runner and node agent from the private `videorc-cloud` checkout (`VIDEORC_CLOUD_DIR`, never part of `smoke:local-gates`): `pnpm smoke:cloud-solo` (plan 184 C8, a solo show: the feed cut, the computer dying, Resume, the test cloud; `smoke:cloud-solo:vertical` adds the vertical feed and receiver, plan 222 U3) and `pnpm smoke:cloud-talk-show` (plan 224 S-G1, a talk show: `livekit-server --dev`, two headless Chrome guests with a colour and a tone each through `playwright-core`, the dev app as the host on Chromium's fake camera and mic, pixel probes at every layout's tile centres (Solo, Bring on one and both, Spotlight, Send backstage), the tones in the mix, a guest refused the return, End livestream through `legs.end` with Go Live again, the cloud recording through ffprobe, Remove, New link, the host killed with the away plate on their tile and resumed, Close the room, a leak scan; `VIDEORC_CLOUD_DIR` may point at a `git archive` snapshot of the runner when the live checkout is mid-change). Run `smoke:cloud-talk-show` for changes touching `cloud_talk.rs`, `talk-show-room.ts`, `use-talk-show-room.ts`, the Show stage, the Guests tab or `fake-cloud-web.mjs`.
+- Videorc Cloud, against the real runner and node agent from the private `videorc-cloud` checkout (`VIDEORC_CLOUD_DIR`, never part of `smoke:local-gates`): `pnpm smoke:cloud-solo` (plan 184 C8, a solo show: the feed cut, the computer dying, Resume, the test cloud; `smoke:cloud-solo:vertical` adds the vertical feed and receiver, plan 222 U3) and `pnpm smoke:cloud-talk-show` (plan 224 S-G1, a talk show: `livekit-server --dev`, two headless Chrome guests with a colour and a tone each through `playwright-core`, the dev app as the host on Chromium's fake camera and mic, pixel probes at every layout's tile centres (Solo, Bring on one and both, Spotlight, Send backstage), the tones in the mix, a guest refused the return, End livestream through `legs.end` with Go Live again, the cloud recording through ffprobe, Remove, New link, the host killed with the away plate on their tile and resumed, Close the room, a leak scan; `smoke:cloud-talk-show:backend-host` runs the same steps with the backend holding the host seat, `VIDEORC_ROOM_HOST=backend` as the GPUI app, on its debug fixture camera and synthetic microphone in the host's colour and tone, plan 260 L1; `VIDEORC_CLOUD_DIR` may point at a `git archive` snapshot of the runner when the live checkout is mid-change). Run `smoke:cloud-talk-show` for changes touching `cloud_talk.rs`, `talk-show-room.ts`, `use-talk-show-room.ts`, the Show stage, the Guests tab or `fake-cloud-web.mjs`.
 
 CI covers Rust advisory audit, Rust fmt, clippy, Rust tests, JS production advisory audit, TS format, TS lint, TS typecheck, desktop unit tests, and Node script tests. Device, preview, recording, and packaging smokes still need a local macOS environment with the right permissions.
 
@@ -106,6 +106,15 @@ CI covers Rust advisory audit, Rust fmt, clippy, Rust tests, JS production advis
 - Keep scratch probes out of the committed tree unless they are promoted into maintained smoke/probe scripts. If a temporary script is useful, put it under `scripts/` with a clear name, testable assumptions, and a package script.
 - Do not commit secrets, local tokens, app data, recordings, or generated media evidence unless a doc explicitly asks for a tiny fixture.
 - The worktree may contain user changes. Stage only files you intentionally changed for the current slice.
+
+## Pull Requests And Merging
+
+Every merge onto main reruns CI, the Windows gates and the Linux gates, and every red run emails the owner. On 2026-11-24 about 126 PRs merged back to back: 233 failed CI runs and 219 emails. Owner rule (2026-11-25), for this repo and videorc-ui:
+
+- Open a PR as a draft, and mark it ready only when its batch is done.
+- Batch related changes: one PR per screen or per area, not one per fix. Commit as you go, but push a branch only when the batch is done, not after every commit.
+- Don't merge a run of small PRs onto main back to back. Leave a few minutes between your own merges, and let a tiny follow-up ride along with your next batch instead of opening its own PR.
+- Put these rules in any brief you hand a helper agent.
 
 ## Cleanup After Merge
 

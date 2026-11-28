@@ -1,0 +1,153 @@
+name: GPUI compile
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      artifacts:
+        description: Build downloadable Linux debug app, backend and MCP bridge binaries
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # GitHub replaces a pending run in the same group even when cancel-in-progress
+  # is false. Preserve each requested SHA and artifact mode across later dispatches.
+  group: gpui-compile-${{ github.event_name == 'workflow_dispatch' && format('sentinel-{0}-{1}', github.sha, inputs.artifacts) || format('continuous-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  compile:
+    name: gpui compile
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.artifacts && 60 || 30 }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI platform headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libvulkan-dev
+
+      - name: Install Linux backend headers
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        # libglib2.0-dev: webrtc-sys (LiveKit's libwebrtc, the backend's room on
+        # Linux) reads the glib/gio headers through pkg-config.
+        run: sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache GPUI check dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpui-compile-linux
+          cache-on-failure: true
+
+      - name: Compile GPUI and test targets without running tests
+        env:
+          BUILD_ARTIFACTS: ${{ inputs.artifacts }}
+        run: |
+          lock_args=(--locked)
+          if [ "$BUILD_ARTIFACTS" = true ]; then lock_args=(); fi
+          cargo check "${lock_args[@]}" -p videorc-app-core -p videorc-kit -p videorc-protocol -p videorc-app --all-targets
+
+      - name: Build Linux debug app, backend and MCP bridge
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        env:
+          CARGO_BUILD_JOBS: 1
+        # Separate invocations avoid unifying main's backend ashpd/tokio with
+        # GPUI's async-io until held #2189 lands. No --locked: its branch may
+        # need Cargo to prune the feature edges. Never change release inputs.
+        run: |
+          cargo build -p videorc-app
+          cargo build -p videorc-backend --bin videorc-backend --bin videorc-mcp
+
+      - name: Bundle executable Linux debug binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        run: |
+          artifact_dir="$RUNNER_TEMP/gpui-linux-x64"
+          mkdir -p "$artifact_dir"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$artifact_dir/"
+          test -x "$artifact_dir/videorc-mcp"
+          cp Cargo.lock "$artifact_dir/"
+          printf '%s\n' "$GITHUB_SHA" > "$artifact_dir/SOURCE_SHA"
+          # Tar preserves executable permissions across upload/download.
+          tar -czf "$RUNNER_TEMP/gpui-linux-x64.tar.gz" -C "$artifact_dir" .
+
+      - name: Upload Linux debug binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/gpui-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  compile-windows:
+    name: gpui compile (Windows)
+    # Keep draft/PR feedback cheap; the sentinel dispatches both platforms
+    # on main after three quiet minutes, with an eight-minute maximum wait.
+    # Plan 260 clippy/tests run once per batch here, outside the release
+    # backend job's 80-minute budget (owner Q182).
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache GPUI check dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpui-compile-windows
+          cache-on-failure: true
+
+      - name: Compile GPUI and test targets without running tests
+        run: cargo check --locked -p videorc-app-core -p videorc-kit -p videorc-protocol -p videorc-app --all-targets
+
+      - name: Link the backend with its room host (LiveKit / libwebrtc)
+        # `cargo check` never links. libwebrtc's static CRT only shows up at
+        # the link (LNK2038), so build the backend binary itself with the
+        # `windows-room` feature (issue #2464). The static CRT is this step's
+        # own setting: the feature is off in every shipped build.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked -p videorc-backend --bin videorc-backend --features windows-room
+
+      - name: Plan 260 crates (clippy + test)
+        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
+        # backend, the addon and the WER helper, which have their own steps).
+        # A lane that fills one of them is linted and tested here with no
+        # workflow edit.
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

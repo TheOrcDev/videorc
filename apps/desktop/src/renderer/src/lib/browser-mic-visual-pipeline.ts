@@ -4,7 +4,11 @@ import {
   type MicVisualPipeline
 } from './mic-visual-pipeline'
 
-/** Browser adapter for the shared visual-only microphone analyser. */
+/**
+ * Browser adapter for the shared visual-only microphone analyser. Plan 220
+ * S1.3: loaded only for an input no backend can stand by (none since
+ * Windows' backend meter).
+ */
 export function createBrowserMicVisualPipeline(): MicVisualPipeline {
   // The pipeline talks to analyser wrappers; Web Audio's connect() accepts
   // only a real AudioNode. Passing the wrapper threw a TypeError on every

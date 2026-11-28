@@ -468,6 +468,9 @@ pub struct PreviewMetricsState {
     pub present_fps: Option<f64>,
     pub repeated_frames: u64,
     pub surface_resize_count: u64,
+    /// When a present report last broadcast `diagnostics.stats` (see
+    /// `preview_surface::present_diagnostics_broadcast_due`).
+    pub last_present_diagnostics_broadcast_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -1054,6 +1057,11 @@ impl CommandCompletionSnapshot {
 
 #[derive(Clone)]
 pub struct AppState {
+    /// Plan 260 S1.5a: chat avatars, emotes and GIFs, fetched, cached and
+    /// served on `/chat-images/` with this run's key.
+    pub(crate) chat_images: Arc<crate::chat_images::ChatImages>,
+    /// Plan 260 S1.5a: the History view's transcripts.
+    pub(crate) comments_history: Arc<crate::comments_history::CommentsHistoryCache>,
     /// Handle for the process-lifetime Tokio runtime captured before any
     /// compositor-owned current-thread runtime is entered. Detached capture
     /// and preview supervisors must use this authority so retiring a
@@ -1127,6 +1135,15 @@ pub struct AppState {
     /// renderer-serializable resource handle.
     pub(crate) windows_d3d11_media: WindowsD3d11MediaCoordinatorSlot,
     pub compositor: CompositorSlot,
+    /// Plan 260 S1.7: the CPU preview ring (route (d)) the backend writes.
+    pub preview_cpu_ring: Arc<crate::preview_cpu_ring::PreviewCpuRingService>,
+    /// Plan 260 (L5): the playback's CPU ring (Windows and Linux) and the
+    /// decoder's frame store it reads (`playback_cpu_ring.rs`).
+    pub playback_cpu_ring: Arc<crate::preview_cpu_ring::PreviewCpuRingService>,
+    pub playback_frames: Arc<crate::playback_cpu_ring::PlaybackFrames>,
+    /// Plan 260 (L2): the Library's playback on Windows and Linux: the
+    /// decoder, the sound and the controls (`playback.rs`).
+    pub playback: Arc<crate::playback::PlaybackService>,
     /// Serializes compositor worker stop/start handoffs so concurrent preview and
     /// recording ownership changes cannot orphan a `spawn_blocking` render worker.
     pub compositor_lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -1150,6 +1167,10 @@ pub struct AppState {
     /// Synchronous linearization gate shared by layout registration and the
     /// final, non-awaiting mutation edge of camera/screen admission.
     layout_source_admission: Arc<StdMutex<()>>,
+    /// Plan 220 S1.4a: one UI settings batch at a time, held across the
+    /// transaction and the `ui.settings.changed` emit, so the events every
+    /// window hears carry revisions in order.
+    pub(crate) ui_settings_write: Arc<StdMutex<()>>,
     pub source_registry: Arc<tokio::sync::Mutex<SourceRegistry>>,
     pub diagnostics: Arc<tokio::sync::Mutex<DiagnosticStats>>,
     /// Shared camera/render health authority latches. Every diagnostics writer
@@ -1449,6 +1470,7 @@ impl AppState {
         events: broadcast::Sender<ServerEvent>,
         database: Database,
     ) -> Self {
+        let chat_image_dir = database.chat_image_cache_dir();
         let oauth_store_path = (database.path().to_string_lossy() != ":memory:")
             .then(|| database.path().with_extension("oauth-pending.json"));
         // Plan 223: the watchdog's settings and the active takeover, read
@@ -1478,6 +1500,8 @@ impl AppState {
             crate::buddy_animator::BuddyAnimatorSource::for_persona(&cohost_settings.persona),
         ));
         Self {
+            chat_images: Arc::new(crate::chat_images::ChatImages::for_run(chat_image_dir)),
+            comments_history: Arc::new(crate::comments_history::CommentsHistoryCache::default()),
             process_runtime: tokio::runtime::Handle::try_current().ok(),
             process_shutdown_requested: Arc::new(AtomicBool::new(false)),
             process_shutdown_requested_notify: Arc::new(Notify::new()),
@@ -1511,6 +1535,10 @@ impl AppState {
             preview_surface_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             windows_d3d11_media: Arc::new(StdMutex::new(WindowsD3d11MediaCoordinator::new())),
             compositor: Arc::new(tokio::sync::Mutex::new(initial_compositor_state())),
+            preview_cpu_ring: Arc::new(crate::preview_cpu_ring::PreviewCpuRingService::default()),
+            playback_cpu_ring: Arc::new(crate::preview_cpu_ring::PreviewCpuRingService::default()),
+            playback_frames: Arc::new(crate::playback_cpu_ring::PlaybackFrames::default()),
+            playback: Arc::new(crate::playback::PlaybackService::default()),
             compositor_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             scene: Arc::new(tokio::sync::Mutex::new(default_scene())),
             scene_commit: Arc::new(tokio::sync::Mutex::new(())),
@@ -1518,6 +1546,7 @@ impl AppState {
             layout_intents: Arc::new(tokio::sync::Mutex::new(LayoutIntentState::default())),
             latest_layout_intent_id: Arc::new(AtomicU64::new(0)),
             layout_source_admission: Arc::new(StdMutex::new(())),
+            ui_settings_write: Arc::new(StdMutex::new(())),
             source_registry: Arc::new(tokio::sync::Mutex::new(SourceRegistry::new())),
             diagnostics: Arc::new(tokio::sync::Mutex::new(idle_diagnostics())),
             capture_health_stage_latches: new_capture_health_stage_latches_slot(),

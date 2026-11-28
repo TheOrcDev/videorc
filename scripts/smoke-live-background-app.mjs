@@ -14,7 +14,8 @@
 // - it never freezes for more than half a second;
 // - the stage (the synthetic screen) is not the background;
 // - the poster is never uploaded per frame (immutable uploads stay flat);
-// - the background's own p95 is within budget.
+// - the guard never falls to the still poster (Half may recover to Full).
+// Q186: per-case p50/p95 and the former budgets are information, not gates.
 // Then the background comes off and the live programs and scratch drop to 0
 // (zero cost when off). The guard may draw at half size on a busy host; a
 // fall to the poster fails, so run it on a quiet host (it is load-sensitive). With VIDEORC_LIVE_BACKGROUND_FORCE_STILL=1 (debug
@@ -32,18 +33,24 @@
 // stops the idle compositor must report no live background again.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
 import { loadavg, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  RING_SQUARES,
+  SPARSE_RING_MOTION,
   afterTakeLiveBackgroundState,
+  busiestRingSquare,
   chromiumGpuDisabled,
   compositorDrawsNoLiveBackground,
   idlePreviewLiveBackgroundReporter,
   liveBackgroundSampleMismatches,
+  liveBackgroundContinuityFailures,
+  liveBackgroundTimingSummary,
+  parseLiveBackgroundGuardReport,
   proofSurfaceLiveBackgroundVerdict,
   sceneCarriesBackground,
   smokeMicrophoneEnv,
@@ -64,10 +71,22 @@ const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
 const forced = process.env.VIDEORC_LIVE_BACKGROUND_FORCE_STILL === '1'
-const idleReporter = idlePreviewLiveBackgroundReporter(process.platform)
+// Plan 260 Phase 3: the GPUI preview draws the backend compositor's frames
+// (no Chromium proof surface), so the idle compositor reports on every
+// platform; its fixture goes through the Studio smoke handler.
+const gpuiApp = smokeAppIsGpui()
+const idleReporter = gpuiApp ? 'compositor' : idlePreviewLiveBackgroundReporter(process.platform)
 
-/** Plan 190 "Performance budget": the background's own p95 on an M-series Mac. */
-const BUDGET_MS = { 1080: 1.5, 2160: 3.0 }
+/**
+ * Informational p95 reference in the app on an M-series Mac (owner decision Q71,
+ * 2026-11-26). Plan 190's 1.5 / 3.0 ms came from the hot-GPU microbench
+ * (`live_frame_gpu_times`, 70 frames back to back); in the app the live
+ * buffer draws once per tick on an otherwise idle GPU, whose clocks drop
+ * between ticks, so the same shader measures 3–4× longer (Silk 1.5–2.4 ms at
+ * 1080p, the heaviest 4K cases 5–6 ms on a quiet host, 2026-10-31).
+ */
+// Q186: these historical numbers never decide pass/fail.
+const TIMING_REFERENCE_MS = { 1080: 2.75, 2160: 6.0 }
 const CASES = (
   process.env.VIDEORC_LIVE_BACKGROUND_SMOKE_CASES ??
   [
@@ -119,7 +138,11 @@ const CASES = (
       stream: streamHeight
         ? { width: widthFor(streamHeight), height: streamHeight, fps: Number(match[4]) }
         : null,
-      seconds: height > 1080 ? 4 : 6
+      // 6 s at every size. A 4K take arms the Preview's compositor in place
+      // at a new size, so the guard settles 2 s and judges its first 4K
+      // window about 4 s in; status publishes every 2 s, so a 4 s take read
+      // only the p95 the 1080p Preview had before the arm (2026-11-26).
+      seconds: 6
     }
   })
 /** The stage margin per side at Visibility 20 is 10 %; the ring is sampled inside it. */
@@ -130,7 +153,7 @@ const STAGE = { x: 0.4, y: 0.4, w: 0.2, h: 0.2 }
  * compare the recording with the stream at one scale. Line Waves' thin lines
  * average away in the 16 × 16 ring thumbnail; here they still show.
  */
-const RING_SQUARE = { x: 0.015, y: 0.4, w: 0.06, h: 0.1067 }
+const RING_SQUARE = RING_SQUARES[0].rect
 const RTMP_BASE_PORT = Number(process.env.VIDEORC_LIVE_BACKGROUND_RTMP_PORT ?? 19841)
 const RTMP_BIND_MS = 1500
 
@@ -153,6 +176,11 @@ const LAYOUT = {
 
 mkdirSync(outputDirectory, { recursive: true })
 
+const caseResults = []
+let currentCase = null
+let collectGuardReports = false
+let offStateClean = false
+let appStopped = false
 let stopApp = async () => {}
 try {
   const launch = await launchDevApp({
@@ -168,7 +196,13 @@ try {
     },
     timeoutMs,
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
-    onLine: (line) => console.log(line)
+    onLine: (line) => {
+      console.log(line)
+      const report = parseLiveBackgroundGuardReport(line)
+      if (collectGuardReports && report && report.id === currentCase?.id) {
+        currentCase.guardReports.push(report)
+      }
+    }
   })
   stopApp = launch.stop
   const ws = await connectBackend(launch.connections['backend-ready'], timeoutMs)
@@ -180,14 +214,24 @@ try {
     // app can't read, so the start is refused. This smoke records its own
     // scene: turn the switch off first, as the record-latency smoke does.
     // The renderer mounts after main's markers; on a slow machine well after.
-    await waitForRendererHook(smoke, '__videorcSmokeSetReplayBuffer', { timeoutMs })
-    const clipsOff = await requestSmokeCommand(
-      smoke,
-      'eval-js',
-      { code: 'return window.__videorcSmokeSetReplayBuffer?.(false) ?? null' },
-      { timeoutMs }
-    )
-    assert.equal(clipsOff?.result, true, 'the renderer has no clip buffer smoke hook')
+    if (gpuiApp) {
+      const clipsOff = await requestSmokeCommand(
+        smoke,
+        'studio-replay-buffer',
+        { armed: false },
+        { timeoutMs }
+      )
+      assert.equal(clipsOff?.armed, false, 'the clip buffer did not switch off')
+    } else {
+      await waitForRendererHook(smoke, '__videorcSmokeSetReplayBuffer', { timeoutMs })
+      const clipsOff = await requestSmokeCommand(
+        smoke,
+        'eval-js',
+        { code: 'return window.__videorcSmokeSetReplayBuffer?.(false) ?? null' },
+        { timeoutMs }
+      )
+      assert.equal(clipsOff?.result, true, 'the renderer has no clip buffer smoke hook')
+    }
     await waitFor(
       async () => (await request(ws, timeoutMs, 'replay.status'))?.state === 'off',
       'the clip buffer to turn off'
@@ -199,6 +243,69 @@ try {
     // current session…"). The hooks above are there before that: 3 of 10
     // runs set the fixture up ~2.8 s after launch, inside that window, and
     // the apply was refused (2026-11-23).
+    if (gpuiApp) await prepareGpuiFixture()
+    else await prepareRendererFixture()
+    // The GPUI Preview window opens on macOS; elsewhere it stays docked in the
+    // Studio, where the compositor renders it all the same.
+    if (!gpuiApp || process.platform === 'darwin') {
+      await requestSmokeCommand(smoke, 'preview-window-open', {}, { timeoutMs })
+    }
+    await waitFor(async () => (await status()).framesRendered > 0, 'the first preview frame')
+
+    // Zero cost when off: before any live background, nothing is built.
+    const before = await status()
+    assert.equal(before.framePipeline?.liveBackgroundPrograms ?? 0, 0, 'no live program while off')
+    assert.equal(before.framePipeline?.liveBackgroundScratchBytes ?? 0, 0, 'no scratch while off')
+    assert.equal(before.liveBackground, undefined, 'no live status while off')
+
+    for (const [index, testCase] of CASES.entries()) {
+      currentCase = {
+        case: caseLabel(testCase),
+        id: testCase.id,
+        status: 'RUNNING',
+        guardReports: [],
+        ...liveBackgroundTimingSummary(null, [], TIMING_REFERENCE_MS[testCase.height])
+      }
+      caseResults.push(currentCase)
+      try {
+        await runCase(testCase, index)
+        currentCase.status = 'PASS'
+      } catch (error) {
+        currentCase.status = 'FAIL'
+        currentCase.error = error?.message ?? String(error)
+        console.error(`Live background case FAIL: ${currentCase.case}: ${currentCase.error}`)
+        // Finish a failed take before trying the next case. A cleanup failure
+        // aborts the run; a case failure stays red in the final summary.
+        collectGuardReports = false
+        await request(ws, timeoutMs, 'session.stop')
+      }
+    }
+
+    // Off again: the programs and scratch are released.
+    await applyPreview(null, CASES[0])
+    await waitFor(async () => {
+      const current = await status()
+      return (
+        current.liveBackground === undefined &&
+        (current.framePipeline?.liveBackgroundPrograms ?? 0) === 0 &&
+        (current.framePipeline?.liveBackgroundScratchBytes ?? 0) === 0
+      )
+    }, 'the live background to release its programs and scratch')
+    offStateClean = true
+    const failed = caseResults.filter((result) => result.status !== 'PASS')
+    assert.equal(
+      failed.length,
+      0,
+      `${failed.length} live background cases failed: ${failed.map((result) => result.case).join(', ')}`
+    )
+    console.log('Live background smoke PASS')
+  } finally {
+    await request(ws, timeoutMs, 'session.stop').catch(() => {})
+    ws.close()
+  }
+
+  /** Electron: the on-stream scene edited to the screen-only test pattern, Camera Off. */
+  async function prepareRendererFixture() {
     await waitFor(async () => {
       const { result } = await requestSmokeCommand(
         smoke,
@@ -223,7 +330,7 @@ try {
       {
         code: `
       const hook = () => window.__videorcSmokeScenePresets;
-      const library = JSON.parse(localStorage.getItem('videorc.scenes.v2'));
+      const library = JSON.parse(window.__videorcUiSettings?.getItem('videorc.scenes.v2'));
       const scene = library.scenes.find((entry) => entry.id === library.onStreamId);
       scene.shows = {kind: 'test-pattern'};
       scene.layouts.horizontal.layoutPreset = 'screen-only';
@@ -251,33 +358,51 @@ try {
       )
     }, 'the renderer-owned screen-only pattern with Camera Off')
     assert(prepared.result.activeId, 'the fixture must keep a scene on stream')
-    await requestSmokeCommand(smoke, 'preview-window-open', {}, { timeoutMs })
-    await waitFor(async () => (await status()).framesRendered > 0, 'the first preview frame')
+  }
 
-    // Zero cost when off: before any live background, nothing is built.
-    const before = await status()
-    assert.equal(before.framePipeline?.liveBackgroundPrograms ?? 0, 0, 'no live program while off')
-    assert.equal(before.framePipeline?.liveBackgroundScratchBytes ?? 0, 0, 'no scratch while off')
-    assert.equal(before.liveBackground, undefined, 'no live status while off')
-
-    for (const [index, testCase] of CASES.entries()) {
-      await runCase(testCase, index)
-    }
-
-    // Off again: the programs and scratch are released.
-    await applyPreview(null, CASES[0])
+  /** GPUI: the same fixture through the Studio smoke handler: Camera Off, the
+   * screen-only layout over the test pattern, saved as a scene and on stream. */
+  async function prepareGpuiFixture() {
     await waitFor(async () => {
-      const current = await status()
+      const state = await requestSmokeCommand(smoke, 'studio-state', {}, { timeoutMs })
+      const scenes = await requestSmokeCommand(smoke, 'studio-scenes-state', {}, { timeoutMs })
       return (
-        current.liveBackground === undefined &&
-        (current.framePipeline?.liveBackgroundPrograms ?? 0) === 0 &&
-        (current.framePipeline?.liveBackgroundScratchBytes ?? 0) === 0
+        state?.bootstrapped === true &&
+        state?.connection?.state === 'connected' &&
+        scenes?.loaded === true &&
+        !scenes?.readOnly
       )
-    }, 'the live background to release its programs and scratch')
-    console.log('Live background smoke PASS')
-  } finally {
-    await request(ws, timeoutMs, 'session.stop').catch(() => {})
-    ws.close()
+    }, 'the Studio connected with its scene loaded')
+    await requestSmokeCommand(
+      smoke,
+      'select-camera-device',
+      { off: true, settleMs: 0 },
+      { timeoutMs }
+    )
+    await requestSmokeCommand(
+      smoke,
+      'select-layout-preset',
+      { preset: 'screen-only', settleMs: 0 },
+      { timeoutMs }
+    )
+    const saved = await requestSmokeCommand(
+      smoke,
+      'studio-scene-save',
+      { name: 'Live background fixture' },
+      { timeoutMs }
+    )
+    assert(saved?.applied, `the fixture scene did not go on stream: ${JSON.stringify(saved)}`)
+    await waitFor(async () => {
+      const scenes = await requestSmokeCommand(smoke, 'studio-scenes-state', {}, { timeoutMs })
+      const visual = scenes?.visual
+      return (
+        scenes?.onStreamId === saved.id &&
+        visual?.cameraOff === true &&
+        !visual?.cameraId &&
+        visual?.testPattern === true &&
+        visual?.layoutPreset === 'screen-only'
+      )
+    }, 'the Studio-owned screen-only pattern with Camera Off')
   }
 
   async function runCase(testCase, index) {
@@ -313,6 +438,7 @@ try {
           `${label}: the local RTMP listener exited: ${listener.stderr.join('').trim()}`
         )
       }
+      collectGuardReports = true
       started = await request(ws, timeoutMs, 'session.start', {
         ...sessionParams(capability.capabilityId, testCase, target),
         scene: {
@@ -337,6 +463,18 @@ try {
         await sleep(500)
       }
       late = await status()
+      collectGuardReports = false
+      Object.assign(
+        currentCase,
+        liveBackgroundTimingSummary(
+          late.liveBackground,
+          currentCase.guardReports.filter(
+            (report) => report.width === testCase.width && report.height === testCase.height
+          ),
+          TIMING_REFERENCE_MS[testCase.height]
+        ),
+        { endRendering: late.liveBackground?.rendering ?? null }
+      )
       console.log(`${label}: at the end of the take ${JSON.stringify(late.liveBackground)}`)
       stopped = await request(ws, timeoutMs, 'session.stop')
     } finally {
@@ -388,7 +526,6 @@ try {
     // session starts a new compositor run, whose status carries no live
     // background until its first 2 s diagnostic window: skip only those
     // leading samples (the artifacts below judge the pixels from 1 s on).
-    const allowed = forced ? ['still'] : ['shader', 'half']
     const firstReported = samples.findIndex((sample) => sample.liveBackground !== undefined)
     assert(firstReported >= 0, `${label}: no status sample reported the live background`)
     // Samples are 0.5 s apart from 1.5 s in; the first window ends by 2 s, so
@@ -402,12 +539,14 @@ try {
         `${label}: ${firstReported}/${samples.length} samples came before the new run's first status`
       )
     }
-    for (const sample of samples.slice(firstReported)) {
-      assert(
-        allowed.includes(sample.liveBackground?.rendering),
-        `${label}: the live background left ${allowed.join('/')} mid-recording: ${JSON.stringify(sample.liveBackground)}`
-      )
-    }
+    const continuityFailures = liveBackgroundContinuityFailures(
+      [...samples.slice(firstReported), late],
+      {
+        forced,
+        guardReports: currentCase.guardReports
+      }
+    )
+    assert.deepEqual(continuityFailures, [], `${label}: ${continuityFailures.join('; ')}`)
     if (idleReporter === 'proof-surface') {
       // The idle Linux preview has no compositor report to name the case: the
       // take's run is where its id (and a forced still's reason) is checked.
@@ -422,6 +561,8 @@ try {
       )
     }
     const halved = samples.filter((sample) => sample.liveBackground?.rendering === 'half').length
+    currentCase.halfSamples = halved
+    currentCase.statusSamples = samples.length
     if (halved > 0) {
       console.log(`${label}: the guard drew at half size for ${halved}/${samples.length} samples`)
     }
@@ -434,18 +575,14 @@ try {
     )
     if (!forced) {
       assert(late.framePipeline.liveBackgroundPrograms > 0, 'the live programs are counted')
-      const p95 = late.liveBackground?.p95Ms
-      const budget = BUDGET_MS[testCase.height]
-      console.log(
-        `${label}: p95 ${p95?.toFixed?.(2) ?? 'n/a'} ms (budget ${budget}), load ${loadavg()[0].toFixed(1)}`
+      assert(
+        Number.isFinite(currentCase.p95Ms) && currentCase.p95Ms >= 0,
+        `${label}: missing or invalid p95 timing diagnostic`
       )
-      if (process.env.VIDEORC_LIVE_BACKGROUND_SMOKE_SKIP_BUDGET !== '1') {
-        assert(
-          typeof p95 === 'number' && p95 <= budget,
-          `${label}: the live background's p95 ${p95} ms exceeds ${budget} ms (load ${loadavg()[0].toFixed(1)})`
-        )
-      }
     }
+    console.log(
+      `${label}: p50 ${currentCase.p50Ms ?? 'n/a'} ms (${currentCase.p50Source}), p95 ${currentCase.p95Ms ?? 'n/a'} ms (reference ${currentCase.referenceMs}, informational only), load ${loadavg()[0].toFixed(1)}`
+    )
     verifyArtifact(path, testCase, `${label} recording`)
     const quality = await analyzeRecording(path, {
       ffmpegPath,
@@ -598,10 +735,21 @@ try {
       { width: testCase.stream.width, height: testCase.stream.height },
       `${label}: the received stream is ${JSON.stringify(size)}`
     )
-    const recordingMotion = squareMotion(recordingPath)
-    const streamMotion = squareMotion(streamPath)
+    // Both legs on the same square: the ring square, or, when that one is
+    // dark on the recording (Ghost Fibers' dots, 2026-11-26), the
+    // recording's busiest margin square.
+    let square = { name: RING_SQUARES[0].name, rect: RING_SQUARE }
+    let recordingMotion = squareMotion(recordingPath, square.rect)
+    if (!forced && recordingMotion <= 1) {
+      const busiest = busiestRingSquare(measureRingSquares(recordingPath))
+      if (busiest && busiest.motion > recordingMotion) {
+        square = busiest
+        recordingMotion = busiest.motion
+      }
+    }
+    const streamMotion = squareMotion(streamPath, square.rect)
     console.log(
-      `${label}: ring square motion recording ${recordingMotion.toFixed(2)}, stream ${streamMotion.toFixed(2)} per 0.2 s`
+      `${label}: ${square.name} ring square motion recording ${recordingMotion.toFixed(2)}, stream ${streamMotion.toFixed(2)} per 0.2 s`
     )
     if (forced) {
       assert(
@@ -633,17 +781,21 @@ try {
       // Plan 194: Beams drifts slowly over a dark ring at Calm (about 0.2 per
       // 0.5 s), but across the take the ring still changes (about 3 in 5 s).
       const drift = motion > 1 || fine > 1 ? null : ringDrift(path)
+      // Ghost Fibers' dots on black can leave the ring strip and its square
+      // dark for a whole take (2026-11-26): judge the busiest margin square.
+      const sparse =
+        motion > 1 || fine > 1 || drift > 1.5 ? null : busiestRingSquare(measureRingSquares(path))
       console.log(
-        `${label}: ring square ${fine?.toFixed(2)}, drift across the take ${drift?.toFixed(2)}`
+        `${label}: ring square ${fine?.toFixed(2)}, drift across the take ${drift?.toFixed(2)}${sparse ? `, busiest square ${sparse.name} ${sparse.motion.toFixed(2)}` : ''}`
       )
       assert(
-        motion > 1 || fine > 1 || drift > 1.5,
-        `${path}: the live background ring does not move (motion ${motion}, square ${fine}, drift ${drift})`
+        motion > 1 || fine > 1 || drift > 1.5 || sparse?.motion > SPARSE_RING_MOTION,
+        `${path}: the live background ring does not move (motion ${motion}, square ${fine}, drift ${drift}, busiest square ${sparse?.name} ${sparse?.motion})`
       )
       // A slow background (Beams, Color Bends: every frame changes, by 0.03
       // to 0.2) stays under freezedetect's noise floor for half a second; a
-      // stall still shows over two.
-      const freezes = freezeStarts(path, RING, motion < 2 ? 2 : 0.5)
+      // stall still shows over two. A sparse one is watched where it moves.
+      const freezes = freezeStarts(path, sparse?.rect ?? RING, motion < 2 ? 2 : 0.5)
       assert.equal(freezes.length, 0, `${path}: the ring froze at ${freezes.join(', ')} s`)
     }
     // The stage shows the synthetic screen, never the background.
@@ -680,7 +832,46 @@ try {
     }
   }
 } finally {
-  await stopApp()
+  collectGuardReports = false
+  try {
+    await stopApp()
+    appStopped = true
+  } finally {
+    const summary = {
+      status:
+        appStopped &&
+        offStateClean &&
+        caseResults.length === CASES.length &&
+        caseResults.every((result) => result.status === 'PASS')
+          ? 'PASS'
+          : 'FAIL',
+      requestedCases: CASES.length,
+      completedCases: caseResults.length,
+      offStateClean,
+      appStopped,
+      forced,
+      timingGated: false,
+      cases: caseResults
+    }
+    writeFileSync(
+      join(outputDirectory, 'live-background-summary.json'),
+      JSON.stringify(summary, null, 2) + '\n'
+    )
+    console.log(
+      'Live background summary (timings informational; p50 n/a when no transition log exposes it):'
+    )
+    console.table(
+      caseResults.map((result) => ({
+        case: result.case,
+        status: result.status,
+        p50Ms: result.p50Ms ?? 'n/a',
+        p95Ms: result.p95Ms ?? 'n/a',
+        referenceMs: result.referenceMs,
+        endRendering: result.endRendering ?? 'n/a',
+        halfSamples: result.halfSamples ?? 'n/a'
+      }))
+    )
+  }
 }
 
 function liveBackground({ id, look }) {
@@ -847,11 +1038,16 @@ function probeVideoSize(path) {
   return match ? { width: Number(match[1]), height: Number(match[2]) } : null
 }
 
-/** Plan 193: mean frame-to-frame change of the ring square, 64 × 64 at 5 per second. */
-function squareMotion(path) {
-  const frames = grayTimeline(path, RING_SQUARE, { size: 64, fps: 5 })
+/** Plan 193: mean frame-to-frame change of a ring square, 64 × 64 at 5 per second. */
+function squareMotion(path, rect = RING_SQUARE) {
+  const frames = grayTimeline(path, rect, { size: 64, fps: 5 })
   const steps = frames.slice(1).map((frame, index) => meanAbsDiff(frame, frames[index]))
   return steps.reduce((sum, value) => sum + value, 0) / steps.length
+}
+
+/** Every margin square's motion, for `busiestRingSquare`. */
+function measureRingSquares(path) {
+  return RING_SQUARES.map((square) => ({ ...square, motion: squareMotion(path, square.rect) }))
 }
 
 /** Plan 194: how far the ring moves from the take's first sample to its last (64 × 64). */

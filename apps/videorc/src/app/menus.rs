@@ -1,0 +1,437 @@
+//! The menu bar (plan 260 S2.6a): the core's template
+//! (`videorc_app_core::desktop::menu::app_menu_template`, Electron's
+//! `appMenuTemplate`) as GPUI menus, with each item's chord bound in GPUI's
+//! keymap so the menu shows it and the key runs it.
+//!
+//! An item is enabled when its action has a handler: the roles always do,
+//! a page only once it is ported (`nav::PORTED`, the same set the sidebar
+//! and the keys read), a window only once it exists. A disabled item stays
+//! listed, never hidden.
+//!
+//! The Edit roles are the text field's own actions (`gpui_base::input`,
+//! which the kit's Input and Textarea use), so an item is enabled while a
+//! field has focus and does what its key does there. Undo, Redo, Cut,
+//! Copy, Paste and Select All also carry GPUI's `OsAction` (AppKit's
+//! `cut:` and the rest, which save panels need). Paste and Match Style is
+//! Paste: a GPUI field only ever takes plain text. Edit → Speech (Start and
+//! Stop Speaking, P1498) speaks the focused field's selection, or all its
+//! text, with macOS's speech synthesizer (`super::speech`,
+//! `platform::macos::speech`): a GPUI field is not the AppKit text view the
+//! roles' selectors would reach.
+
+use gpui::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction, SystemMenuType,
+    actions,
+};
+use gpui_base::input as text;
+use std::rc::Rc;
+use videorc_app_core::desktop::menu::{
+    MenuCommand, MenuEntry, MenuPlatform, MenuRole, PageKey, WindowId, app_menu_template,
+    release_notes_url,
+};
+use videorc_app_core::nav;
+
+actions!(
+    videorc,
+    [
+        Quit,
+        About,
+        HideApp,
+        HideOthers,
+        ShowAll,
+        ToggleFullScreen,
+        Minimize,
+        Zoom,
+        CloseWindow,
+        BringAllToFront,
+        StartSpeaking,
+        StopSpeaking,
+        ShowPage1,
+        ShowPage2,
+        ShowPage3,
+        ShowPage4,
+        ShowPage5,
+        ShowPage6,
+        ShowPage7,
+        ShowPage8,
+        ShowPage9,
+        ShowPage0,
+        ShowImages,
+        ShowSounds,
+        ShowSettings,
+        ShowShortcuts,
+        TogglePreview,
+        ToggleNotes,
+        ToggleStreamManager,
+        /// ⌘J: show Stream Manager (P054); ⇧⌘J toggles it (P055).
+        ShowStreamManager,
+        ToggleCaptions,
+        OpenReleaseNotes,
+        ToggleSearch,
+        /// D: flip light/dark (P022 / P060); outside editable fields and modals.
+        ToggleTheme,
+    ]
+);
+
+/// P061: shell chords do nothing while a dialog, popover, select or menu is open.
+pub const SHELL_GATE: &str = "!Dialog && !Popover && !Select && !Menu";
+
+/// The app's name in its menus.
+pub const APP_NAME: &str = "Videorc";
+
+/// An Electron accelerator (`CmdOrCtrl+Shift+G`) as a GPUI keystroke
+/// (`secondary-shift-g`).
+pub fn keystroke(accelerator: &str) -> String {
+    accelerator
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" => "secondary".to_string(),
+            "cmd" | "command" | "super" | "meta" => "cmd".to_string(),
+            "ctrl" | "control" => "ctrl".to_string(),
+            "alt" | "option" => "alt".to_string(),
+            "shift" => "shift".to_string(),
+            "plus" => "+".to_string(),
+            "return" => "enter".to_string(),
+            "esc" => "escape".to_string(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The page key's action.
+pub(crate) fn page_action(key: PageKey) -> Option<Box<dyn Action>> {
+    Some(match key {
+        PageKey::Digit(1) => Box::new(ShowPage1),
+        PageKey::Digit(2) => Box::new(ShowPage2),
+        PageKey::Digit(3) => Box::new(ShowPage3),
+        PageKey::Digit(4) => Box::new(ShowPage4),
+        PageKey::Digit(5) => Box::new(ShowPage5),
+        PageKey::Digit(6) => Box::new(ShowPage6),
+        PageKey::Digit(7) => Box::new(ShowPage7),
+        PageKey::Digit(8) => Box::new(ShowPage8),
+        PageKey::Digit(9) => Box::new(ShowPage9),
+        PageKey::Digit(0) => Box::new(ShowPage0),
+        PageKey::Letter(b'G') => Box::new(ShowImages),
+        PageKey::Letter(b'S') => Box::new(ShowSounds),
+        PageKey::Settings => Box::new(ShowSettings),
+        _ => return None,
+    })
+}
+
+fn window_action(window: WindowId) -> Box<dyn Action> {
+    match window {
+        WindowId::Preview => Box::new(TogglePreview),
+        WindowId::Notes => Box::new(ToggleNotes),
+        WindowId::StreamManager => Box::new(ToggleStreamManager),
+        WindowId::Captions => Box::new(ToggleCaptions),
+    }
+}
+
+/// A role's action, or how GPUI shows it.
+enum RoleItem {
+    Action(Box<dyn Action>),
+    Os(Box<dyn Action>, OsAction),
+    Services,
+}
+
+fn role_item(role: MenuRole) -> RoleItem {
+    match role {
+        MenuRole::About => RoleItem::Action(Box::new(About)),
+        MenuRole::Services => RoleItem::Services,
+        MenuRole::Hide => RoleItem::Action(Box::new(HideApp)),
+        MenuRole::HideOthers => RoleItem::Action(Box::new(HideOthers)),
+        MenuRole::Unhide => RoleItem::Action(Box::new(ShowAll)),
+        MenuRole::Quit => RoleItem::Action(Box::new(Quit)),
+        MenuRole::Undo => RoleItem::Os(Box::new(text::Undo), OsAction::Undo),
+        MenuRole::Redo => RoleItem::Os(Box::new(text::Redo), OsAction::Redo),
+        MenuRole::Cut => RoleItem::Os(Box::new(text::Cut), OsAction::Cut),
+        MenuRole::Copy => RoleItem::Os(Box::new(text::Copy), OsAction::Copy),
+        MenuRole::Paste => RoleItem::Os(Box::new(text::Paste), OsAction::Paste),
+        MenuRole::PasteAndMatchStyle => RoleItem::Action(Box::new(text::Paste)),
+        MenuRole::Delete => RoleItem::Action(Box::new(text::Delete)),
+        MenuRole::SelectAll => RoleItem::Os(Box::new(text::SelectAll), OsAction::SelectAll),
+        MenuRole::ToggleFullScreen => RoleItem::Action(Box::new(ToggleFullScreen)),
+        MenuRole::Minimize => RoleItem::Action(Box::new(Minimize)),
+        MenuRole::Zoom => RoleItem::Action(Box::new(Zoom)),
+        MenuRole::Close => RoleItem::Action(Box::new(CloseWindow)),
+        MenuRole::Front => RoleItem::Action(Box::new(BringAllToFront)),
+        MenuRole::StartSpeaking => RoleItem::Action(Box::new(StartSpeaking)),
+        MenuRole::StopSpeaking => RoleItem::Action(Box::new(StopSpeaking)),
+    }
+}
+
+/// The menus and the keymap the template asks for.
+pub struct MenuBar {
+    pub menus: Vec<Menu>,
+    pub bindings: Vec<KeyBinding>,
+}
+
+fn bind(
+    cx: &App,
+    bindings: &mut Vec<KeyBinding>,
+    accelerator: Option<String>,
+    action: &dyn Action,
+    context: Option<&str>,
+) {
+    if let Some(accelerator) = accelerator {
+        let keys = keystroke(&accelerator);
+        let predicate = context.map(|context| {
+            Rc::new(
+                KeyBindingContextPredicate::parse(context).expect("shell key context must parse"),
+            )
+        });
+        match KeyBinding::load(&keys, action.boxed_clone(), predicate, false, None, cx) {
+            Ok(binding) => bindings.push(binding),
+            Err(error) => {
+                eprintln!("[videorc-app] menu key {accelerator} doesn't bind: {error:?}")
+            }
+        }
+    }
+}
+
+fn items(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>) -> Vec<MenuItem> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let title = entry.title(APP_NAME).unwrap_or_default();
+        match entry {
+            MenuEntry::Separator => out.push(MenuItem::separator()),
+            MenuEntry::Role(role) => match role_item(*role) {
+                RoleItem::Action(action) => {
+                    bind(cx, bindings, entry.accelerator(), action.as_ref(), None);
+                    out.push(MenuItem::Action {
+                        name: title.into(),
+                        action,
+                        os_action: None,
+                        checked: false,
+                        disabled: false,
+                    });
+                }
+                RoleItem::Os(action, os_action) => {
+                    bind(cx, bindings, entry.accelerator(), action.as_ref(), None);
+                    out.push(MenuItem::Action {
+                        name: title.into(),
+                        action,
+                        os_action: Some(os_action),
+                        checked: false,
+                        disabled: false,
+                    });
+                }
+                RoleItem::Services => {
+                    out.push(MenuItem::os_submenu(title, SystemMenuType::Services))
+                }
+            },
+            MenuEntry::Item { command, .. } => {
+                let action = match command {
+                    MenuCommand::ShowPage(key) => page_action(*key),
+                    MenuCommand::ToggleWindow(window) => Some(window_action(*window)),
+                    MenuCommand::OpenReleaseNotes => Some(Box::new(OpenReleaseNotes) as _),
+                };
+                if let Some(action) = action {
+                    // Page and window chords share Electron's modal gate (P061).
+                    bind(
+                        cx,
+                        bindings,
+                        entry.accelerator(),
+                        action.as_ref(),
+                        Some(SHELL_GATE),
+                    );
+                    out.push(MenuItem::Action {
+                        name: title.into(),
+                        action,
+                        os_action: None,
+                        checked: false,
+                        disabled: false,
+                    });
+                }
+            }
+            MenuEntry::Submenu {
+                items: children, ..
+            } => {
+                // A submenu with nothing GPUI can show stays out.
+                let children = items(cx, children, bindings);
+                if !children.is_empty() {
+                    out.push(MenuItem::submenu(Menu {
+                        name: title.into(),
+                        items: children,
+                        disabled: false,
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The menu bar for this platform (`None` off macOS, where the window
+/// carries no menu bar, as Electron's).
+pub fn menu_bar(cx: &App, windows: &[WindowId], guests_shown: bool) -> Option<MenuBar> {
+    let mut availability = nav::menu_availability(windows, guests_shown);
+    availability.pages.insert(PageKey::Settings);
+    let template = app_menu_template(
+        MenuPlatform::current(),
+        APP_NAME,
+        &availability,
+        guests_shown,
+    )?;
+    let mut bindings = Vec::new();
+    let mut menus = Vec::new();
+    for entry in &template {
+        if let MenuEntry::Submenu {
+            items: children, ..
+        } = entry
+        {
+            menus.push(Menu {
+                name: entry.title(APP_NAME).unwrap_or_default().into(),
+                items: items(cx, children, &mut bindings),
+                disabled: false,
+            });
+        }
+    }
+    Some(MenuBar { menus, bindings })
+}
+
+/// Windows and Linux: no menu bar, as Electron's, but the same keys. There
+/// Electron's main forwards ⌘1–⌘9, ⇧⌘L and ⌘, to the shell and its renderer
+/// runs the window chords (`shell-shortcuts.ts`); here the macOS template's
+/// page and window items are bound without a menu (Ctrl on these
+/// platforms). The app menu's roles (Hide, Minimize, Zoom…) stay macOS's.
+pub fn menu_less_bindings(cx: &App, windows: &[WindowId], guests_shown: bool) -> Vec<KeyBinding> {
+    let mut availability = nav::menu_availability(windows, guests_shown);
+    availability.pages.insert(PageKey::Settings);
+    let Some(template) =
+        app_menu_template(MenuPlatform::Mac, APP_NAME, &availability, guests_shown)
+    else {
+        return Vec::new();
+    };
+    let mut bindings = Vec::new();
+    item_bindings(cx, &template, &mut bindings);
+    bindings
+}
+
+/// The page and window items' keys, through every submenu.
+fn item_bindings(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>) {
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { command, .. } => {
+                let action = match command {
+                    MenuCommand::ShowPage(key) => page_action(*key),
+                    MenuCommand::ToggleWindow(window) => Some(window_action(*window)),
+                    MenuCommand::OpenReleaseNotes => None,
+                };
+                if let Some(action) = action {
+                    bind(
+                        cx,
+                        bindings,
+                        entry.accelerator(),
+                        action.as_ref(),
+                        Some(SHELL_GATE),
+                    );
+                }
+            }
+            MenuEntry::Submenu {
+                items: children, ..
+            } => item_bindings(cx, children, bindings),
+            _ => {}
+        }
+    }
+}
+
+/// The windows that exist; each handles its own command
+/// (`screens::stream_manager::window::install`, `screens::notes`, and the
+/// Preview's in `main.rs`). Captions reader waits on its window install.
+fn windows() -> Vec<WindowId> {
+    vec![WindowId::Preview, WindowId::StreamManager, WindowId::Notes]
+}
+
+/// Only the menu labels change. Digit actions are bound once and resolve
+/// against current availability when fired, including from auxiliary windows.
+pub fn refresh_page_menu(guests_shown: bool, cx: &mut App) {
+    if let Some(bar) = menu_bar(cx, &windows(), guests_shown) {
+        cx.set_menus(bar.menus);
+    }
+}
+
+/// The roles' handlers, and the commands that work now. Pages and windows
+/// get theirs as they are ported.
+pub fn install(cx: &mut App) {
+    // Before any window: Start Speaking reads the text fields it follows.
+    #[cfg(target_os = "macos")]
+    super::speech::install(cx);
+    cx.bind_keys([
+        KeyBinding::new(secondary!("k"), ToggleSearch, Some(SHELL_GATE)),
+        KeyBinding::new(secondary!("k"), ToggleSearch, Some("CommandPalette")),
+        KeyBinding::new(secondary!(","), ShowSettings, Some(SHELL_GATE)),
+        KeyBinding::new(secondary!("/"), ShowShortcuts, Some(SHELL_GATE)),
+        // ⌘J shows Stream Manager (P054); the SM window's own ⌘J focuses Buddy.
+        KeyBinding::new(secondary!("j"), ShowStreamManager, Some(SHELL_GATE)),
+        // Plain D (no modifiers): Electron's theme toggle. Skip while a
+        // dialog, menu, select or text field holds the key context.
+        KeyBinding::new(
+            "d",
+            ToggleTheme,
+            Some("!Dialog && !Popover && !Select && !Menu && !Input"),
+        ),
+    ]);
+    if let Some(bar) = menu_bar(cx, &windows(), true) {
+        cx.bind_keys(bar.bindings);
+        refresh_page_menu(false, cx);
+    } else {
+        cx.bind_keys([KeyBinding::new(secondary!("q"), Quit, None)]);
+        cx.bind_keys(menu_less_bindings(cx, &windows(), true));
+    }
+    cx.on_action(|_: &ShowStreamManager, cx| {
+        crate::screens::stream_manager::window::show(cx);
+    });
+    // Quit and Close Window on the main window ask first while on air.
+    cx.on_action(|_: &Quit, cx| super::exit::ExitGuard::request_quit(cx));
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
+    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window| window.zoom_window()));
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        with_active_window(cx, |window| window.toggle_fullscreen())
+    });
+    cx.on_action(|_: &CloseWindow, cx| super::exit::ExitGuard::close_active_window(cx));
+    cx.on_action(|_: &OpenReleaseNotes, cx| cx.open_url(&release_notes_url(crate::APP_VERSION)));
+    #[cfg(target_os = "macos")]
+    {
+        cx.on_action(|_: &StartSpeaking, cx| {
+            let text = cx.active_window().and_then(|window| {
+                window
+                    .update(cx, |_, window, cx| super::speech::focused_text(window, cx))
+                    .ok()
+                    .flatten()
+            });
+            if let Some(text) = text
+                && let Err(error) = crate::platform::macos::speech::start_speaking(&text)
+            {
+                eprintln!("[videorc-app] Start Speaking: {error}");
+            }
+        });
+        cx.on_action(|_: &StopSpeaking, _| crate::platform::macos::speech::stop_speaking());
+    }
+}
+
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window)) {
+    if let Some(window) = cx.active_window() {
+        let _ = window.update(cx, |_, window, _| f(window));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keystroke;
+
+    #[test]
+    fn electron_accelerators_read_as_gpui_keystrokes() {
+        assert_eq!(keystroke("CmdOrCtrl+Shift+G"), "secondary-shift-g");
+        assert_eq!(keystroke("CmdOrCtrl+,"), "secondary-,");
+        assert_eq!(keystroke("Ctrl+Alt+Shift+1"), "ctrl-alt-shift-1");
+        assert_eq!(keystroke("Command+Option+Esc"), "cmd-alt-escape");
+        assert_eq!(keystroke("F13"), "f13");
+    }
+}

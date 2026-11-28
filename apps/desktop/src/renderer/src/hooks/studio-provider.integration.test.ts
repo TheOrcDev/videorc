@@ -1,29 +1,29 @@
+import type {
+  CommentsSnapshotDelta,
+  CommentsViewSnapshot,
+  OverlayLayout
+} from '../../../shared/backend'
 import { chatDeliveryProgress, deliveryCursor } from '../../../shared/chat-delivery'
 import {
   applyCommentsSnapshotDelta,
   hydrateCommentsSnapshot,
   reconcileBrokerCommentsSnapshot
 } from '../../../shared/comments-snapshot-delta'
-import type {
-  CommentsSnapshotDelta,
-  CommentsViewSnapshot,
-  OverlayLayout
-} from '../../../shared/backend'
+import { editVerticalStreamLayout } from '../components/studio/vertical-stream-layout-control'
 import {
   SCENE_LIBRARY_KEY,
   WORKING_SCENE_KEY,
   normalizeSceneVisual,
   sameSceneVisual
 } from '../lib/scene-presets'
-import { SCENES_KEY, type Scene as StoredScene, type SceneLibrary } from '../lib/scenes'
-import { editVerticalStreamLayout } from '../components/studio/vertical-stream-layout-control'
+import { SCENES_KEY, type SceneLibrary, type Scene as StoredScene } from '../lib/scenes'
 // Loaded up front so the Studio's first-launch migration (its own chunk)
 // resolves inside the mount's `act`, as a stored library does.
-import { defaultScenes } from '../lib/scenes-migration'
+import { Window as TestWindow } from 'happy-dom'
 import { act, createElement, useEffect, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { Window as TestWindow } from 'happy-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defaultScenes } from '../lib/scenes-migration'
 
 const toastSpies = vi.hoisted(() => ({
   dismiss: vi.fn(),
@@ -50,10 +50,13 @@ vi.mock('@/lib/caption-overlay', async (importOriginal) => ({
   ) => (vertical ? { pngBase64: 'cG5n', verticalPngBase64: 'cG5n' } : { pngBase64: 'cG5n' })
 }))
 
-import { offersHandOff } from '@/lib/cloud-handoff-view'
-import { notifications } from '@/lib/notifications'
-import { revealInFileManagerLabel } from '@/lib/platform'
 import { LayoutTab } from '@/components/tabs/layout-tab'
+import { bannerSnapRect } from '@/lib/banner-place'
+import { offersHandOff } from '@/lib/cloud-handoff-view'
+import { resolveStreamOutputTopologyRequest } from '@/lib/go-live-output'
+import { notifications } from '@/lib/notifications'
+import { DEFAULT_OVERLAY_LAYOUT, overlaySnapRect } from '@/lib/overlay-layout'
+import { revealInFileManagerLabel } from '@/lib/platform'
 import { newScenes } from '@/lib/scene-app-picker'
 import { sourceVisibilityFromScene } from '@/lib/scene-presets'
 import { isMediaAccessSnapshotReady, systemAccessRows } from '@/lib/system-access'
@@ -64,6 +67,7 @@ import type {
   BackendConnection,
   Banner,
   BuddyOverlaySnapshot,
+  CaptionsStatus,
   CaptionsUpdate,
   CaptureRecoveryStatus,
   CloudStatus,
@@ -76,8 +80,8 @@ import type {
   CommentsSendCommand,
   CommentsSendOperation,
   CompositorStatus,
-  DeviceList,
   Device,
+  DeviceList,
   HealthEvent,
   LayoutPreset,
   LayoutSettings,
@@ -94,13 +98,13 @@ import type {
   ResourceSelection,
   Scene,
   SceneCommitStatus,
+  SessionChatTotals,
   SessionLogEntry,
   SessionSources,
+  SessionSummary,
+  SourceSelection,
   SourceSwitchOperation,
   SourceSwitchParams,
-  SourceSelection,
-  SessionSummary,
-  SessionChatTotals,
   StreamOutputTopologyProbeResult,
   StreamScreen,
   StreamingSettings,
@@ -108,22 +112,36 @@ import type {
   VideorcAccountSnapshot,
   VideorcApi
 } from '../../../shared/backend'
-import { resolveStreamOutputTopologyRequest } from '@/lib/go-live-output'
 import { SCREEN_IMAGE_REFUSALS } from '../../../shared/screen-image-files'
-import { DEFAULT_OVERLAY_LAYOUT, overlaySnapRect } from '@/lib/overlay-layout'
-import { bannerSnapRect } from '@/lib/banner-place'
+import type {
+  WindowsLiveAudioSmokeRequest,
+  WindowsLiveAudioSmokeState
+} from '../../../shared/windows-live-audio-smoke'
+import {
+  ORIENTATION_DEFAULT_PRESET,
+  STORAGE_KEYS,
+  buildCameraSources,
+  buildCaptureSources,
+  buildMicrophoneSources,
+  defaultCaptureConfig,
+  videoPresets,
+  type CaptureConfig
+} from '../lib/capture'
+import { DEFAULT_BASIC_ENTITLEMENTS, STREAMING_LIMITS } from '../lib/entitlements'
+import { deriveNoiseCleanupView } from '../lib/noise-cleanup-view'
+import { SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY } from '../lib/screen-takeover-microphone'
+import type { SessionStopOrigin } from '../lib/session-stop'
+import { uiSettingsStorage } from '../lib/ui-settings-storage'
 import { BackgroundAssetsProvider } from './use-background-assets'
 import { useFrameSource } from './use-frame-source'
-import { useStudioMicVisualSource } from './use-studio-mic-sources'
-import { StudioMicVisualProvider, useStudioMicVisualLifecycle } from './use-studio-mic-visual'
 import {
+  STREAM_OUTPUT_SPLIT_UNAVAILABLE_REASON,
   StudioProvider,
   buildStreamOutputTopologyProbeParams,
   resolvedStreamingProfileEntitlementGate,
-  STREAM_OUTPUT_SPLIT_UNAVAILABLE_REASON,
   streamOutputTopologyBlockReason,
-  streamOutputTopologySplitRejected,
   streamOutputTopologyProbeRequestKey,
+  streamOutputTopologySplitRejected,
   useStudioAudio,
   useStudioBanners,
   useStudioCaptions,
@@ -138,24 +156,8 @@ import {
   type StudioCoreContextValue,
   type StudioRecordingContextValue
 } from './use-studio'
-import { DEFAULT_BASIC_ENTITLEMENTS, STREAMING_LIMITS } from '../lib/entitlements'
-import type { SessionStopOrigin } from '../lib/session-stop'
-import {
-  buildCameraSources,
-  buildCaptureSources,
-  buildMicrophoneSources,
-  defaultCaptureConfig,
-  ORIENTATION_DEFAULT_PRESET,
-  STORAGE_KEYS,
-  videoPresets,
-  type CaptureConfig
-} from '../lib/capture'
-import { deriveNoiseCleanupView } from '../lib/noise-cleanup-view'
-import { SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY } from '../lib/screen-takeover-microphone'
-import type {
-  WindowsLiveAudioSmokeRequest,
-  WindowsLiveAudioSmokeState
-} from '../../../shared/windows-live-audio-smoke'
+import { useStudioMicMeterSource } from './use-studio-mic-sources'
+import { StudioMicVisualProvider, useStudioMicVisualLifecycle } from './use-studio-mic-visual'
 
 type BackendCommand = { id: string; method: string; params?: unknown }
 type DeferredBackendResponse = {
@@ -446,6 +448,7 @@ class StudioBackend {
   sourceCapabilities: SessionSources['capabilities'] | null = null
   chatTotals: SessionChatTotals | null = null
   recordingStatusOverride: RecordingStatus | undefined
+  captionsStatus: CaptionsStatus = { state: 'idle' }
   accountSnapshot: VideorcAccountSnapshot = { status: 'signed-out' }
   accountTransportFailuresRemaining = 0
   accountSignInSuperseded = false
@@ -862,7 +865,7 @@ class StudioBackend {
         }
         return this.captureRecoveryStatus
       case 'captions.status.get':
-        return { state: 'idle' }
+        return this.captionsStatus
       case 'liveChat.status':
         return this.liveChatSnapshot
       case 'liveChat.send':
@@ -1413,6 +1416,13 @@ class StudioBackend {
           accountLabel: 'Kick Test Channel',
           title: 'Provider test stream'
         }
+      case 'streamTargets.x.liveCategories':
+        return {
+          categories: [
+            { id: 'gaming', name: 'Gaming' },
+            { id: 'music', name: 'Music' }
+          ]
+        }
       case 'streamTargets.x.capability':
         return {
           platform: 'x',
@@ -1915,7 +1925,7 @@ type StudioObservation = {
 
 /** A mixer-like consumer: reads frames (which retains analyser demand) and reports lifecycle. */
 function MicVisualProbe({ observe }: { observe: (active: boolean) => void }): null {
-  useFrameSource(useStudioMicVisualSource(), () => undefined)
+  useFrameSource(useStudioMicMeterSource({ gainDb: 0, muted: false }), () => undefined)
   const lifecycle = useStudioMicVisualLifecycle()
   useEffect(() => observe(lifecycle.active), [lifecycle.active, observe])
   return null
@@ -2221,12 +2231,12 @@ function sceneNamed(core: Pick<StudioCoreContextValue, 'savedScenes'>, name: str
 }
 /** The scene as the library stores it (`videorc.scenes.v2`). */
 function storedSceneNamed(name: string): StoredScene {
-  return (JSON.parse(localStorage.getItem(SCENES_KEY)!) as SceneLibrary).scenes.find(
+  return (JSON.parse(uiSettingsStorage().getItem(SCENES_KEY)!) as SceneLibrary).scenes.find(
     (scene) => scene.name === name
   )!
 }
 function storedLibrary(): SceneLibrary {
-  return JSON.parse(localStorage.getItem(SCENES_KEY)!) as SceneLibrary
+  return JSON.parse(uiSettingsStorage().getItem(SCENES_KEY)!) as SceneLibrary
 }
 
 // Plan 231 review: two displays and a library seeded before the Studio mounts.
@@ -2264,7 +2274,10 @@ function seedSceneLibrary(
   onStreamId: string,
   extra: Partial<SceneLibrary> = {}
 ): void {
-  localStorage.setItem(SCENES_KEY, JSON.stringify({ version: 2, scenes, onStreamId, ...extra }))
+  uiSettingsStorage().setItem(
+    SCENES_KEY,
+    JSON.stringify({ version: 2, scenes, onStreamId, ...extra })
+  )
 }
 /** The program's layout requests since `from`, or the vertical leg's (`leg`). */
 function layoutApplies(backend: StudioBackend, from: number, leg: boolean) {
@@ -2393,7 +2406,7 @@ describe('real StudioProvider lifecycle', () => {
     if (!connected) api.getBackendConnection = async () => null
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({ ...defaultCaptureConfig, layout: backend.currentLayout })
     )
@@ -2756,7 +2769,7 @@ describe('real StudioProvider lifecycle', () => {
       })
     )
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -3471,7 +3484,7 @@ describe('real StudioProvider lifecycle', () => {
 
     const beforeScene = latest().core.scene
     const beforeConfig = latest().core.captureConfig
-    const beforeCheckpoint = localStorage.getItem(WORKING_SCENE_KEY)
+    const beforeCheckpoint = uiSettingsStorage().getItem(WORKING_SCENE_KEY)
     const status = preciseTransformStatus(backend)
     const releaseTransform = backend.deferResponse('scene.source.transform.update', status)
     let transform!: ReturnType<StudioCoreContextValue['setSceneSourceTransform']>
@@ -3508,7 +3521,7 @@ describe('real StudioProvider lifecycle', () => {
     )
     expect(latest().core.savedScenePendingId).toBe(first.id)
     expect(latest().core.activeSavedSceneId).toBe(second.id)
-    expect(localStorage.getItem(WORKING_SCENE_KEY)).toBe(beforeCheckpoint)
+    expect(uiSettingsStorage().getItem(WORKING_SCENE_KEY)).toBe(beforeCheckpoint)
 
     await act(async () => {
       releaseSelection()
@@ -3519,7 +3532,7 @@ describe('real StudioProvider lifecycle', () => {
       first.visual.layout.sourceTransformOverrides
     )
     expect(latest().core.savedSceneModified).toBe(false)
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).sceneId).toBe(first.id)
+    expect(JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).sceneId).toBe(first.id)
   })
 
   it('rehydrates failed recovery, single-flights retry, and rejects its stale response', async () => {
@@ -4272,7 +4285,7 @@ describe('real StudioProvider lifecycle', () => {
     expect(published().at(-1)?.state?.streamManager?.screenId).toBe('2')
   })
 
-  it('sends a second card for the vertical leg only when the backend reports one', async () => {
+  it('asks the backend to draw the card for the stream canvas and the vertical rect, never sending pixels', async () => {
     const backend = new StudioBackend()
     backend.liveChatSnapshot = {
       sessionId: highlightMessage.sessionId,
@@ -4305,22 +4318,110 @@ describe('real StudioProvider lifecycle', () => {
     const highlightSets = (): BackendCommand[] =>
       backend.commands.filter((command) => command.method === 'comments.highlight.set')
 
-    // Horizontal-only session: one card, no vertical raster on the wire.
+    // Plan 260 S1.2: the backend draws the card (and the vertical leg's,
+    // when the session has one) from the message it holds; the renderer
+    // names the stream canvas and both rects, never its pixels.
     await act(async () => latest()!.core.toggleCommentHighlight(highlightMessage))
     await waitForObservation(() => highlightSets().length === 1)
-    expect(highlightSets()[0]!.params).not.toHaveProperty('verticalPngBase64')
-
-    // Dual-orientation session (plan 074): the vertical leg gets its own card.
-    await act(async () => latest()!.core.toggleCommentHighlight(highlightMessage))
-    await waitForObservation(() => latest()?.core.commentHighlightState.phase === 'idle')
-    backend.commentHighlightCanvases = { vertical: { width: 1080, height: 1920 } }
-    await act(async () => latest()!.core.toggleCommentHighlight(highlightMessage))
-    await waitForObservation(() => highlightSets().length === 2)
-    expect(highlightSets()[1]!.params).toMatchObject({
+    const params = highlightSets()[0]!.params as Record<string, unknown>
+    expect(params).toMatchObject({
+      sessionId: highlightMessage.sessionId,
       messageId: highlightMessage.id,
-      pngBase64: 'cG5n',
-      verticalPngBase64: 'cG5n'
+      canvasWidth: expect.any(Number),
+      canvasHeight: expect.any(Number)
     })
+    expect(params).toHaveProperty('verticalRect')
+    expect(params).not.toHaveProperty('pngBase64')
+    expect(params).not.toHaveProperty('verticalPngBase64')
+    expect(params).not.toHaveProperty('milestone')
+  })
+
+  // Plan 260 S1.2b: the backend draws the caption bar from the line's text at
+  // the leg's canvas; the renderer sends the text, the style, the canvas and
+  // the rect, never its pixels.
+  it('asks the backend to draw the caption line, never sending its pixels', async () => {
+    const backend = new StudioBackend()
+    backend.recordingState = 'streaming'
+    backend.recordingSessionId = 'caption-session'
+    backend.captionsStatus = {
+      state: 'listening',
+      desiredEnabled: true,
+      sessionClientId: 'captions-1'
+    }
+    backend.overlayLayout = {
+      ...DEFAULT_OVERLAY_LAYOUT,
+      captions: { ...DEFAULT_OVERLAY_LAYOUT.captions, showOnStream: true }
+    }
+    // The start edge may run before bootstrap commits the status; the running
+    // captions answer it with the same status.
+    backend.deferResponse('captions.start', backend.captionsStatus)()
+    TestWebSocket.backend = backend
+    vi.stubGlobal('WebSocket', TestWebSocket)
+    const testDom = installProviderTestEnvironment(
+      createVideorcApi({
+        acknowledge: async () => true,
+        pending: async () => [],
+        acknowledgeProvider: async () => true,
+        pendingProvider: async () => []
+      })
+    )
+    restoreEnvironment = testDom.restore
+    uiSettingsStorage().setItem(
+      STORAGE_KEYS.captureConfig,
+      JSON.stringify({
+        ...defaultCaptureConfig,
+        recordEnabled: false,
+        streamEnabled: true,
+        captions: {
+          ...defaultCaptureConfig.captions,
+          enabled: true,
+          burnTarget: 'stream',
+          styleId: 'high-contrast',
+          textSize: 'l',
+          position: 'bottom'
+        }
+      })
+    )
+    const observations: StudioObservation[] = []
+    const latest = (): StudioObservation | undefined => observations.at(-1)
+    root = await mountStudioProvider(testDom.container, (value) => {
+      observations.push(value)
+    })
+    await waitForObservation(
+      () =>
+        latest()?.core.wsStatus === 'connected' &&
+        latest()?.core.overlayLayout.captions.showOnStream === true &&
+        latest()?.core.captionsStatus.state === 'listening'
+    )
+    const captionSets = (): BackendCommand[] =>
+      backend.commands.filter((command) => command.method === 'captions.overlay.set')
+    const line: CaptionsUpdate = {
+      sessionClientId: 'captions-1',
+      seq: 1,
+      kind: 'final',
+      text: 'Hello chat',
+      chunkSeconds: 3
+    }
+    await act(async () => {
+      for (const socket of backend.sockets)
+        socket.onmessage?.({ data: JSON.stringify({ event: 'captions.update', payload: line }) })
+      await Promise.resolve()
+    })
+    await waitForObservation(() => captionSets().length === 1)
+    const params = captionSets()[0]!.params as Record<string, unknown>
+    // A stream-only session: the bar goes on the primary leg, at its canvas,
+    // wrapped to the captions rect for its orientation.
+    expect(params).toMatchObject({
+      text: 'Hello chat',
+      textSize: 'l',
+      styleId: 'high-contrast',
+      position: 'bottom',
+      rect: DEFAULT_OVERLAY_LAYOUT.captions.horizontal,
+      target: 'primary',
+      styleRevision: defaultCaptureConfig.captions.styleRevision
+    })
+    expect(params.canvasWidth).toBeGreaterThan(params.canvasHeight as number)
+    expect(params).not.toHaveProperty('pngBase64')
   })
 
   it('returns success to Main after reconciling an outcome-unknown detached highlight request', async () => {
@@ -4570,7 +4671,7 @@ describe('real StudioProvider lifecycle', () => {
         latest()?.core.captureConfig.audio.microphoneMuted === true
     )
     expect(
-      JSON.parse(localStorage.getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY) ?? 'null')
+      JSON.parse(uiSettingsStorage().getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY) ?? 'null')
     ).toEqual({ priorMicrophoneMuted: false })
 
     // A full renderer reload retains both the backend takeover and ownership of
@@ -4592,7 +4693,7 @@ describe('real StudioProvider lifecycle', () => {
         latest()?.core.activeScreen === null &&
         latest()?.core.captureConfig.audio.microphoneMuted === false
     )
-    expect(localStorage.getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
+    expect(uiSettingsStorage().getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
 
     await act(async () => latest()?.core.activateScreen(takeoverScreen.id))
     await waitForObservation(
@@ -4619,7 +4720,7 @@ describe('real StudioProvider lifecycle', () => {
         latest()?.core.activeScreen === null &&
         latest()?.core.captureConfig.audio.microphoneMuted === false
     )
-    expect(localStorage.getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
+    expect(uiSettingsStorage().getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
   })
 
   it('releases a takeover-owned mute at launch even when another bootstrap request fails', async () => {
@@ -4646,11 +4747,11 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY,
       JSON.stringify({ priorMicrophoneMuted: false })
     )
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -4661,18 +4762,21 @@ describe('real StudioProvider lifecycle', () => {
     // record, so the stored mute is never left without the record that
     // releases it.
     const releaseWrites: string[] = []
-    const setItem = localStorage.setItem.bind(localStorage)
-    const removeItem = localStorage.removeItem.bind(localStorage)
-    vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
-      if (
-        key === STORAGE_KEYS.captureConfig &&
-        JSON.parse(value).audio?.microphoneMuted === false
-      ) {
-        releaseWrites.push('unmuted config')
-      }
-      setItem(key, value)
-    })
-    vi.spyOn(localStorage, 'removeItem').mockImplementation((key: string) => {
+    const storage = uiSettingsStorage()
+    const setItem = storage.setItem.bind(storage)
+    const removeItem = storage.removeItem.bind(storage)
+    const setItemSpy = vi
+      .spyOn(storage, 'setItem')
+      .mockImplementation((key: string, value: string) => {
+        if (
+          key === STORAGE_KEYS.captureConfig &&
+          JSON.parse(value).audio?.microphoneMuted === false
+        ) {
+          releaseWrites.push('unmuted config')
+        }
+        setItem(key, value)
+      })
+    const removeItemSpy = vi.spyOn(storage, 'removeItem').mockImplementation((key: string) => {
       if (key === SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY) {
         releaseWrites.push('ownership removed')
       }
@@ -4704,11 +4808,14 @@ describe('real StudioProvider lifecycle', () => {
         latest()?.core.activeScreen === null &&
         latest()?.core.captureConfig.audio.microphoneMuted === false
     )
-    expect(localStorage.getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
+    expect(uiSettingsStorage().getItem(SCREEN_TAKEOVER_MUTE_OWNERSHIP_STORAGE_KEY)).toBeNull()
     expect(
-      JSON.parse(localStorage.getItem(STORAGE_KEYS.captureConfig) ?? '{}').audio.microphoneMuted
+      JSON.parse(uiSettingsStorage().getItem(STORAGE_KEYS.captureConfig) ?? '{}').audio
+        .microphoneMuted
     ).toBe(false)
     expect(releaseWrites.slice(0, 2)).toEqual(['unmuted config', 'ownership removed'])
+    setItemSpy.mockRestore()
+    removeItemSpy.mockRestore()
   })
 
   // Plan 195 S4: `screens.active` rides the liveControl lane, which a slow
@@ -6084,8 +6191,11 @@ describe('real StudioProvider lifecycle', () => {
     Object.assign(api, { openCommentsWindow })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify({ openStreamManagerOnLive: true }))
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
+      STORAGE_KEYS.settings,
+      JSON.stringify({ openStreamManagerOnLive: true })
+    )
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -6260,7 +6370,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -6409,7 +6519,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -6585,7 +6695,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -6819,7 +6929,7 @@ describe('real StudioProvider lifecycle', () => {
       })
     )
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify(youtubeOauthStreamCaptureConfig())
     )
@@ -6887,7 +6997,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify(youtubeOauthStreamCaptureConfig())
     )
@@ -6956,7 +7066,7 @@ describe('real StudioProvider lifecycle', () => {
     ;(api as unknown as { exitApp: typeof exitApp }).exitApp = exitApp
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -7952,11 +8062,13 @@ describe('real StudioProvider lifecycle', () => {
         sceneNamed(latest(), 'Presentation').visual.layout.cameraZoom === 160
     )
     expect(latest().savedSceneModified).toBe(false)
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.cameraZoom).toBe(160)
+    expect(
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout.cameraZoom
+    ).toBe(160)
     expect(storedSceneNamed('Presentation').layouts.horizontal.cameraZoom).toBe(160)
     expect(storedSceneNamed('Closeup').layouts.horizontal.cameraZoom).toBe(175)
     // The library is v2 only: the v1 key is never written (D15).
-    expect(localStorage.getItem(SCENE_LIBRARY_KEY)).toBeNull()
+    expect(uiSettingsStorage().getItem(SCENE_LIBRARY_KEY)).toBeNull()
     expect(storedLibrary().onStreamId).toBe(first.id)
     // Undo is one more commit while the scene is on: it keeps the undone look.
     await act(async () => {
@@ -8170,12 +8282,15 @@ describe('real StudioProvider lifecycle', () => {
         background: null
       })
     }
-    localStorage.setItem(SCENE_LIBRARY_KEY, JSON.stringify({ version: 1, scenes: [appScene] }))
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
+      SCENE_LIBRARY_KEY,
+      JSON.stringify({ version: 1, scenes: [appScene] })
+    )
+    uiSettingsStorage().setItem(
       WORKING_SCENE_KEY,
       JSON.stringify({ version: 1, origin: 'saved', sceneId: appScene.id, visual: appScene.visual })
     )
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -8568,12 +8683,14 @@ describe('real StudioProvider lifecycle', () => {
     // Kept per camera in the settings, never in a scene or the capture config.
     await waitForObservation(
       () =>
-        JSON.parse(localStorage.getItem(STORAGE_KEYS.settings) ?? '{}').cameraBackgrounds?.[
+        JSON.parse(uiSettingsStorage().getItem(STORAGE_KEYS.settings) ?? '{}').cameraBackgrounds?.[
           'camera:1'
         ]?.mode === 'blur'
     )
     expect(JSON.stringify(storedLibrary())).not.toContain('cameraBackground')
-    expect(localStorage.getItem(STORAGE_KEYS.captureConfig)).not.toContain('cameraBackground')
+    expect(uiSettingsStorage().getItem(STORAGE_KEYS.captureConfig)).not.toContain(
+      'cameraBackground'
+    )
     // Record carries it too.
     await act(async () => latest().startSession())
     await waitForObservation(() => observations.at(-1)?.recording.recording.state === 'recording')
@@ -8713,7 +8830,9 @@ describe('real StudioProvider lifecycle', () => {
     await act(async () => latest().refreshBackend({ fresh: true }))
     expect(latest().captureConfig.sources.cameraOff).toBe(true)
     expect(latest().captureConfig.sources.cameraId).toBeUndefined()
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.sources.cameraOff).toBe(true)
+    expect(
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.sources.cameraOff
+    ).toBe(true)
     const staleOnConfig = {
       ...latest().captureConfig,
       sources: buildCameraSources(latest().captureConfig.sources, cameras, 'camera:1')
@@ -8721,7 +8840,7 @@ describe('real StudioProvider lifecycle', () => {
     await act(async () => root!.unmount())
     root = null
     // The working checkpoint owns visual intent even if capture storage is older.
-    localStorage.setItem(STORAGE_KEYS.captureConfig, JSON.stringify(staleOnConfig))
+    uiSettingsStorage().setItem(STORAGE_KEYS.captureConfig, JSON.stringify(staleOnConfig))
     observations.length = 0
     root = await mountStudioProvider(testDom.container, (value) => {
       observations.push(value)
@@ -8804,7 +8923,8 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().scene!.sources.find((source) => source.kind === 'camera')!.visible).toBe(true)
     expect(latest().captureConfig.layout.sourceVisibility?.camera).toBe(true)
     expect(
-      JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility.camera
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
+        .camera
     ).toBe(true)
     backend.layoutApplyFailure = null
     await act(async () => {
@@ -8814,7 +8934,8 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().savedSceneModified).toBe(false)
     expect(latest().captureConfig.sources.cameraId).toBe('camera:1')
     expect(
-      JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility.camera
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
+        .camera
     ).toBe(false)
     expect(
       backend.sentCommands.filter((command) => command.method === 'scene.source.visibility.update')
@@ -8880,7 +9001,8 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().scene!.sources.find((source) => source.kind === 'camera')!.visible).toBe(true)
     expect(latest().captureConfig.layout.sourceVisibility?.camera).toBe(true)
     expect(
-      JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility.camera
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
+        .camera
     ).toBe(true)
     backend.layoutApplyFailure = 'request-outcome-unknown-after-commit'
     const start = backend.sentCommands.length
@@ -8893,7 +9015,8 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().captureConfig.sources.cameraId).toBe(hidden.visual.sources.cameraId)
     expect(latest().captureConfig.sources.cameraOff).not.toBe(true)
     expect(
-      JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility.camera
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
+        .camera
     ).toBe(false)
     expect(
       backend.sentCommands
@@ -8951,7 +9074,7 @@ describe('real StudioProvider lifecycle', () => {
       await act(async () => {
         expect(saveScene('Visible')).toBe(true)
       })
-      const checkpoint = localStorage.getItem(WORKING_SCENE_KEY)
+      const checkpoint = uiSettingsStorage().getItem(WORKING_SCENE_KEY)
       const camera = latest().scene!.sources.find((source) => source.kind === 'camera')!
       const hiddenScene = {
         ...backend.currentScene,
@@ -8989,7 +9112,7 @@ describe('real StudioProvider lifecycle', () => {
         )
         expect(canSaveScene()).toBe(false)
         expect(latest().savedSceneModified).toBe(false)
-        expect(localStorage.getItem(WORKING_SCENE_KEY)).toBe(checkpoint)
+        expect(uiSettingsStorage().getItem(WORKING_SCENE_KEY)).toBe(checkpoint)
         if (outcome === 'superseded') {
           await act(async () => latest().applyCameraPreset({ cameraZoom: 143 }))
           await waitForObservation(
@@ -9020,7 +9143,7 @@ describe('real StudioProvider lifecycle', () => {
             expect(latest().scene!.sources.find((source) => source.id === camera.id)!.visible).toBe(
               false
             )
-            expect(localStorage.getItem(WORKING_SCENE_KEY)).toBe(checkpoint)
+            expect(uiSettingsStorage().getItem(WORKING_SCENE_KEY)).toBe(checkpoint)
           }
         }
         if (
@@ -9066,8 +9189,8 @@ describe('real StudioProvider lifecycle', () => {
           )
           expect(latest().savedSceneModified).toBe(false)
           expect(
-            JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
-              .camera
+            JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout
+              .sourceVisibility.camera
           ).toBe(false)
           expect(latest().captureConfig.layout.sourceVisibility?.camera).toBe(false)
         } else {
@@ -9079,8 +9202,8 @@ describe('real StudioProvider lifecycle', () => {
             true
           )
           expect(
-            JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.layout.sourceVisibility
-              .camera
+            JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.layout
+              .sourceVisibility.camera
           ).toBe(true)
         }
         expect(latest().captureConfig.sources.cameraId).toBe('camera:1')
@@ -9134,7 +9257,7 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().captureConfig.sources.windowId).toBeUndefined()
     expect(latest().activeSavedSceneId).toBe(saved.id)
     expect(latest().captureConfig.layoutFramingMemory.layouts['screen-camera'].cameraZoom).toBe(100)
-    const storage = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    const storage = vi.spyOn(uiSettingsStorage(), 'setItem').mockImplementation(() => {
       throw new Error('full')
     })
     await act(async () => {
@@ -9228,7 +9351,10 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().scene?.background?.assetId).toBe('builtin-bg-01')
     expect(latest().captureConfig.layoutFramingMemory).toEqual(memory)
     expect(
-      sameSceneVisual(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual, firstNow.visual)
+      sameSceneVisual(
+        JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual,
+        firstNow.visual
+      )
     ).toBe(true)
     backend.layoutApplyFailure = 'definite'
     await act(async () => {
@@ -9237,7 +9363,10 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().activeSavedSceneId).toBe(first.id)
     expect(latest().captureConfig.layoutFramingMemory).toEqual(memory)
     expect(
-      sameSceneVisual(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual, firstNow.visual)
+      sameSceneVisual(
+        JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual,
+        firstNow.visual
+      )
     ).toBe(true)
     backend.layoutApplyFailure = null
     await act(async () => latest().applyWorkingBackgroundStyle({ dimPercent: 35 }))
@@ -9257,7 +9386,7 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => latest().activeSavedSceneId === before.id && canSaveScene())
     expect(latest().savedScenes.some((scene) => scene.id === first.id)).toBe(false)
     expect(storedLibrary().onStreamId).toBe(before.id)
-    const checkpoint = JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!)
+    const checkpoint = JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!)
     expect(checkpoint.sceneId).toBe(before.id)
     expect(latest().captureConfig.layout.layoutPreset).toBe(before.visual.layout.layoutPreset)
   })
@@ -9350,11 +9479,11 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().captureConfig.layout.cameraZoom).toBe(first.visual.layout.cameraZoom)
     expect(latest().savedScenes).toHaveLength(count)
     expect(latest().scene?.background?.assetId).toBe('builtin-bg-01')
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.background.assetId).toBe(
-      'builtin-bg-01'
-    )
+    expect(
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.background.assetId
+    ).toBe('builtin-bg-01')
     expect(backend.currentLayout.cameraZoom).toBe(first.visual.layout.cameraZoom)
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).sceneId).toBe(first.id)
+    expect(JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).sceneId).toBe(first.id)
   })
 
   it('keeps actual Scene controls eligible across composition retirement and ignores delayed older proof', async () => {
@@ -9380,7 +9509,7 @@ describe('real StudioProvider lifecycle', () => {
       })
     )
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.captureConfig,
       JSON.stringify({
         ...defaultCaptureConfig,
@@ -9548,7 +9677,7 @@ describe('real StudioProvider lifecycle', () => {
         })
       )
       restoreEnvironment = testDom.restore
-      localStorage.setItem(
+      uiSettingsStorage().setItem(
         STORAGE_KEYS.captureConfig,
         JSON.stringify({ ...defaultCaptureConfig, sources })
       )
@@ -9795,9 +9924,9 @@ describe('real StudioProvider lifecycle', () => {
         .some((command) => command.method === 'scene.load_from_capture_config')
     )
     await act(async () => latest().refreshBackend({ fresh: true }))
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.sources.cameraId).toBe(
-      cameraId
-    )
+    expect(
+      JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.sources.cameraId
+    ).toBe(cameraId)
     expect(latest().captureConfig.layout.cameraZoom).toBe(145)
     expect(latest().activeSavedSceneId).toBe(saved.id)
     // Plan 231 D11: the edit saved into the scene before the remount.
@@ -9838,8 +9967,8 @@ describe('real StudioProvider lifecycle', () => {
     const saved = sceneNamed(latest(), 'Launch')
     await act(async () => root!.unmount())
     observations.length = 0
-    const working = JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!)
-    localStorage.setItem(
+    const working = JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!)
+    uiSettingsStorage().setItem(
       WORKING_SCENE_KEY,
       JSON.stringify({
         ...working,
@@ -10054,9 +10183,9 @@ describe('real StudioProvider lifecycle', () => {
       expect(storedSceneNamed('beta').shows).toEqual(beta.shows)
       expect(latest().activeSavedSceneId).toBe(alpha.id)
       expect(latest().captureConfig.sources.windowId).toBe('window:alpha')
-      expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).visual.sources.windowId).toBe(
-        'window:alpha'
-      )
+      expect(
+        JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).visual.sources.windowId
+      ).toBe('window:alpha')
       expect(canSaveScene()).toBe(true)
     } finally {
       release()
@@ -10580,6 +10709,39 @@ describe('real StudioProvider lifecycle', () => {
   // never stored its settings. The next launch saves the migrated keys from
   // the library again (the library is not made again), and lets them go once
   // the settings hold them.
+  it('boots from legacy Retro LCD settings and persists only supported preferences', async () => {
+    const backend = new StudioBackend()
+    TestWebSocket.backend = backend
+    vi.stubGlobal('WebSocket', TestWebSocket)
+    const testDom = installProviderTestEnvironment(
+      createVideorcApi({
+        acknowledge: async () => true,
+        pending: async () => [],
+        acknowledgeProvider: async () => true,
+        pendingProvider: async () => []
+      })
+    )
+    restoreEnvironment = testDom.restore
+    uiSettingsStorage().setItem(
+      STORAGE_KEYS.settings,
+      JSON.stringify({
+        retroLcdStudio: true,
+        studioChat: true
+      })
+    )
+    const observations: StudioObservation[] = []
+    root = await mountStudioProvider(testDom.container, (value) => {
+      observations.push(value)
+    })
+    await waitForObservation(() => observations.length > 0)
+    expect(observations.at(-1)!.core.settings.studioChat).toBe(true)
+    expect(observations.at(-1)!.core.settings).not.toHaveProperty('retroLcdStudio')
+    await waitForObservation(
+      () => !uiSettingsStorage().getItem(STORAGE_KEYS.settings)!.includes('retroLcdStudio')
+    )
+    expect(toastSpies.error).not.toHaveBeenCalled()
+  })
+
   it('replays a shortcut migration whose settings were never stored (review #5)', async () => {
     const backend = new StudioBackend()
     TestWebSocket.backend = backend
@@ -10601,7 +10763,7 @@ describe('real StudioProvider lifecycle', () => {
       scenes: { 'default-screen-only': 'Control+F14', 'default-side-by-side': 'Control+F15' }
     }
     seedSceneLibrary(scenes, 'default-screen-camera', { pendingShortcuts: migrated })
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.settings,
       JSON.stringify({
         animateSceneChanges: true,
@@ -10619,7 +10781,7 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => storedLibrary().pendingShortcuts === undefined)
     expect(latest().settings.globalShortcuts).toEqual(migrated)
     expect(latest().settings.animateSceneChanges).toBe(true)
-    const settings = JSON.parse(localStorage.getItem(STORAGE_KEYS.settings)!)
+    const settings = JSON.parse(uiSettingsStorage().getItem(STORAGE_KEYS.settings)!)
     expect(settings.globalShortcuts).toEqual(migrated)
     // The library stays the one stored: never made again.
     expect(storedLibrary().scenes.map((scene) => scene.name)).toEqual(
@@ -10718,7 +10880,7 @@ describe('real StudioProvider lifecycle', () => {
       })
     )
     restoreEnvironment = testDom.restore
-    localStorage.setItem(
+    uiSettingsStorage().setItem(
       STORAGE_KEYS.settings,
       JSON.stringify({
         animateSceneChanges: true,
@@ -10742,12 +10904,12 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().settings.animateSceneChanges).toBe(true)
     await waitForObservation(
       () =>
-        JSON.parse(localStorage.getItem(STORAGE_KEYS.settings)!).globalShortcuts?.scenes?.[
+        JSON.parse(uiSettingsStorage().getItem(STORAGE_KEYS.settings)!).globalShortcuts?.scenes?.[
           sceneNamed(latest(), 'Screen only').id
         ] === 'Control+F14'
     )
     expect(
-      JSON.parse(localStorage.getItem(STORAGE_KEYS.settings)!).globalShortcuts.layouts
+      JSON.parse(uiSettingsStorage().getItem(STORAGE_KEYS.settings)!).globalShortcuts.layouts
     ).toBeUndefined()
 
     // The streamer changes a key: the next launch keeps it, and migrates nothing.
@@ -10837,7 +10999,7 @@ describe('real StudioProvider lifecycle', () => {
     expect(latest().activeSavedSceneId).toBe(saved.id)
     expect(latest().scene?.background?.assetId).toBe('builtin-bg-01')
     expect(latest().captureConfig.layoutFramingMemory).toEqual(memory)
-    expect(JSON.parse(localStorage.getItem(WORKING_SCENE_KEY)!).sceneId).toBe(saved.id)
+    expect(JSON.parse(uiSettingsStorage().getItem(WORKING_SCENE_KEY)!).sceneId).toBe(saved.id)
     expect(notification('preview-behind')).toMatchObject({
       tone: 'news',
       title: 'The preview may be behind'
@@ -14151,7 +14313,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
 
@@ -14178,7 +14340,7 @@ describe('real StudioProvider lifecycle', () => {
     // No account is signed in on this fake backend, so cloud AI readiness is
     // NOT ready — and the persisted consent must survive untouched. (The
     // removed auto-revoke effect flipped it to '0' on mount.)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('1')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('1')
   })
 
   // Live Chat Co-host S2: the renderer must start the engine for the live chat
@@ -14198,7 +14360,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
 
@@ -14307,7 +14469,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
     await act(async () => {
@@ -14372,7 +14534,7 @@ describe('real StudioProvider lifecycle', () => {
         listening: consent ? { state: 'on' } : { state: 'blocked', reasonCode: 'consent-required' }
       })
       expect(latest()!.chat.liveChatSnapshot.sessionId).toBe('consent-live')
-      expect(localStorage.getItem('videorc.aiConsent')).toBe(consent ? '1' : '0')
+      expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe(consent ? '1' : '0')
     }
     expect(
       backend.sentCommands
@@ -14412,7 +14574,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '0')
+    uiSettingsStorage().setItem('videorc.aiConsent', '0')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
 
@@ -14495,7 +14657,7 @@ describe('real StudioProvider lifecycle', () => {
     Object.assign(api, { pushCohostEnableResult })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', consent)
+    uiSettingsStorage().setItem('videorc.aiConsent', consent)
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
     root = await mountStudioProvider(testDom.container, (value) => {
@@ -14522,13 +14684,13 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => latest()?.core.buddyConsentRequested === true)
     // Asking writes nothing: no consent and no settings until the answer.
     expect(settingsWrites()).toEqual([])
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('0')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('0')
 
     await act(async () => latest()!.core.answerBuddyConsent(true))
     await waitForObservation(() => latest()?.core.cohostSettings?.enabled === true)
     expect(latest()!.core.buddyConsentRequested).toBe(false)
     expect(latest()!.core.aiConsent).toBe(true)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('1')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('1')
     // One click never grants consent and listening at once (the Phase 0 review).
     expect(settingsWrites()).toEqual([{ enabled: true }])
     expect(latest()!.core.cohostSettings).toMatchObject({ enabled: true, listen: false })
@@ -14540,7 +14702,7 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => latest()?.core.cohostSettings?.enabled === false)
     expect(settingsWrites()).toEqual([{ enabled: true }, { listen: true }, { enabled: false }])
     expect(latest()!.core.cohostSettings?.listen).toBe(true)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('1')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('1')
     expect(toastSpies.error).not.toHaveBeenCalled()
   }, 15_000)
 
@@ -14553,7 +14715,7 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => latest()?.core.buddyConsentRequested === false)
 
     expect(latest()!.core.aiConsent).toBe(false)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('0')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('0')
     expect(settingsWrites()).toEqual([])
     expect(latest()!.core.cohostSettings?.enabled).toBe(false)
   }, 15_000)
@@ -14574,7 +14736,7 @@ describe('real StudioProvider lifecycle', () => {
 
     await act(async () => latest()!.core.setAiConsent(false))
     await waitForObservation(() => latest()?.core.aiConsent === false)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('0')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('0')
     expect(settingsWrites()).toEqual([{ enabled: true }])
     expect(latest()!.core.cohostSettings?.enabled).toBe(true)
 
@@ -14595,7 +14757,7 @@ describe('real StudioProvider lifecycle', () => {
       emitApi('onCohostEnableRequest', { requestId: 'enable-1', enabled: true, grantConsent: true })
     })
     await waitForObservation(() => pushCohostEnableResult.mock.calls.length === 1)
-    expect(localStorage.getItem('videorc.aiConsent')).toBe('1')
+    expect(uiSettingsStorage().getItem('videorc.aiConsent')).toBe('1')
     expect(settingsWrites()).toEqual([{ enabled: true }])
     expect(pushCohostEnableResult).toHaveBeenLastCalledWith({
       requestId: 'enable-1',
@@ -14756,7 +14918,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
     root = await mountStudioProvider(testDom.container, (value) => {
@@ -14886,8 +15048,8 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
-    localStorage.setItem('videorc.cleanCutAuto', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.cleanCutAuto', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
     root = await mountStudioProvider(testDom.container, (value) => {
@@ -14931,7 +15093,7 @@ describe('real StudioProvider lifecycle', () => {
     expect(starts()).toEqual([
       { sessionId: 'clean-cut-1', mode: 'clean', consentToUploadAudio: true }
     ])
-    expect(JSON.parse(localStorage.getItem('videorc.cleanCutAttempted') ?? '[]')).toEqual([
+    expect(JSON.parse(uiSettingsStorage().getItem('videorc.cleanCutAttempted') ?? '[]')).toEqual([
       'clean-cut-1'
     ])
 
@@ -14997,7 +15159,7 @@ describe('real StudioProvider lifecycle', () => {
     })
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
-    localStorage.setItem('videorc.aiConsent', '1')
+    uiSettingsStorage().setItem('videorc.aiConsent', '1')
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
     root = await mountStudioProvider(testDom.container, (value) => {
@@ -20222,7 +20384,7 @@ describe('real StudioProvider lifecycle', () => {
     const testDom = installProviderTestEnvironment(api)
     restoreEnvironment = testDom.restore
     if (chosen) {
-      localStorage.setItem(STORAGE_KEYS.outputChosenByUser, '1')
+      uiSettingsStorage().setItem(STORAGE_KEYS.outputChosenByUser, '1')
     }
     const observations: StudioObservation[] = []
     const latest = (): StudioObservation | undefined => observations.at(-1)
@@ -20718,11 +20880,13 @@ describe('real StudioProvider lifecycle', () => {
     expect(await api.getPendingOAuthCallbacks()).toEqual(pendingProviderCallbacks)
   })
 
-  it('meters the mic on a real idle Studio and keeps it open across a session', async () => {
+  it('meters a non-CoreAudio mic on a real idle Studio and closes it for a session', async () => {
     // The meter is armed by the mixer being on screen, not by a session: the
     // question it answers ("is my microphone working?") is asked before
     // recording starts. B2 previously kept it closed while idle; that made an
-    // idle meter indistinguishable from a dead microphone.
+    // idle meter indistinguishable from a dead microphone. plan 260 S1.3a
+    // (D3, owner 2026-11-09): a session's meters read the bus, so Chromium's
+    // microphone closes for it and reopens after.
     const backend = new StudioBackend()
     TestWebSocket.backend = backend
     vi.stubGlobal('WebSocket', TestWebSocket)
@@ -20797,24 +20961,23 @@ describe('real StudioProvider lifecycle', () => {
       await latest()?.core.startSession()
     })
     await waitForObservation(() => latest()?.recording.recording.state === 'recording')
-    expect(micLifecycle.at(-1)).toBe(true)
-    // Starting a session must REUSE the open stream, not open a second one.
+    // The session never meters through Chromium: the idle stream closed.
+    await waitForObservation(() => micLifecycle.at(-1) === false)
     expect(audio.getUserMedia).toHaveBeenCalledTimes(1)
     expect(audio.getUserMedia.mock.calls[0]?.[0]).toMatchObject({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       video: false
     })
-    expect(audio.contexts).toHaveLength(1)
+    expect(audio.contexts[0]?.close).toHaveBeenCalledTimes(1)
 
     await act(async () => {
       await latest()?.core.stopSession()
     })
     await waitForObservation(() => latest()?.recording.recording.state === 'idle')
-    // Stopping the session leaves the meter running: the mixer is still on
+    // Stopping the session brings the idle meter back: the mixer is still on
     // screen, and the user is still entitled to see their level.
-    expect(micLifecycle.at(-1)).toBe(true)
-    expect(audio.contexts[0]?.close).not.toHaveBeenCalled()
-    expect(audio.getUserMedia).toHaveBeenCalledTimes(1)
+    await waitForObservation(() => micLifecycle.at(-1) === true)
+    expect(audio.getUserMedia).toHaveBeenCalledTimes(2)
   }, 15_000)
 })
 

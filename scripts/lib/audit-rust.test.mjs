@@ -13,7 +13,13 @@ const ignored = [
   '--ignore',
   'RUSTSEC-2026-0543',
   '--ignore',
-  'RUSTSEC-2026-0555'
+  'RUSTSEC-2024-0384',
+  '--ignore',
+  'RUSTSEC-2024-0436',
+  '--ignore',
+  'RUSTSEC-2026-0206',
+  '--ignore',
+  'RUSTSEC-2026-0192'
 ]
 
 test('Rust audit clones a fresh database through system Git before auditing offline', () => {
@@ -46,7 +52,10 @@ test('Rust audit ignores only the named unmaintained notices, each with its sour
       'RUSTSEC-2026-0371',
       'RUSTSEC-2026-0372',
       'RUSTSEC-2026-0543',
-      'RUSTSEC-2026-0555'
+      'RUSTSEC-2024-0384',
+      'RUSTSEC-2024-0436',
+      'RUSTSEC-2026-0206',
+      'RUSTSEC-2026-0192'
     ]
   )
 })

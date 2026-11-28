@@ -5184,6 +5184,142 @@ fn should_exclude_protected_overlay_window(window_id: u32, protected_ids: &[u32]
     protected_ids.binary_search(&window_id).is_ok()
 }
 
+/// Plan 260 S1.8c c4b: a screen or window the host picked on the stage for
+/// the backend's room that is not the one the preview runs. Its own native
+/// capture (the preview's ScreenCaptureKit path) into its own store, which
+/// publishes through the same process-wide Hide screen gate as every capture
+/// store, so a hidden screen holds its still here too. At 1080p30, with the
+/// preview's protected Videorc windows left out. Nothing else reads it: not
+/// the preview, the compositor or a recording. Dropping it stops the stream.
+#[cfg(target_os = "macos")]
+pub(crate) struct RoomScreenCapture {
+    stop_tx: std_mpsc::Sender<NativeScreenCommand>,
+    source: PreviewScreenFrameSource,
+}
+
+#[cfg(target_os = "macos")]
+impl RoomScreenCapture {
+    pub(crate) async fn start(state: &AppState, source_id: &str) -> Result<Self, String> {
+        let (source_kind, display_id, window_id) =
+            if let Some(window_id) = parse_screencapturekit_window_id(source_id) {
+                (PreviewScreenSourceKind::Window, None, Some(window_id))
+            } else if let Some(display_id) = parse_screencapturekit_display_id(source_id) {
+                (PreviewScreenSourceKind::Screen, Some(display_id), None)
+            } else {
+                return Err("This screen can't be shared into the room here.".to_string());
+            };
+        let protected_overlay_window_ids = normalized_protected_overlay_window_ids(
+            state
+                .preview_screen
+                .lock()
+                .await
+                .protected_overlay_window_ids
+                .clone(),
+        );
+        if window_id.is_some_and(|id| protected_overlay_window_ids.contains(&id)) {
+            return Err(
+                "This Videorc window is hidden from capture and cannot be shared.".to_string(),
+            );
+        }
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::new_capture(
+            SurfaceBackingTrackerHandle::default(),
+            Arc::clone(&state.screen_privacy),
+            1,
+        )));
+        let (stop_tx, stop_rx) = std_mpsc::channel();
+        let (startup_tx, startup_rx) = std_mpsc::channel();
+        let config = NativeScreenPreviewConfig {
+            source_id: source_id.to_string(),
+            source_kind: source_kind.clone(),
+            display_id,
+            window_id,
+            ffmpeg_path: crate::ffmpeg::default_ffmpeg_path(),
+            video: VideoSettings {
+                preset: crate::protocol::VideoPreset::Tutorial1080p30,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bitrate_kbps: 6000,
+            },
+            include_cursor: true,
+            exclude_current_process_windows: false,
+            protected_overlay_window_ids,
+            consent_cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let thread_shared = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("videorc-room-screen".to_string())
+            .spawn(move || run_native_screen_preview(config, thread_shared, stop_rx, startup_tx))
+            .map_err(|error| format!("Could not start the room's screen: {error}"))?;
+        let startup = tokio::task::spawn_blocking(move || {
+            startup_rx.recv_timeout(SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT)
+        })
+        .await
+        .map_err(|error| format!("Could not start the room's screen: {error}"))?;
+        let failed = match startup {
+            Ok(NativeScreenStartup::Live { .. }) => None,
+            Ok(
+                NativeScreenStartup::PermissionNeeded(message)
+                | NativeScreenStartup::SourceMissing(message)
+                | NativeScreenStartup::Failed(message),
+            ) => Some(message),
+            Ok(_) | Err(_) => Some("The room's screen did not start.".to_string()),
+        };
+        if let Some(message) = failed {
+            let _ = stop_tx.send(NativeScreenCommand::Stop);
+            return Err(message);
+        }
+        let source_key = match source_kind {
+            PreviewScreenSourceKind::Window => SourceKey::window(source_id),
+            _ => SourceKey::screen(source_id),
+        };
+        Ok(Self {
+            stop_tx,
+            source: PreviewScreenFrameSource {
+                shared,
+                source_key: Some(source_key),
+                generation: 1,
+            },
+        })
+    }
+
+    pub(crate) fn frame_source(&self) -> &PreviewScreenFrameSource {
+        &self.source
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RoomScreenCapture {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(NativeScreenCommand::Stop);
+    }
+}
+
+/// Plan 260 S1.8c c4b off macOS: the room has no second capture of its own
+/// yet (Linux's portal would ask the host to pick again; Windows is owed), so
+/// a hand-picked source the preview does not run is refused with a reason
+/// the Studio shows. The scene's own screen is shared from the preview's
+/// frames on every platform.
+#[cfg(all(backend_room, not(target_os = "macos")))]
+pub(crate) struct RoomScreenCapture {
+    source: PreviewScreenFrameSource,
+}
+
+#[cfg(all(backend_room, not(target_os = "macos")))]
+impl RoomScreenCapture {
+    pub(crate) async fn start(_state: &AppState, _source_id: &str) -> Result<Self, String> {
+        Err(
+            "Only the scene's own screen can be shared into the room here. Add this screen \
+             to the scene to share it."
+                .to_string(),
+        )
+    }
+
+    pub(crate) fn frame_source(&self) -> &PreviewScreenFrameSource {
+        &self.source
+    }
+}
+
 fn selected_screen_source(params: &PreviewScreenStartParams) -> Option<SelectedScreenSource> {
     if let Some(window_id) = params.sources.window_id.clone() {
         // Linux portal window: the portal's picker names the window, so the
@@ -6447,6 +6583,7 @@ mod linux {
                     frame.height,
                     frame.bgra,
                     frame.dequeued_at,
+                    frame.captured_at,
                 );
                 if let Some(tx) = startup.borrow_mut().take() {
                     let _ = tx.send(NativeScreenStartup::Live {
@@ -6522,6 +6659,7 @@ mod linux {
         height: u32,
         bgra: &mut Vec<u8>,
         dequeued_at: Instant,
+        captured_at: Option<Instant>,
     ) {
         let callback_started_at = Instant::now();
         let mut guard = shared
@@ -6546,19 +6684,17 @@ mod linux {
         // Plan 191: publish the converted frame itself and hand the stream the
         // store's checked-out buffer as its next conversion target, instead of
         // copying every frame into that buffer under this lock. Plan 210 S7:
-        // through the Hide screen gate. D8: the portal stream does not date
-        // its frames here, so the gate gets when this buffer was dequeued.
+        // through the Hide screen gate. D8 and W79: a frame the producer
+        // dated (its SPA_META_Header pts) is held at the Show edge by when it
+        // was taken, as on macOS and Windows; an undated one by when this
+        // buffer was dequeued.
+        let time = match captured_at {
+            Some(captured_at) => ScreenFrameTime::Captured(captured_at),
+            None => ScreenFrameTime::DeliveredFrom(dequeued_at),
+        };
         let buffer = std::mem::take(bgra);
         let publish_started_at = Instant::now();
-        *bgra = publish_gated_bgra_frame_at(
-            &mut guard,
-            sequence,
-            width,
-            height,
-            buffer,
-            now,
-            ScreenFrameTime::DeliveredFrom(dequeued_at),
-        );
+        *bgra = publish_gated_bgra_frame_at(&mut guard, sequence, width, height, buffer, now, time);
         let publish_ms = publish_started_at.elapsed().as_secs_f64() * 1000.0;
         guard
             .capture_timings
@@ -6573,18 +6709,19 @@ mod linux_show_edge_tests {
     const W: u32 = 8;
     const H: u32 = 4;
 
-    /// Plan 210 D8 on the Linux PipeWire publish point: the portal stream
-    /// doesn't date its frames, so after a Show the still stays through the
-    /// buffer dequeued before it and the first one dequeued after it.
+    /// Plan 210 D8 on the Linux PipeWire publish point, for a producer that
+    /// sends no `SPA_META_Header`: an undated frame, so after a Show the
+    /// still stays through the buffer dequeued before it and the first one
+    /// dequeued after it.
     #[test]
-    fn pipewire_holds_its_first_delivery_after_the_show() {
+    fn pipewire_holds_its_first_undated_delivery_after_the_show() {
         let gate = Arc::new(ScreenPrivacyGate::default());
         let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
             Arc::clone(&gate),
         )));
         let deliver = |value: u8, dequeued_at| {
             let mut bgra = vec![value; (W * H * 4) as usize];
-            linux::publish_bgra_frame(&shared, W, H, &mut bgra, dequeued_at);
+            linux::publish_bgra_frame(&shared, W, H, &mut bgra, dequeued_at, None);
         };
         let on_air = || shared.lock().unwrap().frame_store.latest().unwrap();
         deliver(10, Instant::now());
@@ -6601,6 +6738,42 @@ mod linux_show_edge_tests {
             still.storage_identity(),
             "a buffer queued before the show was published"
         );
+        deliver(30, Instant::now());
+        assert_eq!(on_air().bytes, vec![30; (W * H * 4) as usize]);
+    }
+
+    /// W79: a frame the producer dated (its pts) is judged by when it was
+    /// taken, as on macOS and Windows. One taken before the Show holds however
+    /// late it is dequeued; the first one taken after the Show goes out at
+    /// once, so a screen that changes once and then stays still is not left
+    /// behind the still (an undated capture holds that one frame).
+    #[test]
+    fn pipewire_judges_a_dated_frame_by_its_capture_time() {
+        let gate = Arc::new(ScreenPrivacyGate::default());
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(
+            Arc::clone(&gate),
+        )));
+        let deliver = |value: u8, captured_at: Instant| {
+            let mut bgra = vec![value; (W * H * 4) as usize];
+            linux::publish_bgra_frame(&shared, W, H, &mut bgra, Instant::now(), Some(captured_at));
+        };
+        let on_air = || shared.lock().unwrap().frame_store.latest().unwrap();
+        deliver(10, Instant::now());
+        gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+        assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+        let still = on_air();
+        let taken_while_hidden = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        gate.show();
+        std::thread::sleep(Duration::from_millis(2));
+        // Taken while hidden, dequeued after the Show: never on air.
+        deliver(20, taken_while_hidden);
+        assert_eq!(
+            on_air().storage_identity(),
+            still.storage_identity(),
+            "a frame taken while hidden was published after the show"
+        );
+        // The first frame taken after the Show is trusted at once.
         deliver(30, Instant::now());
         assert_eq!(on_air().bytes, vec![30; (W * H * 4) as usize]);
     }

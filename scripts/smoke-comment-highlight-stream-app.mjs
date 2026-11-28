@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import {
   COMMENT_HIGHLIGHT_AVATAR_RGB,
   COMMENT_HIGHLIGHT_EMOTE_RGB,
@@ -46,6 +46,14 @@ let studioViewportBefore = null
 // glass) lands in the box's rect on every stream leg. The legacy FFmpeg graph
 // carries no chat box, as it carries no highlight card.
 const checkChatBox = surface === 'stream-manager'
+// Plan 260 Phase 3: VIDEORC_APP=gpui drives the GPUI app's Stream Manager
+// through the same window commands. The Studio surface still reads Electron's
+// renderer (eval-js), so it stays Electron-only.
+if (smokeAppIsGpui() && surface === 'studio') {
+  throw new Error(
+    'VIDEORC_COMMENT_HIGHLIGHT_SURFACE=studio is not ported to the GPUI app yet (it reads the renderer through eval-js).'
+  )
+}
 
 const PREVIEW_CARD_RECT = `(() => {
   const card = document.querySelector('[data-videorc-preview-card]')
@@ -54,11 +62,12 @@ const PREVIEW_CARD_RECT = `(() => {
   return { x, y, width, height }
 })()`
 // The fake chatter's avatar and emote (plan 095). The URLs are on allowlisted
-// CDN hosts so main's `avatars:cache` accepts them, but they are never
-// fetched: the smoke seeds the app's avatar cache with flat-colour PNGs under
-// the file names main derives from the URLs, exactly as a chat row would have
-// cached them. The card then has to read those bytes back over `avatars:read`
-// and paint them, and the analyzer looks for each colour on the card. The
+// CDN hosts so the backend's `chatImages.cache` accepts them, but they are
+// never fetched: the smoke seeds the backend's chat image cache (plan 220
+// S1.6a) with flat-colour PNGs under the file names it derives from the URLs,
+// exactly as a chat row would have cached them. The card then has to read
+// those bytes back over `avatars:read` and paint them, and the analyzer looks
+// for each colour on the card. The
 // emote is a Kick-shaped URL (no `/1.0` for the card to swap for `/3.0`) and
 // wide, like a 7TV banner emote.
 const smokeChatImages = Object.freeze({
@@ -186,8 +195,10 @@ if (surface === 'studio') {
 async function runScenarioGroup({ label, scenarios, indexOffset, env = {} }) {
   const groupStateDirectory = join(outputDirectory, `${label}-app-state`)
   const userDataDirectory = join(groupStateDirectory, 'user-data')
+  const appDataDirectory = join(groupStateDirectory, 'app-data')
   for (const image of Object.values(smokeChatImages)) {
-    seedCachedChatImage(userDataDirectory, image)
+    // The backend keeps the cache beside its database: app-data here.
+    seedCachedChatImage(appDataDirectory, image)
   }
   const launched = await launchDevApp({
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
@@ -196,7 +207,7 @@ async function runScenarioGroup({ label, scenarios, indexOffset, env = {} }) {
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
-      VIDEORC_APP_DATA_DIR: join(groupStateDirectory, 'app-data'),
+      VIDEORC_APP_DATA_DIR: appDataDirectory,
       VIDEORC_USER_DATA_DIR: userDataDirectory,
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_COMMENTS_WINDOW: '1',
@@ -209,6 +220,18 @@ async function runScenarioGroup({ label, scenarios, indexOffset, env = {} }) {
     ws = await connectBackend(launched.connections['backend-ready'], timeoutMs)
     const smoke = launched.connections['preview-motion-ready']
     const health = await request(ws, timeoutMs, 'health.ping', { ffmpegPath })
+    // The image cache sits beside the database the backend really uses: the
+    // GPUI app isolates it under the profile, not Electron's app-data. The
+    // renderer's health answer redacts the path; the smoke server reports it.
+    const isolation = await smokeCommand(smoke, 'inspect-backend-state-isolation').catch(() => null)
+    if (typeof isolation?.databasePath === 'string') {
+      const databaseDirectory = dirname(isolation.databasePath)
+      if (resolve(databaseDirectory) !== resolve(appDataDirectory)) {
+        for (const image of Object.values(smokeChatImages)) {
+          seedCachedChatImage(databaseDirectory, image)
+        }
+      }
+    }
     if (!health?.ffmpeg?.available) {
       throw new Error(
         health?.ffmpeg?.message ?? 'FFmpeg is unavailable for comment-highlight stream smoke.'
@@ -422,7 +445,6 @@ async function runScenario(ws, smoke, scenario, index) {
       // seconds on a slow host, and before the capture they ran the 10 s
       // highlight out mid-capture (plan 0009). The section still shows.
       await recordStudioChatEvidence(smoke, scenarioDirectory)
-      await shootStudioChatRetroLcd(smoke, scenarioDirectory)
       await hideAndUndoStudioChat(smoke)
     }
     const stopped = await request(ws, timeoutMs, 'session.stop', {})
@@ -623,7 +645,7 @@ async function assertChatBox(scenario, scenarioDirectory, filePath, options) {
   }
 }
 
-/** Mirrors `avatarCacheFileName` in apps/desktop/src/main/avatar-cache.ts:
+/** Mirrors `cache_file_name` in crates/videorc-backend/src/chat_images.rs:
  * sha256(url) (32 hex) plus the extension from the URL path, `.img` otherwise. */
 function cachedChatImageFileName(url) {
   const hash = createHash('sha256').update(url).digest('hex').slice(0, 32)
@@ -634,8 +656,8 @@ function cachedChatImageFileName(url) {
   return `${hash}${extension ?? '.img'}`
 }
 
-function seedCachedChatImage(userDataDirectory, { url, pngBase64 }) {
-  const directory = join(userDataDirectory, 'avatar-cache')
+function seedCachedChatImage(databaseDirectory, { url, pngBase64 }) {
+  const directory = join(databaseDirectory, 'avatar-cache')
   mkdirSync(directory, { recursive: true })
   writeFileSync(join(directory, cachedChatImageFileName(url)), Buffer.from(pngBase64, 'base64'))
 }
@@ -987,31 +1009,6 @@ async function shootStudio(smoke, theme, name) {
      return document.documentElement.classList.contains('${theme}')`
   )
   return (await smokeCommand(smoke, 'capture-page', { name: `studio-chat-${name}` }))?.file
-}
-
-/**
- * Retro LCD keeps the section in its default look (owner answer 3): one shot
- * of it among the LCD screens, then Retro LCD back off. After the take-off, so
- * the card's 10 s lifetime never meets the detour through Settings.
- */
-async function shootStudioChatRetroLcd(smoke, scenarioDirectory) {
-  // The id is on the Switch's hidden checkbox input (Base UI).
-  const retro = `await openTab('settings', '#retro-lcd-studio')
-     const toggle = document.querySelector('#retro-lcd-studio')
-     if (toggle.checked !== params.on) toggle.click()
-     await sleep(150)
-     await openTab('studio', ${JSON.stringify(STUDIO_CHAT)})
-     await sleep(400)
-     const checked = document.querySelector('#retro-lcd-studio')?.checked
-     return checked === undefined ? null : String(checked)`
-  await studioEval(smoke, retro, { on: true })
-  const file = await shootStudio(smoke, 'dark', 'retro-dark')
-  await studioEval(smoke, retro, { on: false })
-  writeFileSync(
-    join(scenarioDirectory, 'studio-chat-retro-lcd.json'),
-    JSON.stringify({ file }, null, 2)
-  )
-  console.log(`[studio] Retro LCD shot ${file}`)
 }
 
 /** A click on the live row takes it off (owner call, D10). */

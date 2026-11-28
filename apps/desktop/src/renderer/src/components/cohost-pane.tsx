@@ -1,3 +1,4 @@
+import { useLocalTime } from '@/lib/local-time'
 import { MicrophoneIcon, BuddyPageIcon } from '@/components/icons'
 import type React from 'react'
 import {
@@ -522,7 +523,7 @@ export function CohostPane({
               disabled={actionPending}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={onRecapDraft}
             >
               Draft a recap
@@ -779,10 +780,11 @@ export function BuddySayFooter({
                 </Button>
               ) : null}
               <Button
+                className="text-foreground"
                 data-testid="buddy-off-outputs-suggest"
                 size="xs"
                 type="button"
-                variant="ghost"
+                variant="outline"
                 onClick={onUseSuggest}
               >
                 {offOutputsNotice.secondaryAction}
@@ -936,7 +938,13 @@ export function CohostListenPrompt({
           >
             Turn on
           </Button>
-          <Button size="xs" type="button" variant="ghost" onClick={answer}>
+          <Button
+            className="text-foreground"
+            size="xs"
+            type="button"
+            variant="outline"
+            onClick={answer}
+          >
             Not now
           </Button>
         </div>
@@ -976,7 +984,7 @@ function AnsweredOnAir({
         disabled={disabled}
         size="xs"
         type="button"
-        variant="ghost"
+        variant="outline"
         onClick={() => onRestore(item.question)}
       >
         Restore
@@ -1058,7 +1066,7 @@ function CohostPromises({
               disabled={disabled || !onDone}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => onDone?.(promise)}
             >
               Done
@@ -1068,7 +1076,7 @@ function CohostPromises({
               disabled={disabled || !onDismiss}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => onDismiss?.(promise)}
             >
               Dismiss
@@ -1097,6 +1105,7 @@ function CohostSayHiList({
   disabled: boolean
   onGreeted?: (entry: CohostSayHi) => void
 }): ReactElement {
+  useLocalTime()
   return (
     <div data-slot="cohost-say-hi">
       <Separator />
@@ -1130,7 +1139,7 @@ function CohostSayHiList({
               disabled={disabled || !onGreeted}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => onGreeted?.(entry)}
             >
               Greeted
@@ -1160,6 +1169,7 @@ function CohostWelcomeBackList({
   disabled: boolean
   onWave?: (entry: CohostWelcomeBack) => void
 }): ReactElement {
+  useLocalTime()
   return (
     <div data-slot="cohost-welcome-back">
       <Separator />
@@ -1196,7 +1206,7 @@ function CohostWelcomeBackList({
               disabled={disabled || !onWave}
               size="xs"
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={() => onWave?.(entry)}
             >
               Wave
@@ -1245,7 +1255,7 @@ function CohostRecapCard({
             disabled={disabled || !onDismiss}
             size="xs"
             type="button"
-            variant="ghost"
+            variant="outline"
             onClick={onDismiss}
           >
             Dismiss

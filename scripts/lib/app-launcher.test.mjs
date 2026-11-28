@@ -1,5 +1,6 @@
 // Synthetic child launches must not contend with real app smokes on this host.
 process.env.VIDEORC_SMOKE_HOST_LOCK = '0'
+process.env.VIDEORC_APP_RUN_LOCK = 'off'
 process.env.VIDEORC_SMOKE_MEMORY_CHECK = '0'
 
 import assert from 'node:assert/strict'
@@ -14,7 +15,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import {
   appSpawnSpec,
@@ -24,8 +25,12 @@ import {
   devBackendPrebuildFailure,
   devBackendPrebuildSpec,
   devAppSpawnSpec,
+  gpuiAppBinaryPath,
   launchDevApp,
   releaseBackendFakeOriginRefusal,
+  smokeAppIsGpui,
+  smokeAppKind,
+  smokeAppLaunchRefusal,
   macosAppBundlePath,
   macosLaunchServicesAppSpawnSpec,
   performanceAppSpawnSpec,
@@ -775,6 +780,34 @@ test(
   }
 )
 
+test('GPUI backend readiness enables its smoke server and preserves explicit settings', async () => {
+  for (const [kind, setting, expected] of [
+    ['gpui', undefined, '1'],
+    ['gpui', '0', '0'],
+    ['electron', undefined, undefined]
+  ]) {
+    const launched = await launchDevApp({
+      env: { VIDEORC_APP: kind, VIDEORC_SMOKE_COMMAND_SERVER: setting },
+      timeoutMs: 2_000,
+      requiredMarkers: ['backend-ready'],
+      spawnSpec: {
+        command: process.execPath,
+        args: [
+          '-e',
+          `
+          const assert = require('node:assert/strict')
+          assert.equal(process.env.VIDEORC_SMOKE_COMMAND_SERVER, ${JSON.stringify(expected)})
+          console.log('[smoke] backend-ready ' + JSON.stringify({ host: '127.0.0.1', port: 43210, token: 'fixture' }))
+          setInterval(() => {}, 1_000)
+        `
+        ],
+        cwd: process.cwd()
+      }
+    })
+    await launched.stop()
+  }
+})
+
 test('launchDevApp rejects a smoke command marker without a capability', async () => {
   const fixtureScript = `
       console.log('[smoke] preview-motion-ready ' + JSON.stringify({ host: '127.0.0.1', port: 43210 }))
@@ -1109,6 +1142,17 @@ test('debug-only backend env refuses the release dev backend, which would call t
     ),
     /VIDEORC_API_BASE_URL, VIDEORC_MOCK_ACCOUNT .*calls the real Videorc API and runs signed out/
   )
+  // Plan 260 S1.5a: the chat image fake host is debug-only too.
+  assert.match(
+    releaseBackendFakeOriginRefusal(
+      {
+        VIDEORC_DEV_BACKEND_PROFILE: 'release',
+        VIDEORC_CHAT_IMAGE_FAKE_ORIGIN: 'http://127.0.0.1:1'
+      },
+      {}
+    ),
+    /VIDEORC_CHAT_IMAGE_FAKE_ORIGIN only works with the debug backend/
+  )
   assert.equal(releaseBackendFakeOriginRefusal({ VIDEORC_MOCK_ACCOUNT: 'baseline' }, {}), null)
   // Debug backend, or no fake origin: launch as before.
   assert.equal(releaseBackendFakeOriginRefusal(fake, {}), null)
@@ -1200,4 +1244,40 @@ test('the async dev backend prebuild keeps the event loop running and names its 
   assert.equal(slotCalls.length, 4, 'every build took a slot')
   assert.equal(await prebuildDevBackend({ spec: null, buildSlot }), null, 'opted out')
   assert.equal(slotCalls.length, 4, 'an opted-out prebuild takes no slot')
+})
+
+const repoRoot = resolve(import.meta.dirname, '..', '..')
+
+// Plan 260 S2.5: VIDEORC_APP picks the app; Phase 3 gave the GPUI app its launch path.
+test('VIDEORC_APP picks electron or gpui, and gpui launches its own binary built with the backend', () => {
+  assert.equal(smokeAppKind({}), 'electron')
+  assert.equal(smokeAppKind({ VIDEORC_APP: '' }), 'electron')
+  assert.equal(smokeAppKind({ VIDEORC_APP: 'electron' }), 'electron')
+  assert.equal(smokeAppKind({ VIDEORC_APP: 'gpui' }), 'gpui')
+  assert.equal(smokeAppIsGpui({ VIDEORC_APP: 'gpui' }), true)
+  assert.throws(
+    () => smokeAppKind({ VIDEORC_APP: 'rust' }),
+    /must be "electron" \(the default\) or "gpui", not "rust"/
+  )
+  assert.equal(smokeAppLaunchRefusal({}, {}), null)
+  assert.equal(smokeAppLaunchRefusal({ VIDEORC_APP: 'gpui' }, {}), null)
+  assert.throws(() => smokeAppLaunchRefusal({ VIDEORC_APP: 'rust' }, {}), /not "rust"/)
+
+  const gpui = devAppSpawnSpec({ env: { VIDEORC_APP: 'gpui' }, platform: 'darwin' })
+  assert.equal(gpui.command, join(repoRoot, 'target', 'debug', 'Videorc'))
+  assert.deepEqual(gpui.args, [])
+  assert.equal(gpui.options.shell, false)
+  assert.equal(
+    gpuiAppBinaryPath({ env: { VIDEORC_DEV_BACKEND_PROFILE: 'release' }, platform: 'win32' }),
+    join(repoRoot, 'target', 'release', 'Videorc.exe')
+  )
+  assert.deepEqual(
+    devBackendPrebuildSpec({ env: { VIDEORC_APP: 'gpui' }, platform: 'darwin' }).args,
+    ['build', '-p', 'videorc-backend', '-p', 'videorc-app']
+  )
+  assert.deepEqual(devBackendPrebuildSpec({ env: {}, platform: 'darwin' }).args, [
+    'build',
+    '-p',
+    'videorc-backend'
+  ])
 })

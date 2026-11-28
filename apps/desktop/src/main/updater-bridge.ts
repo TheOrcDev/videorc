@@ -1,0 +1,131 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { UPDATE_FEED_URLS } from './updater-mirror'
+import type { UpdateFeedRoute } from './updater-mirror'
+
+// The bridge build (plan 260 S5.5): the last Electron release, which hands every
+// install over to the GPUI app.
+//
+// An old Electron build reads Electron's feed (`updater-mirror.ts`) and must
+// never be offered the GPUI app: it would update straight into an app that
+// cannot read what only Electron can (plan 220 P5-D6). The GPUI app has a feed
+// of its own, of the same shape (`videorc-updater`'s `second_feed`); only the
+// bridge build and the GPUI app read it. The bridge build is Electron with its
+// feed pointed there: electron-updater downloads the GPUI app's release (the
+// same bundle id and team on macOS, so Squirrel.Mac swaps it in; the same NSIS
+// install on Windows) and installs it the way it installs any update, under the
+// same interruption lease and never during a capture.
+//
+// Kept electron-free so it is unit-testable.
+
+/** The GPUI app's feed and its mirror, as `second_feed.rs` names them. */
+export const GPUI_PRIMARY_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/gpui/'
+export const GPUI_MIRROR_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/mirror/gpui/'
+
+/** A file the bridge release's packaging puts in the app's resources folder. */
+export const BRIDGE_MARKER_FILE = 'bridge-to-gpui'
+/** A rehearsal or a dev run turns the bridge on without the marker file. */
+export const BRIDGE_ENV = 'VIDEORC_UPDATE_BRIDGE'
+/** A feed on this computer, for a rehearsal (the same variable the GPUI app reads). */
+export const UPDATE_FEED_URL_ENV = 'VIDEORC_UPDATE_FEED_URL'
+
+export interface BridgeFeedSelection {
+  /** The two routes a check may take; the same address twice for a local feed. */
+  urls: Record<UpdateFeedRoute, string>
+  /** Why this build is the bridge. */
+  source: 'marker' | 'env'
+  /** A rehearsal's feed on this computer. */
+  local: boolean
+  /** An override that was not a loopback address and was therefore ignored. */
+  ignoredOverride: boolean
+}
+
+export const GPUI_UPDATE_FEED_URLS: Record<UpdateFeedRoute, string> = {
+  primary: GPUI_PRIMARY_UPDATE_FEED_URL,
+  mirror: GPUI_MIRROR_UPDATE_FEED_URL
+}
+
+/**
+ * A feed on this computer: `http` or `https` on a loopback host, with no user
+ * name, query or fragment in it, ending in a slash. `null` for anything else, so
+ * no build can be pointed at another server (`FeedBases::local` in Rust).
+ */
+export function localUpdateFeedBase(raw: string): string | null {
+  const trimmed = raw.trim()
+  const rest = trimmed.startsWith('http://')
+    ? trimmed.slice('http://'.length)
+    : trimmed.startsWith('https://')
+      ? trimmed.slice('https://'.length)
+      : null
+  if (rest === null) {
+    return null
+  }
+  const authority = rest.split(/[/?#]/)[0] ?? ''
+  if (authority.includes('@')) {
+    return null
+  }
+  const host = authority.startsWith('[')
+    ? (authority.slice(1).split(']')[0] ?? '')
+    : (authority.split(':')[0] ?? '')
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host.toLowerCase())) {
+    return null
+  }
+  if (/[?#]/.test(trimmed)) {
+    return null
+  }
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`
+}
+
+/**
+ * Whether this build is the bridge, and which feed it reads. `null` for every
+ * other Electron build, which reads Electron's own feed.
+ */
+export function bridgeFeedSelection(options: {
+  env: NodeJS.ProcessEnv
+  resourcesPath: string
+  fileExists?: (path: string) => boolean
+}): BridgeFeedSelection | null {
+  const fileExists = options.fileExists ?? existsSync
+  const marked = fileExists(join(options.resourcesPath, BRIDGE_MARKER_FILE))
+  const requested = options.env[BRIDGE_ENV] === '1'
+  if (!marked && !requested) {
+    return null
+  }
+  const override = options.env[UPDATE_FEED_URL_ENV]?.trim()
+  if (override) {
+    const base = localUpdateFeedBase(override)
+    if (base) {
+      return {
+        urls: { primary: base, mirror: base },
+        source: marked ? 'marker' : 'env',
+        local: true,
+        ignoredOverride: false
+      }
+    }
+  }
+  return {
+    urls: { ...GPUI_UPDATE_FEED_URLS },
+    source: marked ? 'marker' : 'env',
+    local: false,
+    ignoredOverride: Boolean(override)
+  }
+}
+
+/**
+ * The feed a check reads and whether it is pinned in code (so no
+ * `app-update.yml` is needed). `updater.ts` asks this for every check.
+ *
+ * A build that is not the bridge gets **Electron's own `UPDATE_FEED_URLS`, the
+ * very same object**, and is pinned exactly when the Windows pilot pins it:
+ * what it did before the bridge existed.
+ */
+export function updaterFeed(
+  bridge: BridgeFeedSelection | null,
+  pilotFeedActive: boolean
+): { urls: Record<UpdateFeedRoute, string>; pinned: boolean } {
+  return {
+    urls: bridge?.urls ?? UPDATE_FEED_URLS,
+    pinned: pilotFeedActive || bridge !== null
+  }
+}
