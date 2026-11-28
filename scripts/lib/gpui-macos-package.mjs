@@ -1,0 +1,274 @@
+// Plan 260 S5.1a: the GPUI app's macOS package past the unsigned bundle
+// (`package-gpui-macos.mjs`): what is signed and how, the DMG, and the
+// checks a packaged GPUI app must pass (`check-gpui-packaged-app.mjs`, the
+// GPUI equivalent of `check-packaged-app.mjs`). Pure: the scripts take the
+// readings (codesign, plutil, the files) and these decide.
+//
+// Signing mirrors Electron's (`sign-macos-local-app.mjs`, plan 214 P0a):
+// inside out, never --deep, the hardened runtime on every code object, the
+// five-key inherit plist on every helper, the app plist on the main
+// executable only, and the Videorc Camera extension with its own two keys
+// when the app profile is there. One difference: Electron keeps every helper
+// in Contents/Resources and only its main executable in Contents/MacOS; the
+// GPUI app keeps the backend and Connect an agent's bridge beside its main
+// executable, where `main.rs` looks, so they are signed as helpers from there.
+
+import path from 'node:path'
+
+import { orderNestedCodePaths } from './camera-extension-packaging.mjs'
+import {
+  BACKEND,
+  BRIDGE,
+  BUNDLE_ID,
+  EXECUTABLE,
+  URL_SCHEME,
+  USAGE_DESCRIPTIONS
+} from './gpui-macos-bundle.mjs'
+
+/**
+ * The GPUI app's own entitlements: Electron's less V8's JIT keys
+ * (`apps/videorc/packaging/macos/`), and where the signer writes the app
+ * plist it signs with (plus the camera keys with the profile).
+ */
+export const GPUI_APP_ENTITLEMENTS_PATH = 'apps/videorc/packaging/macos/entitlements.mac.plist'
+export const GPUI_INHERIT_ENTITLEMENTS_PATH =
+  'apps/videorc/packaging/macos/entitlements.mac.inherit.plist'
+export const GPUI_GENERATED_APP_ENTITLEMENTS_PATH = 'target/gpui-package/entitlements.mac.app.plist'
+
+/** The helpers beside the main executable: the backend is required, the bridge optional. */
+export const MACOS_HELPERS = [
+  { name: BACKEND, required: true },
+  { name: BRIDGE, required: false }
+]
+
+/** The bundled FFmpeg (`Contents/Resources/ffmpeg`), optional in a local bundle. */
+export const FFMPEG_TOOLS = ['ffmpeg/bin/ffmpeg', 'ffmpeg/bin/ffprobe']
+
+/** Codesign's `flags=` bit for the hardened runtime. */
+const RUNTIME_FLAG = 0x10000
+
+/**
+ * Every code object the check reads, with its role: the main executable
+ * (`app`, read through the bundle) and each helper and FFmpeg tool present.
+ * `exists` is injected.
+ */
+export function gpuiCodeTargets(appPath, { exists }) {
+  const contents = path.join(appPath, 'Contents')
+  const targets = [{ label: `Contents/MacOS/${EXECUTABLE}`, path: appPath, role: 'app' }]
+  for (const helper of MACOS_HELPERS) {
+    const file = path.join(contents, 'MacOS', helper.name)
+    if (exists(file))
+      targets.push({ label: `Contents/MacOS/${helper.name}`, path: file, role: 'helper' })
+  }
+  for (const tool of FFMPEG_TOOLS) {
+    const file = path.join(contents, 'Resources', tool)
+    if (exists(file))
+      targets.push({ label: `Contents/Resources/${tool}`, path: file, role: 'helper' })
+  }
+  return targets
+}
+
+/** Missing required files, in words. `exists` is injected. */
+export function gpuiLayoutProblems(appPath, { exists }) {
+  const contents = path.join(appPath, 'Contents')
+  const problems = []
+  for (const [relative, what] of [
+    ['Info.plist', 'Info.plist'],
+    [path.join('MacOS', EXECUTABLE), 'the app'],
+    ...MACOS_HELPERS.filter((helper) => helper.required).map((helper) => [
+      path.join('MacOS', helper.name),
+      helper.name
+    ]),
+    [path.join('Resources', 'background-assets', 'bundled'), 'the bundled backgrounds']
+  ]) {
+    if (!exists(path.join(contents, relative)))
+      problems.push(`${what} is missing (Contents/${relative}).`)
+  }
+  return problems
+}
+
+/**
+ * The nested code to sign before the app, inside out: Electron's walk of
+ * Contents (Resources, Frameworks, Library; never MacOS or the extension)
+ * plus the helpers beside the main executable. Pure.
+ */
+export function gpuiNestedCodePaths({ appPath, walked, helpersPresent }) {
+  const helpers = helpersPresent.map((name) => ({
+    path: path.join(appPath, 'Contents', 'MacOS', name),
+    kind: 'mach-o'
+  }))
+  return orderNestedCodePaths([...walked, ...helpers])
+}
+
+/** Ad hoc (`-`) unless an identity is named. The default never signs as anyone. */
+export function signingIdentity(argument) {
+  if (argument === undefined || argument === null || argument === '' || argument === '-') return '-'
+  return String(argument)
+}
+
+/** The values Info.plist must hold, with what it holds instead. Pure. */
+export function infoPlistProblems(values, { version }) {
+  const problems = []
+  const expect = (key, wanted) => {
+    if (values?.[key] !== wanted)
+      problems.push(
+        `Info.plist ${key} is ${JSON.stringify(values?.[key])}, expected ${JSON.stringify(wanted)}.`
+      )
+  }
+  expect('CFBundleIdentifier', BUNDLE_ID)
+  expect('CFBundleExecutable', EXECUTABLE)
+  expect('CFBundlePackageType', 'APPL')
+  if (version) {
+    expect('CFBundleShortVersionString', version)
+    expect('CFBundleVersion', version)
+  }
+  for (const key of Object.keys(USAGE_DESCRIPTIONS)) {
+    if (typeof values?.[key] !== 'string' || values[key].length === 0)
+      problems.push(`Info.plist has no ${key}: the permission prompt would have no words.`)
+  }
+  const schemes = (values?.CFBundleURLTypes ?? []).flatMap((type) => type?.CFBundleURLSchemes ?? [])
+  if (!schemes.includes(URL_SCHEME))
+    problems.push(
+      `Info.plist does not declare the ${URL_SCHEME}:// scheme (account sign-in links).`
+    )
+  return problems
+}
+
+/**
+ * One code object's signature from `codesign -dv --verbose=4`: signed or
+ * not, ad hoc or by whom, the hardened runtime. Pure.
+ */
+export function signatureFromDisplay(output, { exitCode = 0 } = {}) {
+  const text = String(output ?? '')
+  // The arm64 linker signs every binary ad hoc (`linker-signed`) so it can
+  // run at all; that is no one's signature, and the bundle is still unsigned.
+  if (
+    exitCode !== 0 ||
+    /code object is not signed at all/.test(text) ||
+    /CodeDirectory[^\n]*flags=0x[0-9a-f]+\([^)]*linker-signed/i.test(text)
+  ) {
+    return { signed: false, adhoc: false, runtime: false, authority: null, teamId: null }
+  }
+  const flags = /flags=0x([0-9a-f]+)/i.exec(text)
+  const authority = /^Authority=(.+)$/m.exec(text)?.[1]?.trim() ?? null
+  const teamId = /^TeamIdentifier=(.+)$/m.exec(text)?.[1]?.trim() ?? null
+  return {
+    signed: true,
+    adhoc: /Signature=adhoc/.test(text) || /flags=0x[0-9a-f]*\([^)]*adhoc/i.test(text),
+    runtime: flags ? (Number.parseInt(flags[1], 16) & RUNTIME_FLAG) !== 0 : false,
+    authority,
+    teamId: teamId === 'not set' ? null : teamId
+  }
+}
+
+/**
+ * The signature problems of every code object. An unsigned bundle (the
+ * local `package:gpui:macos` output) is one problem unless allowed; a
+ * signed one must have the hardened runtime everywhere and verify strictly.
+ */
+export function signatureProblems({ signatures, verifyOk, allowUnsigned = false }) {
+  const problems = []
+  const unsigned = signatures.filter((entry) => !entry.signature.signed)
+  if (unsigned.length === signatures.length) {
+    if (!allowUnsigned)
+      problems.push(
+        'The app is unsigned: sign it (pnpm sign:gpui:macos:local) or pass --allow-unsigned.'
+      )
+    return problems
+  }
+  for (const { label } of unsigned)
+    problems.push(`${label} is not signed: the signed app would not launch it.`)
+  for (const { label, signature } of signatures) {
+    if (signature.signed && !signature.runtime)
+      problems.push(`${label} is signed without the hardened runtime (notarisation refuses it).`)
+  }
+  const authorities = new Set(
+    signatures
+      .filter((entry) => entry.signature.signed)
+      .map((entry) => (entry.signature.adhoc ? 'ad hoc' : entry.signature.authority))
+  )
+  if (authorities.size > 1)
+    problems.push(
+      `The code objects are signed by different identities: ${[...authorities].join(', ')}.`
+    )
+  if (!verifyOk) problems.push('codesign --verify --deep --strict fails on the app.')
+  return problems
+}
+
+/**
+ * Entitlements: the main executable carries the app plist's keys (plus the
+ * restricted camera keys only with the embedded profile); every helper
+ * exactly the inherit plist's keys and never a restricted one. Pure.
+ */
+export function entitlementProblems({
+  entries,
+  appKeys,
+  inheritKeys,
+  restrictedKeys,
+  profileEmbedded
+}) {
+  const problems = []
+  const sorted = (keys) => [...new Set(keys ?? [])].sort()
+  const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b))
+  for (const { label, role, keys } of entries) {
+    const restricted = restrictedKeys.filter((key) => (keys ?? []).includes(key))
+    if (role === 'app') {
+      const extra = restricted.length > 0 && !profileEmbedded
+      if (extra)
+        problems.push(
+          `${label} carries ${restricted.join(', ')} without an embedded profile: AMFI kills it at launch.`
+        )
+      const plain = (keys ?? []).filter((key) => !restrictedKeys.includes(key))
+      if (!same(plain, appKeys))
+        problems.push(
+          `${label} has entitlements ${JSON.stringify(sorted(plain))}, expected ${JSON.stringify(sorted(appKeys))}.`
+        )
+      continue
+    }
+    if (restricted.length > 0)
+      problems.push(
+        `${label} carries ${restricted.join(', ')}: a helper without a profile dies at exec.`
+      )
+    if (!same(keys, inheritKeys))
+      problems.push(
+        `${label} has entitlements ${JSON.stringify(sorted(keys))}, expected the inherit plist's ${JSON.stringify(sorted(inheritKeys))}.`
+      )
+  }
+  return problems
+}
+
+/**
+ * GPUI's `runtime_shaders` feature compiles the Metal shaders at launch from
+ * source in the binary; it is for development only (plan 260: release builds
+ * need the Metal Toolchain). The binary then carries the shader source.
+ */
+export const RUNTIME_SHADER_MARKER = '#include <metal_stdlib>'
+
+export function runtimeShaderProblems({ carriesShaderSource, release }) {
+  if (!carriesShaderSource) return []
+  const line =
+    'the app was built with GPUI runtime_shaders (Metal shader source in the binary): a development build. Release builds need the Metal Toolchain.'
+  return release ? [line] : []
+}
+
+/** `hdiutil create` for a compressed, read-only DMG of a staging folder. Pure. */
+export function dmgCreateArgs({ stagingDir, volumeName, output }) {
+  return [
+    'create',
+    '-volname',
+    volumeName,
+    '-srcfolder',
+    stagingDir,
+    '-ov',
+    '-format',
+    'UDZO',
+    '-fs',
+    'HFS+',
+    output
+  ]
+}
+
+/** The DMG's name: Electron's `${productName}-${version}-${os}-${arch}.${ext}`. */
+export function dmgFileName({ version, arch }) {
+  return `Videorc-${version}-mac-${arch}.dmg`
+}
