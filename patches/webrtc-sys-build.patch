@@ -1,0 +1,160 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,9 +26,55 @@
+ use fs2::FileExt;
+ use regex::Regex;
+ use reqwest::StatusCode;
++use sha2::{Digest, Sha256};
+ 
+ pub const SCRATH_PATH: &str = "livekit_webrtc";
+ pub const WEBRTC_TAG: &str = "webrtc-a545de4";
++
++// Videorc patch (plan 260 review 2026-11-28, I10): the prebuilt libwebrtc this
++// crate downloads is linked into the shipped backend, so the archive is checked
++// against a pinned SHA-256 before it is unpacked, and a build fails when the
++// archive differs or its platform has no pin. The pins are GitHub's recorded
++// digests for the `webrtc-a545de4` release assets of livekit/rust-sdks
++// (published 2026-10-23), confirmed by hashing our own downloads of the
++// linux-x64 and mac-arm64 archives (the mac-arm64 `lib/libwebrtc.a` matched the
++// one earlier local builds linked). A new WEBRTC_TAG needs new pins.
++/// `(webrtc_triple(), lowercase hex SHA-256 of webrtc-<triple>.zip)` for WEBRTC_TAG.
++pub const PINNED_SHA256: [(&str, &str); 6] = [
++    ("linux-arm64-release", "e87dff71422c5cb1470f6cf00ecc4ad6964e746c5039831b7206b946b5d13c5f"),
++    ("linux-x64-release", "2ece73b9a72a2cacd73d0c62ac3a414e202f37885c3c8f49dddb43c1443ac0bd"),
++    ("mac-arm64-release", "153a1f1a268b812b4a501deda6505037f29481691efec52be817f560ff09e206"),
++    ("mac-x64-release", "c53d7d20277f7729956854f1268c372360f08732520136b559034eedae0980a2"),
++    ("win-arm64-release", "1666ced8f6b66f95c32acb33ab7f4775f3d2222412415defae91e2634fe67624"),
++    ("win-x64-release", "862403fcb248c7d8803487e4c22b8821c6130e89100cb9c69be95ef45ff46146"),
++];
++
++/// The pinned SHA-256 of `webrtc-<triple>.zip`, or `None` (the build refuses it).
++pub fn pinned_sha256(triple: &str) -> Option<&'static str> {
++    PINNED_SHA256.iter().find(|(pinned, _)| *pinned == triple).map(|(_, sha)| *sha)
++}
++
++/// Lowercase hex SHA-256 of a file.
++pub fn sha256_file(path: &path::Path) -> Result<String> {
++    let mut file = File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
++    let mut hasher = Sha256::new();
++    io::copy(&mut file, &mut hasher).with_context(|| format!("Failed to read {path:?}"))?;
++    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
++}
++
++/// Fails unless the archive at `path` has the pinned SHA-256 for `triple`.
++pub fn verify_archive(path: &path::Path, triple: &str) -> Result<()> {
++    let expected = pinned_sha256(triple).ok_or_else(|| {
++        anyhow!("no pinned SHA-256 for libwebrtc {WEBRTC_TAG} {triple}; refusing to use an unverified download")
++    })?;
++    let actual = sha256_file(path)?;
++    if actual != expected {
++        return Err(anyhow!(
++            "libwebrtc {WEBRTC_TAG} {triple}: the download's SHA-256 is {actual}, the pinned one is {expected}; refusing it"
++        ));
++    }
++    Ok(())
++}
+ pub const IGNORE_DEFINES: [&str; 2] = ["CR_CLANG_REVISION", "CR_XCODE_VERSION"];
+ 
+ pub fn target_os() -> String {
+@@ -90,10 +136,15 @@
+ /// This also has the benefit of not re-downloading the binaries for each crate
+ pub fn prebuilt_dir() -> path::PathBuf {
+     let target_dir = scratch::path(SCRATH_PATH);
++    // Videorc patch: the folder names the pin, so only an archive verified
++    // against it ever creates the folder (webrtc-sys skips the download when the
++    // folder exists), and an older, unverified extraction is never reused.
++    let pin = pinned_sha256(&webrtc_triple()).map_or("unpinned", |sha| &sha[..16]);
+     path::Path::new(&target_dir).join(format!(
+-        "livekit/{}-{}/{}",
++        "livekit/{}-{}-sha256-{}/{}",
+         webrtc_triple(),
+         WEBRTC_TAG,
++        pin,
+         webrtc_triple()
+     ))
+ }
+@@ -208,6 +259,13 @@
+     if webrtc_dir.exists() {
+         return Ok(());
+     }
++    // Videorc patch: refuse an unpinned platform before downloading anything.
++    pinned_sha256(&webrtc_triple()).ok_or_else(|| {
++        anyhow!(
++            "no pinned SHA-256 for libwebrtc {WEBRTC_TAG} {}; refusing to download it",
++            webrtc_triple()
++        )
++    })?;
+ 
+     let mut resp = reqwest::blocking::get(download_url());
+     for attempt in 1..3 {
+@@ -238,6 +296,12 @@
+         .open(&tmp_path)
+         .context("Failed to create temporary file for WebRTC download")?;
+     resp.copy_to(&mut file).context("Failed to write WebRTC download to temporary file")?;
++    file.sync_all().context("Failed to flush the WebRTC download")?;
++    // Videorc patch: nothing is unpacked unless the archive has the pinned hash.
++    if let Err(error) = verify_archive(&tmp_path, &webrtc_triple()) {
++        let _ = fs::remove_file(&tmp_path);
++        return Err(error);
++    }
+ 
+     // Extract into a sibling temp dir, then atomically rename into place so concurrent
+     // observers see either no `webrtc_dir` or a fully-populated one — never the partially-
+@@ -369,3 +433,57 @@
+         None
+     }
+ }
++
++#[cfg(test)]
++mod videorc_pin_tests {
++    use super::*;
++
++    #[test]
++    fn every_desktop_platform_has_one_well_formed_pin() {
++        for triple in [
++            "linux-arm64-release",
++            "linux-x64-release",
++            "mac-arm64-release",
++            "mac-x64-release",
++            "win-arm64-release",
++            "win-x64-release",
++        ] {
++            let sha = pinned_sha256(triple).expect(triple);
++            assert_eq!(sha.len(), 64, "{triple}");
++            assert!(sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
++        }
++        let names: HashSet<_> = PINNED_SHA256.iter().map(|(name, _)| name).collect();
++        assert_eq!(names.len(), PINNED_SHA256.len());
++        assert_eq!(pinned_sha256("mac-arm64-debug"), None);
++        assert_eq!(pinned_sha256("android-arm64-release"), None);
++    }
++
++    #[test]
++    fn an_archive_is_accepted_only_with_its_pinned_hash() {
++        let dir = std::env::temp_dir().join(format!("videorc-webrtc-pin-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let archive = dir.join("webrtc.zip");
++        fs::write(&archive, b"not the real archive").unwrap();
++        let actual = sha256_file(&archive).unwrap();
++        assert_eq!(actual.len(), 64);
++        let refused = verify_archive(&archive, "linux-x64-release").unwrap_err().to_string();
++        assert!(refused.contains("refusing it"), "{refused}");
++        assert!(refused.contains(&actual), "{refused}");
++        let unpinned = verify_archive(&archive, "linux-x64-debug").unwrap_err().to_string();
++        assert!(unpinned.contains("no pinned SHA-256"), "{unpinned}");
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn sha256_file_matches_a_known_digest() {
++        let dir = std::env::temp_dir().join(format!("videorc-webrtc-sha-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let file = dir.join("abc");
++        fs::write(&file, b"abc").unwrap();
++        assert_eq!(
++            sha256_file(&file).unwrap(),
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++        );
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}
