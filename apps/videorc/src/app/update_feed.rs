@@ -13,15 +13,18 @@
 //!   (`macos_apply::APPLY_UPDATE_FLAG`), which waits for the app to be gone,
 //!   checks the new app once more and swaps it in; a failed swap leaves the
 //!   old app where it was. The helper's outcome is read at the next launch.
-//! - **Windows:** an installed build (or a rehearsal pointed at a loopback
-//!   feed, `VIDEORC_UPDATE_FEED_URL`) reads `latest.yml` from the GPUI feed
-//!   (with mirror fallback and Windows pilot feed support), downloads the NSIS
-//!   installer, checks its byte size and SHA-512, and verifies its Windows
-//!   Authenticode signature via `PowerShellRunner` before marking it ready.
-//!   Untrusted or failed downloads are deleted immediately. At quit, or at
-//!   Restart & install (under the backend's interruption lease), the verified
-//!   NSIS installer is spawned detached with `/S /UPDATED` (plus `/LAUNCH` on
-//!   Restart & install) after the backend stops and locks release.
+//! - **Windows:** an installed build (or a debug rehearsal pointed at a
+//!   loopback feed, `VIDEORC_UPDATE_FEED_URL`) reads `latest.yml` from the
+//!   GPUI feed (with mirror fallback and Windows pilot feed support), saves
+//!   the installer under our own fixed ASCII filename, checks its byte size
+//!   and SHA-512, locks the file open deny-write (`FILE_SHARE_READ`), and
+//!   verifies its Windows Authenticode signature (pinned CN+O+C) and
+//!   `ProductVersion` via `%SystemRoot%\...\powershell.exe` with the path
+//!   passed in `$env:VIDEORC_SIG_PATH`. Untrusted or failed downloads are
+//!   deleted immediately. At quit, or at Restart & install (under the
+//!   backend's interruption lease), the verified file's SHA-512 is re-checked
+//!   before spawning the NSIS installer detached with `/S /UPDATED` (plus
+//!   `/LAUNCH` on Restart & install).
 //! - **Linux:** the changelog notice; nothing is downloaded.
 //!
 //! A copy that can't be replaced where it is (run from a disk image, or from
@@ -201,19 +204,38 @@ mod http {
         Some(folder.join(name))
     }
 
+    /// Returns the HTTPS target URL to follow WITHOUT `Authorization` when a
+    /// pilot request receives an HTTP redirect, or `None` for non-redirects or
+    /// non-HTTPS locations.
+    fn pilot_redirect_target(status: u16, location: Option<&str>) -> Option<&str> {
+        if !(300..400).contains(&status) {
+            return None;
+        }
+        location.filter(|target| target.starts_with("https://"))
+    }
+
     /// The requests, over the app's runtime from the check's own thread.
     pub struct HttpTransport {
         runtime: Handle,
         client: reqwest::Client,
-        /// Pilot requests never follow redirects so the bearer can never leak
-        /// to another origin.
+        /// Pilot requests never auto-follow redirects with the bearer; if the
+        /// proxy redirects to an HTTPS presigned storage URL, we follow that
+        /// redirect explicitly via `client` WITHOUT the `Authorization` header.
         pilot_client: reqwest::Client,
         bases: FeedBases,
         downloads: PathBuf,
+        /// When set (Windows), every downloaded package is written to this
+        /// fixed filename we control rather than trusting the feed URL's name.
+        fixed_download_name: Option<&'static str>,
     }
 
     impl HttpTransport {
-        pub fn new(runtime: Handle, bases: FeedBases, downloads: PathBuf) -> Option<Self> {
+        pub fn new(
+            runtime: Handle,
+            bases: FeedBases,
+            downloads: PathBuf,
+            fixed_download_name: Option<&'static str>,
+        ) -> Option<Self> {
             let user_agent = format!("Videorc/{}", super::running_version());
             let client = reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -241,6 +263,7 @@ mod http {
                 pilot_client,
                 bases,
                 downloads,
+                fixed_download_name,
             })
         }
 
@@ -267,6 +290,40 @@ mod http {
             }
         }
 
+        /// Sends a GET request. For pilot requests, if the proxy answers with a
+        /// redirect to an HTTPS storage URL (e.g. R2 presigned URL), follows it
+        /// with `self.client` and WITHOUT the `Authorization` bearer.
+        async fn send_get(
+            client: &reqwest::Client,
+            public_client: &reqwest::Client,
+            url: &str,
+            authorization: Option<&str>,
+            timeout: Option<Duration>,
+        ) -> Result<reqwest::Response, UpdateFailure> {
+            let mut request = client.get(url);
+            if let Some(duration) = timeout {
+                request = request.timeout(duration);
+            }
+            if let Some(header) = authorization {
+                request = request.header(reqwest::header::AUTHORIZATION, header);
+            }
+            let response = request.send().await.map_err(|_| UpdateFailure::Transport)?;
+            if authorization.is_some() && response.status().is_redirection() {
+                let raw_location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok());
+                let location = pilot_redirect_target(response.status().as_u16(), raw_location)
+                    .ok_or(UpdateFailure::Status(response.status().as_u16()))?;
+                let mut follow = public_client.get(location);
+                if let Some(duration) = timeout {
+                    follow = follow.timeout(duration);
+                }
+                return follow.send().await.map_err(|_| UpdateFailure::Transport);
+            }
+            Ok(response)
+        }
+
         /// Saves the file at `url` to `path`, saying the percent done.
         fn save(
             &self,
@@ -277,14 +334,13 @@ mod http {
             size: u64,
             progress: &mut dyn FnMut(f64),
         ) -> Result<(), UpdateFailure> {
-            let mut request = client.get(url);
-            if let Some(header) = authorization {
-                request = request.header(reqwest::header::AUTHORIZATION, header);
-            }
-            let mut response = self
-                .runtime
-                .block_on(request.send())
-                .map_err(|_| UpdateFailure::Transport)?;
+            let mut response = self.runtime.block_on(Self::send_get(
+                client,
+                &self.client,
+                url,
+                authorization,
+                None,
+            ))?;
             let status = response.status();
             if !status.is_success() {
                 return Err(UpdateFailure::Status(status.as_u16()));
@@ -326,13 +382,17 @@ mod http {
             let (client, base, authorization) = self.endpoint(source);
             let url = format!("{base}{feed_file}");
             let client = client.clone();
+            let public_client = self.client.clone();
             let authorization = authorization.map(str::to_string);
             self.runtime.block_on(async move {
-                let mut request = client.get(&url).timeout(FEED_TIMEOUT);
-                if let Some(header) = authorization {
-                    request = request.header(reqwest::header::AUTHORIZATION, header);
-                }
-                let mut response = request.send().await.map_err(|_| UpdateFailure::Transport)?;
+                let mut response = Self::send_get(
+                    &client,
+                    &public_client,
+                    &url,
+                    authorization.as_deref(),
+                    Some(FEED_TIMEOUT),
+                )
+                .await?;
                 let status = response.status();
                 if status.as_u16() == 404 {
                     return Err(UpdateFailure::MissingFeed);
@@ -363,7 +423,10 @@ mod http {
         ) -> Result<File, UpdateFailure> {
             let (client, base, authorization) = self.endpoint(source);
             let url = file_url(&base, file);
-            let path = download_path(&self.downloads, file).ok_or(UpdateFailure::Feed)?;
+            let path = match self.fixed_download_name {
+                Some(name) => self.downloads.join(name),
+                None => download_path(&self.downloads, file).ok_or(UpdateFailure::Feed)?,
+            };
             fs::create_dir_all(&self.downloads).map_err(|_| UpdateFailure::Disk)?;
             if let Err(failure) = self.save(client, &url, authorization, &path, file.size, progress)
             {
@@ -467,6 +530,24 @@ mod http {
             assert_eq!(percents.last().copied(), Some(100.0));
             server.join().expect("the server");
             let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn pilot_redirects_only_follow_https_locations_without_bearer() {
+            assert_eq!(
+                pilot_redirect_target(302, Some("https://r2.example.com/presigned.exe")),
+                Some("https://r2.example.com/presigned.exe")
+            );
+            assert_eq!(
+                pilot_redirect_target(302, Some("http://insecure.example.com/x.exe")),
+                None
+            );
+            assert_eq!(pilot_redirect_target(302, Some("/relative.exe")), None);
+            assert_eq!(pilot_redirect_target(302, None), None);
+            assert_eq!(
+                pilot_redirect_target(200, Some("https://r2.example.com/presigned.exe")),
+                None
+            );
         }
     }
 }
@@ -789,7 +870,8 @@ mod mac {
                 return super::no_feed();
             }
         };
-        let Some(transport) = HttpTransport::new(runtime.clone(), bases, folders.downloads.clone())
+        let Some(transport) =
+            HttpTransport::new(runtime.clone(), bases, folders.downloads.clone(), None)
         else {
             say("the update client couldn't start");
             return super::no_feed();
@@ -961,7 +1043,9 @@ mod mac {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use std::fs;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -980,15 +1064,17 @@ mod win {
     use videorc_app_core::updater::feed::{
         FeedDriver, Installer, PilotGrant, SharedLog, background_checks, own_thread,
     };
-    use videorc_app_core::updater::rules::feed::{UpdateInfo, Version, WINDOWS_FEED_FILE};
+    use videorc_app_core::updater::rules::feed::{
+        FeedFile, UpdateInfo, Version, WINDOWS_FEED_FILE, verify_download,
+    };
     use videorc_app_core::updater::rules::flow::UpdatePlatform;
     use videorc_app_core::updater::rules::launch::{
         LaunchFacts, LaunchPlan, UpdaterHost, launch_plan,
     };
     use videorc_app_core::updater::rules::mirror::UpdateFailure;
-    use videorc_app_core::updater::rules::second_feed::{UPDATE_FEED_URL_ENV, feed_bases};
+    use videorc_app_core::updater::rules::second_feed::FeedBases;
     use videorc_app_core::updater::rules::windows_install::{
-        UPDATE_LOCAL_PUBLISHER_ENV, WindowsInstallPlan, admit_windows_installer,
+        PENDING_INSTALLER_FILENAME, WindowsInstallPlan, admit_windows_installer,
         effective_publisher_names, launch_windows_installer,
     };
     use videorc_app_core::updater::rules::windows_pilot::{
@@ -1000,13 +1086,17 @@ mod win {
     };
     use videorc_app_core::updater::{UpdateStatus, Updater};
 
-    use super::http::{HttpTransport, download_path};
+    use super::http::HttpTransport;
 
     /// Electron's reason for the lease.
     const INSTALL_REASON: &str = "Installing a downloaded Videorc update.";
     /// Electron's timeout for requesting a signed-in Windows pilot grant.
     const PILOT_GRANT_TIMEOUT: Duration = Duration::from_secs(20);
     const PILOT_GRANT_METHOD: &str = "account.windows_pilot_update_token";
+    /// Win32 `FILE_SHARE_READ`: blocks other processes from opening the verified
+    /// installer for write or delete while still letting PowerShell and
+    /// `CreateProcess` read/execute it.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
 
     struct ProcessEnv;
 
@@ -1035,9 +1125,55 @@ mod win {
             .get_or_init(|| consume_windows_updater_startup_config(&mut ProcessEnv, true));
     }
 
+    /// Opens `path` read-only with `FILE_SHARE_READ` (deny write & delete) so no
+    /// process can swap or tamper with the installer after verification.
+    fn open_deny_write(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+
+    /// Loopback feed and publisher overrides exist ONLY in debug builds;
+    /// release builds compile them out completely.
+    #[cfg(debug_assertions)]
+    fn windows_feed_and_publishers(
+        say: &dyn Fn(&str),
+        warn: &dyn Fn(&str),
+    ) -> (FeedBases, Vec<String>) {
+        use videorc_app_core::updater::rules::second_feed::{UPDATE_FEED_URL_ENV, feed_bases};
+        use videorc_app_core::updater::rules::windows_install::UPDATE_LOCAL_PUBLISHER_ENV;
+
+        let (bases, ignored) = feed_bases(std::env::var(UPDATE_FEED_URL_ENV).ok().as_deref());
+        if ignored {
+            say("VIDEORC_UPDATE_FEED_URL is not a feed on this computer; ignored");
+        }
+        let local_override = std::env::var(UPDATE_LOCAL_PUBLISHER_ENV).ok();
+        if !bases.is_local()
+            && local_override
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            warn("VIDEORC_UPDATE_LOCAL_PUBLISHER_NAME is ignored for non-local feeds");
+        }
+        let publishers = effective_publisher_names(bases.is_local(), local_override.as_deref());
+        (bases, publishers)
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn windows_feed_and_publishers(
+        _say: &dyn Fn(&str),
+        _warn: &dyn Fn(&str),
+    ) -> (FeedBases, Vec<String>) {
+        (FeedBases::gpui(), effective_publisher_names(false, None))
+    }
+
     struct Ready {
         installer: PathBuf,
         version: String,
+        package: FeedFile,
+        /// Deny-write handle held from before verification until spawn at quit.
+        lock_file: File,
     }
 
     struct WinUpdates {
@@ -1070,9 +1206,31 @@ mod win {
     impl Installer for WinInstaller {
         fn admit(&self, info: &UpdateInfo) -> Result<(), UpdateFailure> {
             let version = info.version.to_string();
-            let Some(installer) = download_path(&self.updates.downloads, info.package()) else {
-                return Err(UpdateFailure::Feed);
-            };
+            let installer = self.updates.downloads.join(PENDING_INSTALLER_FILENAME);
+            // Drop any earlier deny-write handle before locking the new download.
+            let _ = self
+                .updates
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            // Lock the downloaded file deny-write BEFORE verifying SHA-512 and
+            // Authenticode so it cannot be modified or replaced afterwards.
+            let mut lock_file = open_deny_write(&installer).map_err(|_| UpdateFailure::Disk)?;
+            match verify_download(&mut lock_file, info.package()) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    drop(lock_file);
+                    let _ = fs::remove_file(&installer);
+                    return Err(UpdateFailure::Integrity);
+                }
+                Err(_) => {
+                    drop(lock_file);
+                    let _ = fs::remove_file(&installer);
+                    return Err(UpdateFailure::Disk);
+                }
+            }
+
             let publisher_refs: Vec<&str> = self
                 .updates
                 .publisher_names
@@ -1088,30 +1246,29 @@ mod win {
                     &installer,
                     &self.updates.downloads,
                     &publisher_refs,
+                    &version,
                     &mut runner,
                     WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
                     &mut now_ms,
                     &mut log,
                 )
             };
-            result?;
-
-            let previous = {
-                let mut ready = self
-                    .updates
-                    .ready
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                ready.replace(Ready {
-                    installer: installer.clone(),
-                    version,
-                })
-            };
-            if let Some(previous) = previous
-                && previous.installer != installer
-            {
-                let _ = fs::remove_file(&previous.installer);
+            if let Err(failure) = result {
+                drop(lock_file);
+                let _ = fs::remove_file(&installer);
+                return Err(failure);
             }
+
+            *self
+                .updates
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Ready {
+                installer,
+                version,
+                package: info.package().clone(),
+                lock_file,
+            });
             Ok(())
         }
 
@@ -1227,20 +1384,7 @@ mod win {
                 .warn(line);
         };
 
-        let (bases, ignored) = feed_bases(std::env::var(UPDATE_FEED_URL_ENV).ok().as_deref());
-        if ignored {
-            say("VIDEORC_UPDATE_FEED_URL is not a feed on this computer; ignored");
-        }
-        let local_override = std::env::var(UPDATE_LOCAL_PUBLISHER_ENV).ok();
-        if !bases.is_local()
-            && local_override
-                .as_deref()
-                .is_some_and(|v| !v.trim().is_empty())
-        {
-            warn("VIDEORC_UPDATE_LOCAL_PUBLISHER_NAME is ignored for non-local feeds");
-        }
-        let publisher_names =
-            effective_publisher_names(bases.is_local(), local_override.as_deref());
+        let (bases, publisher_names) = windows_feed_and_publishers(&say, &warn);
 
         let startup = STARTUP_CONFIG.get();
         let (background_disabled, pilot_config_refused, operator_pilot) = match startup {
@@ -1275,7 +1419,12 @@ mod win {
 
         let downloads = user_data_dir.join("updater").join("download");
         let is_local = bases.is_local();
-        let Some(transport) = HttpTransport::new(runtime.clone(), bases, downloads.clone()) else {
+        let Some(transport) = HttpTransport::new(
+            runtime.clone(),
+            bases,
+            downloads.clone(),
+            Some(PENDING_INSTALLER_FILENAME),
+        ) else {
             say("the update client couldn't start");
             return super::no_feed();
         };
@@ -1329,14 +1478,15 @@ mod win {
         UPDATES.get().map(|updates| updates.quit.subscribe())
     }
 
-    /// At the quit, after the backend stopped and locks are released: spawns
-    /// the verified NSIS installer detached with `/S /UPDATED` (plus `/LAUNCH`
-    /// when the streamer clicked Restart & install). Once only.
+    /// At the quit, after the backend stopped and locks are released: re-checks
+    /// the deny-write locked installer's SHA-512, then spawns it detached with
+    /// `/S /UPDATED` (plus `/LAUNCH` when the streamer clicked Restart & install).
+    /// Once only.
     pub fn apply_at_quit() {
         let Some(updates) = UPDATES.get() else {
             return;
         };
-        let Some(ready) = updates
+        let Some(mut ready) = updates
             .ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1344,12 +1494,29 @@ mod win {
         else {
             return;
         };
+        // Re-verify the locked file's exact size + SHA-512 right before spawn.
+        let intact = ready.lock_file.seek(SeekFrom::Start(0)).is_ok()
+            && matches!(
+                verify_download(&mut ready.lock_file, &ready.package),
+                Ok(Ok(()))
+            );
+        if !intact {
+            eprintln!(
+                "[videorc-app] [updater] refusing to launch {}: installer failed pre-launch integrity check",
+                ready.version
+            );
+            drop(ready.lock_file);
+            let _ = fs::remove_file(&ready.installer);
+            return;
+        }
         let plan = WindowsInstallPlan {
             installer: ready.installer,
             version: ready.version,
             silent: true,
             relaunch: updates.relaunch.load(Ordering::SeqCst),
         };
+        // Keep `ready.lock_file` alive across `launch_windows_installer` so the
+        // image cannot be swapped between re-verification and `CreateProcess`.
         match launch_windows_installer(&plan) {
             Ok(pid) => eprintln!(
                 "[videorc-app] [updater] installing {} after the quit (installer pid {})",
@@ -1359,5 +1526,6 @@ mod win {
                 eprintln!("[videorc-app] [updater] the Windows installer couldn't start: {error}")
             }
         }
+        drop(ready.lock_file);
     }
 }

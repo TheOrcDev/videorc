@@ -16,6 +16,7 @@ import {
   INSTALL_REG_KEY,
   LEGACY_ELECTRON_DIRS,
   LEGACY_ELECTRON_FILES,
+  PROTECTED_INSTALL_ROOTS,
   UNINSTALL_REG_KEY,
   URL_SCHEME,
   URL_SCHEME_REG_KEY,
@@ -87,9 +88,6 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   })
   const to = Object.fromEntries(copies.map((copy) => [copy.to, copy]))
 
-  // main.rs looks for videorc-backend.exe beside Videorc.exe; agent_bridge takes
-  // videorc-mcp.exe beside videorc-backend.exe; windows_crash_dump.rs loads
-  // videorc_wer_helper.dll beside videorc-backend.exe.
   assert.equal(to[EXECUTABLE]?.from, path.join(binaries, EXECUTABLE))
   assert.equal(to[EXECUTABLE]?.required, true)
   assert.equal(to[BACKEND]?.from, path.join(binaries, BACKEND))
@@ -97,7 +95,6 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   assert.equal(to[BRIDGE]?.required, false)
   assert.equal(to[WER_HELPER]?.required, false)
 
-  // bundled.rs recognises resources/ beside Videorc.exe by background-assets/bundled.
   for (const folder of [
     'resources/icon.ico',
     'resources/videorc-logo.png',
@@ -113,7 +110,6 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   assert.ok(to['resources/ffmpeg'].files.includes('bin/ffprobe.exe'))
   assert.ok(to['resources/ffmpeg'].files.includes('bin/ffmpeg-capture.exe'))
 
-  // Every required source in the checkout exists.
   for (const copy of bundleCopies({
     root,
     binaries,
@@ -127,7 +123,7 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   }
 })
 
-test('NSIS script preserves Electron identity, uninstall GUID, upgrade cleanup and user data', () => {
+test('NSIS script preserves Electron identity, uninstall GUID, URL scheme and user data', () => {
   const nsi = renderNsisScript({
     version: '0.38.0',
     stagingDir: 'C:\\build\\win-unpacked',
@@ -136,7 +132,6 @@ test('NSIS script preserves Electron identity, uninstall GUID, upgrade cleanup a
     year: 2026
   })
 
-  // Electron identity & per-user install settings matching electron-builder.yml
   const builder = fs.readFileSync(path.join(root, 'apps/desktop/electron-builder.yml'), 'utf8')
   assert.ok(builder.includes(`appId: ${APP_ID}`))
   assert.ok(builder.includes(`productName: ${APP_NAME}`))
@@ -154,8 +149,9 @@ test('NSIS script preserves Electron identity, uninstall GUID, upgrade cleanup a
   assert.ok(nsi.includes(`InstallDir "${DEFAULT_INSTALL_DIR}"`))
   assert.ok(nsi.includes('!insertmacro MUI_PAGE_DIRECTORY'))
   assert.ok(nsi.includes('VIProductVersion "0.38.0.0"'))
+  // Never blindly auto-load InstallLocation via InstallDirRegKey without validation.
+  assert.equal(nsi.includes('InstallDirRegKey'), false)
 
-  // Start menu shortcut + AppUserModelID + videorc:// URL scheme
   const main = fs.readFileSync(path.join(root, 'apps/desktop/src/main/index.ts'), 'utf8')
   const electronScheme = main.match(/const OAUTH_CALLBACK_PROTOCOL = '([^']+)'/)?.[1]
   assert.equal(electronScheme, URL_SCHEME)
@@ -168,21 +164,10 @@ test('NSIS script preserves Electron identity, uninstall GUID, upgrade cleanup a
     )
   )
 
-  // Silent updater flags & relaunch with --relaunched
   assert.ok(nsi.includes('${GetOptions} $R0 "/LAUNCH" $R1'))
   assert.ok(nsi.includes('${GetOptions} $R0 "/UPDATED" $R1'))
   assert.ok(nsi.includes('Exec \'"$INSTDIR\\${APP_EXECUTABLE}" --relaunched\''))
 
-  // Scoped process stop + Electron stale-file cleanup on in-place upgrade
-  assert.ok(nsi.includes('VIDEORC_INSTALL_DIR'))
-  for (const dir of LEGACY_ELECTRON_DIRS) {
-    assert.ok(nsi.includes(`RMDir /r "$INSTDIR\\${dir}"`), dir)
-  }
-  for (const file of LEGACY_ELECTRON_FILES) {
-    assert.ok(nsi.includes(`Delete "$INSTDIR\\${file}"`), file)
-  }
-
-  // Uninstall removes app files and registry entries, never touches user data
   const uninstallSection = nsi.slice(nsi.indexOf('Section "Uninstall"'))
   assert.ok(uninstallSection.includes('Delete "$INSTDIR\\${APP_EXECUTABLE}"'))
   assert.ok(uninstallSection.includes('RMDir /r "$INSTDIR\\resources"'))
@@ -191,6 +176,86 @@ test('NSIS script preserves Electron identity, uninstall GUID, upgrade cleanup a
   assert.ok(uninstallSection.includes('DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"'))
   assert.equal(/RMDir[^\n]*APPDATA/i.test(uninstallSection), false)
   assert.equal(/Delete[^\n]*APPDATA/i.test(uninstallSection), false)
+})
+
+test('NSIS validates install dir in .onVerifyInstDir, .onInit registry lookup, install, and guards process kill', () => {
+  const nsi = renderNsisScript({
+    version: '0.38.0',
+    stagingDir: 'C:\\build\\win-unpacked',
+    outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+    iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+    year: 2026
+  })
+
+  // .onVerifyInstDir delegates to ValidateInstallDirCandidate and aborts on invalid dirs.
+  assert.ok(nsi.includes('Function .onVerifyInstDir'))
+  assert.ok(nsi.includes('Function ValidateInstallDirCandidate'))
+  for (const rootExpr of PROTECTED_INSTALL_ROOTS) {
+    assert.ok(nsi.includes(`StrCpy $R1 "${rootExpr}"`), rootExpr)
+  }
+  // Rejects drive roots (length <= 3) and non-empty directories without Videorc.exe / Uninstall Videorc.exe.
+  assert.ok(nsi.includes('${If} $R1 <= 3'))
+  assert.ok(nsi.includes('${IfNot} ${FileExists} "$R0\\${APP_EXECUTABLE}"'))
+  assert.ok(nsi.includes('${IfNot} ${FileExists} "$R0\\${UNINSTALLER_EXE}"'))
+
+  // Registry InstallLocation in .onInit is validated before assigning $INSTDIR.
+  const onInit = nsi.slice(nsi.indexOf('Function .onInit'), nsi.indexOf('Section "Install"'))
+  assert.ok(onInit.includes('Call ValidateInstallDirCandidate'))
+  assert.ok(onInit.includes('${If} $InstDirValid == "1"\n        StrCpy $INSTDIR $0'))
+
+  // StopInstalledProcesses checks for Videorc.exe BOTH in NSIS and inside the PowerShell payload.
+  const stopMacro = nsi.slice(
+    nsi.indexOf('!macro StopInstalledProcesses'),
+    nsi.indexOf('!macroend')
+  )
+  assert.ok(stopMacro.includes('${If} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"'))
+  const encodedMatch = nsi.match(/!define STOP_PROCS_ENC "([^"]+)"/)
+  assert.ok(encodedMatch)
+  const decodedPs = Buffer.from(encodedMatch[1], 'base64').toString('utf16le')
+  assert.ok(
+    decodedPs.includes("Test-Path -LiteralPath (Join-Path $root 'Videorc.exe') -PathType Leaf"),
+    decodedPs
+  )
+})
+
+test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers and writes registry only on success', () => {
+  const nsi = renderNsisScript({
+    version: '0.38.0',
+    stagingDir: 'C:\\build\\win-unpacked',
+    outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+    iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+    year: 2026
+  })
+
+  const installSection = nsi.slice(
+    nsi.indexOf('Section "Install"'),
+    nsi.indexOf('SectionEnd')
+  )
+  const fileCopyIndex = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
+  const firstIfErrorsIndex = installSection.indexOf('${If} ${Errors}', fileCopyIndex)
+  const writeUninstallerIndex = installSection.indexOf('WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"')
+  const secondIfErrorsIndex = installSection.indexOf('${If} ${Errors}', writeUninstallerIndex)
+  const firstLegacyDeleteIndex = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
+  const registryWriteIndex = installSection.indexOf('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"')
+
+  assert.ok(fileCopyIndex > 0)
+  assert.ok(firstIfErrorsIndex > fileCopyIndex, 'must check IfErrors right after File /r')
+  assert.ok(writeUninstallerIndex > firstIfErrorsIndex)
+  assert.ok(secondIfErrorsIndex > writeUninstallerIndex, 'must check IfErrors after WriteUninstaller')
+  assert.ok(
+    firstLegacyDeleteIndex > secondIfErrorsIndex,
+    'must delete Electron leftovers ONLY after File /r and WriteUninstaller succeed'
+  )
+  assert.ok(
+    registryWriteIndex > firstLegacyDeleteIndex,
+    'must write Uninstall registry ONLY after copy and cleanup succeed'
+  )
+  for (const dir of LEGACY_ELECTRON_DIRS) {
+    assert.ok(installSection.includes(`RMDir /r "$INSTDIR\\${dir}"`), dir)
+  }
+  for (const file of LEGACY_ELECTRON_FILES) {
+    assert.ok(installSection.includes(`Delete "$INSTDIR\\${file}"`), file)
+  }
 })
 
 test('NSIS script rejects unsafe control characters and escapes dollar signs in paths', () => {

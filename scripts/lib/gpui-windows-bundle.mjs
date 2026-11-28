@@ -17,8 +17,16 @@
 //   assisted directory picker, `/S` silent update mode with `/UPDATED` and `/LAUNCH`),
 //   reusing Electron's exact HKCU Uninstall GUID (`dc132180-0846-56c7-9bcd-5739e177950a`),
 //   AppUserModelID (`dev.theorcdev.videorc`), Start Menu shortcut, and `videorc://`
-//   protocol registration, while cleaning stale Electron-only files on in-place upgrade
-//   and preserving user data in `%APPDATA%\Videorc` and `%LOCALAPPDATA%\Videorc`.
+//   protocol registration.
+//   Safety guarantees:
+//   - `.onVerifyInstDir` (and `.onInit` registry validation + install/uninstall guards)
+//     refuses drive roots, home/AppData/Windows/Program Files roots, and any non-empty
+//     folder that lacks `Videorc.exe` and `Uninstall Videorc.exe`.
+//   - Scoped process termination runs ONLY when `$INSTDIR\Videorc.exe` exists.
+//   - Copy-then-clean: writes new GPUI files and uninstaller FIRST, checks `IfErrors`
+//     (aborting before deleting Electron leftovers or updating registry on any error),
+//     and deletes stale Electron-only payloads + updates Uninstall registry ONLY on success.
+//   - Never touches user data in `%APPDATA%\Videorc` or `%LOCALAPPDATA%\Videorc`.
 //
 // Signing, promotion and release workflows are NOT here: those remain the owner's.
 
@@ -54,8 +62,8 @@ export const URL_SCHEME_REG_KEY = `Software\\Classes\\${URL_SCHEME}`
 export const DEFAULT_INSTALL_DIR = `$LOCALAPPDATA\\Programs\\${APP_NAME}`
 
 /**
- * Electron-only files and folders removed from `$INSTDIR` during an in-place
- * upgrade from Electron to GPUI so no dead Chromium/ASAR payloads linger.
+ * Electron-only files and folders removed from `$INSTDIR` AFTER new GPUI files
+ * and uninstaller have been written without error.
  */
 export const LEGACY_ELECTRON_DIRS = [
   'locales',
@@ -85,17 +93,25 @@ export const LEGACY_ELECTRON_FILES = [
   'vulkan-1.dll',
   'LICENSE.electron.txt',
   'LICENSES.chromium.html',
-  'uninstallerIcon.ico',
-  UNINSTALLER_EXE
+  'uninstallerIcon.ico'
 ]
 
-/** Managed resource subdirectories refreshed cleanly on upgrade. */
-export const MANAGED_RESOURCE_DIRS = [
-  'resources\\background-assets',
-  'resources\\buddy-assets',
-  'resources\\sounds',
-  'resources\\licenses',
-  'resources\\ffmpeg'
+/** Protected roots that `.onVerifyInstDir` and registry lookup always refuse. */
+export const PROTECTED_INSTALL_ROOTS = [
+  '$PROFILE',
+  '$APPDATA',
+  '$APPDATA\\Videorc',
+  '$LOCALAPPDATA',
+  '$LOCALAPPDATA\\Videorc',
+  '$LOCALAPPDATA\\Programs',
+  '$WINDIR',
+  '$SYSDIR',
+  '$PROGRAMFILES',
+  '$PROGRAMFILES32',
+  '$PROGRAMFILES64',
+  '$DESKTOP',
+  '$DOCUMENTS',
+  '$TEMP'
 ]
 
 /** A release version as the Windows package and NSIS installer state it. */
@@ -243,15 +259,7 @@ export function formatLatestYml({ version, filename, sha512, size, releaseDate }
 
 /**
  * Generates a self-contained Unicode NSIS 3.x script that compiles with stock
- * `makensis` (no custom plugins). Supports:
- * - assisted per-user installation into `$LOCALAPPDATA\Programs\Videorc` (changeable)
- * - silent updates (`/S /UPDATED [/LAUNCH]` or `--updated` / `--force-run`)
- * - clean in-place upgrade over an existing Electron install (same HKCU Uninstall GUID,
- *   same InstallLocation lookup, scoped process stop inside `$INSTDIR`, stale Electron
- *   file cleanup, user data preserved)
- * - Start Menu shortcut with AppUserModelID `dev.theorcdev.videorc`
- * - `videorc://` URL scheme registration under `HKCU\Software\Classes\videorc`
- * - clean uninstall leaving zero app files while preserving user data
+ * `makensis` (no custom plugins).
  */
 export function renderNsisScript({
   version,
@@ -273,10 +281,13 @@ export function renderNsisScript({
 
   // PowerShell snippet invoked via nsExec with VIDEORC_INSTALL_DIR set in the
   // process environment (no path interpolation into command-line quotes).
-  // Terminates only processes whose ExecutablePath lives strictly inside $INSTDIR.
+  // Refuses to act unless Videorc.exe exists directly in VIDEORC_INSTALL_DIR,
+  // and terminates ONLY processes whose ExecutablePath lives strictly under it.
   const stopProcessesPs = [
     "$ErrorActionPreference = 'SilentlyContinue'",
+    'if ([string]::IsNullOrWhiteSpace($env:VIDEORC_INSTALL_DIR)) { exit 0 }',
     '$root = [System.IO.Path]::GetFullPath($env:VIDEORC_INSTALL_DIR).TrimEnd([char]92) + [char]92',
+    "if (-not (Test-Path -LiteralPath (Join-Path $root 'Videorc.exe') -PathType Leaf)) { exit 0 }",
     '$procs = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) })',
     'foreach ($p in $procs) { $gp = Get-Process -Id $p.ProcessId; if ($gp) { $null = $gp.CloseMainWindow() } }',
     '$deadline = (Get-Date).AddSeconds(6)',
@@ -288,7 +299,6 @@ export function renderNsisScript({
 
   // Stamps System.AppUserModel.ID onto the Start Menu shortcut so Windows toast
   // notifications and taskbar grouping match Electron's `dev.theorcdev.videorc`.
-  // Uses VIDEORC_SHORTCUT_PATH and VIDEORC_APP_USER_MODEL_ID from env (best-effort).
   const stampAumidPs = [
     "$ErrorActionPreference = 'SilentlyContinue'",
     "$code = @'",
@@ -327,9 +337,16 @@ export function renderNsisScript({
   const stampAumidBase64 = Buffer.from(stampAumidPs, 'utf16le').toString('base64')
   const stopProcessesBase64 = Buffer.from(stopProcessesPs, 'utf16le').toString('base64')
 
+  const protectedRootChecks = PROTECTED_INSTALL_ROOTS.flatMap((rootExpr) => [
+    `  StrCpy $R1 "${rootExpr}"`,
+    '  ${If} $R0 == $R1',
+    '    StrCpy $InstDirValid "0"',
+    '    Goto validate_done',
+    '  ${EndIf}'
+  ])
+
   const cleanLegacyDirLines = LEGACY_ELECTRON_DIRS.map((dir) => `  RMDir /r "$INSTDIR\\${dir}"`)
   const cleanLegacyFileLines = LEGACY_ELECTRON_FILES.map((file) => `  Delete "$INSTDIR\\${file}"`)
-  const cleanManagedDirLines = MANAGED_RESOURCE_DIRS.map((dir) => `  RMDir /r "$INSTDIR\\${dir}"`)
 
   return [
     '; Generated by scripts/package-gpui-windows.mjs (Plan 260 WC-4.2)',
@@ -364,7 +381,6 @@ export function renderNsisScript({
     'Name "${APP_NAME}"',
     'OutFile "${OUTPUT_EXE}"',
     `InstallDir "${DEFAULT_INSTALL_DIR}"`,
-    'InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"',
     'BrandingText "${APP_NAME} ${APP_VERSION}"',
     '',
     `VIProductVersion "${viVersion}"`,
@@ -393,9 +409,87 @@ export function renderNsisScript({
     '',
     'Var LaunchAfterInstall',
     'Var IsUpdatedRun',
+    'Var InstDirValid',
+    '',
+    '; Validates a candidate install path in $R0; sets $InstDirValid to "1" or "0".',
+    '; Refuses drive roots, protected OS/user roots, and any non-empty folder',
+    '; without Videorc.exe or Uninstall Videorc.exe.',
+    'Function ValidateInstallDirCandidate',
+    '  Push $R1',
+    '  Push $R2',
+    '  Push $R3',
+    '  StrCpy $InstDirValid "1"',
+    '',
+    '  ; Trim trailing backslashes.',
+    '  trim_loop:',
+    '    StrLen $R1 $R0',
+    '    ${If} $R1 <= 0',
+    '      StrCpy $InstDirValid "0"',
+    '      Goto validate_done',
+    '    ${EndIf}',
+    '    StrCpy $R2 $R0 1 -1',
+    '    ${If} $R2 == "\\"',
+    '      IntOp $R1 $R1 - 1',
+    '      StrCpy $R0 $R0 $R1',
+    '      Goto trim_loop',
+    '    ${EndIf}',
+    '',
+    '  ; Refuse drive roots (e.g. C:, D:) and short/relative roots.',
+    '  StrLen $R1 $R0',
+    '  ${If} $R1 <= 3',
+    '    StrCpy $InstDirValid "0"',
+    '    Goto validate_done',
+    '  ${EndIf}',
+    '  StrCpy $R2 $R0 2 1',
+    '  ${If} $R2 != ":\\"',
+    '    StrCpy $InstDirValid "0"',
+    '    Goto validate_done',
+    '  ${EndIf}',
+    '',
+    '  ; Refuse protected user and OS root directories.',
+    ...protectedRootChecks,
+    '',
+    '  ; If the folder already exists and is non-empty, require Videorc.exe or Uninstall Videorc.exe.',
+    '  ${If} ${FileExists} "$R0\\*.*"',
+    '    ${IfNot} ${FileExists} "$R0\\${APP_EXECUTABLE}"',
+    '      ${IfNot} ${FileExists} "$R0\\${UNINSTALLER_EXE}"',
+    '        FindFirst $R1 $R2 "$R0\\*.*"',
+    '        check_empty_loop:',
+    '          ${If} $R2 == ""',
+    '            Goto check_empty_done',
+    '          ${EndIf}',
+    '          ${If} $R2 != "."',
+    '            ${If} $R2 != ".."',
+    '              StrCpy $InstDirValid "0"',
+    '              Goto check_empty_done',
+    '            ${EndIf}',
+    '          ${EndIf}',
+    '          FindNext $R1 $R2',
+    '          Goto check_empty_loop',
+    '        check_empty_done:',
+    '        FindClose $R1',
+    '      ${EndIf}',
+    '    ${EndIf}',
+    '  ${EndIf}',
+    '',
+    '  validate_done:',
+    '  Pop $R3',
+    '  Pop $R2',
+    '  Pop $R1',
+    'FunctionEnd',
+    '',
+    'Function .onVerifyInstDir',
+    '  Push $R0',
+    '  StrCpy $R0 "$INSTDIR"',
+    '  Call ValidateInstallDirCandidate',
+    '  Pop $R0',
+    '  ${If} $InstDirValid != "1"',
+    '    Abort',
+    '  ${EndIf}',
+    'FunctionEnd',
     '',
     '!macro StopInstalledProcesses',
-    '  ${If} ${FileExists} "$INSTDIR\\*.*"',
+    '  ${If} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"',
     '    System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_INSTALL_DIR", w "$INSTDIR")\'',
     '    nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STOP_PROCS_ENC}\'',
     '    Pop $0',
@@ -431,14 +525,21 @@ export function renderNsisScript({
     '    Abort',
     '  ${EndIf}',
     '',
-    '  ; Upgrade-in-place lookup: match Electron or a prior GPUI install folder.',
-    '  ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"',
-    '  ${If} $0 == ""',
-    '    ReadRegStr $0 HKCU "${INSTALL_REG_KEY}" "InstallLocation"',
-    '  ${EndIf}',
-    '  ${If} $0 != ""',
-    `    ${'${If}'} $INSTDIR == "${DEFAULT_INSTALL_DIR}"`,
-    '      StrCpy $INSTDIR $0',
+    '  ; Upgrade-in-place lookup: validate registry InstallLocation before trusting it;',
+    '  ; fall back to the default per-user folder if missing or unsafe.',
+    `  ${'${If}'} $INSTDIR == "${DEFAULT_INSTALL_DIR}"`,
+    '    ReadRegStr $0 HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"',
+    '    ${If} $0 == ""',
+    '      ReadRegStr $0 HKCU "${INSTALL_REG_KEY}" "InstallLocation"',
+    '    ${EndIf}',
+    '    ${If} $0 != ""',
+    '      Push $R0',
+    '      StrCpy $R0 $0',
+    '      Call ValidateInstallDirCandidate',
+    '      Pop $R0',
+    '      ${If} $InstDirValid == "1"',
+    '        StrCpy $INSTDIR $0',
+    '      ${EndIf}',
     '    ${EndIf}',
     '  ${EndIf}',
     '',
@@ -469,20 +570,47 @@ export function renderNsisScript({
     '',
     'Section "Install" SecInstall',
     '  SetShellVarContext current',
+    '',
+    '  ; Re-verify $INSTDIR even for /S silent invocations with /D=.',
+    '  Push $R0',
+    '  StrCpy $R0 "$INSTDIR"',
+    '  Call ValidateInstallDirCandidate',
+    '  Pop $R0',
+    '  ${If} $InstDirValid != "1"',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONSTOP "Cannot install ${APP_NAME} into $INSTDIR. Choose an empty folder or an existing ${APP_NAME} folder."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
+    '',
     '  !insertmacro StopInstalledProcesses',
     '',
-    '  ; Remove stale Electron-only payloads when upgrading over Electron in place.',
-    '  ; Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc user data.',
-    ...cleanLegacyDirLines,
-    ...cleanLegacyFileLines,
-    '',
-    '  ; Refresh managed resource directories cleanly.',
-    ...cleanManagedDirLines,
-    '',
+    '  ; Copy new GPUI files FIRST and abort on any error before deleting legacy',
+    '  ; Electron leftovers or touching the Uninstall registry.',
+    '  ClearErrors',
+    '  SetOverwrite on',
     '  SetOutPath "$INSTDIR"',
     '  File /r "${STAGING_DIR}\\*.*"',
+    '  ${If} ${Errors}',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONSTOP "Failed to copy ${APP_NAME} files into $INSTDIR. Close running programs or check disk space and try again."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
     '',
+    '  ClearErrors',
     '  WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"',
+    '  ${If} ${Errors}',
+    '    ${IfNot} ${Silent}',
+    '      MessageBox MB_OK|MB_ICONSTOP "Failed to write ${APP_NAME} uninstaller."',
+    '    ${EndIf}',
+    '    Abort',
+    '  ${EndIf}',
+    '',
+    '  ; Only after every new file and the uninstaller succeeded: remove stale',
+    '  ; Electron-only payloads. Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc.',
+    ...cleanLegacyDirLines,
+    ...cleanLegacyFileLines,
     '',
     '  ; Start Menu shortcut with Electron AppUserModelID for toasts and taskbar pinning.',
     '  CreateShortcut "$SMPROGRAMS\\${APP_NAME}.lnk" "$INSTDIR\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0',
@@ -497,7 +625,7 @@ export function renderNsisScript({
     '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\",0"',
     '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\" \\"%1\\""',
     '',
-    '  ; Write single per-user Uninstall registration matching Electron GUID.',
+    '  ; Write single per-user Uninstall registration matching Electron GUID (only on success).',
     '  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2',
     '  IntFmt $0 "0x%08X" $0',
     '  WriteRegStr HKCU "${INSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"',
@@ -531,6 +659,14 @@ export function renderNsisScript({
     '',
     'Section "Uninstall"',
     '  SetShellVarContext current',
+    '',
+    '  ; Refuse to delete files unless $INSTDIR is a real Videorc install folder.',
+    '  ${IfNot} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"',
+    '    ${IfNot} ${FileExists} "$INSTDIR\\${UNINSTALLER_EXE}"',
+    '      Abort',
+    '    ${EndIf}',
+    '  ${EndIf}',
+    '',
     '  !insertmacro StopInstalledProcesses',
     '',
     '  ; Remove installed app files; preserve %APPDATA%\\Videorc and %LOCALAPPDATA%\\Videorc.',
