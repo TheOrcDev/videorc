@@ -609,6 +609,7 @@ fn main() -> Result<()> {
         if let Some(registration) = global_keys.take_notices() {
             notices.update(cx, |hub, cx| hub.attach_shortcuts(registration, cx));
         }
+        cx.set_global(hotkeys::HotkeysGlobal(global_keys.clone()));
         let quit_keys = global_keys.clone();
 
         // The backend stops with the shutdown handshake before the app goes.

@@ -234,6 +234,10 @@ struct State {
     notices_rx: Option<tokio::sync::mpsc::UnboundedReceiver<RegistrationNotice>>,
 }
 
+/// The app's [`Hotkeys`], for the smoke's `global-shortcuts-*` commands.
+pub struct HotkeysGlobal(pub Hotkeys);
+impl gpui::Global for HotkeysGlobal {}
+
 /// The app's global shortcuts, on the main thread.
 #[derive(Clone)]
 pub struct Hotkeys {
@@ -366,6 +370,17 @@ impl Hotkeys {
         &self,
     ) -> videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult {
         self.state.borrow().result.clone()
+    }
+
+    /// Runs `action` as its key press would (the smoke's
+    /// `global-shortcuts-fire`). False when the app can't run it.
+    pub fn run_action(&self, action: &str) -> bool {
+        let actions = self.state.borrow().actions.clone();
+        if !actions.supported(action) {
+            return false;
+        }
+        actions.run(action);
+        true
     }
 
     /// At quit: every key goes back to the OS.
