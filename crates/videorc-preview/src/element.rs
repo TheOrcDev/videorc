@@ -1174,10 +1174,7 @@ impl PreviewElement {
     /// runtime thread).
     pub fn report_blocking(&self) -> Option<FeedReport> {
         let feed = self.feed.as_ref()?;
-        self.handle
-            .block_on(tokio::time::timeout(Duration::from_secs(5), feed.report()))
-            .ok()
-            .flatten()
+        block_on_within(&self.handle, Duration::from_secs(5), feed.report()).flatten()
     }
 
     /// Stops the feed (lease released, surface destroyed), the watchdog, the
@@ -1435,9 +1432,54 @@ fn heal(
     }
 }
 
+/// Runs `work` to completion on a thread that is not a runtime thread, giving up
+/// after `limit` (`None`). The timeout is built inside the runtime's context:
+/// `Handle::block_on(tokio::time::timeout(..))` builds its timer before the
+/// runtime is entered and panics with "there is no reactor running".
+fn block_on_within<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    limit: Duration,
+    work: F,
+) -> Option<F::Output> {
+    handle
+        .block_on(async { tokio::time::timeout(limit, work).await })
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocking_wait_from_a_plain_thread_neither_panics_nor_hangs() {
+        // report_blocking is called from the host's own thread, not a runtime
+        // thread. The old shape (the timeout as block_on's argument) panicked
+        // there with "there is no reactor running".
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let answered = std::thread::spawn({
+            let handle = handle.clone();
+            move || block_on_within(&handle, Duration::from_secs(5), async { 7 })
+        })
+        .join()
+        .expect("the calling thread must not panic");
+        assert_eq!(answered, Some(7));
+
+        let started = Instant::now();
+        let gave_up = std::thread::spawn(move || {
+            block_on_within(&handle, Duration::from_millis(50), async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                7
+            })
+        })
+        .join()
+        .expect("the calling thread must not panic");
+        assert_eq!(gave_up, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn a_hidden_stretch_counts_as_neither_a_wait_nor_a_stall() {
