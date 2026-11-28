@@ -18,10 +18,14 @@
 //   (the camera extension's teamId): ad hoc, another identity or team, or
 //   --allow-unsigned fail it;
 // - with --notarized (implies --release): Gatekeeper accepts the app (and a
-//   given DMG) as notarised Developer ID code and each staple validates.
+//   given DMG) as notarised Developer ID code and each staple validates;
+// - with --bridge-version X.Y.Z (the bridge release, plan 260 S5.5): the
+//   bundle's version is a plain x.y.z above the bridge build's, or the bridge
+//   would never be offered it (`lib/gpui-bridge-version.mjs`).
 //
 //   pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z]
 //                                  [--allow-unsigned] [--release] [--notarized]
+//                                  [--bridge-version X.Y.Z]
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -42,6 +46,7 @@ import {
   loadCameraExtensionIdentifiers,
   restrictedCameraEntitlementKeys
 } from './lib/camera-extension-identifiers.mjs'
+import { bridgeHandoffProblems } from './lib/gpui-bridge-version.mjs'
 import { APP_NAME, EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
 import {
   GPUI_APP_ENTITLEMENTS_PATH,
@@ -70,6 +75,9 @@ function parseArgs(argv) {
     if (arg === '--app' || arg === '--version') {
       if (index + 1 >= argv.length) throw new Error(`${arg} needs a value`)
       options[arg.slice(2)] = argv[++index]
+    } else if (arg === '--bridge-version') {
+      if (index + 1 >= argv.length) throw new Error(`${arg} needs a value`)
+      options.bridgeVersion = argv[++index]
     } else if (arg === '--allow-unsigned') options.allowUnsigned = true
     else if (arg === '--release') options.release = true
     else if (arg === '--notarized') {
@@ -109,6 +117,13 @@ function check(appPath, options) {
     options.version ??
     JSON.parse(readFileSync(path.join(root, 'apps/desktop/package.json'), 'utf8')).version
   problems.push(...infoPlistProblems(info, { version }))
+  if (options.bridgeVersion !== undefined)
+    problems.push(
+      ...bridgeHandoffProblems({
+        bridgeVersion: options.bridgeVersion,
+        gpuiVersion: info.CFBundleShortVersionString
+      })
+    )
 
   const targets = gpuiCodeTargets(appPath, { exists: existsSync })
   const fileOf = (target) =>
@@ -263,7 +278,7 @@ function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--allow-unsigned] [--release] [--notarized]'
+      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--allow-unsigned] [--release] [--notarized] [--bridge-version X.Y.Z]'
     )
     return
   }
