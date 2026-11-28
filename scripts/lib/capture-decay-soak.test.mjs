@@ -8,12 +8,14 @@ import {
   CAPTURE_DECAY_CSV_COLUMNS,
   LONG_RECORDING_RELEASE_ENV,
   captureDecayCsvHeader,
+  captureDecayEvidenceGates,
   captureDecayCsvRow,
   captureDecaySoakConfig,
   captureDecayVideo,
   captureRecoveryArmFailures,
   captureRecoveryCadenceSample,
   captureRecoveryCadenceRestoreFailures,
+  appSurfaceReadyFailures,
   captureRecoveryObservation,
   createCaptureDecaySample,
   effectiveCompositorTargetFps,
@@ -36,7 +38,9 @@ import {
   selectNativeSoakSources,
   sourceSurfaceSnapshot,
   retentionReconfigurationTimeline,
+  retentionPointsFor,
   retentionTeardownFailures,
+  soakPreviewOwnership,
   surfaceReturnFailures,
   syntheticIsolationFailures
 } from './capture-decay-soak.mjs'
@@ -1185,6 +1189,92 @@ test('retention teardown requires all four lifetimes to reach zero', () => {
   )
 })
 
+test('the soak creates and destroys the backend surface on Electron, and leaves the GPUI app its own', () => {
+  assert.deepEqual(soakPreviewOwnership(), {
+    appOwnsSurface: false,
+    createsSurface: true,
+    destroysSurface: true,
+    drainsHostCommands: true,
+    disablesAutoPreview: true
+  })
+  assert.deepEqual(soakPreviewOwnership({ gpui: false }), soakPreviewOwnership())
+  assert.deepEqual(soakPreviewOwnership({ gpui: true }), {
+    appOwnsSurface: true,
+    createsSurface: false,
+    destroysSurface: false,
+    drainsHostCommands: false,
+    disablesAutoPreview: false
+  })
+})
+
+test('the GPUI app surface is ready when it is live, native, on a CAMetalLayer and advancing', () => {
+  const live = {
+    state: 'live',
+    transport: 'native-surface',
+    backing: 'cametal-layer',
+    presentFps: 30.03
+  }
+  assert.deepEqual(appSurfaceReadyFailures(live), [])
+  assert.ok(appSurfaceReadyFailures({ ...live, state: 'starting' })[0].includes('starting'))
+  assert.ok(appSurfaceReadyFailures({ ...live, transport: 'bmp' })[0].includes('native-surface'))
+  assert.ok(appSurfaceReadyFailures({ ...live, backing: 'cpu' })[0].includes('cametal-layer'))
+  assert.ok(appSurfaceReadyFailures({ ...live, presentFps: 0 })[0].includes('advances'))
+  assert.equal(appSurfaceReadyFailures(null).length, 4)
+})
+
+test('an app-owned surface has no presenter import evidence to judge, and the other points stay', () => {
+  assert.equal(retentionPointsFor().length, 4)
+  assert.deepEqual(
+    retentionPointsFor({ appOwnsSurface: true }).map((point) => point.id),
+    ['metalCaptureSourceImports', 'metalTargetRingSlots', 'encoderInflightTargetRefs']
+  )
+  assert.equal(captureDecayEvidenceGates({ env: {} }).appOwnsSurface, false)
+  assert.equal(
+    captureDecayEvidenceGates({ env: { VIDEORC_SOAK_APP_OWNS_SURFACE: '1' } }).appOwnsSurface,
+    true
+  )
+})
+
+test('retention teardown with an app-owned surface skips only the zero live-count rule', () => {
+  const stats = diagnostics({
+    compositorMetalCachedCaptureSourceImportsLiveCount: 2,
+    compositorMetalCachedCaptureSourceImportsPeakCount: 2,
+    compositorMetalCachedCaptureSourceImportsCeiling: 2,
+    compositorMetalTargetRingSlotsLiveCount: 3,
+    compositorMetalTargetRingSlotsPeakCount: 5,
+    compositorMetalTargetRingSlotsCeiling: 5,
+    encoderBridgeMetalTargetRefsInFlightLiveCount: 0,
+    encoderBridgeMetalTargetRefsInFlightPeakCount: 2,
+    encoderBridgeMetalTargetRefsInFlightCeiling: 5
+  })
+  const surfaceStatus = {
+    nativePreviewIosurfaceImportLiveCount: 2,
+    nativePreviewIosurfaceImportPeakCount: 3,
+    nativePreviewIosurfaceImportCeiling: 3
+  }
+  // The surface the soak destroyed must reach zero; the app's stays up.
+  assert.ok(retentionTeardownFailures(stats, surfaceStatus).some((f) => f.includes('retained')))
+  assert.deepEqual(retentionTeardownFailures(stats, surfaceStatus, { appOwnsSurface: true }), [])
+  // A backend peak over its ceiling still fails.
+  assert.ok(
+    retentionTeardownFailures(
+      { ...stats, compositorMetalTargetRingSlotsPeakCount: 6 },
+      surfaceStatus,
+      { appOwnsSurface: true }
+    ).some((f) => f.includes('exceeds ceiling'))
+  )
+  // The presenter's own counters are not asked for on GPUI; a missing backend
+  // counter still fails.
+  assert.deepEqual(retentionTeardownFailures(stats, {}, { appOwnsSurface: true }), [])
+  assert.ok(
+    retentionTeardownFailures(
+      { ...stats, compositorMetalTargetRingSlotsPeakCount: undefined },
+      surfaceStatus,
+      { appOwnsSurface: true }
+    ).some((f) => f.includes('unavailable'))
+  )
+})
+
 test('reconfiguration timeline correlates size and invalidation changes with retention', () => {
   const samples = [
     evidenceSample(1_000, {
@@ -2028,6 +2118,7 @@ function evidenceSample(elapsedMs, overrides = {}) {
 
 function evidenceGates(overrides = {}) {
   return {
+    appOwnsSurface: false,
     requireNativePreview: false,
     requirePresenterAdvancement: false,
     requireMetalCompositor: false,

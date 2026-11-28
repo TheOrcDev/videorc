@@ -51,7 +51,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import {
   captureDecayCsvHeader,
   captureDecayCsvRow,
@@ -74,7 +74,9 @@ import {
   realSourceSampleFailures,
   realSourceCadenceBaseline,
   renderCadenceFailures,
+  appSurfaceReadyFailures,
   retentionTeardownFailures,
+  soakPreviewOwnership,
   sceneCommitFailures,
   selectNativeSoakSources,
   sourceSurfaceSnapshot,
@@ -94,7 +96,16 @@ import { sha256File } from './lib/beta-release-manifest.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-const config = captureDecaySoakConfig({ env: process.env, argv: process.argv.slice(2) })
+// Electron: the soak creates and destroys the backend's native surface. GPUI:
+// the app owns its surface (see soakPreviewOwnership).
+const previewOwnership = soakPreviewOwnership({ gpui: smokeAppIsGpui(process.env) })
+const config = captureDecaySoakConfig({
+  env: {
+    ...process.env,
+    ...(previewOwnership.appOwnsSurface ? { VIDEORC_SOAK_APP_OWNS_SURFACE: '1' } : {})
+  },
+  argv: process.argv.slice(2)
+})
 const outputDirectory = resolve(
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ??
     process.env.VIDEORC_CAPTURE_DECAY_OUTPUT_DIR ??
@@ -226,7 +237,7 @@ try {
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_USER_DATA_DIR: userDataDir,
-      VIDEORC_DISABLE_AUTO_PREVIEW: '1',
+      ...(previewOwnership.disablesAutoPreview ? { VIDEORC_DISABLE_AUTO_PREVIEW: '1' } : {}),
       ...(packagedAppExecutable
         ? {
             VIDEORC_PACKAGED_SMOKE_TEST: '1',
@@ -1347,7 +1358,7 @@ async function stopCaptureGraphAndVerifySurfaceRelease(connection, releasedSurfa
     'preview.camera.stop',
     'preview.screen.stop',
     'preview.live.stop',
-    'preview.surface.destroy'
+    ...(previewOwnership.destroysSurface ? ['preview.surface.destroy'] : [])
   ]) {
     try {
       commandResults[method] = await backendRequest(connection, method)
@@ -1357,17 +1368,19 @@ async function stopCaptureGraphAndVerifySurfaceRelease(connection, releasedSurfa
       cleanupFailures.push(`${method} failed during surface-release teardown: ${message}`)
     }
   }
-  try {
-    commandResults.nativeHostDrain = await requestSmokeCommand(
-      smoke,
-      'drain-native-preview-host-commands',
-      {},
-      { timeoutMs: config.rpcTimeoutMs }
-    )
-  } catch (error) {
-    const message = error?.message ?? String(error)
-    commandResults.nativeHostDrain = { error: message }
-    cleanupFailures.push(`native preview host destroy drain failed: ${message}`)
+  if (previewOwnership.drainsHostCommands) {
+    try {
+      commandResults.nativeHostDrain = await requestSmokeCommand(
+        smoke,
+        'drain-native-preview-host-commands',
+        {},
+        { timeoutMs: config.rpcTimeoutMs }
+      )
+    } catch (error) {
+      const message = error?.message ?? String(error)
+      commandResults.nativeHostDrain = { error: message }
+      cleanupFailures.push(`native preview host destroy drain failed: ${message}`)
+    }
   }
 
   const deadline = Date.now() + config.surfaceReleaseTimeoutMs
@@ -1383,7 +1396,9 @@ async function stopCaptureGraphAndVerifySurfaceRelease(connection, releasedSurfa
       ])
       returnFailures = [
         ...surfaceReturnFailures(lastStats, releasedSurfaceBaseline),
-        ...retentionTeardownFailures(lastStats, lastSurfaceStatus)
+        ...retentionTeardownFailures(lastStats, lastSurfaceStatus, {
+          appOwnsSurface: previewOwnership.appOwnsSurface
+        })
       ]
       polls.push({
         sampledAt: new Date().toISOString(),
@@ -1417,8 +1432,12 @@ async function stopCaptureGraphBestEffort(connection) {
   await requestSafe(connection, 'preview.camera.stop')
   await requestSafe(connection, 'preview.screen.stop')
   await requestSafe(connection, 'preview.live.stop')
-  await requestSafe(connection, 'preview.surface.destroy')
-  await smokeRequestSafe('drain-native-preview-host-commands')
+  if (previewOwnership.destroysSurface) {
+    await requestSafe(connection, 'preview.surface.destroy')
+  }
+  if (previewOwnership.drainsHostCommands) {
+    await smokeRequestSafe('drain-native-preview-host-commands')
+  }
 }
 
 async function requestSafe(connection, method) {
@@ -1430,6 +1449,21 @@ async function requestSafe(connection, method) {
 }
 
 async function preparePreviewSurface(connection, source, targetFps) {
+  if (previewOwnership.appOwnsSurface) {
+    // The GPUI app's preview registers its own surface when it connects, a few
+    // seconds after launch: wait for it to present.
+    const deadline = Date.now() + config.sourceReadyTimeoutMs
+    let status = null
+    let failures = ['the app preview surface was not sampled']
+    while (Date.now() < deadline && !interruptedSignal) {
+      status = await backendRequest(connection, 'preview.surface.status')
+      failures = appSurfaceReadyFailures(status)
+      if (failures.length === 0)
+        return { opened: null, created: status, host: null, appOwned: true }
+      await interruptibleSleep(Math.min(500, Math.max(0, deadline - Date.now())))
+    }
+    throw new Error(`The GPUI app's preview did not come up presenting: ${failures.join('; ')}`)
+  }
   const opened = await requestSmokeCommand(
     smoke,
     'preview-window-open',
