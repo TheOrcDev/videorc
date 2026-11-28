@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -7,10 +8,12 @@ import {
   bridgeFeedSelection,
   GPUI_MIRROR_UPDATE_FEED_URL,
   GPUI_PRIMARY_UPDATE_FEED_URL,
+  BRIDGE_ENV as BRIDGE_ENV_NAME,
   localUpdateFeedBase,
-  UPDATE_FEED_URL_ENV
+  UPDATE_FEED_URL_ENV,
+  updaterFeed
 } from './updater-bridge'
-import { MIRROR_UPDATE_FEED_URL, PRIMARY_UPDATE_FEED_URL } from './updater-mirror'
+import { MIRROR_UPDATE_FEED_URL, PRIMARY_UPDATE_FEED_URL, UPDATE_FEED_URLS } from './updater-mirror'
 
 const NO_FILES = () => false
 const MARKED = (path: string) => path.endsWith(BRIDGE_MARKER_FILE)
@@ -126,5 +129,102 @@ describe('a feed on this computer', () => {
     // And the feed addresses themselves.
     expect(rust).toContain(`"${GPUI_PRIMARY_UPDATE_FEED_URL}"`)
     expect(rust).toContain(`"${GPUI_MIRROR_UPDATE_FEED_URL}"`)
+  })
+})
+
+// The live updater's safety: a normal Electron release build is not the bridge.
+describe('a normal Electron release build', () => {
+  // What a packaged release's process carries: its own variables, the opt-out,
+  // even the rehearsal override. None of them makes it the bridge.
+  const releaseEnv = {
+    PATH: '/usr/bin',
+    HOME: '/Users/someone',
+    VIDEORC_DISABLE_AUTO_UPDATE: '1',
+    [UPDATE_FEED_URL_ENV]: 'http://127.0.0.1:9000/feed'
+  }
+
+  it('is not the bridge: no marker file and no variable', () => {
+    expect(
+      bridgeFeedSelection({
+        env: releaseEnv,
+        resourcesPath: '/Applications/Videorc.app/Contents/Resources',
+        fileExists: NO_FILES
+      })
+    ).toBeNull()
+    // Only the exact value "1" counts.
+    for (const value of ['', 'true', 'yes', '0', ' 1']) {
+      expect(
+        bridgeFeedSelection({
+          env: { ...releaseEnv, [BRIDGE_ENV_NAME]: value },
+          resourcesPath: '/r',
+          fileExists: NO_FILES
+        }),
+        `"${value}"`
+      ).toBeNull()
+    }
+  })
+
+  it('reads exactly today’s feed: the same object, the same two addresses', () => {
+    const feed = updaterFeed(null, false)
+    expect(feed.urls).toBe(UPDATE_FEED_URLS)
+    expect(feed.urls).toEqual({
+      primary: 'https://www.videorc.com/api/updates/',
+      mirror: 'https://www.videorc.com/api/updates/mirror/'
+    })
+    // Pinned exactly when the Windows pilot pins it, as before the bridge.
+    expect(feed.pinned).toBe(false)
+    expect(updaterFeed(null, true).pinned).toBe(true)
+    expect(updaterFeed(null, true).urls).toBe(UPDATE_FEED_URLS)
+  })
+
+  it('only the bridge changes the feed', () => {
+    const bridge = bridgeFeedSelection({ env: {}, resourcesPath: '/r', fileExists: MARKED })
+    expect(updaterFeed(bridge, false).urls).not.toBe(UPDATE_FEED_URLS)
+    expect(updaterFeed(bridge, false).pinned).toBe(true)
+  })
+
+  it('has nothing in the repo that adds the marker or turns the bridge on', () => {
+    // The marker is the bridge release's to add (S5.5). Until it does, no build
+    // step, release script, workflow or package script may write it or set the
+    // variable: this fails the day one does, so that day is a decision.
+    const root = new URL('../../../../', import.meta.url).pathname
+    const roots = [
+      'scripts',
+      '.github',
+      'apps/desktop/electron-builder.yml',
+      'apps/desktop/package.json',
+      'apps/desktop/build-resources',
+      'package.json',
+      '.claude/skills/videorc-release'
+    ]
+    const files: string[] = []
+    const walk = (path: string): void => {
+      let stat
+      try {
+        stat = statSync(path)
+      } catch {
+        return
+      }
+      if (stat.isDirectory()) {
+        for (const name of readdirSync(path)) {
+          if (name === 'node_modules' || name === '.git') continue
+          walk(join(path, name))
+        }
+      } else if (stat.size < 2_000_000) {
+        files.push(path)
+      }
+    }
+    for (const entry of roots) walk(join(root, entry))
+    expect(files.length).toBeGreaterThan(100)
+    const offenders = files.filter((file) => {
+      let text: string
+      try {
+        text = readFileSync(file, 'utf8')
+      } catch {
+        return false
+      }
+      return text.includes(BRIDGE_MARKER_FILE) || text.includes(BRIDGE_ENV_NAME)
+    })
+    expect(offenders.map((file) => relative(root, file))).toEqual([])
   })
 })

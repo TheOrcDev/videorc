@@ -12,13 +12,13 @@ import {
 } from './linux-update-notice'
 import { safeConsole } from './safe-console'
 import { secureIpcHandle, sendElectronEvent } from './secure-ipc'
-import { bridgeFeedSelection, UPDATE_FEED_URL_ENV } from './updater-bridge'
+import { bridgeFeedSelection, UPDATE_FEED_URL_ENV, updaterFeed } from './updater-bridge'
 import type { BridgeFeedSelection } from './updater-bridge'
 import { createAppUpdateConfigGate } from './updater-config-file'
 import { installUpdateWithInterruptionLease } from './updater-install'
 import { createUpdaterLog } from './updater-log'
 import type { UpdaterLogSink } from './updater-log'
-import { shouldRetryUpdateOnMirror, UPDATE_FEED_URLS } from './updater-mirror'
+import { shouldRetryUpdateOnMirror } from './updater-mirror'
 import type { UpdateFeedRoute } from './updater-mirror'
 import { createWindowsSignatureVerifier } from './updater-signature'
 import {
@@ -113,12 +113,12 @@ const allowsUpdateCheck = createAppUpdateConfigGate({
 // The feed a check reads: the GPUI app's on the bridge build, Electron's on
 // every other build.
 function feedUrls(): Record<UpdateFeedRoute, string> {
-  return bridgeFeed?.urls ?? UPDATE_FEED_URLS
+  return updaterFeed(bridgeFeed, pilotFeedActive).urls
 }
 
 // A feed pinned in code needs no app-update.yml next to the app.
 function feedPinned(): boolean {
-  return pilotFeedActive || bridgeFeed !== null
+  return updaterFeed(bridgeFeed, pilotFeedActive).pinned
 }
 
 function errorMessage(error: unknown): string {
