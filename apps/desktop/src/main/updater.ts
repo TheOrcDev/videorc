@@ -67,7 +67,9 @@ let feedRoute: UpdateFeedRoute = 'primary'
 // Operator pilot mode (env token) pins every check to the pilot feed.
 let pilotFeedActive = false
 // The bridge build (plan 260 S5.5, updater-bridge.ts) reads the GPUI app's feed
-// instead of Electron's, so its updates install the GPUI app. Null otherwise.
+// instead of Electron's, so its updates install the GPUI app. Null otherwise. The
+// release's marker file makes a build the bridge; the environment does so only for
+// a rehearsal, and then reads only a feed on this computer (a loopback address).
 let bridgeFeed: BridgeFeedSelection | null = null
 // Signed-in Windows installs: the current check moved to the pilot feed with a
 // short-lived account token. Every check starts on the public feed again.
@@ -442,7 +444,9 @@ export function initAutoUpdater(
   }
 
   // The bridge build reads the GPUI feed only: no operator pilot, no account
-  // grant (they are Electron's Windows alpha feed).
+  // grant (they are Electron's Windows alpha feed). The environment alone never
+  // makes a bridge: it counts only with a loopback feed override, and then reads
+  // that local feed, never the production one.
   bridgeFeed = bridgeFeedSelection({ env: process.env, resourcesPath: process.resourcesPath })
   if (bridgeFeed) {
     delete process.env.VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN

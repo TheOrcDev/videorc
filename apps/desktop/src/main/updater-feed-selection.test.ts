@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -52,7 +52,15 @@ function setProcess(name: 'platform' | 'resourcesPath', value: string): void {
 }
 
 /** A fresh updater.ts (its state is module-level) launched in a packaged build. */
-async function launch(options: { marker?: boolean; env?: Record<string, string> } = {}) {
+async function launch(
+  options: {
+    marker?: boolean
+    env?: Record<string, string>
+    platform?: NodeJS.Platform
+    /** False when this launch must not start a check (nothing to wait for). */
+    checks?: boolean
+  } = {}
+) {
   resources = mkdtempSync(join(tmpdir(), 'videorc-updater-resources-'))
   // electron-builder bakes the feed here for an installed build.
   writeFileSync(
@@ -61,11 +69,13 @@ async function launch(options: { marker?: boolean; env?: Record<string, string> 
   )
   if (options.marker) writeFileSync(join(resources, 'bridge-to-gpui'), '')
   setProcess('resourcesPath', resources)
-  setProcess('platform', 'darwin')
+  setProcess('platform', options.platform ?? 'darwin')
   for (const key of [
     'VIDEORC_UPDATE_BRIDGE',
     'VIDEORC_UPDATE_FEED_URL',
-    'VIDEORC_DISABLE_AUTO_UPDATE'
+    'VIDEORC_DISABLE_AUTO_UPDATE',
+    'VIDEORC_WINDOWS_PILOT_UPDATE',
+    'VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN'
   ]) {
     delete process.env[key]
   }
@@ -73,8 +83,14 @@ async function launch(options: { marker?: boolean; env?: Record<string, string> 
   vi.resetModules()
   const { initAutoUpdater } = await import('./updater')
   initAutoUpdater()
-  // The launch check runs as a promise chain.
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  // The launch check runs as a promise chain: wait for it, not for a guess of how
+  // long it takes. A launch that must not check has nothing to wait for; let the
+  // promises already queued run.
+  if (options.checks === false) {
+    await new Promise((resolve) => setImmediate(resolve))
+  } else {
+    await vi.waitFor(() => expect(mocks.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1))
+  }
 }
 
 beforeEach(() => {
@@ -94,7 +110,6 @@ afterEach(() => {
   Object.assign(process.env, savedEnv)
   if (resources) rmSync(resources, { recursive: true, force: true })
   resources = ''
-  mkdirSync(tmpdir(), { recursive: true })
 })
 
 describe('updater.ts at launch', () => {
@@ -146,8 +161,43 @@ describe('updater.ts at launch', () => {
 
   it('an unpackaged build checks nothing, bridge or not', async () => {
     mocks.app.isPackaged = false
-    await launch({ marker: true })
+    await launch({ marker: true, checks: false })
     expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled()
     expect(mocks.autoUpdater.setFeedURL).not.toHaveBeenCalled()
+  })
+
+  it('on Windows a bridge with the operator pilot configured reads neither feed', async () => {
+    // Order in initAutoUpdater: the bridge is decided first and takes the pilot's
+    // token out of the environment (the pilot is Electron's Windows feed). The
+    // pilot's own startup config then fails for want of its token, so the updater
+    // is blocked: no pilot feed, no GPUI feed, no check. Safe, and it means an
+    // operator machine carrying the pilot variables does not bridge.
+    await launch({
+      marker: true,
+      platform: 'win32',
+      checks: false,
+      env: {
+        VIDEORC_WINDOWS_PILOT_UPDATE: '1',
+        VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN: 'p'.repeat(40)
+      }
+    })
+    expect(mocks.autoUpdater.setFeedURL).not.toHaveBeenCalled()
+    expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled()
+    expect(process.env.VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN).toBeUndefined()
+  })
+
+  it('on Windows without a bridge the operator pilot still pins its own feed', async () => {
+    await launch({
+      platform: 'win32',
+      env: {
+        VIDEORC_WINDOWS_PILOT_UPDATE: '1',
+        VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN: 'p'.repeat(40)
+      }
+    })
+    expect(mocks.autoUpdater.setFeedURL).toHaveBeenCalledTimes(1)
+    expect(mocks.autoUpdater.setFeedURL).toHaveBeenCalledWith({
+      provider: 'generic',
+      url: 'https://www.videorc.com/api/updates/windows-pilot/'
+    })
   })
 })
