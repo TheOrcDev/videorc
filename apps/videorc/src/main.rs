@@ -512,6 +512,7 @@ fn main() -> Result<()> {
     let application = gpui_platform::application();
     // Registered before `run`, so a link that starts the app is not lost.
     let apple_links = deep_links.clone();
+    let smoke_links = deep_links.clone();
     application.on_open_urls(move |urls| {
         links::receive(&apple_links, &urls, LinkSource::AppleEvent);
     });
@@ -520,6 +521,7 @@ fn main() -> Result<()> {
     // (macOS keeps the app running when it closes, `app::exit`).
     application.on_reopen(ExitGuard::show_main_window);
     application.run(move |cx: &mut App| {
+        cx.set_global(app::links::LinksGlobal(smoke_links.clone()));
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);

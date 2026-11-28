@@ -201,6 +201,8 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "open-tab"
             || command == "main-window-id"
             || command == "global-shortcuts-state"
+            || command == "deep-link-apple-event"
+            || command == "deep-links-state"
             || command == "global-shortcuts-fire"
             || command == "studio-reveal-vertical-stream"
             || command == "scene-stage-state"
@@ -282,6 +284,40 @@ impl SmokeCommandHandler for ShellCommands {
                             .try_global::<crate::app::hotkeys::HotkeysGlobal>()
                             .ok_or("The global shortcuts are not installed.")?;
                         serde_json::to_value(keys.0.registration()).map_err(|e| e.to_string())
+                    })
+                    .await?;
+            }
+            // A link as the open-URL Apple Event delivers it (the real path's
+            // `links::receive`), and what the links did (P1516–P1521).
+            if command == "deep-link-apple-event" {
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or("deep-link-apple-event needs a url.")?
+                    .to_string();
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let links = cx
+                            .try_global::<crate::app::links::LinksGlobal>()
+                            .ok_or("The links are not installed.")?;
+                        crate::app::links::receive(
+                            &links.0,
+                            &[url],
+                            videorc_app_core::desktop::deep_link::LinkSource::AppleEvent,
+                        );
+                        Ok(serde_json::json!({ "delivered": true }))
+                    })
+                    .await?;
+            }
+            if command == "deep-links-state" {
+                return self
+                    .ui
+                    .run(|cx| {
+                        let links = cx
+                            .try_global::<crate::app::links::LinksGlobal>()
+                            .ok_or("The links are not installed.")?;
+                        serde_json::to_value(links.0.snapshot()).map_err(|e| e.to_string())
                     })
                     .await?;
             }
