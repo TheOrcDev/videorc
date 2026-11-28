@@ -438,6 +438,27 @@ impl ChatPane {
     /// when it is the one on stream. False when no shown row is `id` or it
     /// can't go on stream.
     pub fn press_highlight(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.highlight_row(id, None, cx)
+    }
+
+    /// A milestone welcome's card on stream (plan 225 B6): the person's
+    /// milestone card for its arrival row, never the message text. It only
+    /// ever sets. False when that row isn't shown or can't go on stream.
+    pub fn press_milestone(
+        &mut self,
+        milestone: videorc_app_core::stream_manager::buddy::CohostUtteranceMilestone,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = milestone.message_id.clone();
+        self.highlight_row(&id, Some(milestone), cx)
+    }
+
+    fn highlight_row(
+        &mut self,
+        id: &str,
+        milestone: Option<videorc_app_core::stream_manager::buddy::CohostUtteranceMilestone>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(message) = self
             .messages
             .iter()
@@ -470,12 +491,32 @@ impl ChatPane {
             room_open,
             self.overlay_layout.as_ref(),
         );
-        let click = match self.highlight.click(
-            &message,
-            self.session_id.as_deref(),
-            &canvas,
-            self.anchor.id(),
-        ) {
+        let clicked = match milestone {
+            Some(milestone) => {
+                let mut card = serde_json::json!({
+                    "name": milestone.name,
+                    "label": milestone.label,
+                    "platform": milestone.platform,
+                });
+                if let Some(url) = milestone.avatar_url.filter(|url| !url.is_empty()) {
+                    card["avatarUrl"] = serde_json::Value::String(url);
+                }
+                self.highlight.click_milestone(
+                    &message,
+                    self.session_id.as_deref(),
+                    &canvas,
+                    self.anchor.id(),
+                    card,
+                )
+            }
+            None => self.highlight.click(
+                &message,
+                self.session_id.as_deref(),
+                &canvas,
+                self.anchor.id(),
+            ),
+        };
+        let click = match clicked {
             Ok(click) => click,
             Err(mark) => {
                 self.expire_later(mark, cx);

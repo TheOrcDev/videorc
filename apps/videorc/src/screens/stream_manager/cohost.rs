@@ -128,6 +128,9 @@ pub enum SidekickEvent {
     JumpTo(String),
     /// Remove a flagged message from chat (P1268 / Shift+Backspace).
     RemoveFromChat(String),
+    /// A milestone welcome's card goes on stream, never the message text
+    /// (plan 225 B6).
+    ShowMilestone(videorc_app_core::stream_manager::buddy::CohostUtteranceMilestone),
 }
 
 impl EventEmitter<SidekickEvent> for SidekickPane {}

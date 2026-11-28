@@ -12,9 +12,8 @@ use serde_json::json;
 use videorc_app_core::BackendEvent;
 use videorc_app_core::buddy::copy as words;
 use videorc_app_core::stream_manager::buddy::{
-    self as buddy, CohostSettingsView, CohostState, TALK_MODES, cards_waiting,
-    mode_change_needs_consent, posting_consent_sentence, posting_consent_title, talk_hint,
-    talk_label, talk_mode_label,
+    self as buddy, CohostSettingsView, CohostState, TALK_MODES, mode_change_needs_consent,
+    posting_consent_sentence, posting_consent_title, talk_hint, talk_label, talk_mode_label,
 };
 use videorc_app_core::studio::families::{self, write_ai_consent, write_buddy_auto_chat_consent};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -30,6 +29,7 @@ use videorc_protocol::cohost::{CohostAutoChat, CohostTalkMode};
 
 use super::SharedStudio;
 use super::cohost::Cohost;
+use super::sidekick_cards::CardsState;
 
 const SIDEKICK_EMPTY: &str =
     "Sidekick reads chat during a live stream: questions, flags and the room's mood.";
@@ -55,6 +55,8 @@ pub struct SidekickPane {
     pub(super) cohost: Cohost,
     /// Where the streamer's own avatar pictures live (`buddy-assets/`).
     pub(super) user_data_dir: PathBuf,
+    /// The cards' own state: the removal ledger, answers on their way.
+    pub(super) cards: CardsState,
 }
 
 impl SidekickPane {
@@ -149,6 +151,22 @@ impl SidekickPane {
             })
             .detach();
         }
+        // The removal ledger: Sidekick's removal cards ask about it.
+        let mut moderation = studio.moderation_operations();
+        let operations = moderation.borrow().clone();
+        cx.spawn(async move |this, cx| {
+            while moderation.changed().await.is_ok() {
+                let operations = moderation.borrow().clone();
+                let alive = this.update(cx, |pane, cx| {
+                    pane.cards.operations = operations;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let cohost = Cohost::new(window, cx);
         let mut pane = Self {
             studio,
@@ -164,6 +182,10 @@ impl SidekickPane {
             avatar_name: None,
             cohost,
             user_data_dir,
+            cards: CardsState {
+                operations,
+                ..CardsState::default()
+            },
         };
         pane.cohost_start(cx);
         pane
@@ -175,18 +197,6 @@ impl SidekickPane {
 
     fn auto_chat(&self) -> CohostAutoChat {
         self.settings.auto_chat.clone().unwrap_or_default()
-    }
-
-    fn waiting_count(&self) -> usize {
-        let removals = self.state.flags.len();
-        let utterances = self
-            .state
-            .utterances
-            .iter()
-            .filter(|u| u.status == "proposed")
-            .count();
-        let command = usize::from(self.state.command.is_some());
-        removals + utterances + command
     }
 
     pub(super) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,28 +370,6 @@ impl SidekickPane {
             .into_any_element()
     }
 
-    fn cards_chrome(&self, muted: gpui::Hsla, border: gpui::Hsla) -> Option<AnyElement> {
-        let waiting = cards_waiting(self.waiting_count())?;
-        Some(
-            div()
-                .id("buddy-cards")
-                .flex()
-                .flex_none()
-                .flex_col()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .px(px(12.))
-                        .pt(px(6.))
-                        .type_scale(text::META)
-                        .text_color(muted)
-                        .child(waiting),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn talk_footer(
         &self,
         muted: gpui::Hsla,
@@ -454,7 +442,10 @@ impl Render for SidekickPane {
         let muted = hsla(t.muted_foreground);
         let border = hsla(t.border);
         let name = self.avatar_name.clone();
-        let empty = self.waiting_count() == 0;
+        let built = self.built_cards();
+        self.announce_cards(&built);
+        let reconnect = self.reconnect_platforms();
+        let empty = !built.active();
         let status = self.cohost_status(t, cx);
         let listen_prompt = self.cohost_listen_prompt(window, cx);
         let body = self.cohost_body(window, cx).unwrap_or_else(|| {
@@ -472,6 +463,8 @@ impl Render for SidekickPane {
         });
         let identity = self.cohost_identity(window, cx);
         let say_footer = self.cohost_say_footer(window, cx);
+        let cards = self.cards_area(&built, window, cx);
+        let reconnect_rows = self.reconnect_rows(&reconnect, window, cx);
         div()
             .id("sidekick-pane")
             .size_full()
@@ -479,7 +472,8 @@ impl Render for SidekickPane {
             .flex_col()
             .aria_label(SIDEKICK_PANE)
             .child(self.header(muted, border, status, cx))
-            .children(self.cards_chrome(muted, border))
+            .children(cards)
+            .children(reconnect_rows)
             .children(listen_prompt)
             .child(body)
             .child(self.talk_footer(muted, border, identity, cx))
