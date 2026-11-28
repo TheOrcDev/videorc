@@ -51,6 +51,14 @@ The owner's answers, the same day:
   (the switch does not wait for the cloud comparison checks, the HTML
   banner page host or the S7a/S13a re-spec) and [D16](#owner-decisions)
   (GPUI shows an honest state for an HTML banner until the host ships).
+- **Review 2026-11-28 (independent, read-only):** the corrections it made
+  are marked `(review 2026-11-28)` in this file. Where the work stood on
+  `origin/main` `1038aa260`: 969 of 1,496 macOS parity lines ticked, 0 of
+  1,460 on Windows and 0 of 1,454 on Linux; Windows has no preview yet
+  (S2.3b); about 840 commits since the plan was decided. The four things
+  that now set the date are named under
+  [Sizing](#sizing): the Windows preview, the proof of what is built, the
+  owner-only release steps and the load on this Mac.
 - **What it is:** one Rust desktop app on GPUI, Zed's GPU-accelerated UI
   framework, that replaces the Electron shell (`apps/desktop`: main
   process, React renderer, preload) on macOS, Windows and Linux, and looks,
@@ -707,6 +715,45 @@ The table is the outline; S0.11 generates it from the code into
 each screen slice ticks its lines on each platform, and S5.0 regenerates
 it before the switch.
 
+**What a tick has meant so far, and what it means from now (review
+2026-11-28).** The macOS column mixes three kinds of proof:
+
+- **Look ticks (about 900 lines, 2026-11-26, #2400 to #2438).** The owner
+  answered "matches" for a gallery screen, and every line the gallery maps
+  to that screen was ticked. That proves the look. It does not prove the
+  keyboard, the screen-reader name or the behaviour of each line.
+- **Tree ticks (45 lines, 2026-11-28, #2600 and #2602).** Window shots in
+  dark and light, the control's name read from the accessibility tree and
+  its `focus` action. No Increase Contrast shot, no real Tab walk, no
+  VoiceOver.
+- **Smoke-proven lines:** not recorded per line anywhere.
+
+The proof lane then found that every GPUI text field is missing from the
+accessibility tree and that several row buttons have no name
+(`parity-proof/studio/EVIDENCE.md`, `parity-proof/scene/EVIDENCE.md`). 48
+of the 84 field lines were already ticked. So a tick is not yet the bar
+above. From now:
+
+- No tick is removed. A tick keeps meaning "the look is confirmed, or
+  better".
+- The switch gate is the **proof sweep** (Phase 3, below): for every line
+  on every platform, a record of the look (dark, light and high contrast),
+  the name and focus in the accessibility tree, the exact words, and the
+  smoke that covers it where one exists. The sweep is a maintained script,
+  it runs on a sentinel build, and it writes one record per line and
+  platform. A line that fails any part is listed with its failure and
+  stays out of the switch count, ticked or not.
+- One person's pass with the real screen reader (VoiceOver, Narrator,
+  Orca) over every page is a Phase 4 check on each platform, not a per-line
+  tick.
+- The code audit (`docs/gpui/parity-audit-2026-11-28.md`) is good for
+  "built": 57 of 60 sampled "present" lines have their words in the GPUI
+  code, and the other three are format strings. It is not proof: 9 of the
+  first 54 lines the proof lane tried failed, 8 of them on the two
+  accessibility gaps above. A lane that builds a partial or missing
+  line removes its row from the audit in the same PR, so the audit stays
+  the source for "built".
+
 ## Verification
 
 - **The smoke command server stays.** app-core already serves Electron's
@@ -752,6 +799,20 @@ it before the switch.
   `smoke:local-gates:windows` on both contributors' PCs, and plan 257's
   matrix on its Tier 1 Linux boxes; Phase 5, the crossover proof on all
   three before any release slice, then the `videorc-release` gates.
+- **One smoke ledger (review 2026-11-28).** The smoke matrix
+  (`S1.6e/matrix/STATUS.md` in the lanes' report folder) was last
+  regenerated on 2026-11-27, 45 of its passes have no log (lost in the
+  2026-11-26 disk clean-up) and four lanes kept their 2026-11-28 results
+  in files of their own. From now every GPUI smoke run is one row in one
+  machine-readable ledger (`progress/smoke-matrix.json` there): the smoke,
+  the host, the result, the build's commit, the date and the log path. A
+  pass counts for the progress report only with a kept log from the last
+  seven days, and the Phase 5 candidate needs every row passing on the
+  candidate's own commit.
+- **A smoke gap is named, never silent (review 2026-11-28).** A GPUI port
+  that cannot check something Electron's path checks prints it as a named
+  SKIP in the smoke's own output and lists it in the ledger row. A port
+  never changes the Electron path's assertions or budgets.
 
 ## Spike S0.0: native preview under GPUI
 
@@ -949,6 +1010,17 @@ Routes: S1.2, S1.3, S1.6a, S1.6d and S1.8 touch recording, audio or rooms:
 Implementation · `fable-5.1` · 9. The rest: Implementation · `gpt-6.1-sol`
 · 8.
 
+**Three Phase 1 lines are not done, and no lane has them (review
+2026-11-28).** S1.1b: `apps/desktop/src/shared/backend.ts` is still
+written by hand (#1736 left its generation to "a separate PR" that was
+never opened). S1.5: Electron's main still reads the OBS setup
+(`readObsSetupForRenderer`) and the comments history cache. S1.8's last
+part: `livekit-client` is still a renderer dependency, so Electron still
+hosts the room in its window. None of them blocks the switch, because
+each only matters while Electron lives. Until Phase 6 a protocol change
+keeps the Rust type and the TypeScript mirror in one PR; at Phase 6 the
+three lines go away with Electron instead of being finished.
+
 #### S1.8 cut (L2, 2026-11-24)
 
 Today the renderer holds the only host connection (`lib/talk-show-room.ts`
@@ -1108,6 +1180,38 @@ Routes: Orchestrator · `fable-5.1` · 10 for S2.1, S2.3a, S2.5; UI/Product
 Design · `opus-5.5` · 9 for S2.2a–d; Implementation · `gpt-6.1-sol` · 8 for
 S2.4 and S2.6a; S2.3c and S2.6c: Implementation · `fable-5.1` · 8.
 
+**S2.3b is the critical path, and it is not started (review 2026-11-28).**
+The Phase 0 gate was passed for macOS and Linux only. Phases 2 and 3 went
+ahead while S0.2c was never run, D12 was never taken and no lane owns the
+Windows preview: on `main` the Windows app shows "Preview is not available
+on Windows yet" (#2534), `crates/videorc-preview` has `macos.rs` and
+`linux.rs` and no Windows presenter, WC-0.1 (#1913) has waited since
+2026-11-24 without a review, and WC-0.2 (#2393, the native-view patch,
+17,600 lines) is a draft. Nothing on Windows that needs a preview can be
+proven until this exists, and nothing switches without Windows (D8). The
+order from here:
+
+1. **Route (d) first, by our lanes.** The backend has written the CPU
+   preview ring on every platform since #1930, and
+   `crates/videorc-preview/src/cpu_frames.rs` already reads it for Linux
+   (its status words already name Windows, `feed.rs:226`). The Windows
+   element maps the ring and paints each leased frame as a GPUI image,
+   dropping the replaced image as #2523 does. It is plain Rust with no
+   GPUI patch. It is proven to compile by the Windows job of
+   `gpui-compile.yml` and run on a contributor's PC. D12 needs (d) in
+   every outcome (it is the fallback), and it is already better than what
+   Electron does on Windows today (uncompressed BMPs polled over HTTP), so
+   it meets the parity bar.
+2. **S0.2c on that element** (1440p60 and 4K30, both PCs), so D12 is taken
+   on numbers from the real app, not from a spike.
+3. **Route (a) only if those numbers ask for it,** and then as its own
+   slice (WC-2.2a) with the patch from #2393. It is GPUI patch three of
+   four (a fourth is a STOP), so it stays off the switch's path unless
+   the owner picks it.
+4. **Review the contributors' spike PRs within a day.** #1913 and #2393
+   are merged to `spikes/gpui` or answered; a contributor PR that waits
+   four days is our stall, not theirs.
+
 **S2.3a, from S0.1 (2026-11-23).** S0.1 passed every line with plan 220's
 element unchanged
 ([`spikes/gpui/spike-preview-backend`](https://github.com/TheOrcDev/videorc/pull/1718)).
@@ -1157,6 +1261,33 @@ About 30 screen slices and as many platform passes. Routes: UI/Product
 Design · `opus-5.5` · 9; the Studio, the Scene editor, the Stream Manager
 and Guests take `fable-5.1`.
 
+**What is left of Phase 3, in order (review 2026-11-28).** On
+`origin/main` `1038aa260`: 969 lines ticked on macOS, 402 built and
+unproven, 79 partly built and 46 missing; Windows and Linux have no tick.
+
+1. **The kit's accessibility gaps first,** in videorc-ui: a text-input
+   node for Input and Textarea, and a name for every row button. They fail
+   the proof of every field and row line on all three platforms, so fixing
+   them once is worth more than any batch of ticks.
+2. **The missing and partly built lines:** the Upcoming view and Schedule
+   dialog (19 missing, 12 partial), the Stream Manager's Sidekick cards,
+   composer, filters and activity pane, the Discord view, and the rest of
+   the audit's list. Each PR removes its rows from the audit.
+3. **The proof sweep,** one maintained script (the proof lane's
+   `proof.mjs`, moved into `scripts/` with a package command) that opens
+   every gallery state on a sentinel build, takes the window in dark,
+   light and high contrast, reads the accessibility tree, checks each
+   line's words, name and focus, and writes one record per line. It runs
+   one app at a time through the app lock when this Mac is calm, and the
+   same script runs on ogre and on a contributor's PC, which is how the
+   Windows and Linux columns start. An agent looks at the shots per
+   screen; the owner looks only at screens that are new since the
+   2026-11-26 gallery.
+4. **States the gallery cannot reach** (a camera, a live session, a room,
+   a backend alert, about 130 lines in the first two batches) get seeded
+   fixtures through the smoke command server, as the Stream Manager's
+   snapshot fixtures do (#2482), not real devices.
+
 ### Phase 4: platform finish (beside Phase 3)
 
 - **Windows** (W: WC-4.1 to WC-4.3): the smokes through the GPUI app, the
@@ -1177,6 +1308,46 @@ and Guests take `fable-5.1`.
 
 Routes: the first run on each machine and the preview: `fable-5.1` · 9;
 screens: `opus-5.5` · 8; packaging: `gpt-6.1-sol` · 8.
+
+**Corrections to Phase 4 (review 2026-11-28).**
+
+- **Linux is proven on ogre only.** The owner answered on 2026-11-28 that
+  there will be no second Linux machine. The Linux gate is plan 257's
+  matrix on ogre, on Wayland and X11. GNOME, KDE and Intel or AMD encoding
+  stay unproven, and the Linux release notes say so. This replaces "ogre
+  and the second box" above and in D8.
+- **Windows, in this order:** the preview (S2.3b, route (d) first), then
+  WC-4.1 (the smokes through the GPUI app, which need the preview), then
+  the rest of the first real-PC fix list (#2512), then the installer and
+  updater (WC-4.2 and WC-4.3; #2604 stays on hold until its signature-check
+  and install-folder findings are fixed), then the gate runs on both PCs.
+  The Windows job of `gpui-compile.yml` uploads the built app on a
+  dispatch, as the Linux job does, so a contributor tests an exact `main`
+  commit without an 18 minute build.
+- **macOS gains two slices nobody had: what happens when the app itself
+  crashes.** D4 keeps two processes so that "a UI crash never ends a live
+  stream". In Electron that holds: the main process outlives a crashed
+  window and the backend keeps running. In the GPUI app the UI process is
+  the supervisor, and the backend exits 5 seconds after its supervisor is
+  gone (`crates/videorc-backend/src/main.rs`, `spawn_orphan_watchdog_thread`),
+  so an app panic ends the take and the stream. The week's crashes were
+  of exactly this kind (#2460, #2506, the Windows report's dialog crash).
+  - **S4.M1, the session outlives the app.** While a recording or a
+    stream is running, the backend does not exit when the app dies: it
+    keeps the session, waits for an app to attach again, and the
+    relaunched app adopts the running session. With no session it exits
+    as today. _Done when:_ a smoke kills only the GPUI app during a take
+    and a stream, the stream's receiver sees no gap longer than Electron's
+    window-crash case, the relaunched app shows the running session, and
+    Stop finalizes the take. Diagnose · `fable-5.1` · 9 (it touches
+    recording).
+  - **S4.M2, the crash is recorded.** A panic hook writes the app's crash
+    log, and the next launch says the app quit unexpectedly and offers
+    the log, as the backend's crash log does today. Implementation ·
+    `gpt-6.1-sol` · 8.
+  These two gate the bridge release (S5.5). Whether the opt-in beta may
+  start before S4.M1 is the owner's call
+  ([Questions](#questions-for-the-owner)).
 
 ### Phase 5: one switch
 
@@ -1202,6 +1373,48 @@ and S13a re-spec (those two slices qualify bridges into Electron's
 renderer that the GPUI backend room does not have). Everything else in
 Phase 4 and Phase 5, the soak runs and the Windows proof on real PCs still
 block it.
+
+**The steps to the opt-in beta, in order (review 2026-11-28).** A step
+marked **owner** can only be done by the owner; agents prepare it and
+stop.
+
+1. Phases 3 and 4 done per platform: the proof sweep has a passing record
+   for every line, and the phase gate runs green (`smoke:local-gates` on
+   macOS, plan 257's matrix on ogre, `smoke:local-gates:windows` on both
+   PCs).
+2. A candidate commit is picked, and S5.0 regenerates the parity list
+   again at that commit (the 2026-11-28 list is already behind: Electron
+   still gains UI changes each day).
+3. The full gate bundle and the soak runs pass on the candidate on a quiet
+   Mac overnight (**owner:** a night with no other lanes and no owner
+   use; the two smokes that record the real screen need the owner's OK).
+4. S5.2 rehearsed on a local feed: GPUI updates to GPUI and back, and a
+   bridge build of Electron updates into GPUI, with no publishing.
+5. **Owner:** Xcode's Metal Toolchain on the release Mac; the GPUI app
+   signed with the release identity and notarised (S5.1a's scripts stop
+   before this); the Developer ID certificate and the Videorc Camera
+   profile renewed if the release falls near 2027-02-01.
+6. On the signed build: `check:gpui-packaged-app`, `smoke:virtual-camera`,
+   the Screen Recording prompt and its single entry, and the crossover
+   (S5.0) in a clean macOS user account, never in the owner's own
+   profile. The Windows crossover (WC-5.1) and the Linux one run the same
+   way on their machines.
+7. **Owner:** the release workflows and the `videorc-release` skill learn
+   the GPUI app (each change to a release, sign or promote workflow is
+   approved by the owner first); the Windows installer is signed by our
+   workflow (S5.1b); the second feed is created on videorc.com and R2.
+8. S5.3: a week on the signed builds (**owner** on macOS, the contributors
+   on Windows, ogre on Linux).
+9. **Owner:** S5.4, the opt-in beta, published by the owner.
+
+**D15 at the bridge release (review 2026-11-28).** D15 is right for the
+opt-in beta: a streamer who uses HTML banners can simply not opt in. The
+bridge release (S5.5) moves every install, and with it the streamers who
+use an HTML banner today would lose it with no way back but a manual
+download. Before S5.5 either the page host ships, or the bridge build
+leaves an install that has an HTML banner on Electron's feed until it
+does. Which one is the owner's call
+([Questions](#questions-for-the-owner)).
 
 ### Phase 6: delete Electron
 
@@ -1313,6 +1526,54 @@ busy in each window.
   runner (S2.1) need the toolchain.
 - **ogre** runs L5 only: one Rust build at a time under
   `flock ~/linux-beta/ogre-rust.lock`, `cargo -j3`.
+- **What this Mac can carry (review 2026-11-28).** It has 10 cores (4
+  fast, 6 slow) and 32 GB. On 2026-11-28, with about nine lanes, the
+  one-minute load passed 100 and 9.8 of 11 GB of swap were in use; the
+  sentinel's check of `main`, one to ten minutes of cargo time earlier
+  in the day, took 26, 55 and 20 minutes in the evening; and timing
+  tests failed for no other reason (the two `account-menu` tests in the
+  `main` gate). Memory is the limit, not cores: nine lanes each
+  ran their own build, clippy, 3,800 Node tests and up to 10,000 desktop
+  tests for their own proof line, each in a target of its own. The
+  numbers behind the rules: the owner's own apps and macOS hold about
+  10 GB, a `rustc` holds 0.2 to 1.7 GB, an agent about 0.5 GB, an app run
+  with its backend and FFmpeg about 2 GB, a backend test build 12 to
+  41 GB.
+  - **At most five lanes work on this Mac at once:** one builder, one
+    app runner, and up to three authors. Planning, review and docs lanes
+    that run no build or test do not count.
+  - **One builder.** Cold builds, workspace clippy and the proof of a
+    PR's Rust are run by one lane (the sentinel's script or a lane beside
+    it) on one warm target, six jobs, not by each author. It takes the
+    PRs that are ready, puts them on top of `main` together, runs the
+    Rust gate and the launch check once on that tree, and the steward
+    merges exactly those heads when it is green; a red tree is split in
+    half and tried again. One run then proves several PRs and proves
+    them together, which is what `main` will be.
+  - **Authors stay light:** `cargo check` and the tests of the crate they
+    touch, two jobs, warm target, no workspace clippy and no cold build.
+  - **JS proof comes from GitHub.** The JS jobs of `ci.yml` end within
+    two minutes on GitHub's runners (run 46155725036: format, lint and
+    typecheck 1 minute, the Node tests under 1, each of the four desktop
+    test shards 1 to 2, the Linux GPUI compile 1; the macOS Rust job in
+    the same run took 79). For a JS or docs change the steward reads
+    those at the exact head instead of the author running 3,800 Node
+    tests and 10,000 desktop tests here. This waits two minutes, not the
+    one to two hours of the macOS Rust job that D14 was about; the owner
+    is asked to confirm it ([Questions](#questions-for-the-owner)).
+  - **One app at a time, and only on a calm Mac.** App runs, smokes and
+    the proof sweep take the app lock and start under a one-minute load
+    of 15 (the 30 of the overload rule still lets timing tests fail).
+  - **Off this Mac:** every Linux and Windows compile (GitHub), the
+    backend's full test suite after each batch (GitHub, the side branch
+    above), every Linux run (ogre, with the app built by
+    `gpui-compile.yml`, never compiled on ogre), every Windows run (the
+    contributors' PCs, with the app built the same way).
+  - **Disk.** 29 GB were free on 2026-11-28, with 146 worktrees and 2,112
+    local branches in this repository; targets were deleted twice that
+    day to make room. A lane removes its worktree and its target when
+    its PR merges (`pnpm clean:worktrees --apply`), and the coordinator
+    runs the clean-up once a day.
 
 ### Merging without blocking
 
@@ -1337,6 +1598,62 @@ busy in each window.
   launch-checking `main`, and after each batch of merges a lane runs the
   local gates on `main`. Builds use the build slot at
   `CARGO_BUILD_JOBS=4 nice -n 10`.
+- **What the first day of that gate showed, and what it adds (review
+  2026-11-28).** 84 PRs merged that day. One broke `main` (#2595, a "docs
+  only" PR proven without `pnpm test:scripts`, fixed 15 minutes later by
+  #2597), and one that changes the shipping Electron updater merged before
+  the check asked for it had run (#2596; its tests came after, in #2599).
+  The larger gap is that nothing runs the backend's own tests on `main`
+  any more: each merge cancels the GitHub run of the merge before it
+  (`ci.yml`, `windows.yml` and `linux.yml` cancel in progress per ref), so
+  of the last 100 CI runs on `main` (since 2026-11-27 11:27 UTC) 93 were
+  cancelled, three failed, and the three that passed were docs or scripts
+  commits whose Rust job is skipped; and the local gate on `main` leaves
+  the backend's clippy and tests out because they need the sentinel's
+  admission. The backend is what records and streams, and Electron ships
+  it. It hid a red too: from 18:06 to 21:16 UTC the Windows gates failed
+  on `main` on three tests that #2598 and #2599 added (they assumed POSIX
+  paths). Both PRs merged after that check had already failed at their
+  heads, and nobody saw it until this review read the runs (fixed by
+  #2607). So:
+  - **A proof line says what it did not run.** `LOCAL-GREEN <sha> on
+    <main sha>: <what ran>; NOT RUN: <what did not, and why>`. A line
+    without the second half is not a proof line.
+  - **A docs PR that touches a file scripts or tests read** (`plans/`,
+    `docs/gpui/`, `protocol-fixtures/`) runs `pnpm test:scripts`.
+  - **A check that has already failed on GitHub at the head is read
+    before the merge.** Not waiting for a run is D14; merging past a red
+    one is not. The steward looks at the head's finished checks, and a
+    failed one needs a line saying why it is not this PR's.
+  - **`HOLD` binds the steward.** A queue line that carries `HOLD (<who>:
+    <what>)` is not merged, whatever else it says, until the lane named
+    or the coordinator removes the word.
+  - **The shipping surface gets a second reader.** A PR that touches
+    Electron's updater, a packaging or signing script, entitlements, an
+    installer, sign-in or secrets, `resource_authority`, or anything under
+    `.github/workflows/` merges only with `REVIEWED <sha> by <lane>` from a
+    lane that did not write it. Release, sign and promote workflows still
+    need the owner.
+  - **Windows code is compiled for Windows before it merges.** "Not
+    compiled for Windows" is not accepted for a PR that changes
+    Windows-only code in `apps/videorc`: this Mac cannot cross-compile
+    the app (ring's C sources need the MSVC headers), so the author
+    dispatches the Windows job of `gpui-compile.yml` on the head (about
+    20 minutes on GitHub, no load here) and puts its run on the line.
+  - **`main` is checked off this Mac after every batch.** The steward
+    pushes a branch `gate/main-<sha>` at the batch's last commit and
+    dispatches `ci.yml`, `windows.yml` and `linux.yml` on it. Their
+    groups are per ref, so no later merge cancels them, and the full Rust
+    job (backend tests included) finishes on GitHub's runners. Nobody
+    waits for it: a red result is a fixer's task at once, and until it is
+    green the steward merges no PR that touches the red crate or folder.
+    The branch is deleted when its runs end.
+  - **Once a night, on a calm Mac,** the sentinel's admission runs the
+    backend's clippy and its whole test suite on the day's last `main`
+    commit, one job, and writes the result on the queue.
+  - **A red `main` stops the queue for what it touches.** Two red checks
+    of `main` in a row (the sentinel's, the local gate's or the side
+    branch's) and the steward stops merging until one is green.
 - Every file has one owner lane (the table above). A change a lane needs in
   a file it doesn't own is a small PR by the owning lane first: protocol
   changes by L2, kit changes by L3 in videorc-ui. The shared files (root
@@ -1354,6 +1671,28 @@ busy in each window.
   batch of merges.
 
 ## Sizing
+
+**The estimate below is out of date (review 2026-11-28).** Building went
+far faster than plan 220's pace: about 840 commits reached `main` in the
+five days after the plan was decided, the shell and the preview run on
+macOS and Linux, and the owner has confirmed the look of 50 macOS
+screens. Writing code no longer sets the date. Four things do, and the
+dates should be re-estimated from them once the first is sized:
+
+1. **The Windows preview** (S2.3b): not started, and everything on
+   Windows that needs a preview waits for it. Route (d) first is days of
+   work for one lane and a contributor's PC; route (a) with its GPUI
+   patch is weeks.
+2. **Proof of what is built:** 402 built and unproven lines on macOS and
+   every line on Windows and Linux (about 4,400 line-and-platform cells,
+   969 ticked), plus the smokes whose passes have no log. The proof sweep
+   is what makes this days and not weeks.
+3. **The owner-only steps:** signing and notarising, the release
+   workflows, the second feed, a quiet night for the soak runs, a week on
+   the signed builds.
+4. **The load on this Mac:** at nine lanes it slowed every build and
+   failed timing tests; see [Builds, worktrees and disk on this
+   Mac](#builds-worktrees-and-disk-on-this-mac).
 
 From plan 220's measured pace (Phase 2's 19 slices in three days; Phase 3
 at 54 of 65 slices in nine days, with one to three lanes), the lanes above,
@@ -1401,6 +1740,11 @@ switches without Windows.
 | The update from Electron into the GPUI app fails | S5.0 proves it on all three before any release slice; the fallback is a one-time manual download |
 | The Developer ID certificate expires on 2027-02-01, before the earliest switch | Renew it and the Videorc Camera profile before the bridge release (`docs/releases/macos-signing.md`) |
 | Two UIs maintained for months | D7's rule and a fixed end: Electron bug fixes only from the GPUI beta |
+| A crash of the GPUI app ends the take and the stream, where Electron's window crash did not (review 2026-11-28) | S4.M1 and S4.M2 in Phase 4; a smoke that kills only the app while live; they gate the bridge release |
+| Ticks that prove the look and not the behaviour (review 2026-11-28) | The proof sweep writes a record per line and platform; the switch counts records, not ticks; the kit's accessibility gaps are fixed before the sweep |
+| `main` goes red, or the backend regresses, unseen: no GitHub run finishes on `main` at this merge rate (review 2026-11-28) | A side-branch run of the whole CI after each batch, a nightly backend suite, and a queue that stops on two red checks ([Merging without blocking](#merging-without-blocking)) |
+| The Windows preview is not started and has no lane (review 2026-11-28) | Route (d) first by our lanes, S0.2c on the real element, then D12 ([Phase 2](#phase-2-the-shell-on-all-three-platforms)) |
+| The shipping Electron updater and the installers change in the same fast queue as UI fixes (review 2026-11-28) | A second reader for the shipping surface; `HOLD` binds the steward; the owner approves every release, sign and promote workflow change |
 
 ## Owner decisions
 
@@ -1456,6 +1800,9 @@ recommended; the rest are the recommended defaults.
     24.04 on GNOME, Intel or AMD graphics), needed before the switch for
     S0.3's GNOME half and plan 257's matrix in Phase 4. That box is still
     owed in plan 257.
+    _The owner answered on 2026-11-28 that there will be no second
+    machine: Linux is proven on ogre only, and GNOME, KDE and Intel or AMD
+    encoding are named as unproven in the Linux notes (review 2026-11-28)._
   - **macOS: this Mac,** with at least 120 GB of free disk for the lanes
     and Xcode's Metal Toolchain for release builds.
 - **D9. Rooms. Decided 2026-11-23: LiveKit's Rust SDK in the backend,**
@@ -1505,9 +1852,38 @@ all platforms switch together (D8). What is still owed is the owner's to
 do, not to decide:
 
 - **The second Linux box** (plan 257 D2), before Phase 4's Linux gate.
+  _Answered 2026-11-28: no second machine; Linux is proven on ogre only
+  (review 2026-11-28)._
 - **Free disk on this Mac** (at least 120 GB) before more than one heavy
-  lane runs.
+  lane runs. _Still owed: 29 GB were free on 2026-11-28 (review
+  2026-11-28)._
 - **Xcode's Metal Toolchain** on this Mac before the first release build.
+
+**Questions the 2026-11-28 review leaves for the owner.** None of them is
+decided here; each changes a decision that is the owner's.
+
+- **R1. May the opt-in beta start per platform?** D8 says all three switch
+  together and S5.4 says the beta starts on all three at once. macOS is
+  far ahead of Windows. The switch (S5.5, the bridge release) can stay
+  one release for all three while the opt-in beta opens on a platform as
+  soon as that platform's gates pass. That brings real streamers' reports
+  on macOS weeks sooner and changes nothing for anyone who does not opt
+  in.
+- **R2. D12: may Windows switch on route (d)?** Route (d) (CPU frames
+  over shared memory) is needed in every outcome and is already better
+  than Electron's Windows preview. Route (a) (the native view) needs GPUI
+  patch three of four and weeks of contributor time. The proposal: (d)
+  for the switch, (a) afterwards if S0.2c's numbers on the real app ask
+  for it.
+- **R3. D15 at the bridge release:** ship the HTML banner page host
+  before S5.5, or leave installs that use an HTML banner on Electron
+  until it ships?
+- **R4. D14: may the steward read GitHub's two-minute JS jobs** instead
+  of the author running the Node and desktop tests on this Mac? It
+  removes the heaviest JS load from the Mac and would have caught #2595.
+  The macOS Rust job is still not waited for.
+- **R5. May the opt-in beta start before S4.M1** (the session outliving
+  an app crash), with the gap named in the beta's notes?
 
 ## STOP conditions
 
@@ -1527,6 +1903,12 @@ do, not to decide:
   Windows.
 - The crossover cannot update an installed Electron app into the GPUI app
   and a manual download is not accepted: stop before the release slices.
+- `main` fails two checks in a row (the sentinel's, the local gate's or
+  the side-branch run's): the steward stops merging until one is green
+  (review 2026-11-28).
+- A PR changes a release, sign or promote workflow, or what a shipped
+  Electron build downloads or installs, without the owner's approval on
+  record: it is not merged (review 2026-11-28).
 
 ## Routing (CLAUDE.md)
 
