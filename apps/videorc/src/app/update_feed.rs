@@ -18,10 +18,11 @@
 //!   GPUI feed (with mirror fallback and Windows pilot feed support), saves
 //!   the installer under our own fixed ASCII filename, checks its byte size
 //!   and SHA-512, locks the file open deny-write (`FILE_SHARE_READ`), and
-//!   verifies its Windows Authenticode signature (pinned CN+O+C) and
-//!   `ProductVersion` via `%SystemRoot%\...\powershell.exe` with the path
-//!   passed in `$env:VIDEORC_SIG_PATH`. Untrusted or failed downloads are
-//!   deleted immediately. At quit, or at Restart & install (under the
+//!   verifies its Windows Authenticode signature against the build-time
+//!   `VIDEORC_WINDOWS_PUBLISHER_NAME` (failing closed when unset in a release
+//!   build) and `ProductVersion` via `%SystemRoot%\...\powershell.exe` with
+//!   the path passed in `$env:VIDEORC_SIG_PATH`. Untrusted or failed downloads
+//!   are deleted immediately. At quit, or at Restart & install (under the
 //!   backend's interruption lease), the verified file's SHA-512 is re-checked
 //!   before spawning the NSIS installer detached with `/S /UPDATED` (plus
 //!   `/LAUNCH` on Restart & install).
@@ -1134,6 +1135,11 @@ mod win {
             .open(path)
     }
 
+    /// Trusted Windows Authenticode publisher compiled in from the same
+    /// `VIDEORC_WINDOWS_PUBLISHER_NAME` build env var Electron's Windows
+    /// signing uses. When unset in a release build, updates fail closed.
+    const COMPILED_WINDOWS_PUBLISHER: Option<&str> = option_env!("VIDEORC_WINDOWS_PUBLISHER_NAME");
+
     /// Loopback feed and publisher overrides exist ONLY in debug builds;
     /// release builds compile them out completely.
     #[cfg(debug_assertions)]
@@ -1156,7 +1162,11 @@ mod win {
         {
             warn("VIDEORC_UPDATE_LOCAL_PUBLISHER_NAME is ignored for non-local feeds");
         }
-        let publishers = effective_publisher_names(bases.is_local(), local_override.as_deref());
+        let publishers = effective_publisher_names(
+            COMPILED_WINDOWS_PUBLISHER,
+            bases.is_local(),
+            local_override.as_deref(),
+        );
         (bases, publishers)
     }
 
@@ -1165,7 +1175,10 @@ mod win {
         _say: &dyn Fn(&str),
         _warn: &dyn Fn(&str),
     ) -> (FeedBases, Vec<String>) {
-        (FeedBases::gpui(), effective_publisher_names(false, None))
+        (
+            FeedBases::gpui(),
+            effective_publisher_names(COMPILED_WINDOWS_PUBLISHER, false, None),
+        )
     }
 
     struct Ready {
@@ -1385,6 +1398,12 @@ mod win {
         };
 
         let (bases, publisher_names) = windows_feed_and_publishers(&say, &warn);
+        if publisher_names.is_empty() {
+            warn(
+                "VIDEORC_WINDOWS_PUBLISHER_NAME was not set at build time, so this build doesn't update itself",
+            );
+            return super::no_feed();
+        }
 
         let startup = STARTUP_CONFIG.get();
         let (background_disabled, pilot_config_refused, operator_pilot) = match startup {

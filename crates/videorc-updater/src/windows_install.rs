@@ -1,6 +1,7 @@
 //! Admitting and launching a downloaded Windows NSIS update installer (plan 260 WC-4.2 / WC-4.3).
 //!
-//! Electron hands Windows updates to `electron-updater`'s `NsisUpdater`. The
+//! Electron hands Windows updates to `electron-updater`'s `NsisUpdater`, binding
+//! `publisherName` from `VIDEORC_WINDOWS_PUBLISHER_NAME` at build time. The
 //! GPUI app drives the same sequence itself after [`crate::feed::verify_download`]
 //! proves the downloaded `.exe` matches the feed's byte size and SHA-512:
 //!
@@ -8,8 +9,10 @@
 //!    ([`PENDING_INSTALLER_FILENAME`]) inside the updater's `download` folder,
 //!    never trusting characters from the feed URL, and enforce a strict
 //!    `^[A-Za-z0-9._-]+\.exe$` rule in [`validate_installer_path`].
-//! 2. Verify its Windows Authenticode signature against Videorc's pinned
-//!    publisher distinguished name AND verify its `ProductVersion` matches the
+//! 2. Verify its Windows Authenticode signature against the publisher compiled
+//!    in from `VIDEORC_WINDOWS_PUBLISHER_NAME` (using `electron-updater`'s exact
+//!    `verifySignature` comparison: full DN matches all keys, bare name matches
+//!    `CN`; empty fails closed) AND verify its `ProductVersion` matches the
 //!    feed's promised version through
 //!    [`crate::windows_signature::verify_installer_signature_and_version`]
 //!    ([`admit_windows_installer`]). On any refusal, timeout, or verification
@@ -36,9 +39,11 @@ use crate::windows_signature::{
     SignatureRunner, is_safe_signature_path, verify_installer_signature_and_version,
 };
 
-/// Videorc's shipped Windows Authenticode signer distinguished name (Azure
-/// Trusted Signing), pinning CN, O, and C rather than CN alone.
-pub const DEFAULT_WINDOWS_PUBLISHER_NAMES: &[&str] = &["CN=Uros Miric, O=Uros Miric, C=ES"];
+/// Build-time environment variable providing the trusted Windows code-signing
+/// publisher (same variable Electron's `electron-builder.windows-signed.cjs`
+/// and `generate-windows-alpha-manifest.mjs` require). When unset or blank at
+/// build time, release builds fail closed and refuse all updates.
+pub const WINDOWS_PUBLISHER_NAME_ENV: &str = "VIDEORC_WINDOWS_PUBLISHER_NAME";
 
 /// Debug-build-only loopback rehearsal override for the trusted Authenticode
 /// publisher when `VIDEORC_UPDATE_FEED_URL` points at a feed on this computer.
@@ -58,11 +63,21 @@ pub const WINDOWS_VERSION_FILE: &str = "version.txt";
 /// only, never release builds.
 pub const ALLOW_LOCAL_WINDOWS_OVERRIDES: bool = cfg!(debug_assertions);
 
-/// Publisher distinguished names trusted for this update check. Release builds
-/// and all non-local feeds always trust [`DEFAULT_WINDOWS_PUBLISHER_NAMES`].
-pub fn effective_publisher_names(is_local_feed: bool, local_override: Option<&str>) -> Vec<String> {
+/// Publisher names trusted for this update check.
+///
+/// - `compiled_publisher` comes from `option_env!("VIDEORC_WINDOWS_PUBLISHER_NAME")`.
+/// - Release builds (`ALLOW_LOCAL_WINDOWS_OVERRIDES == false`) and non-local
+///   feeds NEVER honor `local_override`.
+/// - When `compiled_publisher` is `None` or blank (and no debug loopback
+///   override applies), returns an empty list so the updater fails closed.
+pub fn effective_publisher_names(
+    compiled_publisher: Option<&str>,
+    is_local_feed: bool,
+    local_override: Option<&str>,
+) -> Vec<String> {
     effective_publisher_names_with_allowance(
         ALLOW_LOCAL_WINDOWS_OVERRIDES,
+        compiled_publisher,
         is_local_feed,
         local_override,
     )
@@ -72,6 +87,7 @@ pub fn effective_publisher_names(is_local_feed: bool, local_override: Option<&st
 /// release (`allow_local_overrides = false`) and debug (`true`) behavior.
 pub fn effective_publisher_names_with_allowance(
     allow_local_overrides: bool,
+    compiled_publisher: Option<&str>,
     is_local_feed: bool,
     local_override: Option<&str>,
 ) -> Vec<String> {
@@ -83,10 +99,11 @@ pub fn effective_publisher_names_with_allowance(
     {
         return vec![name.to_string()];
     }
-    DEFAULT_WINDOWS_PUBLISHER_NAMES
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect()
+    compiled_publisher
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| vec![name.to_string()])
+        .unwrap_or_default()
 }
 
 /// Reads and validates a packaged Windows build's release version from
@@ -170,9 +187,10 @@ pub fn validate_installer_path(
     Ok(())
 }
 
-/// Checks a downloaded Windows installer's path, Authenticode signature, and
-/// `ProductVersion` against `expected_version`. Any failure or refusal deletes
-/// the downloaded file immediately before returning [`UpdateFailure::Signature`].
+/// Checks a downloaded Windows installer's publisher configuration, path,
+/// Authenticode signature, and `ProductVersion` against `expected_version`.
+/// Fails closed if `publisher_names` is empty or any check fails, deleting the
+/// downloaded file immediately before returning [`UpdateFailure::Signature`].
 #[allow(clippy::too_many_arguments)]
 pub fn admit_windows_installer(
     installer: &Path,
@@ -184,6 +202,11 @@ pub fn admit_windows_installer(
     now_ms: &mut dyn FnMut() -> u64,
     log: &mut UpdaterLog,
 ) -> Result<(), UpdateFailure> {
+    if publisher_names.is_empty() || publisher_names.iter().all(|name| name.trim().is_empty()) {
+        log.warn("Windows update refused: no trusted publisher configured at build time");
+        let _ = fs::remove_file(installer);
+        return Err(UpdateFailure::Signature);
+    }
     if let Err(error) = validate_installer_path(installer, downloads_dir) {
         log.warn(&format!("Windows update refused: {error}"));
         let _ = fs::remove_file(installer);
@@ -297,32 +320,101 @@ mod tests {
     }
 
     #[test]
-    fn publisher_override_is_disabled_in_release_builds_and_on_non_local_feeds() {
-        let default = vec!["CN=Uros Miric, O=Uros Miric, C=ES".to_string()];
-        // Release build (`allow_local_overrides = false`): always default even on loopback.
-        assert_eq!(
-            effective_publisher_names_with_allowance(false, true, Some("Videorc Local Test")),
-            default
+    fn release_build_fails_closed_when_compiled_publisher_is_unset_and_ignores_overrides() {
+        // Unset / blank compiled publisher in release mode: empty -> fail closed,
+        // even when a local loopback override is supplied.
+        assert!(
+            effective_publisher_names_with_allowance(false, None, true, Some("Videorc Local Test"))
+                .is_empty()
         );
-        // Debug build on non-local feed: always default.
-        assert_eq!(
-            effective_publisher_names_with_allowance(true, false, Some("Videorc Local Test")),
-            default
+        assert!(
+            effective_publisher_names_with_allowance(
+                false,
+                Some("   "),
+                true,
+                Some("Videorc Local Test")
+            )
+            .is_empty()
         );
-        // Debug build on loopback with empty/no override: default.
+        // Set compiled publisher in release mode: always honored, local override ignored.
         assert_eq!(
-            effective_publisher_names_with_allowance(true, true, None),
-            default
+            effective_publisher_names_with_allowance(
+                false,
+                Some("  Build Publisher  "),
+                true,
+                Some("Videorc Local Test")
+            ),
+            vec!["Build Publisher".to_string()]
         );
+        // Debug build on non-local feed: uses compiled publisher, ignores local override.
         assert_eq!(
-            effective_publisher_names_with_allowance(true, true, Some("   ")),
-            default
+            effective_publisher_names_with_allowance(
+                true,
+                Some("CN=Build Publisher, O=Build Org, C=ES"),
+                false,
+                Some("Videorc Local Test")
+            ),
+            vec!["CN=Build Publisher, O=Build Org, C=ES".to_string()]
         );
-        // Debug build on loopback with non-empty override: allowed.
+        // Debug build on loopback with override: allows local rehearsal publisher.
         assert_eq!(
-            effective_publisher_names_with_allowance(true, true, Some("  Videorc Local Test  ")),
+            effective_publisher_names_with_allowance(
+                true,
+                None,
+                true,
+                Some("  Videorc Local Test  ")
+            ),
             vec!["Videorc Local Test".to_string()]
         );
+        // Debug build on loopback with blank override falls back to compiled publisher.
+        assert_eq!(
+            effective_publisher_names_with_allowance(
+                true,
+                Some("Build Publisher"),
+                true,
+                Some("   ")
+            ),
+            vec!["Build Publisher".to_string()]
+        );
+    }
+
+    #[test]
+    fn admit_fails_closed_before_powershell_when_no_publisher_is_configured() {
+        let dir = temp_dir("no-publisher");
+        let file = dir.join(PENDING_INSTALLER_FILENAME);
+        fs::write(&file, b"MZ-signed").unwrap();
+        let mut runner = ScriptedRunner::new(SignatureRunOutcome::Finished {
+            success: true,
+            stdout: json!({
+                "Status": 0,
+                "Path": file.to_string_lossy(),
+                "Subject": "CN=Someone, O=Someone, C=ES",
+                "ProductVersion": "0.39.0"
+            })
+            .to_string(),
+            stderr: String::new(),
+        });
+        let mut log = UpdaterLog::new();
+        let mut clock = || 1000_u64;
+        assert_eq!(
+            admit_windows_installer(
+                &file,
+                &dir,
+                &[],
+                "0.39.0",
+                &mut runner,
+                WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
+                &mut clock,
+                &mut log,
+            ),
+            Err(UpdateFailure::Signature)
+        );
+        assert_eq!(
+            runner.calls, 0,
+            "PowerShell must not run without a publisher"
+        );
+        assert!(!file.exists(), "installer must be deleted on fail-closed");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -340,8 +432,6 @@ mod tests {
             validate_installer_path(&downloads.join("Videorc-0.39.0-win-x64.EXE"), downloads),
             Ok(())
         );
-        // Smart-quote PowerShell injection payloads (U+2018..U+201B), semicolons,
-        // parentheses, spaces, percent signs, hidden files, and non-.exe files.
         for bad in [
             "Videorc\u{2018};Start-Process calc;\u{2019}.exe",
             "Videorc\u{201a};calc;\u{201b}.exe",
@@ -379,7 +469,7 @@ mod tests {
             stdout: json!({
                 "Status": 0,
                 "Path": crafted.to_string_lossy(),
-                "Subject": "CN=Uros Miric, O=Uros Miric, C=ES",
+                "Subject": "CN=Test Publisher, O=Test Publisher, C=ES",
                 "ProductVersion": "0.39.0"
             })
             .to_string(),
@@ -391,7 +481,7 @@ mod tests {
             admit_windows_installer(
                 &crafted,
                 &dir,
-                DEFAULT_WINDOWS_PUBLISHER_NAMES,
+                &["Test Publisher"],
                 "0.39.0",
                 &mut runner,
                 WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
@@ -433,20 +523,23 @@ mod tests {
     }
 
     #[test]
-    fn admit_checks_signature_and_version_and_deletes_refused_installers() {
+    fn admit_matches_bare_cn_or_full_dn_like_electron_updater_and_blocks_rollback() {
         let dir = temp_dir("admit");
         let good = dir.join(PENDING_INSTALLER_FILENAME);
         fs::write(&good, b"MZ-signed").unwrap();
         let valid_stdout = json!({
             "Status": 0,
             "Path": good.to_string_lossy(),
-            "Subject": "CN=Uros Miric, O=Uros Miric, L=Malaga, C=ES",
+            "Subject": "CN=Example Publisher, O=Example Org, L=Malaga, C=ES",
             "ProductVersion": "0.39.0"
         })
         .to_string();
+
+        // Bare publisherName (as VIDEORC_WINDOWS_PUBLISHER_NAME is often passed):
+        // matches CN exactly like electron-updater's verifySignature.
         let mut runner = ScriptedRunner::new(SignatureRunOutcome::Finished {
             success: true,
-            stdout: valid_stdout,
+            stdout: valid_stdout.clone(),
             stderr: String::new(),
         });
         let mut log = UpdaterLog::new();
@@ -455,7 +548,7 @@ mod tests {
             admit_windows_installer(
                 &good,
                 &dir,
-                DEFAULT_WINDOWS_PUBLISHER_NAMES,
+                &["Example Publisher"],
                 "0.39.0",
                 &mut runner,
                 WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
@@ -469,13 +562,33 @@ mod tests {
             "valid signed installer stays ready for quit"
         );
 
+        // Full DN publisherName: matches every specified key.
+        let mut runner = ScriptedRunner::new(SignatureRunOutcome::Finished {
+            success: true,
+            stdout: valid_stdout,
+            stderr: String::new(),
+        });
+        assert_eq!(
+            admit_windows_installer(
+                &good,
+                &dir,
+                &["CN=Example Publisher, O=Example Org, C=ES"],
+                "0.39.0",
+                &mut runner,
+                WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
+                &mut clock,
+                &mut log,
+            ),
+            Ok(())
+        );
+
         // Rollback: valid signature but ProductVersion is older than feed version.
         let rollback = dir.join("Videorc-0.39.1-win-x64.exe");
         fs::write(&rollback, b"MZ-old").unwrap();
         let rollback_stdout = json!({
             "Status": 0,
             "Path": rollback.to_string_lossy(),
-            "Subject": "CN=Uros Miric, O=Uros Miric, L=Malaga, C=ES",
+            "Subject": "CN=Example Publisher, O=Example Org, C=ES",
             "ProductVersion": "0.38.0"
         })
         .to_string();
@@ -488,7 +601,7 @@ mod tests {
             admit_windows_installer(
                 &rollback,
                 &dir,
-                DEFAULT_WINDOWS_PUBLISHER_NAMES,
+                &["Example Publisher"],
                 "0.39.1",
                 &mut runner,
                 WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
@@ -499,13 +612,13 @@ mod tests {
         );
         assert!(!rollback.exists(), "rollback installer must be deleted");
 
-        // Wrong org with same CN: must refuse and delete file immediately.
+        // Full DN mismatch on O: must refuse and delete file immediately.
         let bad_org = dir.join("Videorc-0.39.2-win-x64.exe");
         fs::write(&bad_org, b"MZ-evil").unwrap();
         let wrong_org_stdout = json!({
             "Status": 0,
             "Path": bad_org.to_string_lossy(),
-            "Subject": "CN=Uros Miric, O=Someone Else, C=ES",
+            "Subject": "CN=Example Publisher, O=Someone Else, C=ES",
             "ProductVersion": "0.39.2"
         })
         .to_string();
@@ -518,7 +631,7 @@ mod tests {
             admit_windows_installer(
                 &bad_org,
                 &dir,
-                DEFAULT_WINDOWS_PUBLISHER_NAMES,
+                &["CN=Example Publisher, O=Example Org, C=ES"],
                 "0.39.2",
                 &mut runner,
                 WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
@@ -537,7 +650,7 @@ mod tests {
             admit_windows_installer(
                 &timed_out,
                 &dir,
-                DEFAULT_WINDOWS_PUBLISHER_NAMES,
+                &["Example Publisher"],
                 "0.39.3",
                 &mut runner,
                 WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
