@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use raw_window_handle::HasWindowHandle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -42,6 +42,8 @@ use crate::first_frame::{
     self, Assessment, Budgets, HealingAction, Ledger, Presenting, PresentingWatch,
     PresentingWatchBudgets, Snapshot,
 };
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use crate::gpui_image;
 #[cfg(target_os = "linux")]
 use crate::linux::{NativeHost, Placement, Presenter as LinuxPresenter};
 #[cfg(target_os = "macos")]
@@ -270,7 +272,17 @@ struct Native {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-struct Native;
+/// Windows (route (d)): the presenter is a one-frame mailbox the UI paints
+/// as a GPUI image (`gpui_image`). It exists from `start` on, hidden and
+/// unplaced, so the UI can give it its waker before the first frame; the
+/// same presenter serves the docked slot and the floating window.
+struct Native {
+    presenter: gpui_image::Presenter,
+    /// `attach`ed: the layer route presents into the presenter.
+    attached: bool,
+    /// The window's scale, for the drawable size in device pixels.
+    scale: f64,
+}
 
 #[cfg(target_os = "macos")]
 impl Native {
@@ -424,31 +436,55 @@ impl Native {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Native {
     fn start() -> Result<Self, String> {
-        Ok(Self)
+        Ok(Self {
+            presenter: gpui_image::Presenter::start(),
+            attached: false,
+            scale: 1.0,
+        })
+    }
+
+    fn client(&self) -> Option<gpui_image::PresenterClient> {
+        self.attached.then(|| self.presenter.client())
     }
 
     fn has_layer(&self) -> bool {
-        false
+        self.attached
     }
 
-    fn set_frame(&mut self, _rect: LayerRect, _geometry: &WindowGeometry) -> bool {
-        false
+    /// The image follows the slot, in logical points (GPUI paints it).
+    fn set_frame(&mut self, rect: LayerRect, geometry: &WindowGeometry) -> bool {
+        if !self.attached {
+            return false;
+        }
+        self.scale = geometry.scale_factor;
+        self.presenter.set_placement(rect)
     }
 
-    fn set_hidden(&mut self, _hidden: bool) {}
+    fn set_hidden(&mut self, hidden: bool) {
+        self.presenter.set_hidden(hidden);
+    }
 
-    fn reapply_frame(&mut self) {}
+    fn reapply_frame(&mut self) {
+        if self.attached {
+            self.presenter.repaint();
+        }
+    }
 
+    /// The slot's size in device pixels, and the scale.
     fn drawable(&self) -> Option<((f64, f64), f64)> {
-        None
+        let rect = self.frame()?;
+        Some((
+            (rect.width * self.scale, rect.height * self.scale),
+            self.scale,
+        ))
     }
 
     fn frame(&self) -> Option<LayerRect> {
-        None
+        self.attached.then(|| self.presenter.placement()).flatten()
     }
 
     fn displayed_frame(&self) -> Option<LayerRect> {
-        None
+        self.frame()
     }
 
     fn display_max_fps(&self) -> Option<u32> {
@@ -459,12 +495,14 @@ impl Native {
         None
     }
 
+    /// The feed is told through `apply_sinks` (the presenter's client goes
+    /// with the CPU ring's reader); nothing to do here.
     fn present_into_layer(&self, _presents: bool) {}
-}
 
-/// What this platform's element has for the layer route.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub const LAYER_ROUTE_UNAVAILABLE: &str = "the layer route has no presenter on this platform yet (plan 220 S4.1c); the CPU preview draws on the texture route";
+    fn backing(&self) -> gpui_image::Backing {
+        self.presenter.backing()
+    }
+}
 
 /// The element, owned by the UI thread.
 pub struct PreviewElement {
@@ -503,23 +541,15 @@ impl PreviewElement {
         config: ElementConfig,
     ) -> Result<Self, String> {
         let native = Native::start()?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        if config.texture.is_none() {
-            return Err(format!(
-                "{LAYER_ROUTE_UNAVAILABLE}, and the texture route has no wgpu device to upload into"
-            ));
-        }
         #[cfg(target_os = "macos")]
         let feed = Feed::start(handle, state, config.feed, native.client());
         #[cfg(not(target_os = "macos"))]
         let feed = Feed::start(handle, state, config.feed);
         // S4.2c: Linux starts on the layer route too (the presenter comes
         // with the first `attach`); the host falls back to the texture
-        // route, by name, when no window system takes a child.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // route, by name, when no window system takes a child. Windows
+        // (route (d)) presents into its GPUI image from the first attach.
         let route = Route::Layer;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let route = Route::Texture;
         let (status_tx, status) = watch::channel(PreviewStatus::initial());
         let rearm = Arc::new(AtomicU64::new(0));
         let watchdog = handle.spawn(watchdog(
@@ -592,10 +622,6 @@ impl PreviewElement {
     pub fn set_route(&mut self, route: Route) -> Result<(), String> {
         if route == Route::Texture && self.texture.is_none() {
             return Err("the texture route has no wgpu device to import into".to_string());
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        if route == Route::Layer {
-            return Err(LAYER_ROUTE_UNAVAILABLE.to_string());
         }
         if self.route == route {
             return Ok(());
@@ -734,7 +760,7 @@ impl PreviewElement {
             feed.send(FeedCommand::Presenter(
                 presents.then(|| self.native.client()).flatten(),
             ));
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             feed.send(FeedCommand::CpuPresenter(
                 presents.then(|| self.native.client()).flatten(),
             ));
@@ -802,11 +828,35 @@ impl PreviewElement {
         Ok(())
     }
 
-    /// Off macOS and Linux there is no layer to add: the texture route needs
-    /// no window handle, and the refusal names the missing presenter.
+    /// Windows (route (d)): no window handle and no native surface. The
+    /// presenter (a mailbox the UI paints as a GPUI image) presents from now
+    /// on, placed on the rect given so far; docked and floating share it.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn attach(&mut self, _window: &dyn HasWindowHandle) -> Result<(), String> {
-        Err(LAYER_ROUTE_UNAVAILABLE.to_string())
+    pub fn attach(&mut self) -> Result<(), String> {
+        let first = !self.native.attached;
+        self.native.attached = true;
+        self.native
+            .set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        if first {
+            self.logger.log(
+                Level::Info,
+                &format!(
+                    "[preview] Windows presenter attached: {} (never a native surface)",
+                    self.native.backing().as_str()
+                ),
+            );
+        }
+        if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
+            self.place(rect, geometry);
+        }
+        self.apply_sinks();
+        Ok(())
+    }
+
+    /// Windows: the presenter the UI paints (its waker, its latest frame).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn image_presenter(&self) -> &gpui_image::Presenter {
+        &self.native.presenter
     }
 
     /// Plan 260 S2.3c (spike S0.3): where the Linux child sits against the
@@ -885,6 +935,16 @@ impl PreviewElement {
         #[cfg(target_os = "linux")]
         {
             self.native.presenter = None;
+            if let Some(feed) = &self.feed {
+                feed.send(FeedCommand::CpuPresenter(None));
+            }
+        }
+        // Windows keeps its presenter (the UI holds its waker): it hides
+        // and stops taking frames until the next attach.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            self.native.attached = false;
+            self.native.set_hidden(true);
             if let Some(feed) = &self.feed {
                 feed.send(FeedCommand::CpuPresenter(None));
             }
@@ -1050,18 +1110,21 @@ impl PreviewElement {
         self.attach(window)
     }
 
-    /// `reset-native-path` off macOS and Linux: no presenter to rebuild; the
-    /// feed gets a fresh surface (and the CPU ring reader its next ring).
+    /// `reset-native-path` on Windows: the feed gets a fresh surface (the
+    /// CPU ring reader its next ring) and the presenter is handed over again.
+    /// The presenter itself is kept: it holds no native resource, and the UI
+    /// holds its waker.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn reset_native_path(&mut self, _window: &dyn HasWindowHandle) -> Result<(), String> {
+    pub fn reset_native_path(&mut self) -> Result<(), String> {
         self.logger.log(
             Level::Warn,
-            "[preview] reset-native-path: no presenter on this platform; the surface is recreated",
+            "[preview] reset-native-path: the surface is recreated and the presenter re-attached",
         );
         if let Some(feed) = &self.feed {
+            feed.send(FeedCommand::CpuPresenter(None));
             feed.send(FeedCommand::RecreateSurface);
         }
-        Ok(())
+        self.attach()
     }
 
     /// The frame the UI last set.
