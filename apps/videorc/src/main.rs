@@ -502,6 +502,9 @@ fn main() -> Result<()> {
     let health_logger = logger.clone();
     let first_run_logger = logger.clone();
     let handoff_links = deep_links.clone();
+    // P1519, P1520: what a link asks of the window, subscribed before the
+    // app runs so a link that starts it is not lost.
+    let mut link_effects = deep_links.effects();
     // The quit while on air: the guard follows the backend's events.
     let exit_events = client.subscribe();
     let exit_runtime = runtime.handle().clone();
@@ -602,6 +605,10 @@ fn main() -> Result<()> {
             hotkey_logger,
         );
         global_keys.apply(&GlobalShortcutsConfig::default(), hotkeys::node_platform());
+        // P1536: the registration's problems go behind the bell.
+        if let Some(registration) = global_keys.take_notices() {
+            notices.update(cx, |hub, cx| hub.attach_shortcuts(registration, cx));
+        }
         let quit_keys = global_keys.clone();
 
         // The backend stops with the shutdown handshake before the app goes.
@@ -1234,6 +1241,29 @@ fn main() -> Result<()> {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
+            }
+        })
+        .detach();
+
+        // Electron's `showMainWindow` and `sendBuddyNavigation`: a link
+        // brings the window up, and a Sidekick link opens the Avatar page.
+        cx.spawn(async move |cx| {
+            use videorc_app_core::desktop::deep_link::LinkEffect;
+            loop {
+                let effect = match link_effects.recv().await {
+                    Ok(effect) => effect,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                cx.update(|cx| {
+                    let _ = main_window.update(cx, |shell, window, cx| match effect {
+                        LinkEffect::ShowMainWindow => window.activate_window(),
+                        LinkEffect::ShowBuddy { open_creator } => {
+                            shell.show_buddy_link(open_creator, window, cx)
+                        }
+                    });
+                    cx.activate(true);
+                });
             }
         })
         .detach();

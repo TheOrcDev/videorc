@@ -312,7 +312,8 @@ fn output_intent(snapshot: &StudioSnapshot, active: bool) -> SessionStartIntent 
 /// device's own (`devices.find(kind === 'system-audio')?.status`), never the
 /// Studio row's Mac stand-in (`system_audio_row_status`): until a list names
 /// the device, the remotes are told it isn't available.
-fn system_audio(snapshot: &StudioSnapshot) -> (Option<DeviceStatus>, bool) {
+/// A global key reads it too (P1530).
+pub fn system_audio(snapshot: &StudioSnapshot) -> (Option<DeviceStatus>, bool) {
     let status = snapshot
         .sources
         .devices
