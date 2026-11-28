@@ -205,6 +205,33 @@ fn main() -> Result<()> {
         )),
         !args.quiet,
     );
+    // Plan 260 S4.M2: record unexpected app panics to `userData/app-crashes.json`
+    // and surface the newest unnotified crash behind the bell on the next launch.
+    // Installed after single-instance primary acquisition so secondary handoffs
+    // never consume the primary instance's crash notice.
+    videorc_app_core::app_crash_log::install_panic_hook(
+        paths.app_crash_log_file(),
+        APP_VERSION.to_string(),
+    );
+    #[cfg(debug_assertions)]
+    if !smoke::shell::packaged()
+        && std::env::var_os("VIDEORC_TEST_FORCE_PANIC").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        panic!("forced app crash via VIDEORC_TEST_FORCE_PANIC");
+    }
+    let previous_app_crash =
+        videorc_app_core::app_crash_log::take_unnotified_app_crash(&paths.app_crash_log_file());
+    if let Some(crash) = &previous_app_crash {
+        logger.log(
+            Level::Warn,
+            &format!(
+                "[videorc-app] previous app crash recorded at {}: {}",
+                crash.at,
+                videorc_app_core::app_crash_log::describe_app_crash_record(crash)
+            ),
+        );
+    }
     eprintln!(
         "[videorc-app] pid {} · data {} ({}) · log {}",
         std::process::id(),
@@ -590,6 +617,7 @@ fn main() -> Result<()> {
                 studio.clone(),
                 core_handle.clone(),
                 backend_state.clone(),
+                previous_app_crash.clone(),
                 cx,
             )
         });
@@ -1166,6 +1194,7 @@ fn main() -> Result<()> {
                 // records included.
                 windows: vec![Arc::new(smoke::runtime_info::RuntimeInfoCommand::new(
                     paths.backend_crash_log_file(),
+                    paths.app_crash_log_file(),
                 ))],
                 shell: Rc::new(smoke::shell::ShellWindows::new(
                     main_window,

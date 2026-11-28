@@ -9,6 +9,7 @@
 
 pub mod account;
 pub mod accounts;
+pub mod app_crash_log;
 pub mod assets;
 pub mod buddy;
 pub mod bundled;
