@@ -510,8 +510,9 @@ mod http {
             ));
             std::fs::create_dir_all(&folder).expect("a download folder");
             let bases = FeedBases::local(&format!("http://127.0.0.1:{port}/")).expect("loopback");
-            let transport = HttpTransport::new(runtime.handle().clone(), bases, folder.clone())
-                .expect("the update client");
+            let transport =
+                HttpTransport::new(runtime.handle().clone(), bases, folder.clone(), None)
+                    .expect("the update client");
             let path = folder.join("Videorc-9.9.9-mac-arm64.zip");
             let mut percents = Vec::new();
 
