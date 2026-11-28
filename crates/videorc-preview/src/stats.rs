@@ -21,6 +21,47 @@ pub enum ImportKind {
     Imported,
 }
 
+/// The presenter's IOSurface import cache accounting, the counters Electron's
+/// native-preview presenter reports (`NativePreviewIosurfaceCacheMetrics`):
+/// hits (cached), imports, invalidations (entries dropped for a size change or
+/// to stay under the ceiling), import failures, and the live / peak / ceiling
+/// count of cached textures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportCounters {
+    pub hits: u64,
+    pub imports: u64,
+    pub invalidations: u64,
+    pub import_failures: u64,
+    pub live_count: u64,
+    pub peak_count: u64,
+    pub ceiling: u64,
+}
+
+impl ImportCounters {
+    pub fn new(ceiling: usize) -> Self {
+        Self {
+            ceiling: ceiling as u64,
+            ..Self::default()
+        }
+    }
+
+    pub fn record_hit(&mut self) {
+        self.hits += 1;
+    }
+
+    pub fn record_failure(&mut self) {
+        self.import_failures += 1;
+    }
+
+    /// A fresh import left `live` textures cached after `dropped` were evicted.
+    pub fn record_import(&mut self, dropped: usize, live: usize) {
+        self.imports += 1;
+        self.invalidations += dropped as u64;
+        self.live_count = live as u64;
+        self.peak_count = self.peak_count.max(self.live_count);
+    }
+}
+
 /// One layer's part of one presented frame.
 #[derive(Debug, Clone)]
 pub struct LayerPresentRecord {
@@ -541,6 +582,28 @@ impl FeedReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_counters_follow_the_cache_like_electrons() {
+        let mut c = ImportCounters::new(3);
+        assert_eq!((c.live_count, c.peak_count, c.ceiling), (0, 0, 3));
+        // Three imports fill the cache, a hit touches nothing else.
+        c.record_import(0, 1);
+        c.record_import(0, 2);
+        c.record_import(0, 3);
+        c.record_hit();
+        // A fourth evicts one (ceiling), a size change drops all but the new.
+        c.record_import(1, 3);
+        c.record_import(3, 1);
+        c.record_failure();
+        assert_eq!(c.imports, 5);
+        assert_eq!(c.hits, 1);
+        assert_eq!(c.invalidations, 4);
+        assert_eq!(c.import_failures, 1);
+        assert_eq!(c.live_count, 1);
+        assert_eq!(c.peak_count, 3);
+        assert_eq!(c.ceiling, 3);
+    }
 
     fn record(
         t0: Instant,
