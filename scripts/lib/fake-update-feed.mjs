@@ -1,8 +1,7 @@
 // A feed on this computer for rehearsing the updater (plan 260 S5.2).
 //
-// The GPUI app (VIDEORC_UPDATE_FEED_URL) and the bridge Electron build
-// (VIDEORC_UPDATE_BRIDGE=1 plus the same variable) read a feed in
-// electron-builder's shape (`latest-mac.yml` / `latest.yml` and the files they
+// The GPUI app (VIDEORC_UPDATE_FEED_URL) and the bridge Electron build (given
+// the same variable) read a feed in electron-builder's shape (`latest-mac.yml` / `latest.yml` and the files they
 // name). Both take only a loopback address. This serves that shape, with the
 // size and SHA-512 the updater checks, and the failures a real feed has: nothing
 // published (404), bytes that are not what the feed promised, a slow download.
