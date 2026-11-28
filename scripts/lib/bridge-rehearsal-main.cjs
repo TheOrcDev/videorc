@@ -1,0 +1,60 @@
+'use strict'
+// The main process of the bridge rehearsal's app (scripts/rehearse-bridge-update.mjs).
+// It runs inside a scratch copy of Electron whose executable is not called
+// "electron", so `app.isPackaged` is true, with the real updater.ts bundled next
+// to it as updater.cjs. No window, no backend: it starts the updater the way the
+// app does, waits for the check to settle, writes what it saw to verdict.json
+// and quits.
+const { app } = require('electron')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const out = process.env.REHEARSAL_OUT
+const lines = []
+const note = (level, message) => {
+  const line = `${new Date().toISOString()} ${level} ${message}`
+  lines.push(line)
+  fs.appendFileSync(path.join(out, 'updater.log'), `${line}\n`)
+}
+
+// A check that is over: an update ready, none to get, or a failure.
+const SETTLED = new Set(['downloaded', 'not-available', 'error', 'unsupported'])
+
+// The window-less app must stay up until the check settles.
+app.on('window-all-closed', () => {})
+
+app.whenReady().then(async () => {
+  const { initAutoUpdater, updaterDiagnostics } = require('./updater.cjs')
+  initAutoUpdater({ log: note })
+  const deadline = Date.now() + Number(process.env.REHEARSAL_WAIT_MS || 120000)
+  let settledAt = null
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const phase = updaterDiagnostics().status.phase
+    if (SETTLED.has(phase)) {
+      settledAt ??= Date.now()
+      // A moment more: a failure after the download (the install hand-off) and
+      // any second request of the same check are part of the evidence.
+      if (Date.now() - settledAt > 4000) break
+    } else {
+      settledAt = null
+    }
+  }
+  const diagnostics = updaterDiagnostics()
+  fs.writeFileSync(
+    path.join(out, 'verdict.json'),
+    `${JSON.stringify(
+      {
+        isPackaged: app.isPackaged,
+        version: app.getVersion(),
+        resourcesPath: process.resourcesPath,
+        status: diagnostics.status,
+        settled: settledAt !== null,
+        events: diagnostics.recentEvents
+      },
+      null,
+      2
+    )}\n`
+  )
+  app.exit(0)
+})
