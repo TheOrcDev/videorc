@@ -28,6 +28,7 @@ pub mod layout;
 pub mod panes;
 pub mod rows;
 pub mod sidekick;
+mod sidekick_cards;
 pub mod stats;
 pub mod status;
 pub mod window;

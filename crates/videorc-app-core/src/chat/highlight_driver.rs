@@ -166,13 +166,50 @@ impl ChatHighlight {
         canvas: &HighlightCanvas,
         anchor: &str,
     ) -> Result<HighlightClick, u64> {
+        self.click_with(message, session_id, canvas, anchor, false)
+    }
+
+    /// A milestone welcome's card on stream (plan 225 B6): the backend draws
+    /// the person's milestone card for this arrival row instead of its text,
+    /// and the click only ever sets (`alwaysSet`), never takes the row off.
+    /// `milestone` is `{name, label, platform, avatarUrl?}`; its avatar is
+    /// the one image warmed.
+    pub fn click_milestone(
+        &mut self,
+        message: &LiveChatMessage,
+        session_id: Option<&str>,
+        canvas: &HighlightCanvas,
+        anchor: &str,
+        milestone: Value,
+    ) -> Result<HighlightClick, u64> {
+        let mut click = self.click_with(message, session_id, canvas, anchor, true)?;
+        if let HighlightRequest::Set { params, warm } = &mut click.request {
+            *warm = milestone
+                .get("avatarUrl")
+                .and_then(Value::as_str)
+                .map(|url| vec![url.to_string()])
+                .unwrap_or_default();
+            params["milestone"] = milestone;
+        }
+        Ok(click)
+    }
+
+    fn click_with(
+        &mut self,
+        message: &LiveChatMessage,
+        session_id: Option<&str>,
+        canvas: &HighlightCanvas,
+        anchor: &str,
+        always_set: bool,
+    ) -> Result<HighlightClick, u64> {
         self.intent += 1;
         self.failure = None;
         let Some(session_id) = session_id.filter(|session| *session == message.session_id) else {
             return Err(self.fail(&message.id, copy::WRONG_LIVESTREAM));
         };
         self.applying_id = Some(message.id.clone());
-        let on_stream = self.state.phase == CommentHighlightPhase::Live
+        let on_stream = !always_set
+            && self.state.phase == CommentHighlightPhase::Live
             && self.state.message_id.as_deref() == Some(message.id.as_str());
         let request = if on_stream {
             HighlightRequest::Clear
@@ -415,6 +452,53 @@ mod tests {
             .click(&message("m1", "s"), Some("s"), &canvas(), "bottom-left")
             .unwrap();
         assert_eq!(off.request, HighlightRequest::Clear);
+    }
+
+    #[test]
+    fn a_milestone_card_sets_with_its_milestone_even_for_the_row_on_stream() {
+        let mut highlight = ChatHighlight::default();
+        highlight.status(live("m1"));
+        let milestone = json!({
+            "name": "Ada",
+            "label": "10th stream",
+            "platform": "twitch",
+            "avatarUrl": "https://cdn.example/ada.png",
+        });
+        let click = highlight
+            .click_milestone(
+                &message("m1", "s"),
+                Some("s"),
+                &canvas(),
+                "bottom-left",
+                milestone.clone(),
+            )
+            .unwrap();
+        // The row is already live, and a plain click would take it off.
+        let HighlightRequest::Set { params, warm } = &click.request else {
+            panic!("a milestone card only ever sets");
+        };
+        assert_eq!(params["milestone"], milestone);
+        assert_eq!(params["messageId"], "m1");
+        // Only the milestone's own avatar is warmed, not the row's.
+        assert_eq!(warm, &["https://cdn.example/ada.png".to_string()]);
+    }
+
+    #[test]
+    fn a_milestone_without_an_avatar_warms_nothing() {
+        let mut highlight = ChatHighlight::default();
+        let click = highlight
+            .click_milestone(
+                &message("m1", "s"),
+                Some("s"),
+                &canvas(),
+                "bottom-left",
+                json!({ "name": "Ada", "label": "One year", "platform": "youtube" }),
+            )
+            .unwrap();
+        let HighlightRequest::Set { warm, .. } = &click.request else {
+            panic!("set");
+        };
+        assert!(warm.is_empty());
     }
 
     #[test]

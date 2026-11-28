@@ -40,6 +40,8 @@ use super::cohost::{self, SidekickEvent};
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, StreamManagerFrame};
 use super::layout::{MIN_HEIGHT, MIN_WIDTH, Pane, RightPane, Slot, Tier, right_pane_width, slot};
 use super::panes::{PaneKey, Panes, composer_available, key_runs};
+use videorc_app_core::stream_manager::cards::KeyFocus;
+
 use super::sidekick::SidekickPane;
 use super::stats::{StatsView, stats_bar};
 use super::status::{BannerRow, SoundRow, status_bar};
@@ -659,6 +661,10 @@ impl StreamManager {
                 self.chat
                     .update(cx, |chat, cx| chat.remove_from_chat(id, window, cx));
             }
+            SidekickEvent::ShowMilestone(milestone) => {
+                self.chat
+                    .update(cx, |chat, cx| chat.press_milestone(milestone.clone(), cx));
+            }
         }
         cx.notify();
     }
@@ -1061,6 +1067,13 @@ impl Render for StreamManager {
         let t = theme::resolve(None, window, cx);
         let border = hsla(t.border);
         let mac = cfg!(target_os = "macos");
+        // A new Sidekick card brings its pane forward while it sits behind
+        // a tab, without taking focus; the panes come back once the cards
+        // and their result lines are gone.
+        let (card_ids, cards_active) = self.sidekick.read(cx).reveal_state();
+        self.panes
+            .cards(&card_ids, tier, self.facts.sidekick_present);
+        self.panes.cards_settled(cards_active);
         let mut nudge = self
             .sidekick
             .update(cx, |pane, cx| pane.cohost_nudge(window, cx));
@@ -1147,6 +1160,24 @@ impl Render for StreamManager {
                 }))
                 .on_action(cx.listener(|this, _: &WriteInChat, window, cx| {
                     this.run(PaneKey::WriteInChat, window, cx)
+                }))
+                // Sidekick's cards take ↵, ⌫, Delete and 1 to 3 while nothing
+                // else has the keyboard, and Esc while a control (not a text
+                // field or an open menu: they take Esc first) has it. A key
+                // another handler took never reaches here.
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let focus = if this.focus.is_focused(window) {
+                        KeyFocus::Window
+                    } else {
+                        KeyFocus::Control
+                    };
+                    let visible = this.panes.visible(Pane::Sidekick, Tier::of(width));
+                    let answered = this.sidekick.update(cx, |pane, cx| {
+                        pane.window_key(event, focus, visible, window, cx)
+                    });
+                    if answered {
+                        cx.stop_propagation();
+                    }
                 }))
                 .child(WindowHeader::new(TITLE).mac(mac))
                 .children(self.history.as_ref().map(|(title, started)| {

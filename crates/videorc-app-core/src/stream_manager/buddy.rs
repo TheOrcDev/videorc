@@ -63,6 +63,21 @@ pub struct CohostState {
     pub command: Option<CohostCommand>,
     pub command_availability: Option<CohostCommandAvailability>,
     pub utterances: Vec<CohostUtterance>,
+    /// The viewers' own `!link`s (plan 225 D4 b), newest last.
+    pub link_made: Vec<CohostLinkMade>,
+}
+
+/// A viewer typed `!link` in two chats: their two accounts now count as one
+/// person (`CohostLinkMade`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CohostLinkMade {
+    pub person_id: String,
+    pub names: [String; 2],
+    pub platforms: [String; 2],
+    /// The account the Undo splits off.
+    pub account_key: String,
+    pub at: String,
 }
 
 impl Default for CohostState {
@@ -100,6 +115,7 @@ impl Default for CohostState {
             command: None,
             command_availability: None,
             utterances: Vec::new(),
+            link_made: Vec::new(),
         }
     }
 }
@@ -296,6 +312,21 @@ pub struct CohostUtterance {
     pub status: String,
     pub at: String,
     pub expires_at: Option<String>,
+    /// Plan 225 B6: set on a milestone welcome only.
+    pub milestone: Option<CohostUtteranceMilestone>,
+}
+
+/// What the milestone card draws. `message_id` is the arrival row the
+/// backend highlights.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CohostUtteranceMilestone {
+    pub message_id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub platform: String,
+    /// "10th stream", "5 in a row", "One year".
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
