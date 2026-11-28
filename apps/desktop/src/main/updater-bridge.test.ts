@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -187,7 +188,9 @@ describe('a normal Electron release build', () => {
     // The marker is the bridge release's to add (S5.5). Until it does, no build
     // step, release script, workflow or package script may write it or set the
     // variable: this fails the day one does, so that day is a decision.
-    const root = new URL('../../../../', import.meta.url).pathname
+    // fileURLToPath, not URL#pathname: on Windows the pathname is '/D:/...' and
+    // finds no files, and any checkout path with a space reads as '%20'.
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
     const roots = [
       'scripts',
       '.github',
