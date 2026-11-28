@@ -41,6 +41,16 @@ test('every screen covers parity rows and sits in a deck', () => {
   }
 })
 
+test('a parity row with no ### section belongs to no screen', () => {
+  const screen = SCREENS[0]
+  const sectioned = { id: 'P1', section: screen.sections[0], platforms: { macos: 'x' } }
+  const loose = { id: 'P2', section: null, platforms: { macos: 'x' } }
+  assert.deepEqual(
+    rowsFor({ controls: [loose, sectioned] }, screen).rows.map((row) => row.id),
+    ['P1']
+  )
+})
+
 test('every baseline pair is a shot in the S0.10 manifest', () => {
   const shots = new Set(manifest.entries.map((entry) => entry.path))
   for (const screen of SCREENS.filter((s) => s.baseline)) {
