@@ -411,9 +411,12 @@ mod mac {
             let mut out = File::create(path).map_err(|_| UpdateFailure::Disk)?;
             let mut done: u64 = 0;
             loop {
+                // The timeout is built inside the runtime: `tokio::time::timeout`
+                // as the argument of `block_on` is made before the runtime is
+                // entered and panics on this thread ("no reactor running").
                 let next = self
                     .runtime
-                    .block_on(tokio::time::timeout(STALL_TIMEOUT, response.chunk()))
+                    .block_on(async { tokio::time::timeout(STALL_TIMEOUT, response.chunk()).await })
                     .map_err(|_| UpdateFailure::Transport)?
                     .map_err(|_| UpdateFailure::Transport)?;
                 let Some(chunk) = next else {
@@ -773,6 +776,67 @@ mod mac {
             assert_eq!(download_path(folder, &file(".hidden.zip")), None);
             assert_eq!(download_path(folder, &file("..")), None);
             assert_eq!(download_path(folder, &file("")), None);
+        }
+
+        /// The check runs on the updater's own thread, which is not a runtime
+        /// thread: the download's stall timeout must be built inside the runtime
+        /// (`block_on(async { timeout(..).await })`). Built as the argument of
+        /// `block_on`, `tokio::time::timeout` panicked ("there is no reactor
+        /// running") on every download: the updater thread died, the zip stayed
+        /// at zero bytes and the status stayed "Downloading" (found by
+        /// `pnpm smoke:gpui-updater`, 2026-11-28).
+        #[test]
+        fn a_download_is_saved_from_the_updaters_own_thread() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+            let port = listener.local_addr().expect("its address").port();
+            let body = vec![7u8; 2164];
+            let served = body.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the download's request");
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    served.len()
+                )
+                .expect("the headers");
+                stream.write_all(&served).expect("the body");
+            });
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let folder = std::env::temp_dir().join(format!(
+                "videorc-update-download-test-{}-{port}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&folder).expect("a download folder");
+            let bases = FeedBases::local(&format!("http://127.0.0.1:{port}/")).expect("loopback");
+            let transport = HttpTransport::new(runtime.handle().clone(), bases, folder.clone())
+                .expect("the update client");
+            let path = folder.join("Videorc-9.9.9-mac-arm64.zip");
+            let mut percents = Vec::new();
+
+            // This test thread is not a runtime thread either, as the updater's.
+            transport
+                .save(
+                    &format!("http://127.0.0.1:{port}/Videorc-9.9.9-mac-arm64.zip"),
+                    &path,
+                    body.len() as u64,
+                    &mut |percent| percents.push(percent),
+                )
+                .expect("the download is saved");
+
+            assert_eq!(std::fs::read(&path).expect("the saved file"), body);
+            assert_eq!(percents.last().copied(), Some(100.0));
+            server.join().expect("the server");
+            let _ = std::fs::remove_dir_all(&folder);
         }
 
         #[test]
