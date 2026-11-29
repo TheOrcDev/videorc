@@ -793,6 +793,115 @@ impl Reader {
 mod tests {
     use super::*;
 
+    /// B1 (route (d)): a real ring (posix-shm on macOS, a file mapping on
+    /// Windows) read into the GPUI image presenter: a shown slot gets each
+    /// frame whole and counts it presented; a hidden slot's frame is
+    /// acknowledged, not presented, and kept until the slot shows again.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_image_presenter_gets_each_ring_frame_and_a_hidden_slot_keeps_its_last() {
+        use videorc_preview_ring::RingWriter;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut writer = RingWriter::create(7, 64, 36, 3).expect("ring");
+        let (info, handle) = (writer.info().clone(), writer.handle().clone());
+        let ring = PreviewCpuRing {
+            handle_kind: handle.kind.to_string(),
+            handle: handle.name.clone(),
+            bytes: handle.bytes,
+            pid: std::process::id(),
+            generation: info.generation,
+            slot_count: info.slot_count,
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            pixel_format: "bgra8".to_string(),
+            header_bytes: info.header_bytes,
+            slot_offset: info.slot_offset,
+            slot_bytes: info.slot_bytes,
+        };
+        let mut presenter = crate::gpui_image::Presenter::start();
+        presenter.set_placement(crate::LayerRect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 36.0,
+        });
+        presenter.set_hidden(false);
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let (requests, _requests_rx) = mpsc::unbounded_channel();
+        let source = CpuFrameSource::start(
+            CpuSinks {
+                texture: None,
+                presenter: Some(presenter.client()),
+            },
+            telemetry.clone(),
+            Logger::new(None, false),
+            requests,
+            runtime.handle().clone(),
+        )
+        .expect("reader");
+        source.set_ring(Some(ring));
+        let publish = |writer: &mut RingWriter, value: u8, sequence: u64| {
+            let mut slot = writer.begin().expect("a free slot");
+            slot.pixels_mut().fill(value);
+            slot.publish(sequence, 0)
+        };
+        let counts = || {
+            let t = telemetry.lock().unwrap();
+            (t.presented, t.layer_delivered)
+        };
+        let until = |what: &str, holds: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !holds() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Shown: the frame arrives whole and tight, and counts as presented.
+        publish(&mut writer, 0x11, 1);
+        let frame = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(frame) = presenter.take_latest() {
+                    break frame;
+                }
+                assert!(Instant::now() < deadline, "no frame reached the mailbox");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let shown = frame.frame_id;
+        assert_eq!((frame.width, frame.height), (64, 36));
+        assert_eq!(frame.pixels.len(), 64 * 36 * 4);
+        assert!(frame.pixels.iter().all(|&byte| byte == 0x11));
+        let (presented, _) = counts();
+        assert!(presented >= 1, "a shown slot's frame counts as presented");
+
+        // Hidden: acknowledged (the lease goes back), not presented, kept.
+        presenter.set_hidden(true);
+        let (presented_before, delivered_before) = counts();
+        publish(&mut writer, 0x22, 2);
+        until("the hidden frame acknowledged", &|| {
+            counts().1 > delivered_before
+        });
+        assert_eq!(
+            counts().0,
+            presented_before,
+            "a hidden slot presents nothing"
+        );
+        presenter.set_hidden(false);
+        let kept = presenter
+            .take_latest()
+            .expect("the hidden slot's frame is kept");
+        assert!(kept.pixels.iter().all(|&byte| byte == 0x22));
+        assert_ne!(kept.frame_id, shown);
+        source.stop();
+    }
+
     #[test]
     fn a_ring_handed_over_again_while_it_shows_is_mapped_again() {
         // ogre, 2026-11-25: a closed Preview opened and the session handed
