@@ -26,9 +26,9 @@ const CONTEXT: &str = "TabRoot";
 /// gpui-base's key context for its text inputs.
 const INPUT_CONTEXT: &str = "Input";
 
-/// Binds the two keys; once, before a window opens.
-pub fn init(cx: &mut App) {
-    cx.bind_keys([
+/// The keys, in the order they are bound.
+fn bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("tab", FocusNextControl, Some(CONTEXT)),
         KeyBinding::new("shift-tab", FocusPrevControl, Some(CONTEXT)),
         // A text field is a Tab stop, not a trap (WCAG 2.1.2): gpui-base binds
@@ -37,7 +37,12 @@ pub fn init(cx: &mut App) {
         // after the kit's own keys, so this one wins in the same context.
         KeyBinding::new("tab", FocusNextControl, Some(INPUT_CONTEXT)),
         KeyBinding::new("shift-tab", FocusPrevControl, Some(INPUT_CONTEXT)),
-    ]);
+    ]
+}
+
+/// Binds the keys; once, before a window opens, after the kit's `init`.
+pub fn init(cx: &mut App) {
+    cx.bind_keys(bindings());
 }
 
 /// Moves the focus one tab stop, keeping it inside an open focus trap.
@@ -108,3 +113,62 @@ pub trait TabRoot: InteractiveElement + Sized {
 }
 
 impl<E: InteractiveElement + Sized> TabRoot for E {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyContext, Keymap, Keystroke};
+
+    // Stand-in for gpui-base's Tab and Shift-Tab in a text input (indent).
+    actions!(tab_focus_test, [Indent, Outdent]);
+
+    fn first_action(keymap: &Keymap, key: &'static str, contexts: &str) -> String {
+        let (found, _) = keymap.bindings_for_input(
+            &[Keystroke::parse(key).unwrap()],
+            &[KeyContext::parse(contexts).unwrap()],
+        );
+        found
+            .first()
+            .expect("a binding")
+            .action()
+            .name()
+            .to_string()
+    }
+
+    fn keymap_with_input_indent() -> Keymap {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("tab", Indent, Some(INPUT_CONTEXT)),
+            KeyBinding::new("shift-tab", Outdent, Some(INPUT_CONTEXT)),
+        ]);
+        keymap.add_bindings(bindings());
+        keymap
+    }
+
+    #[test]
+    fn tab_leaves_a_multiline_input_and_shift_tab_goes_back() {
+        let keymap = keymap_with_input_indent();
+        // A focused text input under the window's root.
+        assert_eq!(
+            first_action(&keymap, "tab", "TabRoot Input"),
+            FocusNextControl.name()
+        );
+        assert_eq!(
+            first_action(&keymap, "shift-tab", "TabRoot Input"),
+            FocusPrevControl.name()
+        );
+    }
+
+    #[test]
+    fn tab_still_moves_the_focus_outside_a_text_input() {
+        let keymap = keymap_with_input_indent();
+        assert_eq!(
+            first_action(&keymap, "tab", "TabRoot"),
+            FocusNextControl.name()
+        );
+        assert_eq!(
+            first_action(&keymap, "shift-tab", "TabRoot"),
+            FocusPrevControl.name()
+        );
+    }
+}
