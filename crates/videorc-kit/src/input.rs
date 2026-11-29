@@ -14,7 +14,7 @@ use gpui::{
     App, ElementId, Entity, Focusable, IntoElement, SharedString, Window, div, prelude::*, px,
 };
 pub use gpui_base::input::InputState;
-use gpui_base::input::{Escape, InputEditorStyle};
+use gpui_base::input::{Escape, InputAccessibility, InputEditorStyle};
 
 use crate::{
     chrome::ring_outline,
@@ -245,6 +245,16 @@ impl RenderOnce for Input {
                 .bg(hsla(fade(with_alpha(t.input, 0.5))))
                 .styles(|styles| styles.focused(|style| style.border_color(hsla(focus_rim))));
         }
+        // The editor only reaches the accessibility tree once it is given
+        // its semantics: without this the field has no node, no name and no
+        // text for a screen reader or the UI driver (P304, P312, P477, P487).
+        // The label is the field's own, set by the call site.
+        // A masked field keeps its text out of the tree itself (the editor
+        // checks its own mask), so one role serves every field.
+        let semantics = InputAccessibility::new(Some(gpui::Role::TextInput))
+            .with_label(self.accessibility_label.clone());
+        self.state
+            .update(cx, |state, _| state.set_accessibility(semantics));
         if let Some(label) = self.accessibility_label {
             frame = frame.accessibility_label(label);
         }

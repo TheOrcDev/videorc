@@ -141,6 +141,13 @@ impl RenderOnce for NavigableRow {
         let t = resolve(self.appearance, window, cx);
         let navigates = self.on_navigate.is_some();
         let text_value = matches!(self.value, Value::Text(_));
+        // What a screen reader says for the row's button: "Captions, Off".
+        // A composed value (a control or a row of parts) has no one sentence,
+        // so the label alone names it (P255, P256, P594).
+        let spoken: SharedString = match &self.value {
+            Value::Text(words) => format!("{}, {}", self.label, words).into(),
+            Value::Control(_) => self.label.clone(),
+        };
         let corner = if self.grouped { 0.0 } else { radius::ROW };
         let leading = match self.icon {
             Some(mark) => Some(
@@ -204,6 +211,7 @@ impl RenderOnce for NavigableRow {
             Some(on_navigate) => {
                 let ring = focus_ring(t);
                 let mut row = gpui_base::Button::new(self.id)
+                    .accessibility_label(spoken)
                     .w_full()
                     .rounded(px(corner))
                     .hover(|style| style.bg(hsla(t.accent)))
