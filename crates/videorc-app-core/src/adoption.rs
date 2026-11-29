@@ -17,9 +17,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::client::BackendSocket;
+use videorc_protocol::backend_proof;
+
 use crate::ledger::{OwnedProcessRecord, ProbeResult, ProcessIdentity};
 use crate::log::Logger;
 use crate::process::{BackendBootstrap, BackendProcess};
@@ -32,8 +33,6 @@ pub const RENDEZVOUS_VERSION: u32 = 1;
 pub const RENDEZVOUS_MAX_BYTES: u64 = 64 * 1024;
 /// The adoption handshake's budget (connect, then the one request).
 const ADOPT_TIMEOUT: Duration = Duration::from_secs(3);
-/// The backend's method (main-process credential only).
-pub const ADOPT_METHOD: &str = "backend.supervisor.adopt";
 
 pub fn rendezvous_path(data_dir: &Path) -> PathBuf {
     data_dir.join(RENDEZVOUS_FILE)
@@ -111,13 +110,124 @@ pub fn candidate(
     }
 }
 
-/// What the backend answered `backend.supervisor.adopt`.
+/// One adoption attempt (S4.M1 follow-up: token-free, the answer proved).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Answer {
-    /// It is this app's backend now, with its session.
-    Adopted,
-    /// No session runs: it stays unadopted and is reaped.
-    NoSession,
+pub enum Attempt {
+    /// A proved answer from the backend the rendezvous named.
+    Verified { adopted: bool },
+    /// No proved answer; the reason starts with its name (`adopt-unreachable`,
+    /// `adopt-refused`, `adopt-malformed`, `adopt-wrong-backend`,
+    /// `adopt-forged`).
+    Unverified(String),
+}
+
+/// What follows an attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    Adopt,
+    /// The startup reap stops it, as before.
+    Reap,
+    Retry(Duration),
+}
+
+/// Attempts before giving up on an answer that never comes proved.
+pub const ADOPT_ATTEMPTS: usize = 3;
+
+/// After `attempt` (1-based): a proved verdict is final; an unproved one is
+/// retried (a lost answer must not end a session the backend kept for us),
+/// with a short backoff, until the attempts run out. Pure.
+pub fn next_step(outcome: &Attempt, attempt: usize) -> Next {
+    match outcome {
+        Attempt::Verified { adopted: true } => Next::Adopt,
+        Attempt::Verified { adopted: false } => Next::Reap,
+        Attempt::Unverified(_) if attempt < ADOPT_ATTEMPTS => {
+            Next::Retry(Duration::from_millis(250 << (attempt - 1)))
+        }
+        Attempt::Unverified(_) => Next::Reap,
+    }
+}
+
+/// Checks the backend's answer against the identity the rendezvous named.
+/// Pure.
+pub fn check_adopt_answer(
+    admin_token: &str,
+    challenge: &str,
+    adopter_pid: u32,
+    backend: (u32, Option<u64>),
+    status: u16,
+    body: &str,
+) -> Attempt {
+    // 503: the backend can't read this adopter's identity right now; a
+    // retry may succeed (an unproved answer is never final).
+    if status == 503 {
+        return Attempt::Unverified("adopt-transient: HTTP 503".to_string());
+    }
+    if status != 200 {
+        return Attempt::Unverified(format!("adopt-refused: HTTP {status}"));
+    }
+    let Ok(answer) = serde_json::from_str::<Value>(body) else {
+        return Attempt::Unverified("adopt-malformed: not JSON".to_string());
+    };
+    let adopted = answer.get("adopted").and_then(Value::as_bool);
+    let pid = answer
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok());
+    let start = answer.get("start").and_then(Value::as_u64);
+    let proof = answer.get("answer").and_then(Value::as_str);
+    let (Some(adopted), Some(pid), Some(proof)) = (adopted, pid, proof) else {
+        return Attempt::Unverified("adopt-malformed: missing fields".to_string());
+    };
+    if (pid, start) != backend {
+        return Attempt::Unverified(format!(
+            "adopt-wrong-backend: answered for pid {pid} (start {start:?})"
+        ));
+    }
+    if !backend_proof::verify_adopt_answer(
+        admin_token,
+        challenge,
+        adopter_pid,
+        adopted,
+        pid,
+        start,
+        proof,
+    ) {
+        return Attempt::Unverified(
+            "adopt-forged: the answer does not prove the token".to_string(),
+        );
+    }
+    Attempt::Verified { adopted }
+}
+
+/// One token-free adoption request: a fresh challenge and a proof of the
+/// admin token, never the token itself.
+pub async fn attempt_adopt(
+    host: &str,
+    port: u16,
+    admin_token: &str,
+    backend: (u32, Option<u64>),
+    adopter_pid: u32,
+) -> Attempt {
+    let challenge = crate::peer_proof::challenge();
+    let proof = backend_proof::adopt_request_proof(admin_token, &challenge, adopter_pid);
+    let path = format!(
+        "{}?pid={adopter_pid}&challenge={challenge}&proof={proof}",
+        backend_proof::ADOPT_PATH
+    );
+    match tokio::time::timeout(
+        ADOPT_TIMEOUT,
+        crate::peer_proof::request(host, port, "POST", &path),
+    )
+    .await
+    {
+        Ok(Ok((status, body))) => {
+            check_adopt_answer(admin_token, &challenge, adopter_pid, backend, status, &body)
+        }
+        Ok(Err(error)) => Attempt::Unverified(format!("adopt-unreachable: {error}")),
+        Err(_) => Attempt::Unverified(format!(
+            "adopt-unreachable: no answer within {ADOPT_TIMEOUT:?}"
+        )),
+    }
 }
 
 /// Why a rendezvous file is not read: it must be what the backend wrote,
@@ -211,15 +321,6 @@ pub fn read_rendezvous(path: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Reads the backend's answer. Pure.
-pub fn read_answer(payload: &Value) -> Answer {
-    if payload.get("adopted").and_then(Value::as_bool) == Some(true) {
-        Answer::Adopted
-    } else {
-        Answer::NoSession
-    }
-}
-
 /// Before the startup reap: the backend an earlier app of this profile left
 /// holding a session, adopted, or `None` (then the reap runs as before).
 pub async fn try_adopt(
@@ -267,42 +368,49 @@ pub async fn try_adopt(
         }
     };
     let pid = bootstrap.pid;
-    let answer = tokio::time::timeout(ADOPT_TIMEOUT, async {
-        let socket = BackendSocket::connect(&bootstrap.admin(), ADOPT_TIMEOUT, ADOPT_TIMEOUT)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        let answer = socket
-            .request(ADOPT_METHOD, json!({ "pid": std::process::id() }))
-            .await
-            .map_err(|error| format!("{error:?}"));
-        socket.close().await;
-        answer
-    })
-    .await
-    .unwrap_or_else(|_| Err(format!("no answer within {ADOPT_TIMEOUT:?}")));
-    match answer.map(|payload| read_answer(&payload)) {
-        Ok(Answer::Adopted) => {
+    let backend = (pid, bootstrap.start);
+    let me = std::process::id();
+    let mut attempt = 1;
+    loop {
+        let outcome = attempt_adopt(
+            &bootstrap.host,
+            bootstrap.port,
+            &bootstrap.admin_token,
+            backend,
+            me,
+        )
+        .await;
+        if let Attempt::Unverified(reason) = &outcome {
             logger.warn(format!(
-                "Adopted backend pid {pid} on {}:{}: it kept a session running after the last Videorc quit unexpectedly.",
-                bootstrap.host, bootstrap.port
+                "Adoption attempt {attempt} of {ADOPT_ATTEMPTS} for backend pid {pid}: {reason}."
             ));
-            Some(BackendProcess::adopted(
-                bootstrap,
-                identity,
-                data_dir.to_path_buf(),
-            ))
         }
-        Ok(Answer::NoSession) => {
-            logger.info(format!(
-                "Backend pid {pid} is still running with no session; it is stopped as before."
-            ));
-            None
-        }
-        Err(error) => {
-            logger.warn(format!(
-                "Backend pid {pid} did not take the adoption ({error}); it is stopped as before."
-            ));
-            None
+        match next_step(&outcome, attempt) {
+            Next::Adopt => {
+                logger.warn(format!(
+                    "Adopted backend pid {pid} on {}:{}: it kept a session running after the last Videorc quit unexpectedly.",
+                    bootstrap.host, bootstrap.port
+                ));
+                return Some(BackendProcess::adopted(
+                    bootstrap,
+                    identity,
+                    data_dir.to_path_buf(),
+                ));
+            }
+            Next::Reap => {
+                logger.info(format!(
+                    "Backend pid {pid} is not adopted ({}); it is stopped as before.",
+                    match outcome {
+                        Attempt::Verified { .. } => "the backend answered a proved 'not adopted': no session runs, or it refused this adopter".to_string(),
+                        Attempt::Unverified(reason) => reason,
+                    }
+                ));
+                return None;
+            }
+            Next::Retry(delay) => {
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
         }
     }
 }
@@ -310,6 +418,7 @@ pub async fn try_adopt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn identity(birth: &str) -> ProcessIdentity {
         ProcessIdentity {
@@ -421,17 +530,121 @@ mod tests {
         ));
     }
 
+    const ADMIN: &str = "22222222-2222-4222-8222-222222222222";
+    const C: &str = "0123456789abcdef0123456789abcdef";
+
+    fn answer_body(adopted: bool, pid: u32, start: Option<u64>, answer: &str) -> String {
+        json!({ "adopted": adopted, "sessionRunning": adopted, "pid": pid, "start": start, "answer": answer })
+            .to_string()
+    }
+
     #[test]
-    fn only_an_explicit_adoption_counts() {
+    fn only_a_proved_answer_from_the_named_backend_counts() {
+        let backend = (4242, Some(7));
+        let real = backend_proof::adopt_answer(ADMIN, C, 900, true, 4242, Some(7));
         assert_eq!(
-            read_answer(&json!({ "adopted": true, "sessionRunning": true })),
-            Answer::Adopted
+            check_adopt_answer(
+                ADMIN,
+                C,
+                900,
+                backend,
+                200,
+                &answer_body(true, 4242, Some(7), &real)
+            ),
+            Attempt::Verified { adopted: true }
+        );
+        let name = |attempt: Attempt| match attempt {
+            Attempt::Unverified(reason) => reason.split(':').next().unwrap().to_string(),
+            Attempt::Verified { .. } => "verified".to_string(),
+        };
+        // A forged "adopted" (a squatter can't compute it).
+        assert_eq!(
+            name(check_adopt_answer(
+                ADMIN,
+                C,
+                900,
+                backend,
+                200,
+                &answer_body(true, 4242, Some(7), &"00".repeat(32))
+            )),
+            "adopt-forged"
+        );
+        // A real "not adopted" relabelled as "adopted".
+        let refused = backend_proof::adopt_answer(ADMIN, C, 900, false, 4242, Some(7));
+        assert_eq!(
+            name(check_adopt_answer(
+                ADMIN,
+                C,
+                900,
+                backend,
+                200,
+                &answer_body(true, 4242, Some(7), &refused)
+            )),
+            "adopt-forged"
+        );
+        // Another backend's identity, a refusal, garbage.
+        assert_eq!(
+            name(check_adopt_answer(
+                ADMIN,
+                C,
+                900,
+                backend,
+                200,
+                &answer_body(true, 4243, Some(7), &real)
+            )),
+            "adopt-wrong-backend"
         );
         assert_eq!(
-            read_answer(&json!({ "adopted": false, "sessionRunning": false })),
-            Answer::NoSession
+            name(check_adopt_answer(ADMIN, C, 900, backend, 409, "")),
+            "adopt-refused"
         );
-        assert_eq!(read_answer(&json!({})), Answer::NoSession);
+        // A transient refusal is retried, never final.
+        let transient = check_adopt_answer(ADMIN, C, 900, backend, 503, "");
+        assert_eq!(name(transient.clone()), "adopt-transient");
+        assert_eq!(
+            next_step(&transient, 1),
+            Next::Retry(Duration::from_millis(250))
+        );
+        assert_eq!(
+            name(check_adopt_answer(ADMIN, C, 900, backend, 200, "{")),
+            "adopt-malformed"
+        );
+    }
+
+    #[test]
+    fn a_lost_answer_is_retried_a_bounded_number_of_times() {
+        let lost = Attempt::Unverified("adopt-unreachable: reset".to_string());
+        assert_eq!(next_step(&lost, 1), Next::Retry(Duration::from_millis(250)));
+        assert_eq!(next_step(&lost, 2), Next::Retry(Duration::from_millis(500)));
+        assert_eq!(next_step(&lost, ADOPT_ATTEMPTS), Next::Reap);
+        // A proved verdict is final at once.
+        assert_eq!(
+            next_step(&Attempt::Verified { adopted: true }, 1),
+            Next::Adopt
+        );
+        assert_eq!(
+            next_step(&Attempt::Verified { adopted: false }, 1),
+            Next::Reap
+        );
+    }
+
+    #[tokio::test]
+    async fn a_squatter_on_the_port_gets_no_token_and_its_adopted_is_refused() {
+        let (port, received) = crate::peer_proof::tests::squatter(|_| {
+            answer_body(true, 4242, Some(7), &"00".repeat(32))
+        })
+        .await;
+        let outcome = attempt_adopt("127.0.0.1", port, ADMIN, (4242, Some(7)), 900).await;
+        assert!(
+            matches!(&outcome, Attempt::Unverified(reason) if reason.starts_with("adopt-forged")),
+            "{outcome:?}"
+        );
+        let received = String::from_utf8_lossy(&received.lock().unwrap()).to_string();
+        assert!(received.contains("/supervisor/adopt"), "{received}");
+        assert!(
+            !received.contains(ADMIN),
+            "the admin token reached the squatter"
+        );
     }
 
     #[test]

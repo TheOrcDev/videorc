@@ -158,14 +158,40 @@ pub(crate) fn init_from_env() {
 
 /// `backend.supervisor.adopt`: `pid` (a live app) is the supervisor from
 /// now on, and a hold ends.
-pub(crate) fn adopt(pid: u32) -> Result<(), String> {
+/// Why an adopt was refused. `Final`: the same request is always refused
+/// (the adopter answers a proved "not adopted" and stops). `Transient`: a read
+/// that may succeed on the next try; never final, because a final "no" makes
+/// the relaunched app reap a backend that holds a live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdoptRefusal {
+    Final(String),
+    Transient(String),
+}
+
+impl AdoptRefusal {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            AdoptRefusal::Final(message) | AdoptRefusal::Transient(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for AdoptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+pub(crate) fn adopt(pid: u32) -> Result<(), AdoptRefusal> {
     if pid <= 1 || pid > i32::MAX as u32 {
-        return Err(
+        return Err(AdoptRefusal::Final(
             "The supervisor's pid must be a process id above 1 that fits a pid_t.".to_string(),
-        );
+        ));
     }
     if pid == std::process::id() {
-        return Err("The backend can't supervise itself.".to_string());
+        return Err(AdoptRefusal::Final(
+            "The backend can't supervise itself.".to_string(),
+        ));
     }
     // The adopting app's identity, read now: from here on only that process
     // (not whatever later holds its pid) counts as the supervisor.
@@ -182,7 +208,9 @@ pub(crate) fn adopt(pid: u32) -> Result<(), String> {
     #[cfg(not(unix))]
     let start = {
         if !process_alive(pid) {
-            return Err(format!("Process {pid} is not running."));
+            return Err(AdoptRefusal::Transient(format!(
+                "Process {pid} is not running."
+            )));
         }
         None
     };
@@ -314,20 +342,26 @@ pub(crate) fn adopted_start(
     look: UnixProcess,
     own_start: Option<u64>,
     slack: u64,
-) -> Result<u64, String> {
+) -> Result<u64, AdoptRefusal> {
     match look {
+        // Deterministic: the adopter's start never moves.
         UnixProcess::Running(Some(start))
             if own_start.is_some_and(|own| start.saturating_add(slack) < own) =>
         {
-            Err(format!(
+            Err(AdoptRefusal::Final(format!(
                 "Process {pid} started before this backend, so it isn't a relaunched app."
-            ))
+            )))
         }
         UnixProcess::Running(Some(start)) => Ok(start),
-        UnixProcess::Running(None) => Err(format!(
+        // Transient: a read that may work next time. Never pid-only (that
+        // would reopen the reuse hole), and never final (that would end a
+        // held session).
+        UnixProcess::Running(None) => Err(AdoptRefusal::Transient(format!(
             "Process {pid}'s start time can't be read, so it can't be watched safely."
-        )),
-        UnixProcess::Gone => Err(format!("Process {pid} is not running.")),
+        ))),
+        UnixProcess::Gone => Err(AdoptRefusal::Transient(format!(
+            "Process {pid} is not running."
+        ))),
     }
 }
 
@@ -344,6 +378,26 @@ pub(crate) fn linux_stat(stat: &str) -> UnixProcess {
     }
     // Field 3 (the state) is index 0, so field 22 is index 19.
     UnixProcess::Running(fields.get(19).and_then(|field| field.parse().ok()))
+}
+
+/// This backend's own kernel start time (the identity the token-free
+/// proofs bind to, `crate::supervisor_http`); `None` where it can't be read
+/// (Windows has the process handle instead).
+/// Read once, at the first ask (the bootstrap's), so every proof and the
+/// `READY` line name the same identity: a later transient read failure must
+/// never make this backend disown itself.
+pub(crate) fn own_start() -> Option<u64> {
+    static OWN_START: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OWN_START.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            unix_look(std::process::id()).start()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -951,11 +1005,33 @@ mod tests {
             adopted_start(4242, UnixProcess::Running(Some(9)), Some(5), 0),
             Ok(9)
         );
-        // One that started before it (Finder, a shell) never is.
-        assert!(adopted_start(4242, UnixProcess::Running(Some(3)), Some(5), 0).is_err());
+        // One that started before it (Finder, a shell) never is: final.
+        assert!(matches!(
+            adopted_start(4242, UnixProcess::Running(Some(3)), Some(5), 0),
+            Err(AdoptRefusal::Final(_))
+        ));
         // Never pid-only after an adopt: that would reopen the reuse hole.
-        assert!(adopted_start(4242, UnixProcess::Running(None), Some(5), 0).is_err());
-        assert!(adopted_start(4242, UnixProcess::Gone, Some(5), 0).is_err());
+        // But an unreadable or vanished identity may read fine next time, so
+        // it is transient, never a final "no" that ends a held session.
+        assert!(matches!(
+            adopted_start(4242, UnixProcess::Running(None), Some(5), 0),
+            Err(AdoptRefusal::Transient(_))
+        ));
+        assert!(matches!(
+            adopted_start(4242, UnixProcess::Gone, Some(5), 0),
+            Err(AdoptRefusal::Transient(_))
+        ));
+    }
+
+    #[test]
+    fn an_out_of_range_or_self_adopter_is_refused_finally() {
+        assert!(matches!(adopt(0), Err(AdoptRefusal::Final(_))));
+        assert!(matches!(adopt(1), Err(AdoptRefusal::Final(_))));
+        assert!(matches!(adopt(u32::MAX - 7), Err(AdoptRefusal::Final(_))));
+        assert!(matches!(
+            adopt(std::process::id()),
+            Err(AdoptRefusal::Final(_))
+        ));
     }
 
     #[test]

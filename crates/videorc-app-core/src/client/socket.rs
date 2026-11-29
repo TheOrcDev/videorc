@@ -217,6 +217,23 @@ impl BackendSocket {
             timeouts,
             logger,
         } = options;
+        // S4.M1 follow-up: the token goes to the port only once the port
+        // proves it is the backend (one round trip; a squatter gets nothing).
+        if let Some(check) = &credential.verify
+            && let Err(failure) = crate::peer_proof::prove(
+                &credential.host,
+                credential.port,
+                &credential.token,
+                check,
+            )
+            .await
+        {
+            logger.warn(format!(
+                "Not connecting to {}:{}: {failure}; the token was not sent.",
+                credential.host, credential.port
+            ));
+            return Err(anyhow!(failure));
+        }
         let url = credential.websocket_url();
         let (stream, _response) = tokio::time::timeout(
             ready_timeout,

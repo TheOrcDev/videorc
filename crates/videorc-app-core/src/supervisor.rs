@@ -1027,6 +1027,7 @@ mod tests {
             token: "t".to_string(),
             admin_token: "a".to_string(),
             pid: 4242,
+            start: Some(7),
             parent_pid: None,
             managed_asset_roots: None,
         }

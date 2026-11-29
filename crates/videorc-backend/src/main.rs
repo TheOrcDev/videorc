@@ -152,6 +152,7 @@ mod room_scene;
 #[cfg(backend_room)]
 mod room_screen;
 mod room_system_audio;
+mod supervisor_http;
 mod supervisor_watch;
 // Plan 168 Phase F: the pet builder (S-F1 to S-F3) and the creator's RPCs (S-F4).
 mod buddy_pet_build;
@@ -825,6 +826,16 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
             "/process/shutdown/prepare",
             post(process_shutdown_prepare_handler),
         )
+        // S4.M1 follow-up: token-free; a client checks this is the backend
+        // before any token goes to this port (`supervisor_http`).
+        .route(
+            videorc_protocol::backend_proof::PROVE_PATH,
+            get(supervisor_http::prove_handler),
+        )
+        .route(
+            videorc_protocol::backend_proof::ADOPT_PATH,
+            post(supervisor_http::adopt_handler),
+        )
         .route(
             "/interruption/lease",
             post(acquire_interruption_lease_handler),
@@ -1314,25 +1325,19 @@ fn handle_supervisor_adopt(role: BackendRole, text: &str) -> Option<ServerRespon
             ));
         }
     };
-    // Only a held session is worth adopting: a backend with none is on its
-    // way out (the orphan-device exit), and the app starts a fresh one.
-    if !supervisor_watch::session_running() {
-        return Some(ServerResponse::ok(
+    // The one rule (`supervisor_http::adopt_if_session`): only a held session
+    // is worth adopting, and adopting is idempotent for one adopter.
+    Some(match supervisor_http::adopt_if_session(params.pid) {
+        Ok(adopted) => ServerResponse::ok(
             command.id,
-            serde_json::json!({ "adopted": false, "sessionRunning": false }),
-        ));
-    }
-    Some(match supervisor_watch::adopt(params.pid) {
-        Ok(()) => {
-            // A second crash is survivable too: the file names the new
-            // supervisor (same credentials).
-            backend_rendezvous::rewrite_adopted(params.pid);
-            ServerResponse::ok(
-                command.id,
-                serde_json::json!({ "adopted": true, "sessionRunning": true }),
-            )
+            serde_json::json!({ "adopted": adopted, "sessionRunning": adopted }),
+        ),
+        Err(supervisor_watch::AdoptRefusal::Final(reason)) => {
+            ServerResponse::error(command.id, "invalid-params", reason)
         }
-        Err(error) => ServerResponse::error(command.id, "invalid-params", error),
+        Err(supervisor_watch::AdoptRefusal::Transient(reason)) => {
+            ServerResponse::error(command.id, "unavailable", reason)
+        }
     })
 }
 
@@ -1353,6 +1358,7 @@ fn backend_bootstrap(state: &AppState) -> BackendBootstrap {
         token: state.token.clone(),
         admin_token: state.admin_token.clone(),
         pid: std::process::id(),
+        start: supervisor_watch::own_start(),
         parent_pid: current_parent_pid(),
         managed_asset_roots: managed_asset_roots(&state.database),
     }

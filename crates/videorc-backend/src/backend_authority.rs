@@ -59,6 +59,11 @@ pub struct BackendBootstrap {
     /// emitting smoke markers, or notifying any renderer.
     pub admin_token: String,
     pub pid: u32,
+    /// This backend's kernel start time (S4.M1 follow-up): the identity the
+    /// token-free proofs bind to, so a client can tell this backend from any
+    /// process holding its port later. `None` where it can't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_pid: Option<u32>,
     /// Where this backend keeps the files the renderer shows by basename
