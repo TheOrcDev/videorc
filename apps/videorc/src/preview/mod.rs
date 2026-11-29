@@ -1388,13 +1388,10 @@ impl Preview {
                 .log(Level::Info, "[preview] the Preview is in its own window");
             // The window opened hidden and draws nothing until it shows
             // (gpui's display link waits for a visible window), so its canvas
-            // can't place the layer yet: place it from the window's viewport
-            // here, where the canvas will (the whole content).
+            // can't place the layer yet: place it below the 28pt drag strip,
+            // where the canvas will place it on its first draw.
             let placed = handle.update(cx, |_, window, cx| {
-                let slot = Bounds {
-                    origin: gpui::point(px(0.), px(0.)),
-                    size: window.viewport_size(),
-                };
+                let slot = floating::video_slot_bounds(window.viewport_size());
                 (slot, macos::geometry_of(window, slot, cx))
             });
             if let Ok((slot, geometry)) = placed {
@@ -1405,6 +1402,22 @@ impl Preview {
         let _ = handle.update(cx, |_, window, _| window.refresh());
         self.reveal_floating(handle, attached, cx);
         cx.notify();
+    }
+
+    /// Re-places the floating native layer from the window's current viewport
+    /// after a programmatic `set_window_frame` + `window.bounds_changed(cx)`.
+    #[cfg(target_os = "macos")]
+    pub fn sync_floating_bounds(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.floating else {
+            return;
+        };
+        let placed = handle.update(cx, |_, window, cx| {
+            let slot = floating::video_slot_bounds(window.viewport_size());
+            (slot, macos::geometry_of(window, slot, cx))
+        });
+        if let Ok((slot, geometry)) = placed {
+            self.place(Host::Floating, slot, geometry);
+        }
     }
 
     /// The output's size changed (a vertical preset, a new profile): the
@@ -1419,12 +1432,11 @@ impl Preview {
         self.conform_floating(cx);
     }
 
-    /// `applyPreviewWindowAspect`: the floating window's drag-resizes lock
-    /// to the output's aspect, and its content conforms to it now
+    /// `applyPreviewWindowAspect`: conforms the floating window so the video
+    /// region below the 28pt drag bar matches the output's aspect
     /// (`conformPreviewWindowToAspect`): the width kept, the height derived,
-    /// or the display's height taken and the width derived (a vertical
-    /// preset makes a portrait window). GPUI's window has its title bar
-    /// above the content, so no strip is inside the video's region.
+    /// or the display's height taken and the width derived (a vertical preset
+    /// makes a portrait window).
     #[cfg(target_os = "macos")]
     fn conform_floating(&self, cx: &mut Context<Self>) {
         use videorc_app_core::desktop::window_frames::{
@@ -1438,18 +1450,23 @@ impl Preview {
             return;
         }
         let ratio = f64::from(width) / f64::from(height);
+        let bar = f64::from(floating::TITLE_BAR_HEIGHT);
         let platform = crate::platform::current();
         let planned = handle.update(cx, |_, window, _| {
-            let min = preview_min_content_size(ratio, 0.0);
-            let locked =
-                platform.lock_content_aspect(window, (f64::from(width), f64::from(height)), min);
+            let min = preview_min_content_size(ratio, bar);
+            // Under FullSizeContentView (`appears_transparent: true`), the
+            // contentView includes the 28pt bar, so AppKit's bar-unaware
+            // `setContentAspectRatio` would exclude the bar height on drags;
+            // apply only the minimum size (`320x208` for 16:9) here and conform
+            // the video area below.
+            let locked = platform.lock_content_aspect(window, (0.0, 0.0), min);
             let viewport = window.viewport_size();
             let content = (
                 f64::from(f32::from(viewport.width)),
                 f64::from(f32::from(viewport.height)),
             );
             let resize = platform.content_room(window).and_then(|room| {
-                conform_content_to_aspect(content, ratio, 0.0, room)
+                conform_content_to_aspect(content, ratio, bar, room)
                     .map(|size| platform.content_resize(window, size).map(|run| (size, run)))
                     .transpose()
             });
@@ -1641,7 +1658,11 @@ fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Preview".into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(
+                    px(floating::TRAFFIC_LIGHT_X),
+                    px(floating::TRAFFIC_LIGHT_Y),
+                )),
             }),
             // A normal window, as Electron's: a panel hides when Videorc
             // goes to the background. Keep on top raises its level.

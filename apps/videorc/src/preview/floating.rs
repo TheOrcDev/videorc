@@ -10,11 +10,14 @@
 //! the first frame, "Preview failed" once the contracts give up. It redraws
 //! when the Preview notifies (its phase or mode changed), never per frame.
 
-use gpui::{App, Context, Entity, WeakEntity, Window, canvas, div, prelude::*};
+use gpui::{
+    App, Bounds, Context, Entity, FontWeight, Pixels, Size, WeakEntity, Window, WindowControlArea,
+    canvas, div, point, prelude::*, px, size,
+};
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
-use videorc_kit::theme::hsla;
-use videorc_kit::tokens::DARK;
+use videorc_kit::theme::{FONT, TypeScale, hsla};
+use videorc_kit::tokens::{DARK, text};
 use videorc_preview::words;
 
 use videorc_app_core::desktop::capture_protection::WindowRole;
@@ -23,6 +26,25 @@ use super::frame::PreviewFrame;
 use super::macos::{self, HostView};
 use super::{Host, Preview, words_card};
 use crate::app::hide::HideFromStream;
+
+/// Compact top drag bar above the floating Preview video (Electron's
+/// `WINDOW_HEADER_HEIGHT.preview` / `PREVIEW_WINDOW_BAR_HEIGHT` in
+/// `apps/desktop/src/main/window-glass.ts:179`). Keeps an outer 960x568
+/// window at an exact 960x540 16:9 video surface on every macOS version.
+pub const TITLE_BAR_HEIGHT: f32 = 28.;
+/// Traffic light origin centered on the 28pt bar (`window-glass.ts:182-189`).
+pub const TRAFFIC_LIGHT_X: f32 = 14.;
+pub const TRAFFIC_LIGHT_Y: f32 = 7.;
+
+/// Video slot rect inside a floating Preview window of size `viewport`,
+/// sitting directly below the 28pt drag bar.
+pub fn video_slot_bounds(viewport: Size<Pixels>) -> Bounds<Pixels> {
+    let top = px(TITLE_BAR_HEIGHT).min(viewport.height);
+    Bounds {
+        origin: point(px(0.), top),
+        size: size(viewport.width, (viewport.height - top).max(px(0.))),
+    }
+}
 
 pub struct FloatingPreview {
     /// The view the layer goes into, or why GPUI could not host one.
@@ -87,11 +109,44 @@ impl FloatingPreview {
 
 impl Render for FloatingPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The video ground is the same in every appearance.
-        let slot = div().size_full().relative().bg(hsla(DARK.video_ground));
+        // The floating Preview stays pinned dark in both themes with a compact
+        // 28pt drag strip above the video surface (matching Electron's
+        // `hiddenInset` + `PREVIEW_WINDOW_BAR_HEIGHT = 28` window layout).
+        let strip = div()
+            .h(px(TITLE_BAR_HEIGHT))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .pl(px(76.))
+            .pr(px(12.))
+            .bg(hsla(DARK.background))
+            .border_b_1()
+            .border_color(hsla(DARK.border))
+            .font_family(FONT)
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .type_scale(text::META)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(DARK.muted_foreground))
+                    .child("Preview"),
+            );
+        let slot = div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .relative()
+            .bg(hsla(DARK.video_ground));
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(DARK.video_ground))
+            .child(strip);
         let Ok(host) = &self.host else {
             // No native view: the honest card, as the docked slot says it.
-            return slot.child(words_card(words::FAILED));
+            return root.child(slot.child(words_card(words::FAILED)));
         };
         let words = self
             .preview
@@ -113,9 +168,46 @@ impl Render for FloatingPreview {
             .left_0()
             .size_full(),
         );
-        match words {
+        let slot = match words {
             Some(words) => slot.child(words_card(words)),
             None => slot,
-        }
+        };
+        root.child(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videorc_app_core::desktop::window_frames::{
+        conform_content_to_aspect, preview_min_content_size,
+    };
+
+    #[test]
+    fn video_slot_bounds_sits_below_28pt_title_bar() {
+        let slot = video_slot_bounds(size(px(960.), px(568.)));
+        assert_eq!(slot.origin, point(px(0.), px(28.)));
+        assert_eq!(slot.size, size(px(960.), px(540.)));
+
+        let collapsed = video_slot_bounds(size(px(320.), px(10.)));
+        assert_eq!(collapsed.origin, point(px(0.), px(10.)));
+        assert_eq!(collapsed.size, size(px(320.), px(0.)));
+    }
+
+    #[test]
+    fn landscape_and_portrait_conform_reserve_28pt_strip() {
+        let bar = f64::from(TITLE_BAR_HEIGHT);
+        assert_eq!(preview_min_content_size(16.0 / 9.0, bar), (320.0, 208.0));
+        assert_eq!(
+            conform_content_to_aspect((960.0, 568.0), 16.0 / 9.0, bar, 900.0),
+            None
+        );
+
+        let portrait = conform_content_to_aspect((960.0, 568.0), 9.0 / 16.0, bar, 880.0)
+            .expect("portrait conform should resize from landscape");
+        assert_eq!(portrait, (479.0, 880.0));
+        let slot = video_slot_bounds(size(px(portrait.0 as f32), px(portrait.1 as f32)));
+        assert_eq!(slot.origin, point(px(0.), px(28.)));
+        assert_eq!(slot.size, size(px(479.), px(852.)));
     }
 }
