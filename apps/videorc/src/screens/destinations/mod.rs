@@ -15,6 +15,7 @@ mod schedule;
 mod stream_report;
 mod thumbnail;
 mod upcoming;
+mod upcoming_dialogs;
 mod watchdog;
 mod x_details;
 mod x_live;
@@ -133,6 +134,19 @@ pub struct DestinationsPanel {
     /// Disconnect confirm (P720); platform while the dialog is open.
     disconnect_confirm: DialogHandle,
     disconnect_platform: Option<String>,
+    /// Upcoming's Upcoming/Past tabs, each event's Fix time run, and its
+    /// three questions (`upcoming_dialogs.rs`).
+    upcoming_view: upcoming::UpcomingView,
+    repairs: upcoming::Repairs,
+    cancel_target: Option<videorc_app_core::livestream::scheduled::Event>,
+    cancel_dialog: DialogHandle,
+    recovering: Option<upcoming_dialogs::Recovering>,
+    recover_dialog: DialogHandle,
+    starting: Option<upcoming_dialogs::Starting>,
+    start_dialog: DialogHandle,
+    /// One of the three questions' answers runs: its button is off at once,
+    /// before the request is spawned, so a double-click sends one.
+    question_busy: bool,
     category_picker: Option<category::CategoryPicker>,
     thumbnail_field: thumbnail::Field,
     schedule: Option<schedule::ScheduleEditor>,
@@ -284,6 +298,15 @@ impl DestinationsPanel {
             thumbnail_field: thumbnail::Field::default(),
             schedule: None,
             x_live_edit: None,
+            upcoming_view: upcoming::UpcomingView::default(),
+            repairs: upcoming::Repairs::new(),
+            cancel_target: None,
+            cancel_dialog: DialogHandle::new(false),
+            recovering: None,
+            recover_dialog: DialogHandle::new(false),
+            starting: None,
+            start_dialog: DialogHandle::new(false),
+            question_busy: false,
         };
         panel.rebuild_from_studio();
         panel
@@ -1426,6 +1449,9 @@ impl Render for DestinationsPanel {
         let disconnect = self.disconnect_dialog(window, cx);
         let clear_key = self.clear_key_dialog(cx);
         let schedule = self.schedule_dialog(window, cx);
+        let cancel_event = self.cancel_dialog_element(cx);
+        let recover_event = self.recover_dialog_element(cx);
+        let start_event = self.start_dialog_element(window, cx);
 
         div()
             .id("destinations-page")
@@ -1445,5 +1471,8 @@ impl Render for DestinationsPanel {
             .child(disconnect)
             .child(clear_key)
             .child(schedule)
+            .child(cancel_event)
+            .child(recover_event)
+            .child(start_event)
     }
 }

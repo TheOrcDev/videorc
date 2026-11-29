@@ -42,6 +42,25 @@ pub struct EventError {
     pub message: String,
 }
 
+/// One saved time that the platform has wrong (`times.repair`): a start or
+/// an end sent with older time zone rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TimeRepair {
+    /// `"start"` or `"end"`.
+    pub part: String,
+    pub platform_utc: String,
+    /// What the typed wall time is today; `None` when it no longer exists.
+    pub corrected_utc: Option<String>,
+}
+
+/// `ScheduledStreamEvent.times` (the part Upcoming reads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EventTimes {
+    pub repair: Option<TimeRepair>,
+}
+
 /// `ScheduledStreamEvent` (the fields Upcoming reads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -63,6 +82,7 @@ pub struct Event {
     pub thumbnail_state: Option<String>,
     pub error: Option<EventError>,
     pub last_synced_at: Option<String>,
+    pub times: Option<EventTimes>,
 }
 
 impl Event {
@@ -224,6 +244,115 @@ pub fn can_edit(event: &Event) -> bool {
         && event.preparation.is_none()
         && event.operation_state.as_deref() != Some("pending")
         && matches!(event.lifecycle.as_str(), "draft" | "scheduled" | "unknown")
+}
+
+/// `formatLocal(at, LOCAL_DATE_TIME)`: what `Date#toLocaleString()` showed in
+/// en-US ("12/15/2026, 10:00:00 AM"), in this computer's zone; the given
+/// text when it is not a time.
+pub fn local_date_time(at: &str) -> String {
+    match DateTime::parse_from_rfc3339(at) {
+        Ok(time) => time
+            .with_timezone(&chrono::Local)
+            .format("%-m/%-d/%Y, %-I:%M:%S %p")
+            .to_string(),
+        Err(_) => at.to_string(),
+    }
+}
+
+/// Use for Go Live's lock (`isSessionActive`, use-studio.tsx): a recording or
+/// livestream runs, starts or stops, or a Show's room is open. The Clips ring
+/// alone, a replay-only session, is no session.
+pub fn use_for_go_live_locked(session: &crate::studio::SessionView, show_open: bool) -> bool {
+    super::setup::session_locks_setup(session) || show_open
+}
+
+/// What a start repair offers (`ScheduledStartRepairView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairAction {
+    /// "Fix time": send the saved metadata again, the backend resolves it.
+    Fix,
+    /// "Edit…": the typed time no longer exists, so the person picks one.
+    Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartRepair {
+    pub line: String,
+    pub action: RepairAction,
+}
+
+fn can_be_repaired(event: &Event) -> bool {
+    event.preparation.is_none()
+        && !event.create_uncertain
+        && event.operation_state.as_deref() != Some("needs-reconciliation")
+        && matches!(event.lifecycle.as_str(), "draft" | "scheduled")
+}
+
+fn off_by(milliseconds: i64) -> String {
+    let minutes = (milliseconds as f64 / 60_000.0).round() as i64;
+    if minutes == 60 {
+        "an hour".to_string()
+    } else if minutes % 60 == 0 {
+        format!("{} hours", minutes / 60)
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// `scheduledStartRepair`: a YouTube or X time sent with older time zone
+/// rules, and its one-click fix. `None` when the times are right, the event
+/// is not on the platform yet, or it is busy or over.
+pub fn start_repair(event: &Event) -> Option<StartRepair> {
+    let repair = event.times.as_ref()?.repair.as_ref()?;
+    event.provider_event_id.as_ref()?;
+    if !can_be_repaired(event) {
+        return None;
+    }
+    let platform = provider_label(event.provider());
+    let which = if repair.part == "end" {
+        "End time"
+    } else {
+        "Time"
+    };
+    let Some(corrected) = repair.corrected_utc.as_deref() else {
+        let typed = if repair.part == "end" {
+            event
+                .requested
+                .planned_end_local
+                .clone()
+                .unwrap_or_default()
+        } else {
+            event.requested.local_start.clone()
+        };
+        return Some(StartRepair {
+            line: format!(
+                "{which} is off on {platform}, and {} no longer exists there",
+                typed.replace('T', " ")
+            ),
+            action: RepairAction::Edit,
+        });
+    };
+    let at = |text: &str| {
+        DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|t| t.timestamp_millis())
+    };
+    let off = (at(&repair.platform_utc)? - at(corrected)?).abs();
+    Some(StartRepair {
+        line: format!("{which} is {} off on {platform}", off_by(off)),
+        action: RepairAction::Fix,
+    })
+}
+
+/// "Fix time": the saved metadata sent again unchanged through the scheduled
+/// update; the backend resolves the typed wall time with today's rules.
+pub fn start_repair_params(event: &Event) -> Value {
+    json!({
+        "eventId": event.id,
+        "expectedRevision": event.revision,
+        "accountId": event.account_id,
+        "metadata": event.requested,
+    })
 }
 
 /// The row offers Recover.
@@ -1015,5 +1144,143 @@ mod tests {
             json!(["youtube", "twitch"])
         );
         assert_eq!(config["streaming"]["mode"], json!("multi"));
+    }
+
+    fn stale(provider: &str) -> Event {
+        Event {
+            provider_event_id: Some("yt-1".into()),
+            account_id: Some("channel".into()),
+            revision: json!(3),
+            times: Some(EventTimes {
+                repair: Some(TimeRepair {
+                    part: "start".into(),
+                    platform_utc: "2026-12-15T18:00:00Z".into(),
+                    corrected_utc: Some("2026-12-15T17:00:00Z".into()),
+                }),
+            }),
+            requested: Requested {
+                local_start: "2026-12-15T10:00".into(),
+                time_zone: "America/Vancouver".into(),
+                ..event(provider, "scheduled").requested
+            },
+            ..event(provider, "scheduled")
+        }
+    }
+
+    #[test]
+    fn a_start_sent_with_older_rules_says_how_far_off_and_resends_the_typed_time() {
+        let repair = start_repair(&stale("youtube")).expect("a repair");
+        assert_eq!(repair.line, "Time is an hour off on YouTube");
+        assert_eq!(repair.action, RepairAction::Fix);
+        assert_eq!(
+            start_repair(&stale("x")).expect("x repair").line,
+            "Time is an hour off on X"
+        );
+        let params = start_repair_params(&stale("youtube"));
+        assert_eq!(params["eventId"], stale("youtube").id);
+        assert_eq!(params["expectedRevision"], json!(3));
+        assert_eq!(params["accountId"], "channel");
+        assert_eq!(params["metadata"]["localStart"], "2026-12-15T10:00");
+    }
+
+    #[test]
+    fn an_x_end_that_alone_is_off_and_a_time_that_no_longer_exists() {
+        let mut end_only = stale("x");
+        end_only.times = Some(EventTimes {
+            repair: Some(TimeRepair {
+                part: "end".into(),
+                platform_utc: "2027-11-07T10:30:00Z".into(),
+                corrected_utc: Some("2027-11-07T09:30:00Z".into()),
+            }),
+        });
+        assert_eq!(
+            start_repair(&end_only).expect("end").line,
+            "End time is an hour off on X"
+        );
+        let mut gone = stale("youtube");
+        gone.times = Some(EventTimes {
+            repair: Some(TimeRepair {
+                part: "start".into(),
+                platform_utc: "2026-12-15T18:00:00Z".into(),
+                corrected_utc: None,
+            }),
+        });
+        let repair = start_repair(&gone).expect("gone");
+        assert_eq!(
+            repair.line,
+            "Time is off on YouTube, and 2026-12-15 10:00 no longer exists there"
+        );
+        assert_eq!(repair.action, RepairAction::Edit);
+    }
+
+    #[test]
+    fn the_repair_stays_quiet_when_the_time_is_right_or_the_event_is_busy_or_over() {
+        assert!(start_repair(&event("youtube", "scheduled")).is_none());
+        let mut draft = stale("youtube");
+        draft.provider_event_id = None;
+        draft.lifecycle = "draft".into();
+        assert!(start_repair(&draft).is_none());
+        let mut live = stale("youtube");
+        live.lifecycle = "live".into();
+        assert!(start_repair(&live).is_none());
+        let mut uncertain = stale("youtube");
+        uncertain.create_uncertain = true;
+        assert!(start_repair(&uncertain).is_none());
+        let mut reconciling = stale("youtube");
+        reconciling.operation_state = Some("needs-reconciliation".into());
+        assert!(start_repair(&reconciling).is_none());
+    }
+
+    #[test]
+    fn a_platform_time_reads_as_a_local_date_time_and_other_text_is_kept() {
+        let shown = local_date_time("2026-12-15T10:00:00Z");
+        // en-US `toLocaleString()`: "12/15/2026, 11:00:00 AM" in some zone.
+        assert!(
+            shown.starts_with("12/15/2026, ")
+                || shown.starts_with("12/14/2026, ")
+                || shown.starts_with("12/16/2026, "),
+            "{shown}"
+        );
+        assert!(shown.ends_with("AM") || shown.ends_with("PM"), "{shown}");
+        assert_eq!(local_date_time("not a time"), "not a time");
+    }
+
+    fn session_with(
+        state: videorc_protocol::RecordingState,
+        replay_only: bool,
+        start_pending: bool,
+    ) -> crate::studio::SessionView {
+        use crate::studio::session::initial_status;
+        use crate::studio::test_support::{ready_snapshot, set_status};
+        let mut snapshot = ready_snapshot();
+        set_status(
+            &mut snapshot,
+            videorc_protocol::RecordingStatus {
+                state,
+                replay_only,
+                session_id: Some("s".into()),
+                ..initial_status()
+            },
+        );
+        snapshot.session.start_pending = start_pending;
+        snapshot.session
+    }
+
+    #[test]
+    fn use_for_go_live_locks_for_a_take_a_start_in_flight_or_a_show_but_not_the_clips_ring() {
+        use videorc_protocol::RecordingState;
+        let idle = session_with(RecordingState::Idle, false, false);
+        assert!(!use_for_go_live_locked(&idle, false));
+        // The Clips ring alone: a replay-only recording session.
+        let ring = session_with(RecordingState::Recording, true, false);
+        assert!(!use_for_go_live_locked(&ring, false));
+        let take = session_with(RecordingState::Recording, false, false);
+        assert!(use_for_go_live_locked(&take, false));
+        let starting = session_with(RecordingState::Idle, false, true);
+        assert!(
+            use_for_go_live_locked(&starting, false),
+            "a start in flight"
+        );
+        assert!(use_for_go_live_locked(&idle, true), "a Show's room is open");
     }
 }
