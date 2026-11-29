@@ -771,6 +771,8 @@ struct Inner {
     smoke_live_sources_override: Option<live_sources::LiveSourcesView>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
+    #[cfg(debug_assertions)]
+    smoke_camera_reason_override: Option<String>,
     announced_returns: Vec<String>,
     /// S1.6b part 5b: the caption service's status, and the camera's
     /// low-light compensation with its reads.
@@ -1122,6 +1124,8 @@ impl<B: StudioBackend> Studio<B> {
             smoke_live_sources_override: None,
             live_due: None,
             source_reasons: [None, None, None],
+            #[cfg(debug_assertions)]
+            smoke_camera_reason_override: None,
             announced_returns: Vec::new(),
             captions_status: None,
             captions_skip: None,
@@ -3356,6 +3360,16 @@ impl<B: StudioBackend> Studio<B> {
             .unwrap_or_else(|| inner.live_sources.view.clone());
         #[cfg(not(debug_assertions))]
         let live_sources = inner.live_sources.view.clone();
+        #[cfg(debug_assertions)]
+        let source_reasons = {
+            let mut reasons = inner.source_reasons.clone();
+            if let Some(reason) = inner.smoke_camera_reason_override.clone() {
+                reasons[1] = Some(reason);
+            }
+            reasons
+        };
+        #[cfg(not(debug_assertions))]
+        let source_reasons = inner.source_reasons.clone();
         let session = &inner.session;
         StudioSnapshot {
             connection: inner.connection.clone(),
@@ -3387,7 +3401,7 @@ impl<B: StudioBackend> Studio<B> {
             record_latency: inner.latency.last.clone(),
             scenes: inner.scenes_view(),
             live_sources,
-            source_reasons: inner.source_reasons.clone(),
+            source_reasons,
             captions_status: inner.captions_status.clone(),
             captions_suppressed_for_session: match &inner.captions_skip {
                 Some(CaptionsSkip::NextStart) => true,

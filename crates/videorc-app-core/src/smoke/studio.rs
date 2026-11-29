@@ -96,6 +96,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-watchdog-seed",
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
+    #[cfg(debug_assertions)]
+    "studio-camera-state-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1039,6 +1041,17 @@ impl StudioSmoke {
         self.studio.seed_live_sources_for_smoke(view);
         Ok(json!({ "seeded": !cleared, "cleared": cleared }))
     }
+
+    #[cfg(debug_assertions)]
+    fn camera_state_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::sources_section::SmokeCameraStateSeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-camera-state-seed payload did not read: {error}")
+            })?;
+        let cleared = seed.clear;
+        self.studio.seed_camera_state_for_smoke(seed);
+        Ok(json!({ "seeded": !cleared, "cleared": cleared }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1262,6 +1275,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-watchdog-seed" => self.watchdog_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-live-sources-seed" => self.live_sources_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-camera-state-seed" => self.camera_state_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

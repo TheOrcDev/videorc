@@ -422,11 +422,11 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P248 | "Camera" picker ("Off") | Switches camera live; Off sticks | `renderer/components/studio/quick-settings.tsx:92` | [x] | [ ] | [ ] |
 | P249 | "Open Sources" cog | Opens Sources page | `renderer/components/studio/quick-settings.tsx:89` | [x] | [ ] | [ ] |
-| P250 | Camera switch status | Preparing/unavailable/check line | `renderer/components/studio/quick-settings.tsx:87` | [ ] | [ ] | [ ] |
-| P251 | Stand-in line | Another camera stands in for missing pick | `renderer/components/studio/quick-settings.tsx:239` | [ ] | [ ] | [ ] |
+| P250 | Camera switch status | Preparing/unavailable/check line | `renderer/components/studio/quick-settings.tsx:87` | [x] | [ ] | [ ] |
+| P251 | Stand-in line | Another camera stands in for missing pick | `renderer/components/studio/quick-settings.tsx:239` | [x] | [ ] | [ ] |
 | P252 | "Background" row (thumbnail · value) | Opens camera background popover *(all; effects disabled Win/Linux (apps/desktop/src/renderer/src/lib/camera-background-view.ts:108))* | `renderer/components/camera-background/camera-background-popover.tsx:81` | [x] | [ ] | [ ] |
-| P253 | Background stage warning line | Effect stage covering or can't run | `renderer/components/studio/quick-settings.tsx:284` | [ ] | [ ] | [ ] |
-| P254 | System effect info line | macOS Video Effects / Windows Studio Effects altering camera *(macOS + Windows)* | `renderer/components/studio/quick-settings.tsx:254` | [ ] | [ ] | n/a |
+| P253 | Background stage warning line | Effect stage covering or can't run | `renderer/components/studio/quick-settings.tsx:284` | [x] | [ ] | [ ] |
+| P254 | System effect info line | macOS Video Effects / Windows Studio Effects altering camera *(macOS + Windows)* | `renderer/components/studio/quick-settings.tsx:254` | [x] | [ ] | n/a |
 | P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [x] | [ ] | [ ] |
 | P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [ ] | [ ] |
 
@@ -434,13 +434,13 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P257 | "What viewers see" live viewer | Live camera picture with effect | `renderer/components/camera-background/camera-background-picker.tsx:43` | [ ] | [ ] | [ ] |
-| P258 | Tiles "Off", "Slight blur", "Strong blur" | Choose blur *(macOS only enabled (camera-background-view.ts:108))* | `renderer/lib/camera-background-view.ts:212` | [ ] | [ ] | [ ] |
-| P259 | Image tiles + "Choose…" | Pick background image; opens "Choose an image" dialog *(macOS only enabled)* | `renderer/components/camera-background/camera-background-tiles.tsx:109` | [ ] | [ ] | [ ] |
-| P260 | "Green screen", "Blue screen" | Screen-colour backgrounds *(macOS only enabled)* | `renderer/lib/camera-background-view.ts:224` | [ ] | [ ] | [ ] |
-| P261 | Blur caveat line | Blur limitations note | `renderer/components/camera-background/camera-background-picker.tsx:61` | [ ] | [ ] | [ ] |
-| P262 | Lock line + "Settings" | Opens Scene page Background section | `renderer/components/camera-background/camera-background-picker.tsx:69` | [ ] | [ ] | [ ] |
-| P263 | Dialog "Choose an image" | Grid of background images | `renderer/components/camera-background/camera-background-image-dialog.tsx:43` | [ ] | [ ] | [ ] |
+| P257 | "What viewers see" live viewer | Live camera picture with effect | `renderer/components/camera-background/camera-background-picker.tsx:43` | [x] | [ ] | [ ] |
+| P258 | Tiles "Off", "Slight blur", "Strong blur" | Choose blur *(macOS only enabled (camera-background-view.ts:108))* | `renderer/lib/camera-background-view.ts:212` | [x] | [ ] | [ ] |
+| P259 | Image tiles + "Choose…" | Pick background image; opens "Choose an image" dialog *(macOS only enabled)* | `renderer/components/camera-background/camera-background-tiles.tsx:109` | [x] | [ ] | [ ] |
+| P260 | "Green screen", "Blue screen" | Screen-colour backgrounds *(macOS only enabled)* | `renderer/lib/camera-background-view.ts:224` | [x] | [ ] | [ ] |
+| P261 | Blur caveat line | Blur limitations note | `renderer/components/camera-background/camera-background-picker.tsx:61` | [x] | [ ] | [ ] |
+| P262 | Lock line + "Settings" | Opens Scene page Background section | `renderer/components/camera-background/camera-background-picker.tsx:69` | [x] | [ ] | [ ] |
+| P263 | Dialog "Choose an image" | Grid of background images | `renderer/components/camera-background/camera-background-image-dialog.tsx:43` | [x] | [ ] | [ ] |
 
 ### Source switch status (source-switch-status.tsx)
 

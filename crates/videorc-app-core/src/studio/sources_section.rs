@@ -17,6 +17,8 @@
 //! The choice itself is [`super::source_actions`]; the Background's pick is
 //! [`super::Studio::apply_camera_background`].
 
+#[cfg(debug_assertions)]
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use videorc_protocol::{CameraBackgroundStatus, CameraSystemEffect, CameraSystemEffectProvider};
 
@@ -245,6 +247,36 @@ pub fn camera_background_line(
     })
 }
 
+/// Debug-only smoke seed (`studio-camera-state-seed`): fake Quick Settings
+/// camera switch reason (`P250`) and `preview_camera` telemetry (`P253`, `P254`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeCameraStateSeed {
+    pub camera_reason: Option<String>,
+    pub preview_camera: Option<Value>,
+    pub clear: bool,
+}
+
+#[cfg(debug_assertions)]
+impl<B: StudioBackend> Studio<B> {
+    /// Debug-only smoke seam (`studio-camera-state-seed`): override or clear
+    /// the camera switch reason and preview-camera effects telemetry.
+    pub fn seed_camera_state_for_smoke(&self, seed: SmokeCameraStateSeed) {
+        if seed.clear {
+            self.lock().smoke_camera_reason_override = None;
+            self.telemetry
+                .send_modify(|telemetry| telemetry.preview_camera = None);
+            self.publish();
+            return;
+        }
+        self.lock().smoke_camera_reason_override = seed.camera_reason;
+        self.telemetry
+            .send_modify(|telemetry| telemetry.preview_camera = seed.preview_camera);
+        self.publish();
+    }
+}
+
 impl SourcesSectionView {
     /// `useStudioSources` and `QuickSettings`, over the Studio's snapshot
     /// and the camera's preview status.
@@ -465,5 +497,64 @@ mod tests {
     fn the_chat_door_counts_only_while_chat_is_on_air() {
         assert_eq!(chat_door_new_label(false, true, 3), None);
         assert_eq!(chat_door_new_label(true, true, 3).as_deref(), Some("3 new"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn smoke_seed_sets_and_clears_camera_reason_and_preview_effects() {
+        use std::sync::Arc;
+
+        use crate::studio::StudioConfig;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        let seed: SmokeCameraStateSeed = serde_json::from_value(json!({
+            "cameraReason": "Checking source…",
+            "previewCamera": {
+                "state": "live",
+                "systemEffect": {
+                    "provider": "macos-video-effects",
+                    "backgroundBlur": true,
+                    "backgroundReplacement": false,
+                    "studioLight": false,
+                    "turnedOffByVideorc": false
+                },
+                "cameraBackground": {
+                    "mode": "blur",
+                    "state": "cover",
+                    "processedFrames": 10,
+                    "coverFrames": 90,
+                    "coverForMs": 2500
+                }
+            }
+        }))
+        .expect("smoke camera state seed");
+        studio.seed_camera_state_for_smoke(seed);
+
+        let snap = studio.snapshot();
+        let telemetry = studio.telemetry().borrow().clone();
+        let view = SourcesSectionView::from_snapshot(&snap, &telemetry, &SourcesExtras::default());
+        assert_eq!(
+            view.camera.row.status.as_ref().map(|s| s.message.as_str()),
+            Some("Checking source…")
+        );
+        assert_eq!(
+            view.camera.background_stage.as_deref(),
+            Some(
+                "Background is catching up. Viewers see your whole camera blurred until it's back."
+            )
+        );
+        assert!(view.camera.system_effect.is_some());
+
+        studio.seed_camera_state_for_smoke(SmokeCameraStateSeed {
+            clear: true,
+            ..SmokeCameraStateSeed::default()
+        });
+        let snap = studio.snapshot();
+        let telemetry = studio.telemetry().borrow().clone();
+        let view = SourcesSectionView::from_snapshot(&snap, &telemetry, &SourcesExtras::default());
+        assert!(view.camera.row.status.is_none());
+        assert!(view.camera.background_stage.is_none());
+        assert!(view.camera.system_effect.is_none());
     }
 }

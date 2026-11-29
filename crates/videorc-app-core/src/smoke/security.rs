@@ -308,6 +308,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // (`P264`-`P267`). Compiled out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
+    // Debug-only parity/smoke seam: seeds fake camera switch reason and
+    // preview-camera effects telemetry (`P250`, `P253`, `P254`). Compiled out
+    // of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-camera-state-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

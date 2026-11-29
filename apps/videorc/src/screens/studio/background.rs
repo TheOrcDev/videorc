@@ -8,11 +8,12 @@
 //! [`tile_label`]).
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Image, ImageFormat, ImageSource, ObjectFit, RenderImage,
-    SharedString, Window, div, img, prelude::*, px,
+    AnyElement, App, Div, FontWeight, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit,
+    RenderImage, SharedString, Window, div, img, prelude::*, px,
 };
 use videorc_app_core::studio::camera_background_art::{Art, BlurStrength, choice_art};
 use videorc_app_core::studio::camera_background_view::{
@@ -20,7 +21,9 @@ use videorc_app_core::studio::camera_background_view::{
     SETTINGS_BUTTON, WHAT_VIEWERS_SEE_LABEL, lock_line,
 };
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::chrome::focus_ring;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::media_card::MediaCard;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::theme::{TypeScale, faded_over, hsla, with_alpha};
@@ -195,47 +198,89 @@ struct Tile {
     art: Option<Art>,
 }
 
-/// Draws one tile. `on_pick` runs when it is free and clicked.
-fn background_tile(
+type TilePick = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Focusable background tile element so keyboard Tab reaches every tile and
+/// Enter/Space activates it like Electron's button tiles.
+#[derive(IntoElement)]
+struct BackgroundTile {
     tile: Tile,
-    t: &Theme,
-    on_pick: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let Tile {
-        id,
-        label,
-        selected,
-        disabled,
-        art,
-    } = tile;
-    let choose = art.is_none();
-    let mut face = div()
-        .id(id.clone())
-        .role(gpui::Role::Button)
-        .aria_label(label.clone())
-        .aria_toggled(if selected {
-            gpui::Toggled::True
-        } else {
-            gpui::Toggled::False
-        })
-        .group(id.clone())
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .min_w_0()
-        .child(tile_card(
-            SharedString::from(format!("{id}-card")),
-            art.as_ref(),
+    t: &'static Theme,
+    on_pick: TilePick,
+}
+
+impl RenderOnce for BackgroundTile {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Tile {
+            id,
+            label,
             selected,
             disabled,
-            id,
-            t,
-        ))
-        .child(tile_label(label, selected, disabled, choose, t));
-    if !disabled {
-        face = face.on_click(move |_, window, cx| on_pick(window, cx));
+            art,
+        } = self.tile;
+        let t = self.t;
+        let choose = art.is_none();
+        let focus_id = SharedString::from(format!("{id}-focus"));
+        let focus = window
+            .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let focused = !disabled && focus.is_focused(window);
+        let mut face = div()
+            .id(id.clone())
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_toggled(if selected {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .group(id.clone())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .min_w_0()
+            .rounded(px(radius::ROW))
+            .when(focused, |face| face.shadow(vec![focus_ring(t)]))
+            .child(tile_card(
+                SharedString::from(format!("{id}-card")),
+                art.as_ref(),
+                selected,
+                disabled,
+                id,
+                t,
+            ))
+            .child(tile_label(label, selected, disabled, choose, t));
+        if !disabled {
+            let click_pick = self.on_pick.clone();
+            let key_pick = self.on_pick;
+            face = face
+                .track_focus(&focus)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| click_pick(window, cx))
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        key_pick(window, cx);
+                    }
+                });
+        }
+        face
     }
-    face.into_any_element()
+}
+
+/// Draws one tile. `on_pick` runs when it is free and clicked or activated.
+fn background_tile(
+    tile: Tile,
+    t: &'static Theme,
+    on_pick: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    BackgroundTile {
+        tile,
+        t,
+        on_pick: Rc::new(on_pick),
+    }
+    .into_any_element()
 }
 
 /// Grouped tiles for the popover or the Choose-image dialog.
@@ -249,7 +294,7 @@ pub fn tiles_grid(
     choose_image: bool,
     compact_choose: bool,
     columns: u16,
-    t: &Theme,
+    t: &'static Theme,
     on_choose: impl Fn(ChoiceId, &mut Window, &mut App) + Clone + 'static,
     on_choose_image: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
@@ -307,7 +352,7 @@ pub fn tiles_grid(
 pub fn image_tiles(
     choices: &[Choice],
     selected: Option<&ChoiceId>,
-    t: &Theme,
+    t: &'static Theme,
     on_choose: impl Fn(ChoiceId, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let mut grid = div().grid().grid_cols(4).gap(px(8.));
@@ -371,7 +416,7 @@ fn viewer(frame: Option<Arc<RenderImage>>, fallback: &Art, t: &Theme) -> AnyElem
                 .py(px(2.))
                 .type_scale(text::LABEL)
                 .text_color(hsla(t.video_ground_foreground))
-                .child(WHAT_VIEWERS_SEE_LABEL),
+                .child(static_text(WHAT_VIEWERS_SEE_LABEL)),
         )
         .into_any_element()
 }
@@ -388,7 +433,7 @@ pub fn picker_body(
     choices: &[Choice],
     selected: Option<&ChoiceId>,
     frame: Option<Arc<RenderImage>>,
-    t: &Theme,
+    t: &'static Theme,
     on_choose: impl Fn(ChoiceId, &mut Window, &mut App) + Clone + 'static,
     on_choose_image: impl Fn(&mut Window, &mut App) + Clone + 'static,
     on_settings: impl Fn(&mut Window, &mut App) + 'static,
@@ -428,7 +473,7 @@ pub fn picker_body(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(BLUR_CAVEAT),
+                .child(static_text(BLUR_CAVEAT)),
         );
     }
     body.child(
@@ -442,12 +487,9 @@ pub fn picker_body(
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
             .child(icon(IconName::LockKey, 14., hsla(t.muted_foreground)))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(lock_line(Some(crate::app::hotkeys::node_platform()))),
-            )
+            .child(div().min_w_0().flex_1().child(static_text(lock_line(Some(
+                crate::app::hotkeys::node_platform(),
+            )))))
             .child(
                 Button::new("camera-background-settings")
                     .label(SETTINGS_BUTTON)

@@ -646,3 +646,33 @@ test('an optional command step that throws is skipped, a plain one still fails, 
     {}
   )
 })
+
+test('a row spec with id pins the exact node when another control shares its label', () => {
+  const tree = {
+    role: 'window',
+    children: [
+      { id: 'Shell::settings', role: 'button', label: 'Settings', actions: [] },
+      { id: 'camera-background-settings', role: 'button', label: 'Settings', actions: ['focus'] }
+    ]
+  }
+  const [verdict] = buildVerdicts({
+    rows: [
+      {
+        row: 'P262',
+        title: '"Settings" button',
+        kind: 'control',
+        states: ['popover'],
+        id: 'camera-background-settings',
+        label: '^Settings$',
+        role: 'button'
+      }
+    ],
+    readState: () => ({
+      nodes: collectNodes(tree),
+      result: { tabWalk: ['button Off', 'button Settings'] },
+      shots: { dark: true, light: true, contrast: true }
+    })
+  })
+  assert.equal(verdict.verdict, 'PASS')
+  assert.equal(verdict.tab, 'reached')
+})
