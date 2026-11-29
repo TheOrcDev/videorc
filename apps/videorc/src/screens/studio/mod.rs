@@ -1102,6 +1102,10 @@ impl Render for StudioPage {
             let view_height = f32::from(self.scroll.bounds().size.height);
             let widest =
                 (view_height > 0.).then(|| (view_height - 2. * size::GUTTER).max(120.) * aspect);
+            let closed_card = self.closed_card(window, cx);
+            let has_closed_card = closed_card.is_some();
+            let corner_ground =
+                stage_corner_ground(slot_share, theme.glass_solid, theme.video_ground);
             div()
                 .flex()
                 .justify_center()
@@ -1114,19 +1118,24 @@ impl Render for StudioPage {
                         .flex()
                         .justify_center()
                         .rounded(px(radius::PANEL))
-                        .bg(hsla(theme.video_ground))
-                        .child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .w(relative(slot_share))
-                                .aspect_ratio(slot_aspect)
-                                .child(Preview::docked_slot(&self.preview, cx)),
-                        )
+                        // While the closed card owns the stage, skip the dark
+                        // video ground and docked slot beneath it so neither
+                        // black antialiasing fringes nor a native-view cutout
+                        // leak around its rounded corners.
+                        .when(!has_closed_card, |stage| {
+                            stage.bg(hsla(theme.video_ground)).child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .w(relative(slot_share))
+                                    .aspect_ratio(slot_aspect)
+                                    .child(Preview::docked_slot(&self.preview, corner_ground, cx)),
+                            )
+                        })
                         // P135: over the slot's "Opening preview…" until the
                         // first frame (`preview-stage.tsx:373-380`).
                         .child(self.preview_startup.clone())
-                        .children(self.closed_card(window, cx)),
+                        .children(closed_card),
                 )
                 .into_any_element()
         };
@@ -1325,5 +1334,42 @@ impl StudioPage {
             })),
             other => Err(format!("No room switch is called {other:?}.")),
         }
+    }
+}
+
+/// Colour painted around the docked slot's rounded corners on macOS: the page
+/// ground when the slot fills the stage, or the stage's dark video ground when
+/// a portrait slot is pillarboxed inside the 16:9 stage.
+fn stage_corner_ground(
+    slot_share: f32,
+    page_ground: videorc_kit::tokens::Color,
+    video_ground: videorc_kit::tokens::Color,
+) -> videorc_kit::tokens::Color {
+    if slot_share < 1.0 {
+        video_ground
+    } else {
+        page_ground
+    }
+}
+
+#[cfg(test)]
+mod stage_corner_tests {
+    use super::stage_corner_ground;
+    use videorc_kit::tokens::{DARK, LIGHT};
+
+    #[test]
+    fn landscape_slot_uses_page_ground_and_portrait_slot_uses_video_ground() {
+        assert_eq!(
+            stage_corner_ground(1.0, LIGHT.glass_solid, LIGHT.video_ground),
+            LIGHT.glass_solid
+        );
+        assert_eq!(
+            stage_corner_ground(1.0, DARK.glass_solid, DARK.video_ground),
+            DARK.glass_solid
+        );
+        assert_eq!(
+            stage_corner_ground(0.32, LIGHT.glass_solid, LIGHT.video_ground),
+            LIGHT.video_ground
+        );
     }
 }
