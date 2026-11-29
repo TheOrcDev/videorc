@@ -23,12 +23,20 @@ use gpui::{Action, App, Context, InteractiveElement, KeyBinding, Subscription, W
 actions!(videorc_tab_focus, [FocusNextControl, FocusPrevControl]);
 
 const CONTEXT: &str = "TabRoot";
+/// gpui-base's key context for its text inputs.
+const INPUT_CONTEXT: &str = "Input";
 
 /// Binds the two keys; once, before a window opens.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", FocusNextControl, Some(CONTEXT)),
         KeyBinding::new("shift-tab", FocusPrevControl, Some(CONTEXT)),
+        // A text field is a Tab stop, not a trap (WCAG 2.1.2): gpui-base binds
+        // Tab to indent inside a multiline input, which would keep the focus
+        // (and insert a tab) where Electron's textarea lets it leave. Bound
+        // after the kit's own keys, so this one wins in the same context.
+        KeyBinding::new("tab", FocusNextControl, Some(INPUT_CONTEXT)),
+        KeyBinding::new("shift-tab", FocusPrevControl, Some(INPUT_CONTEXT)),
     ]);
 }
 
