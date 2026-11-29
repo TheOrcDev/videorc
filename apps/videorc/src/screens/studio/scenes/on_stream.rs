@@ -17,7 +17,7 @@ use videorc_app_core::studio::scene_on_stream::{
 };
 use videorc_app_core::studio::sources_page::GrantAction;
 use videorc_kit::icon::{IconName, icon};
-use videorc_kit::label::static_text;
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::select::{Select, SelectOption};
 use videorc_kit::theme::{TypeScale, faded_over, hsla, with_alpha};
@@ -600,7 +600,10 @@ impl ScenesSection {
                 .gap(px(4.))
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(line.message)
+                .child(static_text_with_id(
+                    "scene-capture-status-text",
+                    line.message,
+                ))
                 .when(line.check_again, |status| {
                     status.child(
                         Button::new("scene-capture-check-again")

@@ -12,6 +12,7 @@
 //! An `undefined` field in the renderer is an absent key here; every
 //! function keeps its TypeScript name in its doc line.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
@@ -19,7 +20,8 @@ use super::js_value::{get, string, truthy};
 use crate::scenes::model::{GapSource, GapState, find_remembered_source, scene_source_gaps};
 
 /// `SessionSourceKind`: what one picker chooses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     Capture,
     Camera,
