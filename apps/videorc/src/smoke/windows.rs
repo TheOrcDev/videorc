@@ -46,6 +46,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     "notes-window-save-document",
     "notes-window-set-bounds",
+    #[cfg(debug_assertions)]
+    "notes-window-set-capture-protection",
     "notes-window-state",
     "raise-window",
     "session-player-geometry",
@@ -114,6 +116,26 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
                 return Ok(notes_state(Some(NOTES_CLOSED), cx));
             };
             place(handle, params, cx)?;
+            Ok(notes_state(None, cx))
+        }
+        // Debug builds only (the name is not in a release build's lists either): the OS sharing type of the Notes
+        // window, so a debug smoke run can take its picture. The window's own state, its footer line and its flag, are
+        // untouched; a closed window answers the error; the window applies protection again whenever it is opened.
+        #[cfg(debug_assertions)]
+        "notes-window-set-capture-protection" => {
+            let enabled = match params.get("enabled") {
+                Some(Value::Bool(enabled)) => *enabled,
+                _ => {
+                    return Err(
+                        "notes-window-set-capture-protection needs enabled: true or false.".into(),
+                    );
+                }
+            };
+            let view = notes::window::view(cx).ok_or(NOTES_CLOSED)?;
+            view.update(cx, |notes, window, _| {
+                notes.smoke_set_capture_protection(enabled, window)
+            })
+            .map_err(|_| NOTES_CLOSED.to_string())??;
             Ok(notes_state(None, cx))
         }
         "notes-window-save-document" => {

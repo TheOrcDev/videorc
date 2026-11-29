@@ -258,6 +258,21 @@ impl Notes {
         })
     }
 
+    /// `notes-window-set-capture-protection {enabled}` (debug builds only): the window's OS sharing type, which is all
+    /// it changes. The window's flag and its footer line stay as a normal run shows them; the window applies its
+    /// protection again at every open (`Notes::new`), and the sweep restores it before it closes the window.
+    #[cfg(debug_assertions)]
+    pub fn smoke_set_capture_protection(
+        &mut self,
+        enabled: bool,
+        window: &Window,
+    ) -> Result<(), String> {
+        platform::current()
+            .set_hidden_from_capture(window, enabled)
+            .map(|_| ())
+            .map_err(|error| format!("notes-window-set-capture-protection: {error}"))
+    }
+
     /// `notes-window-save-document {text?, fontScale?}`: the text and size
     /// set in the window as typing and the size control would, then saved.
     /// A failed save is the answer's error, as Electron's throws.

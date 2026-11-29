@@ -186,6 +186,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "notes-window-open",
     "notes-window-save-document",
     "notes-window-set-bounds",
+    #[cfg(debug_assertions)]
+    "notes-window-set-capture-protection",
     "notes-window-state",
     "notifications-state",
     "obs-import-read",
@@ -793,6 +795,28 @@ mod tests {
         let name = "studio-live-sources-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// The Notes capture-protection seam is a debug build's own: allowed, a window command, and never in a packaged app's
+    /// harness.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_notes_capture_protection_seam_is_a_debug_only_unpackaged_command() {
+        let name = "notes-window-set-capture-protection";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// A release build has no such command: the name is in no list, so the server refuses it before any handler (and
+    /// the handler itself is compiled out). Run with `cargo test --release -p videorc-app-core --lib`.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_has_no_notes_capture_protection_seam() {
+        let name = "notes-window-set-capture-protection";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 
