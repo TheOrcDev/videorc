@@ -329,6 +329,9 @@ jobs:
 
       - name: Controlled-audio incident matrix (three repetitions per case)
         if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
+        # Issue #2700: report only; the judge step below decides with the
+        # same run's FFmpeg-tone control.
+        continue-on-error: true
         shell: pwsh
         run: pnpm smoke:windows-stream-performance -- --incident --audio controlled --output "$env:RUNNER_TEMP/incident"
       - name: Retain every incident attempt including failures
@@ -342,6 +345,7 @@ jobs:
 
       - name: Independent FFmpeg-tone incident control (three repetitions per case)
         if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
+        continue-on-error: true
         shell: pwsh
         run: pnpm smoke:windows-stream-performance -- --incident --audio ffmpeg-control --output "$env:RUNNER_TEMP/incident-ffmpeg-control"
       - name: Retain independent FFmpeg-tone control including failures
@@ -352,6 +356,14 @@ jobs:
           path: ${{ runner.temp }}/incident-ffmpeg-control
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Incident verdict (the case against the same run's control)
+        # Issue #2700: a case freeze is runner noise only when this run's
+        # FFmpeg-only control froze at least as long; above 250 ms it fails
+        # regardless. The product gates are unchanged.
+        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
+        shell: pwsh
+        run: node scripts/judge-windows-incident.mjs --case "$env:RUNNER_TEMP/incident/incident-report.json" --control "$env:RUNNER_TEMP/incident-ffmpeg-control/incident-report.json"
 
   incident-skip:
     name: Windows startup incident diagnostics

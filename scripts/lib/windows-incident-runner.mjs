@@ -28,6 +28,7 @@ import {
   parseWindowsIncidentArgs,
   validateIncidentAudibleInterior
 } from './windows-incident-matrix.mjs'
+import { runnerIdentity } from './windows-incident-judge.mjs'
 import {
   assertWindowsStreamSelectionEnvironmentIsRunnerOwned,
   redactWindowsStreamSecrets
@@ -70,6 +71,9 @@ export async function runWindowsIncident(argv) {
     scope:
       'diagnostic-backend-synthetic-motion; not installed-candidate qualification or provider acceptance',
     platform: process.platform,
+    // Issue #2700: which runner and run produced this report; the incident
+    // judge compares a case only with a control carrying the same identity.
+    runner: runnerIdentity(),
     osRelease: release(),
     architecture: arch(),
     generatedAt: new Date().toISOString(),
