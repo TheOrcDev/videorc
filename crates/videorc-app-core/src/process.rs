@@ -1280,13 +1280,16 @@ impl BackendProcess {
 }
 
 /// Whether dropping an unsettled generation kills its backend. Pure. An
-/// early return must not leave a backend behind; but while this app panics
-/// (it is crashing, S4.M2's hook has the log) the backend's own supervisor
-/// watch decides, exactly as after a SIGKILL of the app: it holds a running
-/// session for the next app to adopt (S4.M1), and with none it exits within
-/// about 6 s, releasing the devices.
-pub(crate) fn drop_kills_backend(panicking: bool) -> bool {
-    !panicking
+/// early return, or a panic the app survives (a tokio task's), must not
+/// leave a backend behind; but when the app itself is going down from a
+/// fatal panic on its UI thread (`app_crash_log::app_crashing`, set by
+/// S4.M2's hook) the backend's own supervisor watch decides, exactly as after
+/// a SIGKILL of the app: it holds a running session for the next app to adopt
+/// (S4.M1), and with none it exits within about 6 s, releasing the devices.
+/// (`std::thread::panicking()` is the wrong signal: true for a task's panic,
+/// false on the runtime's workers when `main` unwinds.)
+pub(crate) fn drop_kills_backend(app_crashing: bool) -> bool {
+    !app_crashing
 }
 
 impl Drop for BackendProcess {
@@ -1294,7 +1297,7 @@ impl Drop for BackendProcess {
         if self.settled {
             return;
         }
-        if !drop_kills_backend(std::thread::panicking()) {
+        if !drop_kills_backend(crate::app_crash_log::app_crashing()) {
             // `kill_on_drop` would end the child: forget it instead (this
             // process is going away; its handle goes with it).
             if let Some(child) = self.child.take() {
@@ -1428,11 +1431,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_panicking_app_leaves_its_backend_to_its_own_watch() {
-        // An early return (no panic) never leaves a backend behind.
+    fn a_crashing_app_leaves_its_backend_to_its_own_watch() {
+        // An early return, or a panic the app survives, never leaves a
+        // backend behind.
         assert!(drop_kills_backend(false));
-        // A crash (panic) leaves it to hold its session or exit on its own.
+        // The app going down (a UI-thread panic) leaves it to hold its
+        // session or exit on its own.
         assert!(!drop_kills_backend(true));
+        // Only the main (UI) thread's panic is fatal.
+        assert!(crate::app_crash_log::panic_is_fatal(Some("main")));
+        assert!(!crate::app_crash_log::panic_is_fatal(Some(
+            "videorc-core-worker"
+        )));
+        assert!(!crate::app_crash_log::panic_is_fatal(Some(
+            "tokio-runtime-worker"
+        )));
+        assert!(!crate::app_crash_log::panic_is_fatal(None));
+    }
+
+    #[test]
+    fn a_task_panic_still_kills_its_backend() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Drops the way a BackendProcess held by a panicking task does.
+        struct Probe(Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let kills = drop_kills_backend(crate::app_crash_log::app_crashing());
+                self.0.store(kills, Ordering::SeqCst);
+            }
+        }
+        let killed = Arc::new(AtomicBool::new(false));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let probe = Probe(killed.clone());
+        let task = runtime.spawn(async move {
+            let _probe = probe;
+            panic!("a supervisor task panic the app survives");
+        });
+        let joined = runtime.block_on(task);
+        assert!(joined.unwrap_err().is_panic());
+        assert!(
+            killed.load(Ordering::SeqCst),
+            "a task panic left its backend alive with no supervisor"
+        );
     }
 
     #[test]

@@ -158,10 +158,22 @@ pub fn read_rendezvous(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
+    // Never through a link; never blocked by a planted FIFO (the open
+    // returns at once and the type check below refuses it; a regular file
+    // reads the same with O_NONBLOCK).
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Windows: open the reparse point itself, never its target (refused
+    // below). The owner is not checked here: the backend creates the file
+    // with a protected owner/SYSTEM DACL in the user's own profile.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -179,7 +191,15 @@ pub fn read_rendezvous(path: &Path) -> std::io::Result<Option<String>> {
     };
     #[cfg(not(unix))]
     let (owner, mode) = (None, None);
-    if let Some(reason) = untrusted_file(metadata.is_file(), owner, mode, metadata.len()) {
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    #[cfg(not(windows))]
+    let regular = metadata.is_file();
+    if let Some(reason) = untrusted_file(regular, owner, mode, metadata.len()) {
         return Err(std::io::Error::other(format!("not trusted: {reason}")));
     }
     let mut text = String::new();
@@ -453,6 +473,17 @@ mod tests {
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
         assert!(read_rendezvous(&path).is_err(), "a symlink was followed");
+        // A FIFO planted in its place: refused at once, never waited on.
+        std::fs::remove_file(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(read_rendezvous(&path).is_err(), "a FIFO was read");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a FIFO blocked the read"
+        );
         // Oversized: refused.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, vec![b' '; 70_000]).unwrap();
