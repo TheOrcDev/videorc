@@ -1162,7 +1162,11 @@ fn main() -> Result<()> {
                 studio: Some(Arc::new(videorc_app_core::smoke::StudioSmoke::new(
                     studio.clone(),
                 ))),
-                windows: Vec::new(),
+                // `runtime-info`: the support bundle's `runtimeInfo`, crash
+                // records included.
+                windows: vec![Arc::new(smoke::runtime_info::RuntimeInfoCommand::new(
+                    paths.backend_crash_log_file(),
+                ))],
                 shell: Rc::new(smoke::shell::ShellWindows::new(
                     main_window,
                     notices.clone(),

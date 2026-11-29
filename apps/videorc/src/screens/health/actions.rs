@@ -48,12 +48,12 @@ impl HealthScreen {
         let crash_path = self.paths.backend_crash_log_file();
         let telemetry = self.studio.telemetry_now();
         let job = self.runtime.spawn(async move {
-            let crashes = tokio::task::spawn_blocking(move || crash_log::read_crash_log(&crash_path)).await.unwrap_or_default();
+            let runtime_info = tokio::task::spawn_blocking(move || crate::app::runtime_info::runtime_info(&crash_path)).await.unwrap_or_default();
             let logs: Vec<_> = logger.recent().iter().map(|line| json!({"level":line.level.as_str(),"message":line.message,"timestamp":line.timestamp})).collect();
             // The backend owns both the managed destination and recursive
             // redaction. Never export directly from the app or choose an
             // arbitrary output directory.
-            match studio.export_support_bundle(json!({"runtimeInfo":{"platform":crate::app::hotkeys::node_platform(),"app":"gpui","backendCrashes":crashes},"nativePreviewSurfaceStatus":telemetry.preview_surface,"logs":logs})).await {
+            match studio.export_support_bundle(json!({"runtimeInfo":runtime_info,"nativePreviewSurfaceStatus":telemetry.preview_surface,"logs":logs})).await {
                 Some(Ok(path)) => Ok(PathBuf::from(path)),
                 _ => Err(()),
             }

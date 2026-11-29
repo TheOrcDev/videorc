@@ -43,6 +43,7 @@ pub mod activate;
 pub mod capture;
 pub mod driver;
 mod preview_drain;
+pub mod runtime_info;
 pub mod shell;
 pub mod windows;
 

@@ -143,6 +143,11 @@ pub fn state_json(snapshot: &StudioSnapshot) -> Value {
             }
         },
         "bootstrapped": snapshot.bootstrapped,
+        // The status bar's words for the session (`sessionStatusLabel`, the
+        // same function the bar draws): "Ready", "Recording", "On air",
+        // "Videorc is reconnecting…", what Electron's smokes read from
+        // `[data-videorc-session-status]`.
+        "sessionStatus": crate::studio::transport::session_status(&snapshot.session, &snapshot.connection).0,
         "phase": format!("{:?}", session.phase).to_lowercase(),
         "status": serde_json::to_value(&session.status).unwrap_or(Value::Null),
         "startPending": session.start_pending,
