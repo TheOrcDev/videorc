@@ -44,8 +44,12 @@
 //!   named for what it is and never a native GPU surface; the texture
 //!   route is the fallback and the editor's.
 //!
-//! Windows compiles the platform-free modules only; its native route is
-//! S4.1c.
+//! - Windows (plan 260 B1, route (d)): [`gpui_image`], the presenter that
+//!   copies the CPU ring's frames into a one-frame mailbox GPUI paints from
+//!   as an image in the docked and the floating Preview. No native surface
+//!   and no GPUI patch: the backing is named `gpui-image`. The module is
+//!   pure std and compiles (and is tested) everywhere; only Windows' element
+//!   feeds it.
 
 pub mod bounds;
 pub mod chrome;
@@ -58,6 +62,7 @@ pub mod cpu_frames;
 pub mod cpu_playback;
 pub mod element;
 pub mod feed;
+pub mod gpui_image;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -69,6 +74,14 @@ pub mod words;
 pub use macos::{
     ClockAnchor, ImportOutcome, LayerPresent, PresentReport, Presenter, PresenterClient, VideoLayer,
 };
+
+/// The presenter the CPU ring's reader hands frames to: Linux's child
+/// surface, or GPUI's image everywhere else (Windows' route; macOS builds it
+/// only for the tests, its feed leases IOSurfaces instead).
+#[cfg(target_os = "linux")]
+pub type CpuPresenterClient = linux::PresenterClient;
+#[cfg(not(target_os = "linux"))]
+pub type CpuPresenterClient = gpui_image::PresenterClient;
 
 /// A layer rect in the window's content coordinates: top-left origin, points
 /// (logical pixels), the way every UI framework reports an element's rect.

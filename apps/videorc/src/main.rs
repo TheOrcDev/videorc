@@ -785,11 +785,15 @@ fn main() -> Result<()> {
                         })
                     });
                 }
-                // Windows: no preview element commits the scene or starts
-                // its captures yet; the follower does, and holds the
-                // captures while first-run setup shows (Electron's
-                // `refreshPreview` skips them then).
+                // Windows: when the preview element didn't start, nothing
+                // commits the scene or starts its captures; the follower
+                // does, and holds the captures while first-run setup shows
+                // (Electron's `refreshPreview` skips them then). A started
+                // element (B1, route (d)) does it itself.
                 #[cfg(target_os = "windows")]
+                if preview::scene_committer(preview::PreviewLife::at_start(
+                    preview.read(cx).element_started(),
+                )) == Some(preview::SceneCommitter::Follower)
                 {
                     let (setup_tx, setup_rx) =
                         tokio::sync::watch::channel(first_run.read(cx).is_open());

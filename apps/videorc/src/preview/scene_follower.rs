@@ -1,14 +1,14 @@
-//! The Studio's scene where no preview element commits it (Windows until
-//! plan 260 S2.3b).
+//! The Studio's scene where no preview element commits it: a Windows
+//! preview that failed to start (plan 260 S2.3b gave Windows its element).
 //!
-//! On macOS and Linux the preview feed commits the Studio's scene
+//! Wherever the preview runs, its feed commits the Studio's scene
 //! (`scene::follow_studio`); Electron's `reloadSceneFromCaptureConfig`
-//! effect does the same on every platform. With no preview element on
-//! Windows nothing committed it, so the backend held no scene: the Scene
-//! page listed no sources, the Clips ring waited for a camera preview that
-//! never started (`replay-sources-not-ready`), and a "Screen + camera"
-//! Record was refused for a camera with no frames. [`follow`] commits the
-//! scene on the feed's triggers instead, with no picture.
+//! effect does the same on every platform. Without a preview element
+//! nothing commits it, so the backend held no scene: the Scene page listed
+//! no sources, the Clips ring waited for a camera preview that never
+//! started (`replay-sources-not-ready`), and a "Screen + camera" Record was
+//! refused for a camera with no frames. [`follow`] commits the scene on the
+//! feed's triggers instead, with no picture.
 
 use std::time::{Duration, Instant};
 
