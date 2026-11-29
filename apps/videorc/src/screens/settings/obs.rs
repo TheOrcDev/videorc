@@ -1,5 +1,8 @@
 use super::*;
 use gpui::{AnyElement, SharedString};
+use serde::Deserialize;
+use std::path::Path;
+use videorc_app_core::StudioBackend;
 use videorc_app_core::settings_page::obs_import::{self as o, copy as c};
 use videorc_app_core::studio::{
     recordings_folder::StoredFolder,
@@ -10,6 +13,25 @@ use videorc_kit::{
     dialog::{Dialog, DialogSize},
     select::Select,
 };
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ObsBackgroundImportAnswer {
+    id: String,
+    asset_file_name: String,
+    thumbnail_file_name: Option<String>,
+}
+
+fn is_supported_background_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+}
 
 pub(super) struct ObsImport {
     pub state: o::ObsDialogState,
@@ -34,26 +56,14 @@ impl o::QualityLabel for Quality {
 impl SettingsScreen {
     fn obs_plan(&self) -> Option<o::ObsImportPlan> {
         let setup = self.obs.state.setup()?;
-        let mut plan = o::map_obs_setup(
+        let snapshot = self.studio.snapshot();
+        let target = o::BackgroundLibrary::unattended_import_slot(&snapshot.background_registry);
+        Some(o::map_obs_setup(
             setup,
-            &self.studio.snapshot().sources.devices.devices,
-            None,
+            &snapshot.sources.devices.devices,
+            target.as_ref(),
             &Quality,
-        );
-        // The core's Assets registry adapter has not landed. Say that in the
-        // report rather than blaming a readable image or promising an apply.
-        for source in &setup.sources {
-            if source.kind == "image" {
-                for line in &mut plan.report {
-                    if line.subject == source.name
-                        && line.note.starts_with("The image couldn't be copied")
-                    {
-                        line.note = view::NOT_IN_THIS_BUILD.into();
-                    }
-                }
-            }
-        }
-        Some(plan)
+        ))
     }
 
     pub(super) fn open_obs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,17 +118,63 @@ impl SettingsScreen {
                 .map_err(|_| c::PROFILE_UNREADABLE.to_string())?;
             let mut setup: Option<o::ObsSetup> =
                 serde_json::from_value(value).map_err(|_| c::PROFILE_UNREADABLE.to_string())?;
-            if let Some(setup) = &mut setup
-                && let Some(path) = setup.recording_path.take()
-            {
-                let path = PathBuf::from(path);
-                if let Ok(selection) =
-                    videorc_app_core::resources::authorize_output_directory(&bootstrap, &path).await
-                {
-                    setup.recording_directory = Some(o::RecordingDirectory {
-                        path,
-                        display_name: selection.display_name,
-                    });
+            if let Some(setup) = &mut setup {
+                if let Some(path) = setup.recording_path.take() {
+                    let path = PathBuf::from(path);
+                    if let Ok(selection) =
+                        videorc_app_core::resources::authorize_output_directory(&bootstrap, &path)
+                            .await
+                    {
+                        setup.recording_directory = Some(o::RecordingDirectory {
+                            path,
+                            display_name: selection.display_name,
+                        });
+                    }
+                }
+                for source in &mut setup.sources {
+                    let Some(source_path) = source.file_path.take() else {
+                        continue;
+                    };
+                    if source.kind != "image" {
+                        continue;
+                    }
+                    let path = PathBuf::from(&source_path);
+                    if !is_supported_background_file(&path) || !path.is_file() {
+                        continue;
+                    }
+                    if let Ok((_, issued)) = videorc_app_core::resources::issue_capability(
+                        &bootstrap,
+                        &path,
+                        videorc_app_core::resources::capability::ResourceKind::InputFile,
+                        videorc_app_core::resources::capability::IssueOptions::default(),
+                    )
+                    .await
+                        && let Ok(value) = studio
+                            .backend()
+                            .sources_request(
+                                "backgrounds.import",
+                                serde_json::json!({ "sourceCapability": issued.capability_id }),
+                            )
+                            .await
+                        && let Ok(imported) =
+                            serde_json::from_value::<ObsBackgroundImportAnswer>(value)
+                    {
+                        let name = path
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .filter(|stem| !stem.is_empty())
+                            .unwrap_or(&source.name);
+                        let thumb = imported
+                            .thumbnail_file_name
+                            .as_deref()
+                            .unwrap_or(&imported.asset_file_name);
+                        source.managed_background = Some(o::ManagedBackground::from_files(
+                            &imported.id,
+                            name,
+                            &imported.asset_file_name,
+                            thumb,
+                        ));
+                    }
                 }
             }
 
@@ -192,12 +248,21 @@ impl SettingsScreen {
             if state.session.phase.is_active() || state.connection_generation != generation {
                 return Err(());
             }
+            let now = chrono::Utc::now().to_rfc3339();
             studio
                 .update_capture_config(|config| {
-                    o::merge_obs_import_into_config(config, &plan, &chrono::Utc::now().to_rfc3339())
+                    o::merge_obs_import_into_config(config, &plan, &now)
                 })
                 .await
                 .map_err(|_| ())?;
+            if let (Some(picture), Some(slot_id)) =
+                (&plan.background_asset, &plan.background_slot_id)
+            {
+                studio
+                    .import_and_apply_background_slot(slot_id, picture, &now)
+                    .await
+                    .map_err(|_| ())?;
+            }
             if let Some(directory) = plan.output_directory {
                 let folder = StoredFolder {
                     path: directory.path,

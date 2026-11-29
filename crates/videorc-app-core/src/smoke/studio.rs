@@ -80,6 +80,7 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-put-setting",
     "studio-scene-apply",
     "studio-scene-background",
+    "studio-background-remove",
     "studio-scene-delete",
     "studio-scene-edit",
     "studio-scene-insert",
@@ -304,6 +305,8 @@ pub fn scenes_json(snapshot: &StudioSnapshot) -> Value {
         })),
         "transactionPending": view.transaction_pending,
         "workingBackground": view.working_background,
+        "workingVisual": view.working_visual,
+        "backgroundSlots": snapshot.background_registry.smoke_slots_json(),
         "visual": sources_json(snapshot),
     })
 }
@@ -987,6 +990,22 @@ impl StudioSmoke {
         }
         Ok(json!({ "applied": true, "state": scenes_json(&self.studio.snapshot()) }))
     }
+
+    async fn background_remove(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let slot_id =
+            text_param(&params, "slotId").ok_or("studio-background-remove needs a slotId.")?;
+        let next = self
+            .studio
+            .remove_background_slot(slot_id)
+            .await
+            .map_err(|error| error.message)?;
+        Ok(json!({
+            "removed": true,
+            "slotId": slot_id,
+            "backgroundSlots": next.smoke_slots_json(),
+            "state": scenes_json(&self.studio.snapshot()),
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1191,20 +1210,14 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-microphone-mute" => self.microphone_mute(params).await,
                 "select-camera-shape" => self.select_camera_shape(params).await,
                 "select-layout-preset" => self.select_layout_preset(params).await,
-                "studio-scenes-state" => {
-                    let mut state = scenes_json(&self.studio.snapshot());
-                    // The look on stream as a save would keep it (sources,
-                    // layout, background): `workingVisual`.
-                    state["workingVisual"] =
-                        self.studio.working_scene_visual().unwrap_or(Value::Null);
-                    Ok(state)
-                }
+                "studio-scenes-state" => Ok(scenes_json(&self.studio.snapshot())),
                 "preview-surface-scene-state" => Ok(surface_scene_json(&self.studio.snapshot())),
                 "studio-scene-save" => self.scene_save(params).await,
                 "studio-scene-apply" => self.scene_apply(params).await,
                 "studio-scene-delete" => self.scene_delete(params).await,
                 "studio-scene-layout" => self.scene_layout(params).await,
                 "studio-scene-background" => self.scene_background(params).await,
+                "studio-background-remove" => self.background_remove(params).await,
                 "studio-scene-insert" => self.scene_insert(params).await,
                 "studio-scene-edit" => self.scene_edit(params).await,
                 "studio-scene-move" => self.scene_move(params).await,
