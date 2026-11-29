@@ -71,6 +71,7 @@ import {
   gpuiPresentRateParityGap,
   resolveCadencePolicy
 } from './lib/perf-idle-probe-gate.mjs'
+import { UI_SETTINGS_READY_JS } from './lib/renderer-profile-seed.mjs'
 
 const execFileAsync = promisify(execFile)
 const mode = performanceMode()
@@ -282,10 +283,11 @@ try {
     } else {
       await smokeCommandRetry(smoke, 'eval-js', {
         code: `
-          const raw = window.__videorcUiSettings?.getItem('videorc.captureConfig');
+          const store = await ${UI_SETTINGS_READY_JS};
+          const raw = store.getItem('videorc.captureConfig');
           const parsed = raw ? JSON.parse(raw) : {};
           parsed.video = { ...(parsed.video ?? {}), ...${JSON.stringify(outputVideo)} };
-          window.__videorcUiSettings?.setItem('videorc.captureConfig', JSON.stringify(parsed));
+          store.setItem('videorc.captureConfig', JSON.stringify(parsed));
           window.dispatchEvent(new StorageEvent('storage', { key: 'videorc.captureConfig', newValue: JSON.stringify(parsed) }));
           return parsed.video;
         `
