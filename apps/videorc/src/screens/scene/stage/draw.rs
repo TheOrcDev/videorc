@@ -34,6 +34,68 @@ const CHIP_HEIGHT: f32 = 16.0;
 const CHIP_PADDING: f32 = 4.0;
 /// Dimmed: a hidden source, an item no output shows (`opacity-40`).
 const OFF_SHARE: f32 = 0.4;
+/// Edge tolerance (points) for treating a selection corner as flush with the
+/// rounded live canvas boundary.
+const FLUSH_CORNER_TOLERANCE_PX: f64 = 1.0;
+
+/// Per-corner border radii (points) for the stage selection outline.
+/// On the live canvas, any corner flush with the rounded canvas boundary
+/// follows `preview::SLOT_RADIUS` so the outline never protrudes outside the
+/// 12 px rounded video corners (#2733); schematic mode stays square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SelectionCornerRadii {
+    top_left: f32,
+    top_right: f32,
+    bottom_right: f32,
+    bottom_left: f32,
+}
+
+impl SelectionCornerRadii {
+    const SQUARE: Self = Self {
+        top_left: 0.0,
+        top_right: 0.0,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+}
+
+fn selection_corner_radii(live: bool, rect: StageRect, pixels: PixelSize) -> SelectionCornerRadii {
+    if !live || pixels.width <= 0.0 || pixels.height <= 0.0 {
+        return SelectionCornerRadii::SQUARE;
+    }
+    let left = rect.x * pixels.width;
+    let top = rect.y * pixels.height;
+    let right = (rect.x + rect.width) * pixels.width;
+    let bottom = (rect.y + rect.height) * pixels.height;
+    let width_px = (rect.width * pixels.width).max(0.0) as f32;
+    let height_px = (rect.height * pixels.height).max(0.0) as f32;
+    let radius = (crate::preview::SLOT_RADIUS as f32)
+        .min(width_px / 2.0)
+        .min(height_px / 2.0)
+        .max(0.0);
+    let flush_left = left.abs() <= FLUSH_CORNER_TOLERANCE_PX;
+    let flush_top = top.abs() <= FLUSH_CORNER_TOLERANCE_PX;
+    let flush_right = (right - pixels.width).abs() <= FLUSH_CORNER_TOLERANCE_PX;
+    let flush_bottom = (bottom - pixels.height).abs() <= FLUSH_CORNER_TOLERANCE_PX;
+    SelectionCornerRadii {
+        top_left: if flush_left && flush_top { radius } else { 0.0 },
+        top_right: if flush_right && flush_top {
+            radius
+        } else {
+            0.0
+        },
+        bottom_right: if flush_right && flush_bottom {
+            radius
+        } else {
+            0.0
+        },
+        bottom_left: if flush_left && flush_bottom {
+            radius
+        } else {
+            0.0
+        },
+    }
+}
 
 /// A token colour at a share of its alpha (`fill-foreground/10`).
 fn faded(mut color: Hsla, share: f32) -> Hsla {
@@ -268,8 +330,13 @@ impl ScenePage {
                     color: chrome_rgba(faded(hsla(t.foreground), 0.7)),
                 });
             } else {
+                let corners = selection_corner_radii(live, entry.rect, pixels);
                 chrome = chrome.child(
                     placed(entry.rect)
+                        .rounded_tl(px(corners.top_left))
+                        .rounded_tr(px(corners.top_right))
+                        .rounded_br(px(corners.bottom_right))
+                        .rounded_bl(px(corners.bottom_left))
                         .border_1()
                         .border_color(faded(hsla(t.foreground), 0.7)),
                 );
@@ -587,4 +654,125 @@ fn item_paint(entry: &Entry, selected: bool, t: &Theme) -> Div {
             faded(hsla(t.foreground), 0.8 * share),
             faded(hsla(t.muted_foreground), share),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANVAS: PixelSize = PixelSize {
+        width: 960.0,
+        height: 540.0,
+    };
+
+    #[test]
+    fn full_canvas_selection_rounds_all_four_corners_on_live_canvas() {
+        let r = crate::preview::SLOT_RADIUS as f32;
+        let full = StageRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        assert_eq!(
+            selection_corner_radii(true, full, CANVAS),
+            SelectionCornerRadii {
+                top_left: r,
+                top_right: r,
+                bottom_right: r,
+                bottom_left: r,
+            }
+        );
+    }
+
+    #[test]
+    fn schematic_mode_keeps_selection_corners_square() {
+        let full = StageRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        assert_eq!(
+            selection_corner_radii(false, full, CANVAS),
+            SelectionCornerRadii::SQUARE
+        );
+    }
+
+    #[test]
+    fn partial_flush_selection_rounds_only_corners_meeting_the_canvas() {
+        let r = crate::preview::SLOT_RADIUS as f32;
+        let left_half = StageRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.7,
+            height: 1.0,
+        };
+        assert_eq!(
+            selection_corner_radii(true, left_half, CANVAS),
+            SelectionCornerRadii {
+                top_left: r,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: r,
+            }
+        );
+
+        let right_half = StageRect {
+            x: 0.7,
+            y: 0.0,
+            width: 0.3,
+            height: 1.0,
+        };
+        assert_eq!(
+            selection_corner_radii(true, right_half, CANVAS),
+            SelectionCornerRadii {
+                top_left: 0.0,
+                top_right: r,
+                bottom_right: r,
+                bottom_left: 0.0,
+            }
+        );
+
+        let inset_pip = StageRect {
+            x: 0.65,
+            y: 0.65,
+            width: 0.3,
+            height: 0.3,
+        };
+        assert_eq!(
+            selection_corner_radii(true, inset_pip, CANVAS),
+            SelectionCornerRadii::SQUARE
+        );
+
+        let overhanging = StageRect {
+            x: -0.1,
+            y: -0.1,
+            width: 1.2,
+            height: 1.2,
+        };
+        assert_eq!(
+            selection_corner_radii(true, overhanging, CANVAS),
+            SelectionCornerRadii::SQUARE
+        );
+    }
+
+    #[test]
+    fn tiny_flush_selection_clamps_radius_to_half_its_shorter_side() {
+        let tiny = StageRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0 / 960.0,
+            height: 8.0 / 540.0,
+        };
+        assert_eq!(
+            selection_corner_radii(true, tiny, CANVAS),
+            SelectionCornerRadii {
+                top_left: 4.0,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            }
+        );
+    }
 }
