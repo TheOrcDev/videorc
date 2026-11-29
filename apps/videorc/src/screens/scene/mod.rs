@@ -356,6 +356,12 @@ impl ScenePage {
         self.focus.clone()
     }
 
+    /// The page closes (another page opened): the stage lets go of what it
+    /// holds on the live picture.
+    pub fn left(&mut self, cx: &mut Context<Self>) {
+        self.stage_left(cx);
+    }
+
     /// The page opens: the banners, the overlay layout and the avatar's
     /// picture are read again (another page may have changed them).
     pub fn entered(&mut self, cx: &mut Context<Self>) {

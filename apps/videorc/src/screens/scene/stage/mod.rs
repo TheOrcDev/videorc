@@ -797,6 +797,21 @@ impl ScenePage {
         }
     }
 
+    /// The page was left (another page opened): a running gesture is
+    /// cancelled and the idle selection hold lets go, as Electron's stage
+    /// does on unmount (`useEffect(() => () => channel.hold(null))`,
+    /// scene-stage.tsx 726). Without it the hold kept its heartbeat, a draft
+    /// twice a second, with no page to end it. A released gesture's draft
+    /// stays until its save lands. Coming back draws the stage, which holds
+    /// the selection again.
+    pub(super) fn stage_left(&mut self, cx: &mut Context<Self>) {
+        self.cancel_stage_gesture(cx);
+        if releases_on_leave(self.stage.channel.wanted()) {
+            self.stage.channel.want(DraftWanted::None);
+            self.pump_drafts(cx);
+        }
+    }
+
     fn drop_gesture(&mut self, cx: &mut Context<Self>) {
         self.stage.gesture = None;
         self.stage.channel.want(DraftWanted::None);
@@ -1457,6 +1472,13 @@ fn selection_hold(live: bool, selected: Option<&str>) -> DraftWanted {
     }
 }
 
+/// What leaving the page lets go of: the idle selection hold only. A
+/// released gesture's draft keeps the picture where it was dropped until its
+/// save lands (Electron's `channel.hold(null)` leaves it too).
+fn releases_on_leave(wanted: &DraftWanted) -> bool {
+    matches!(wanted, DraftWanted::Hold(_))
+}
+
 /// A banner's place for one orientation.
 fn banner_place(banner: &Banner, vertical: bool) -> StageRect {
     let place = if vertical {
@@ -1510,5 +1532,19 @@ mod tests {
         };
         assert_eq!(params["sourceId"], "banner:b");
         assert!(params.get("transform").is_none());
+    }
+
+    /// I20 (review 2026-11-28): leaving the page lets go of the hold, and
+    /// only of the hold: a released gesture's draft waits for its save.
+    #[test]
+    fn leaving_the_page_lets_go_of_the_hold_only() {
+        assert!(releases_on_leave(&selection_hold(
+            true,
+            Some("overlay:buddy")
+        )));
+        assert!(!releases_on_leave(&DraftWanted::None));
+        assert!(!releases_on_leave(&DraftWanted::Released(
+            serde_json::json!({ "sourceId": "camera" })
+        )));
     }
 }

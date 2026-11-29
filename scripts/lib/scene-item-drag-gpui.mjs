@@ -254,6 +254,7 @@ export async function runSceneItemDragGpui({
           report.failures.push(...attempt.failures)
         }
       }
+      if (mode === 'live') await assertHoldLetGoOnLeave(items[0])
     }
     if (report.failures.length) throw new Error(report.failures.join('\n'))
     console.log(
@@ -313,6 +314,39 @@ export async function runSceneItemDragGpui({
     report.idle.push({ item: item.label, mode, draft, gate })
     for (const failure of gate.failures)
       report.failures.push(`${mode} ${item.label} idle: ${failure}`)
+  }
+
+  /** Review I20: leaving the Scene page lets go of the idle selection hold
+   * (Electron's stage unmount, `channel.hold(null)`), so no draft keeps its
+   * heartbeat with no page to end it; coming back holds it again. */
+  async function assertHoldLetGoOnLeave(item) {
+    await select(item)
+    await assertIdle(item, 'live')
+    await command('open-tab', { tab: 'studio' })
+    const left = await waitFor(
+      'the selection hold outlived the Scene page',
+      draftNow,
+      (draft) => draft === null,
+      3000
+    ).catch((error) => {
+      report.failures.push(`live ${item.label} leave: ${error.message}`)
+      return 'still held'
+    })
+    report.leave = { item: item.label, draftAfterLeave: left }
+    await command('open-tab', { tab: 'layout' })
+    await waitFor(
+      'the Scene canvas never hosted the docked preview again',
+      stage,
+      (state) => state.live === true,
+      20000
+    )
+    await select(item)
+    await assertIdle(item, 'live')
+    console.log(
+      left === 'still held'
+        ? `  ${item.label}: the hold outlived the Scene page, FAIL`
+        : `  ${item.label}: the hold let go on leaving the Scene page and came back, ok`
+    )
   }
 
   async function drag(item, mode, index, motion) {
