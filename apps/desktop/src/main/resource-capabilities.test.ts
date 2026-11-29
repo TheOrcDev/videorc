@@ -1,10 +1,31 @@
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
-import { MainResourceCapabilityRegistry, stripVerbatimDrivePrefix } from './resource-capabilities'
+import {
+  MAX_STANDARD_WINDOWS_PATH_LEN,
+  MainResourceCapabilityRegistry,
+  stripVerbatimDrivePrefix
+} from './resource-capabilities'
+
+interface VerbatimCase {
+  name: string
+  input: (string | { repeat: string; times: number })[]
+  strip: boolean
+}
+
+// The cases the backend and app-core read too (review 2026-11-28, I9).
+const verbatimFixture = JSON.parse(
+  readFileSync(
+    fileURLToPath(
+      new URL('../../../../protocol-fixtures/windows-verbatim-drive-paths.json', import.meta.url)
+    ),
+    'utf8'
+  )
+) as { maxStandardPathUnits: number; cases: VerbatimCase[] }
 
 describe('main resource capability registry', () => {
   it('resolves only the original kind before expiry', () => {
@@ -87,6 +108,17 @@ describe('main resource capability registry', () => {
           1_000
         )
       ).toThrow()
+    }
+  })
+
+  it('strips the verbatim prefix exactly as the shared cases say, in UTF-16 units', () => {
+    expect(verbatimFixture.maxStandardPathUnits).toBe(MAX_STANDARD_WINDOWS_PATH_LEN)
+    expect(verbatimFixture.cases.length).toBeGreaterThanOrEqual(20)
+    for (const { name, input, strip } of verbatimFixture.cases) {
+      const raw = input
+        .map((part) => (typeof part === 'string' ? part : part.repeat.repeat(part.times)))
+        .join('')
+      expect(stripVerbatimDrivePrefix(raw), name).toBe(strip ? raw.slice(4) : raw)
     }
   })
 

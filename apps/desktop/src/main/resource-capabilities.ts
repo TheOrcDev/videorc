@@ -86,7 +86,12 @@ export class MainResourceCapabilityRegistry {
   }
 }
 
-const MAX_STANDARD_WINDOWS_PATH_LEN = 260
+/**
+ * Win32 `MAX_PATH` in UTF-16 code units (`String.length`), as Windows counts and
+ * as the Rust ports count (`encode_utf16`). The cases all three read:
+ * `protocol-fixtures/windows-verbatim-drive-paths.json`.
+ */
+export const MAX_STANDARD_WINDOWS_PATH_LEN = 260
 
 /**
  * Strip Windows' verbatim prefix (`\\?\`) only when what follows is a plain

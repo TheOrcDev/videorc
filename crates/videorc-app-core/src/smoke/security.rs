@@ -666,7 +666,9 @@ pub fn validate_smoke_resource_authorization(
     if !root_stats.is_dir() {
         return Err("Smoke state path must be a directory.".to_string());
     }
-    if !canonical_path.starts_with(&canonical_root) {
+    // Compared as canonicalize returns both (never the plain forms: a long
+    // Windows path keeps its `\\?\` prefix while a short root loses it).
+    if !crate::resources::capability::canonical_path_is_within(&canonical_path, &canonical_root) {
         return Err("Smoke resource must be inside the smoke state directory.".to_string());
     }
     match kind {
