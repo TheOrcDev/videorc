@@ -68,6 +68,14 @@ jobs:
           if [ "$BUILD_ARTIFACTS" = true ]; then lock_args=(); fi
           cargo check "${lock_args[@]}" -p videorc-app-core -p videorc-kit -p videorc-protocol -p videorc-app --all-targets
 
+      - name: Verify debug-only smoke seams are absent in release builds
+        env:
+          BUILD_ARTIFACTS: ${{ inputs.artifacts }}
+        run: |
+          lock_args=(--locked)
+          if [ "$BUILD_ARTIFACTS" = true ]; then lock_args=(); fi
+          cargo test --release "${lock_args[@]}" -p videorc-app-core --lib smoke::
+
       - name: Build Linux debug app, backend and MCP bridge
         if: github.event_name == 'workflow_dispatch' && inputs.artifacts
         env:
