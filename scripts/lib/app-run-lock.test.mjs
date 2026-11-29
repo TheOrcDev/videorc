@@ -17,6 +17,7 @@ import {
   acquireAppRunLock,
   ancestorPids,
   appRunLockPath,
+  clearLockIf,
   formatOwner,
   parseOwner,
   requireAppRunLock
@@ -288,5 +289,81 @@ test('the ancestor chain stops at init, a loop, or an unreadable parent', () => 
   assert.deepEqual(
     ancestorPids(10, () => NaN),
     []
+  )
+})
+
+test('clearLockIf clears only the lock it judged, and puts anything else back', () => {
+  const s = scratch()
+  try {
+    const stale = formatOwner({ lane: 'old', pid: 999_999 })
+    // Still the stale owner: cleared.
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), stale)
+    assert.equal(clearLockIf(s.lockPath, stale, { tag: 't1' }), 'cleared')
+    assert.equal(existsSync(s.lockPath), false)
+    // Another owner now: put back untouched, no tombstone left.
+    const live = formatOwner({ lane: 'sentinel', pid: 1 })
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), live)
+    assert.equal(clearLockIf(s.lockPath, stale, { tag: 't2' }), 'kept')
+    assert.equal(readFileSync(join(s.lockPath, 'owner'), 'utf8'), live)
+    assert.equal(existsSync(`${s.lockPath}.stale-t2`), false)
+    // Ownerless judged, owner written since: kept. Still ownerless: cleared.
+    assert.equal(clearLockIf(s.lockPath, null, { tag: 't3' }), 'kept')
+    rmSync(join(s.lockPath, 'owner'))
+    assert.equal(clearLockIf(s.lockPath, null, { tag: 't4' }), 'cleared')
+    // Nothing there.
+    assert.equal(clearLockIf(s.lockPath, stale, { tag: 't5' }), 'gone')
+  } finally {
+    s.done()
+  }
+})
+
+test('clearLockIf on Windows rename semantics: busy, and never renamed onto a new lock', () => {
+  const error = (code) => Object.assign(new Error(code), { code })
+  const calls = []
+  const fsWith = (overrides) => ({
+    rename: (from, to) => calls.push(['rename', from, to]),
+    read: () => 'someone else pid 7\n',
+    remove: (path) => calls.push(['remove', path]),
+    exists: () => false,
+    ...overrides
+  })
+  // A handle open in the directory (Windows): it can't be moved. Nothing changes.
+  assert.equal(
+    clearLockIf('L', 'stale pid 9\n', {
+      tag: 'w',
+      fs: fsWith({
+        rename: () => {
+          throw error('EPERM')
+        }
+      })
+    }),
+    'busy'
+  )
+  // It changed hands and yet another taker made a new lock before the put-back:
+  // never rename onto it (Windows refuses; POSIX would replace an empty one).
+  calls.length = 0
+  assert.equal(
+    clearLockIf('L', 'stale pid 9\n', { tag: 'w', fs: fsWith({ exists: () => true }) }),
+    'displaced'
+  )
+  assert.deepEqual(calls, [['rename', 'L', 'L.stale-w']])
+  // The put-back rename itself refused (Windows: the target appeared): displaced, not thrown.
+  let first = true
+  assert.equal(
+    clearLockIf('L', 'stale pid 9\n', {
+      tag: 'w',
+      fs: fsWith({
+        rename: () => {
+          if (first) {
+            first = false
+            return
+          }
+          throw error('EPERM')
+        }
+      })
+    }),
+    'displaced'
   )
 })

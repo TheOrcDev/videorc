@@ -17,7 +17,15 @@
 // - `requireAppRunLock()` is what launchers call: it refuses to start an app
 //   without the lock (and takes it when nobody holds it).
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -126,11 +134,62 @@ function defaultParentOf(pid) {
 }
 let defaultLookup = null
 
-function readOwner(lockPath) {
+function readOwnerRaw(lockPath) {
   try {
-    return parseOwner(readFileSync(join(lockPath, 'owner'), 'utf8'))
+    return readFileSync(join(lockPath, 'owner'), 'utf8')
   } catch {
     return null
+  }
+}
+
+/** The filesystem calls `clearLockIf` makes (injected by its tests). */
+const realFs = {
+  rename: renameSync,
+  read: readOwnerRaw,
+  remove: (path) => rmSync(path, { recursive: true, force: true }),
+  exists: existsSync
+}
+
+/**
+ * Clears a lock judged stale, but only the lock that was judged: `expected`
+ * is the owner text that was read (null for "no owner file"). Reading and
+ * then removing is a race: between the two, another waiter may clear the
+ * same stale lock and take it, and a plain rmSync would delete that live
+ * lock (2026-11-29 08:50, the sentinel's lock removed under it). So the lock
+ * directory is first renamed away (atomic on macOS, Linux and Windows; the
+ * tombstone name is unique, so the rename never lands on an existing path)
+ * and only then checked: still the stale owner, it is removed; anything else
+ * is put back untouched.
+ *
+ * Returns 'cleared'; 'kept' (someone took it meanwhile; put back); 'gone'
+ * (no lock to clear); 'busy' (it could not be moved, e.g. a Windows handle
+ * open in it: nothing changed, try again later); or 'displaced' (it changed
+ * hands and yet another taker made a new lock before it could be put back:
+ * a rename onto an existing directory fails on Windows and replaces an empty
+ * one on POSIX, so it is never attempted then; the moved lock stays beside
+ * it).
+ */
+export function clearLockIf(
+  lockPath,
+  expected,
+  { tag = `${process.pid}-${Date.now()}`, fs = realFs } = {}
+) {
+  const tomb = `${lockPath}.stale-${tag}`
+  try {
+    fs.rename(lockPath, tomb)
+  } catch (error) {
+    return error?.code === 'ENOENT' ? 'gone' : 'busy'
+  }
+  if (fs.read(tomb) === expected) {
+    fs.remove(tomb)
+    return 'cleared'
+  }
+  if (fs.exists(lockPath)) return 'displaced'
+  try {
+    fs.rename(tomb, lockPath)
+    return 'kept'
+  } catch {
+    return 'displaced'
   }
 }
 
@@ -211,19 +270,26 @@ export async function acquireAppRunLock({
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
     }
-    const owner = readOwner(lockPath)
+    const ownerText = readOwnerRaw(lockPath)
+    const owner = ownerText === null ? null : parseOwner(ownerText)
     if (owner) {
       if (owner.pid === pid) return { lockPath, held: 'self', release() {} }
       if (alive(owner.pid) && ancestors().includes(owner.pid)) {
         return { lockPath, held: 'ancestor', release() {} }
       }
       if (!alive(owner.pid)) {
-        // Stale: its owner died without releasing.
-        rmSync(lockPath, { recursive: true, force: true })
+        // Stale: its owner died without releasing. Clear that lock only,
+        // never one another waiter took meanwhile.
+        if (clearLockIf(lockPath, ownerText) === 'cleared') continue
+        if (now() >= deadline)
+          throw new Error(`${lockPath} could not be cleared (stale, pid ${owner.pid} is gone).`)
+        await sleep(pollMs)
         continue
       }
     } else if (lockAgeMs(lockPath, now) > OWNERLESS_GRACE_MS) {
-      rmSync(lockPath, { recursive: true, force: true })
+      if (clearLockIf(lockPath, ownerText) === 'cleared') continue
+      if (now() >= deadline) throw new Error(`${lockPath} could not be cleared (no owner).`)
+      await sleep(pollMs)
       continue
     }
     if (now() >= deadline) {
