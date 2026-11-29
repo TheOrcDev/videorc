@@ -370,6 +370,17 @@ async function runStill(ws, smoke, { settings, packId, frames }) {
     const started = await startSession(ws, smoke, directory, {})
     sessionActive = true
     const startedAt = Date.now()
+    // The pet must be awake before the timed wave. Its idle clock (30 s here)
+    // runs from its last activity, and the 'lively' phase ends that long
+    // before this take starts on any host that is a little slower, so the pet
+    // can already be asleep when the take begins: then no neutral picture
+    // exists before the wave ('rest' is null) and the wake startle is read as
+    // the wave. A 'surprised' reaction is the wake itself and counts as
+    // activity; it plays out (1.1 s hold) before the manual wave. Nothing the
+    // run asserts about the wave, the rest pose, the travel or the sleep
+    // changes: the wave and the sleep are still measured from the manual wave.
+    await request(ws, timeoutMs, 'cohost.pet.react', { reaction: 'surprised' })
+    await sleep(3000)
     await sleep(1500)
     await request(ws, timeoutMs, 'cohost.pet.react', { reaction: 'wave' })
     const reactedAt = (Date.now() - startedAt) / 1000
