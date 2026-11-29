@@ -171,6 +171,10 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
 /// surface) instead.
 pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notifications-state",
+    // C8: the support bundle's `runtimeInfo` (platform, app, the backend
+    // crash records on disk), what Electron's smokes read with `eval-js
+    // window.videorc.getRuntimeInfo()` (`smoke:backend-resilience`).
+    "runtime-info",
     // The cloud-parity seams Electron reaches through the renderer
     // (`__videorcSmokeScenePresets`): the microphone's mute and live pick,
     // and the open room's switches (sounds, scenes, graphics, avatar, the

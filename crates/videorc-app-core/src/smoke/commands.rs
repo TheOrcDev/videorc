@@ -208,6 +208,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "restore-window",
     "resume-native-preview-surface",
     "room-switch-set",
+    "runtime-info",
     "scene-stage-gesture",
     "scene-stage-key",
     "scene-stage-reveal",

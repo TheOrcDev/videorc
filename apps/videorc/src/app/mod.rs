@@ -24,6 +24,7 @@ pub mod menus;
 pub mod permissions;
 pub mod posters;
 pub mod remote_keys;
+pub mod runtime_info;
 pub mod shell;
 pub mod sleep;
 #[cfg(target_os = "macos")]
