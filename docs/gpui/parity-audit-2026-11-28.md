@@ -2,8 +2,8 @@
 
 Every macOS line of [parity.md](parity.md) that was still unticked on `origin/main` `0a840ec05` (565 of 1,496) was read against the GPUI code: the Electron source each line names, and the GPUI screen, the app-core view-model and the kit component that should draw it. **This reads code only.** It ticks nothing: a tick needs the by-eye, keyboard, screen-reader and smoke proof the parity list describes. It tells the screen lanes where GPUI already has a control (so the proof can run), where it has part of it, and where it has none.
 
-- **present** (440): GPUI draws the control with the same words and behaviour; the line waits for its proof. Not listed below.
-- **partial** (79) and **missing** (46): listed below with the file that holds what exists and what is different or absent.
+- **present** (445, five of them re-audited on 2026-11-29, see the end): GPUI draws the control with the same words and behaviour; the line waits for its proof. Not listed below.
+- **partial** (74) and **missing** (46): listed below with the file that holds what exists and what is different or absent.
 - **removed** (0): none; Electron removed no control that had a line.
 
 Line numbers in the evidence column are approximate where marked with `~`; the file is the anchor.
@@ -58,9 +58,9 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Cloud clips (tabs/cloud-clips-section.tsx; rendered on the Output page, not Library) | 3 | 0 | 0 |
 | Dialogs › Global dialogs (not owned by one page) | 17 | 4 | 0 |
 | OS › OS integration: macOS menu bar (app-menu.ts) | 13 | 2 | 0 |
-| OS › OS integration: dock, lifecycle, deep links, single instance | 7 | 2 | 0 |
-| OS › OS integration: global shortcuts | 10 | 2 | 0 |
-| OS › OS integration: permissions, camera, power, protection, windows, updates, notifications | 19 | 1 | 0 |
+| OS › OS integration: dock, lifecycle, deep links, single instance | 9 | 0 | 0 |
+| OS › OS integration: global shortcuts | 12 | 0 | 0 |
+| OS › OS integration: permissions, camera, power, protection, windows, updates, notifications | 20 | 0 | 0 |
 
 ## The lines that are not fully there
 
@@ -304,26 +304,18 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | P1506 | Window: "Preview" ⌘P, "Notes" ⇧⌘N, "Stream Manager" ⇧⌘J, "Captions reader" ⇧⌘C | partial | apps/videorc/src/app/menus.rs:344-346,120-129; handlers main.rs:1161 (Preview), screens/notes/window.rs:51, sc | windows() lists only Preview, Stream Manager and Notes, so the Captions reader item and its ⇧⌘C key are never put in the Window menu even though the ToggleCaptions handler exists |
 | P1510 | Text context menu | partial | gpui-base input has context-menu hooks (gpui-base-0.11.0/src/input/base/kind.rs:144); the app's Edit roles are | No spelling suggestions and no No Guesses Found item found anywhere in the app or kit; a right-click Cut / Copy / Paste / Select All menu on text fields is not wired by the app |
 
-### OS › OS integration: dock, lifecycle, deep links, single instance
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | partial | crates/videorc-app-core/src/desktop/deep_link.rs:219,871-917 (parses videorc://buddy, syncs and uses the libra | The link's LinkEffect::ShowBuddy { open_creator } is emitted but nothing in apps/videorc subscribes to deep_links.effects(), so the Sidekick/Avatar page is never opened and the creator never opens |
-| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | partial | apps/videorc/src/screens/error_panels.rs:22-26 (Reload Videorc, Try again words only); crates/videorc-app-core | No The Videorc window stopped working dialog with Reload / Quit Videorc, and no repeated-crash trigger; the error panel that has similar words is never raised |
-
-### OS › OS integration: global shortcuts
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1530 | "Turn system audio on or off" | partial | apps/videorc/src/app/hotkeys.rs:131-137 (system-audio-toggle) | Flips systemAudioEnabled directly; no systemAudioTarget guard and no 'System audio needs Screen Recording access' / 'System audio isn't available on this computer' toast |
-| P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register | partial | apps/videorc/src/app/hotkeys.rs:309-314 (registration_notice computed) | The Problem notice is only written to the log (logger.warn); no toast or bell entry is raised, so the streamer is not told a key failed or is taken |
-
-### OS › OS integration: permissions, camera, power, protection, windows, updates, notifications
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1559 | Aux-window key forwarding | partial | apps/videorc/src/main.rs:1182-1201 and apps/videorc/src/app/menus.rs:233-239 (page chords and ⇧⌘N / ⇧⌘J bound  | ⇧⌘C is not bound at all: the Captions reader is left out of menus.rs windows(), so its chord never reaches the keymap |
-
 ## Lines added by S5.0 (P1560 to P1566)
 
 X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category") and `screens/destinations/x_live.rs` ("Update X") over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. All seven lines wait for their proof.
+
+## Re-audited on 2026-11-29 (partial to present)
+
+Five OS lines this audit listed as partial were read again on `origin/main` `182756d13` (lane G1k7e, `briefs/windows-phase4-gaps.md`). Each now has what was missing, so it moves to **present** and waits for its proof like the others:
+
+| # | Control | Was missing | In GPUI now |
+| --- | --- | --- | --- |
+| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | nothing subscribed to the link's `ShowBuddy` effect | apps/videorc/src/main.rs:547 (`deep_links.effects()`), :1339-1341 (`LinkEffect::ShowBuddy` to `shell.show_buddy_link`); apps/videorc/src/app/shell.rs:744-754 (opens the Avatar page, `show_from_link(open_creator)`) |
+| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | the dialog and its repeated-crash trigger | **GPUI form: S4.M2 crash notice (no renderer process)**, coordinator 2026-11-29: apps/videorc/src/main.rs:212-224 (panic hook, `take_unnotified_app_crash` on the next launch); crates/videorc-app-core/src/notices/sources/app.rs:24-25 ("Videorc quit unexpectedly"), #2619. See the note under P1523 in parity.md |
+| P1530 | "Turn system audio on or off" | the `systemAudioTarget` guard and its refusal toast | apps/videorc/src/app/hotkeys.rs:132-144 (`system_audio_target`; else `system_audio_key_refusal` posted as a notice) |
+| P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register") | the notice only reached the log | apps/videorc/src/app/hotkeys.rs:338-343 (the notice is sent); apps/videorc/src/screens/notifications/mod.rs:212-221 (published as `global_shortcuts_problem`, resolved when registration recovers) |
+| P1559 | Aux-window key forwarding | ⇧⌘C: the Captions reader was missing from `windows()` | apps/videorc/src/app/menus.rs:128 (`WindowId::Captions` to `ToggleCaptions`), :346-352 (`windows()` lists Captions) |
