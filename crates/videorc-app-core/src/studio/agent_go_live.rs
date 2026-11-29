@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use videorc_protocol::streaming::StreamingSettings;
 
 use super::agent::AgentIntentOutcome;
-use super::captions_readiness;
-use super::go_live::GoLiveState;
+use super::go_live::{GoLiveState, go_live_captions_readiness};
 use super::remote::copy as remote_copy;
 use super::session::SessionStartIntent;
 use super::{Studio, StudioBackend, connection_blocked_reason};
 use crate::account::entitlements::go_live_entitlement_gate;
 use crate::livestream::accounts::{destination_label, platform_label};
+use crate::livestream::captions_preflight::Readiness;
 use crate::livestream::details::MetadataDraft;
 use crate::livestream::go_live_privacy;
 use crate::livestream::golive::{self, Phase, Preflight};
@@ -203,6 +203,27 @@ pub fn decide_headless_go_live(input: HeadlessGoLiveInput<'_>) -> HeadlessDecisi
     HeadlessDecision::Refuse(sentences(&parts))
 }
 
+/// `go_live`'s captions (`captionsFor` in `goLiveHeadless`): their answer as
+/// the dialog first shows it, on the preflight's capabilities, and whether
+/// this Go Live skips them. `withoutCaptions` skips them only when they would
+/// block the start, as the dialog offers it only then; captions that can
+/// start stay on.
+pub fn headless_captions(
+    capture: &Value,
+    without_captions: bool,
+    ai_capabilities: Option<&Value>,
+) -> (Readiness, bool) {
+    let as_shown = go_live_captions_readiness(capture, false, ai_capabilities);
+    if without_captions && as_shown.blocks_start {
+        (
+            go_live_captions_readiness(capture, true, ai_capabilities),
+            true,
+        )
+    } else {
+        (as_shown, false)
+    }
+}
+
 /// Decides a partial platform setup (`decideHeadlessPartialSetup`).
 pub fn decide_headless_partial_setup(
     setup: &PartialSetup,
@@ -262,6 +283,11 @@ impl<B: StudioBackend> Studio<B> {
         if go_live_state.pending || self.start_in_flight() {
             return AgentIntentOutcome::refused(copy::IN_FLIGHT);
         }
+        // The dialog's preflight refuses first with the one fix (a scene
+        // source off, the plan, a destination to finish, the recorder).
+        if let Some(reason) = self.live_start_blocked_reason() {
+            return AgentIntentOutcome::refused(reason);
+        }
 
         let destinations: Option<Vec<String>> = args.get("destinations").and_then(|v| {
             v.as_array().map(|arr| {
@@ -290,6 +316,9 @@ impl<B: StudioBackend> Studio<B> {
             state.phase = Some(Phase::Checking);
         });
         let _clear = ClearPending(self);
+        // `runGoLivePreflight`: "Go live without captions" belongs to one
+        // attempt; this one sets its own below.
+        self.set_captions_suppressed_for_session(false);
 
         let is_cancelled = || cancelled.load(Ordering::Acquire);
         if is_cancelled() {
@@ -311,29 +340,16 @@ impl<B: StudioBackend> Studio<B> {
         let draft = self.details_now().draft;
         let snapshot_now = self.snapshot();
 
-        let captions_as_shown = captions_readiness::decide_go_live_captions_readiness(
-            captions_readiness::GoLiveCaptionsInput {
-                persisted_enabled: snapshot_now.settings.capture.captions.enabled,
-                suppress_for_session: false,
-                capabilities: None,
-                output_readiness: None,
-                platform_unavailable: None,
-            },
+        // Captions' answer as the dialog first shows it, on the capabilities
+        // the preflight asked for; "Go live without captions" applies only
+        // when they would block the start, as the dialog offers it only then
+        // (Electron's review fix 5). Captions that can start stay on.
+        let ai_capabilities = self.go_live_now().ai_capabilities;
+        let (captions_ready, suppress_captions) = headless_captions(
+            &snapshot_now.settings.capture_doc,
+            without_captions,
+            ai_capabilities.as_ref(),
         );
-        let suppress_captions = without_captions && captions_as_shown.blocks_start;
-        let captions_ready = if suppress_captions {
-            captions_readiness::decide_go_live_captions_readiness(
-                captions_readiness::GoLiveCaptionsInput {
-                    persisted_enabled: snapshot_now.settings.capture.captions.enabled,
-                    suppress_for_session: true,
-                    capabilities: None,
-                    output_readiness: None,
-                    platform_unavailable: None,
-                },
-            )
-        } else {
-            captions_as_shown
-        };
 
         let enabled_ids: Vec<String> = all_targets
             .iter()
@@ -390,6 +406,11 @@ impl<B: StudioBackend> Studio<B> {
         }
         if self.go_live_now().open {
             return AgentIntentOutcome::refused(copy::DIALOG_OPEN);
+        }
+        // `suppressCaptionsForSession()`: the output check below and the
+        // session it starts both go without captions; the saved switch stays.
+        if suppress_captions {
+            self.set_captions_suppressed_for_session(true);
         }
 
         // Fresh re-validation before preparing platforms (matches confirm_once).

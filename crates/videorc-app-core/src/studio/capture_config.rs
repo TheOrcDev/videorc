@@ -188,6 +188,43 @@ pub fn video_preset(name: &str) -> Option<Value> {
     })
 }
 
+/// Two sizes are the same canvas in either orientation (`sameSize`).
+pub fn same_size(a_w: u32, a_h: u32, b_w: u32, b_h: u32) -> bool {
+    a_w.max(a_h) == b_w.max(b_h) && a_w.min(a_h) == b_w.min(b_h)
+}
+
+/// `pickRecordingResolution` (`lib/output-quality.ts`): a new size for the
+/// recording, always `preset: custom` (a named preset no longer describes
+/// it), at the same frame rate. A bitrate that was a recording preset's own
+/// moves to that size's preset rate; a bitrate the streamer chose stays.
+/// The Output page's size picker and an agent's `update_settings` both
+/// write this.
+pub fn pick_recording_resolution(video: &VideoSettings, width: u32, height: u32) -> Value {
+    let recording: Vec<_> = VIDEO_PRESETS
+        .iter()
+        .filter(|(preset, ..)| preset.starts_with("tutorial-") || preset.starts_with("record-"))
+        .copied()
+        .collect();
+    let standard_rate = recording.iter().any(|&(_, w, h, fps, bitrate)| {
+        same_size(w, h, video.width, video.height)
+            && fps == video.fps
+            && bitrate == video.bitrate_kbps
+    });
+    let next = recording
+        .iter()
+        .find(|&&(_, w, h, fps, _)| same_size(w, h, width, height) && fps == video.fps);
+    json!({
+        "preset": "custom",
+        "width": width,
+        "height": height,
+        "fps": video.fps,
+        "bitrateKbps": match next {
+            Some((.., bitrate)) if standard_rate => *bitrate,
+            _ => video.bitrate_kbps,
+        },
+    })
+}
+
 fn is_youtube_provider_preset(preset: &str) -> bool {
     matches!(
         preset,
