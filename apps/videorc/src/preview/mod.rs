@@ -197,6 +197,8 @@ pub enum PreviewLife {
     Failed,
     /// It started and was stopped: only the quit does that
     /// (`Preview::stop`, from `on_app_quit`); the backend stops next.
+    /// Only the tests build it: the quit never asks who commits.
+    #[cfg_attr(not(test), allow(dead_code))]
     StoppedAtQuit,
 }
 
