@@ -317,6 +317,12 @@ impl Preview {
         slot: Bounds<Pixels>,
         geometry: WindowGeometry,
     ) {
+        // The surface record's slot (the smokes' `bounds` and `slot`), noted
+        // for either host before anything can return, as macOS's `place`.
+        self.smoke_slots[match host {
+            Host::Docked => 0,
+            Host::Floating => 1,
+        }] = Some(slot);
         let mut moved = false;
         {
             let Some(native) = self.native.as_mut() else {
