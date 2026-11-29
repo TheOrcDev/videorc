@@ -7,6 +7,7 @@ import {
   buildNoDeviceStartsObservation,
   createFirstRunGuard,
   evaluateGpuiLaunchQuietPassive,
+  frAndUiTreeAgree,
   gpuiFirstRunObservation,
   gpuiNotificationTexts,
   gpuiToneFacts
@@ -297,4 +298,16 @@ test('GPUI observation skip catalog lists every non-observed shared-gate field',
     'webgl-context-loss',
     'whats-new'
   ])
+  const whatsNew = GPUI_FIRST_RUN_OBSERVATION_SKIPS.find((s) => s.name === 'whats-new')
+  assert.match(whatsNew.reason, /KNOWN GAP P1433/)
+})
+
+test('frAndUiTreeAgree waits out unpainted transitions without hiding duplicate primaries', () => {
+  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 0 }), false)
+  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 1 }), true)
+  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 2 }), true)
+  assert.equal(frAndUiTreeAgree({ open: true, primary: null }, { primaryCount: 1 }), false)
+  assert.equal(frAndUiTreeAgree({ open: true, primary: null }, { primaryCount: 0 }), true)
+  assert.equal(frAndUiTreeAgree({ open: false, primary: null }, { sidebarVisible: false }), false)
+  assert.equal(frAndUiTreeAgree({ open: false, primary: null }, { sidebarVisible: true }), true)
 })

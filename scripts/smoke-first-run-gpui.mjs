@@ -49,6 +49,7 @@ import {
   buildNoDeviceStartsObservation,
   createFirstRunGuard,
   evaluateGpuiLaunchQuietPassive,
+  frAndUiTreeAgree,
   gpuiFirstRunObservation,
   gpuiNotificationTexts
 } from './lib/first-run-gpui-observation.mjs'
@@ -181,28 +182,56 @@ async function readNotifications() {
   return notifications
 }
 
+async function readAlignedFrAndUi(timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  for (;;) {
+    const fr = await frState()
+    const tree = await readUiTree()
+    const buttons = collectButtons(tree)
+    const buttonLabels = buttons.map((node) => node.label)
+    const sidebarVisible =
+      buttonLabels.includes('Studio') &&
+      buttonLabels.includes('Settings') &&
+      buttonLabels.includes('Scene')
+    let primaryCount = 0
+    if (fr.open === true) {
+      if (fr.primary) {
+        primaryCount = buttonLabels.filter((label) => label === fr.primary).length
+      } else {
+        primaryCount = buttonLabels.filter((label) => PRIMARY_BUTTON_LABELS.has(label)).length
+      }
+    }
+    const ui = { sidebarVisible, primaryCount }
+    if (frAndUiTreeAgree(fr, ui)) {
+      return { fr, ui, buttonLabels }
+    }
+    last = {
+      firstRunState: {
+        open: fr.open,
+        mode: fr.mode,
+        step: fr.step,
+        primary: fr.primary
+      },
+      ui,
+      buttonLabels
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `first-run-state and ui-tree disagreed for ${timeoutMs}ms: ${JSON.stringify(last)}`
+      )
+    }
+    await delay(50)
+  }
+}
+
 /** One reading in the shape the shared gate reads (Electron's `state()`). */
 async function state(extra = {}) {
-  const [fr, stored, notifications, tree] = await Promise.all([
-    frState(),
+  const [{ fr, ui, buttonLabels }, stored, notifications] = await Promise.all([
+    readAlignedFrAndUi(),
     settings(['videorc.firstRun', 'videorc.captureConfig']),
-    readNotifications(),
-    readUiTree()
+    readNotifications()
   ])
-  const buttons = collectButtons(tree)
-  const buttonLabels = buttons.map((node) => node.label)
-  const sidebarVisible =
-    buttonLabels.includes('Studio') &&
-    buttonLabels.includes('Settings') &&
-    buttonLabels.includes('Scene')
-  let primaryCount = 0
-  if (fr.open === true) {
-    if (fr.primary) {
-      primaryCount = buttonLabels.filter((label) => label === fr.primary).length
-    } else {
-      primaryCount = buttonLabels.filter((label) => PRIMARY_BUTTON_LABELS.has(label)).length
-    }
-  }
   const observation = gpuiFirstRunObservation(
     fr,
     {
@@ -212,7 +241,7 @@ async function state(extra = {}) {
     {
       notifications,
       seenToasts,
-      ui: { sidebarVisible, primaryCount }
+      ui
     }
   )
   // The committed look: the scene's own live background (Electron reads the
@@ -533,6 +562,11 @@ async function chooseLook(backgroundName = 'Silk') {
   if (picked) {
     const label = (await frState()).layoutOptions.find((o) => o.preset === picked.preset).label
     await press(label)
+    await waitFor(
+      'look layout committed',
+      (s) => s.layout === picked.preset,
+      10_000
+    )
   }
   await press(backgroundName)
   const wantedBackground = BACKGROUND_IDS[backgroundName]
@@ -769,7 +803,7 @@ async function launchQuietPassive() {
   if (!result.pass) throw new Error(`launch-quiet-passive: ${result.failures.join('; ')}`)
   skip(
     'launch-quiet-injected-reports',
-    'passive returning-launch zero-toast check ran via notifications-state; Electron-style injected owner/idle reports call renderer modules and have no GPUI hook'
+    'KNOWN GAP (smoke hook): passive returning-launch zero-toast check ran via notifications-state; GPUI has no smoke hook to inject synthetic owner/idle reports into NotificationHub'
   )
 }
 
@@ -841,7 +875,7 @@ async function setupProfiles() {
   await shotStep('dark')
   skip(
     'look-motion',
-    'GPUI Look shows still thumbnails with one backdrop player (two-player look-motion cost and Look picture motion are not checked)'
+    'KNOWN GAP (Look picture motion): GPUI Look renders still thumbnails with one backdrop player, so two-player look-motion cost and Look picture motion are not checked'
   )
   await advance('sound')
   await soundCheck()
@@ -920,7 +954,7 @@ async function setupProfiles() {
   const lightOpen = await settled()
   skip(
     'first-frame-tone-history',
-    'GPUI first-run-state reports current tone only, not continuous tone history since mount (tonesSeen is a single settled sample)'
+    'KNOWN GAP (observability): GPUI first-run-state reports current tone only, not continuous tone history since mount (tonesSeen is a single settled sample)'
   )
   await check('tone', { ...lightOpen, tonesSeen: [lightOpen.tone] })
   await capture('light-fresh')

@@ -23,31 +23,32 @@ export const GPUI_FIRST_RUN_OBSERVATION_SKIPS = Object.freeze([
   {
     name: 'setup-hides-sidebar',
     reason:
-      'GPUI renders setup as a full-window overlay over the mounted workspace; ui-tree does not prove visual occlusion while setup is open (sidebar presence is verified from ui-tree once setup closes)'
+      'KNOWN GAP (observability): GPUI renders setup as a full-window overlay over the mounted workspace; ui-tree does not prove visual occlusion while setup is open (sidebar presence is verified from ui-tree once setup closes)'
   },
   {
     name: 'workspace-before-setup',
     reason:
-      'GPUI first-run-state exposes openedEver only, with no pre-setup paint witness for workspaceBeforeSetup'
+      'KNOWN GAP (observability): GPUI first-run-state exposes openedEver only, with no pre-setup paint witness for workspaceBeforeSetup'
   },
   {
     name: 'backdrop-look-id',
-    reason: 'GPUI first-run-state does not report the backdrop look identifier (assumed polished)'
+    reason:
+      'KNOWN GAP (observability): GPUI first-run-state does not report the backdrop look identifier (assumed polished)'
   },
   {
     name: 'css-backdrop-filters',
     reason:
-      'GPUI draws backdrop tone from Rust shader uniforms (fr.tone) rather than CSS pictureFilter/posterFilter'
+      'Electron-only: GPUI draws backdrop tone from Rust shader uniforms (fr.tone) rather than CSS pictureFilter/posterFilter'
   },
   {
     name: 'webgl-context-loss',
     reason:
-      'GPUI uses a Metal backdrop player (verified dropped via presentedFrames === null) rather than WebGL contexts'
+      'Electron-only: GPUI uses a Metal backdrop player (verified dropped via presentedFrames === null) rather than WebGL contexts'
   },
   {
     name: 'whats-new',
     reason:
-      "GPUI shows no What's New dialog at launch (whatsNew and whatsNewOverSetup are not observed)"
+      "KNOWN GAP P1433: no automatic What's New in GPUI, so whatsNewOverSetup is vacuously false"
   }
 ])
 
@@ -99,6 +100,22 @@ export function gpuiNotificationTexts(notifications, seen = []) {
     add(entry.detail ? `${entry.title}: ${entry.detail}` : entry.title)
   }
   return out
+}
+
+/**
+ * True when `first-run-state` and the painted `ui-tree` agree on whether setup
+ * (and its current primary button) or the workspace sidebar is on screen.
+ * Used to wait out a 1-frame mid-transition paint window without hiding
+ * duplicate primaries (`primaryCount > 1` still returns true so the gate fails
+ * on it) or permanent divergence (which fails at deadline with both snapshots).
+ */
+export function frAndUiTreeAgree(fr, ui) {
+  if (!fr || !ui) return false
+  if (fr.open === true) {
+    if (fr.primary) return typeof ui.primaryCount === 'number' && ui.primaryCount > 0
+    return ui.primaryCount === 0
+  }
+  return ui.sidebarVisible === true
 }
 
 /**
