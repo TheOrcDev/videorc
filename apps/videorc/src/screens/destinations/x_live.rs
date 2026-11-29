@@ -160,6 +160,8 @@ impl DestinationsPanel {
                 // `FieldDescription role="status"`: what X shows now.
                 div()
                     .id("x-live-shown")
+                    .role(gpui::Role::Status)
+                    .aria_label(shown_line.clone())
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .child(shown_line),
