@@ -467,15 +467,42 @@ test('the sentinel wait is capped, skipped by env and CI, and never throws on a 
   })
 })
 
+// `ps -o lstart` prints a process start in the host's LOCAL time ("Sun Nov 29 04:00:03 2026"), and the
+// production check reads it back with Date.parse, which also reads that shape as local time. Build the strings
+// from instants so no test depends on the timezone of the machine that runs it.
+const lstartAt = (ms) => {
+  const d = new Date(ms)
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]
+  const month = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec'
+  ][d.getMonth()]
+  const two = (n) => String(n).padStart(2, '0')
+  return `${day} ${month} ${String(d.getDate()).padStart(2, ' ')} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} ${d.getFullYear()}`
+}
+
 test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still is', () => {
   const ps = (fields) => (_pid, field) => fields[field] ?? ''
   const live = () => true
-  const request = { time: '2026-11-29T03:25:35+00:00' }
+  const savedAtMs = Date.parse('2026-11-29T03:25:35Z')
+  const request = { time: new Date(savedAtMs).toISOString() }
+  const before = lstartAt(savedAtMs - 25 * 60 * 1000) // started 25 min before the file was saved
+  const after = lstartAt(savedAtMs + 2 * 60 * 60 * 1000) // started 2 h after it
   // A healthy process that started before the request file was saved.
   assert.equal(
     sentinelPidAlive(10, request, {
       isLive: live,
-      run: ps({ stat: 'SN', lstart: 'Sun Nov 29 04:00:03 2026' })
+      run: ps({ stat: 'SN', lstart: before })
     }),
     true
   )
@@ -483,7 +510,7 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
   assert.equal(
     sentinelPidAlive(10, request, {
       isLive: live,
-      run: ps({ stat: 'Z', lstart: 'Sun Nov 29 04:00:03 2026' })
+      run: ps({ stat: 'Z', lstart: before })
     }),
     false
   )
@@ -492,20 +519,12 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
   assert.equal(sentinelPidAlive(10, request, { isLive: live, run: ps({}) }), false)
   // A pid given to a process that started after the request file's last save.
   assert.equal(
-    sentinelPidAlive(
-      10,
-      { time: '2026-11-29T03:00:00+00:00' },
-      { isLive: live, run: ps({ stat: 'S', lstart: 'Sun Nov 29 05:30:00 2026' }) }
-    ),
+    sentinelPidAlive(10, request, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
     false
   )
   // No usable time on the request: the start-time check is skipped.
   assert.equal(
-    sentinelPidAlive(
-      10,
-      {},
-      { isLive: live, run: ps({ stat: 'S', lstart: 'Sun Nov 29 05:30:00 2026' }) }
-    ),
+    sentinelPidAlive(10, {}, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
     true
   )
   // kill(pid, 0) says gone.
