@@ -17,15 +17,7 @@
 // - `requireAppRunLock()` is what launchers call: it refuses to start an app
 //   without the lock (and takes it when nobody holds it).
 import { execFileSync } from 'node:child_process'
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync
-} from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -142,54 +134,83 @@ function readOwnerRaw(lockPath) {
   }
 }
 
+/** A clearer's mutex older than this is a crashed clearer's: removable. */
+export const CLEARING_STALE_MS = 10_000
+
 /** The filesystem calls `clearLockIf` makes (injected by its tests). */
 const realFs = {
-  rename: renameSync,
-  read: readOwnerRaw,
+  mkdir: (path) => mkdirSync(path),
   remove: (path) => rmSync(path, { recursive: true, force: true }),
-  exists: existsSync
+  read: (path) => {
+    try {
+      return readFileSync(path, 'utf8')
+    } catch {
+      return null
+    }
+  },
+  write: (path, text) => writeFileSync(path, text),
+  ageMs: (path, now) => {
+    try {
+      return now() - statSync(path).mtimeMs
+    } catch {
+      return null
+    }
+  }
 }
 
 /**
  * Clears a lock judged stale, but only the lock that was judged: `expected`
- * is the owner text that was read (null for "no owner file"). Reading and
- * then removing is a race: between the two, another waiter may clear the
- * same stale lock and take it, and a plain rmSync would delete that live
- * lock (2026-11-29 08:50, the sentinel's lock removed under it). So the lock
- * directory is first renamed away (atomic on macOS, Linux and Windows; the
- * tombstone name is unique, so the rename never lands on an existing path)
- * and only then checked: still the stale owner, it is removed; anything else
- * is put back untouched.
+ * is the owner text that was read (null for "no owner file").
  *
- * Returns 'cleared'; 'kept' (someone took it meanwhile; put back); 'gone'
- * (no lock to clear); 'busy' (it could not be moved, e.g. a Windows handle
- * open in it: nothing changed, try again later); or 'displaced' (it changed
- * hands and yet another taker made a new lock before it could be put back:
- * a rename onto an existing directory fails on Windows and replaces an empty
- * one on POSIX, so it is never attempted then; the moved lock stays beside
- * it).
+ * Reading and then removing is a race (2026-11-29 08:50: the sentinel's live
+ * lock removed under it): between the two, another waiter may clear the same
+ * stale lock and take it. So clearers serialize on `<lock>.clearing` (an
+ * exclusive mkdir) and, under it, read the owner again and remove the lock
+ * only if it is still the owner that was judged. This is sound because while
+ * the lock directory exists no taker can take it (mkdir fails) and its dead
+ * owner never releases it: a stale lock can change hands only through a
+ * clearer, and clearers are one at a time. A live lock is never moved or
+ * removed.
+ *
+ * A clearer's mutex names its pid; one older than CLEARING_STALE_MS is a
+ * crashed clearer's and is removed, and right before removing the lock the
+ * clearer checks the mutex is still its own (two clearers recovering the same
+ * crashed mutex never both remove).
+ *
+ * Returns 'cleared'; 'kept' (the owner is no longer the one judged: left
+ * alone); 'gone' (no lock); or 'busy' (another clearer is at it: try again).
  */
 export function clearLockIf(
   lockPath,
   expected,
-  { tag = `${process.pid}-${Date.now()}`, fs = realFs } = {}
+  { fs = realFs, now = Date.now, pid = process.pid, staleMs = CLEARING_STALE_MS } = {}
 ) {
-  const tomb = `${lockPath}.stale-${tag}`
-  try {
-    fs.rename(lockPath, tomb)
-  } catch (error) {
-    return error?.code === 'ENOENT' ? 'gone' : 'busy'
+  const mutex = `${lockPath}.clearing`
+  const mine = `clearer pid ${pid} ${now()}\n`
+  const take = () => {
+    try {
+      fs.mkdir(mutex)
+      fs.write(join(mutex, 'owner'), mine)
+      return true
+    } catch {
+      return false
+    }
   }
-  if (fs.read(tomb) === expected) {
-    fs.remove(tomb)
+  if (!take()) {
+    const age = fs.ageMs(mutex, now)
+    if (age === null || age <= staleMs) return 'busy'
+    // A crashed clearer's mutex.
+    fs.remove(mutex)
+    if (!take()) return 'busy'
+  }
+  try {
+    if (fs.ageMs(lockPath, now) === null) return 'gone'
+    if (fs.read(join(lockPath, 'owner')) !== expected) return 'kept'
+    if (fs.read(join(mutex, 'owner')) !== mine) return 'busy'
+    fs.remove(lockPath)
     return 'cleared'
-  }
-  if (fs.exists(lockPath)) return 'displaced'
-  try {
-    fs.rename(tomb, lockPath)
-    return 'kept'
-  } catch {
-    return 'displaced'
+  } finally {
+    if (fs.read(join(mutex, 'owner')) === mine) fs.remove(mutex)
   }
 }
 
