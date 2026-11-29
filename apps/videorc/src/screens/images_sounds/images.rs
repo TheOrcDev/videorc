@@ -1,6 +1,6 @@
 //! Images ⇧⌘G: Backgrounds, Banners and Takeovers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
@@ -10,14 +10,21 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use videorc_app_core::assets::{self, BannerImportKind, ImportPhase};
+use videorc_app_core::assets::{
+    self, BackgroundAsset, BackgroundAssetRegistry, BackgroundFit, BackgroundImportTarget,
+    BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase, background_import_target,
+    create_imported_asset, default_background_style, remove_slot_needs_confirm, slot_asset,
+    slot_name,
+};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::protocol::{Banner, StreamScreen};
 use videorc_app_core::resources::{
     capability::{IssueOptions, ResourceKind},
     issue_capability,
 };
-use videorc_app_core::scenes::background::{BUNDLED_BACKGROUNDS, bundled_background_name};
+use videorc_app_core::scenes::background::{
+    MANAGED_BACKGROUND_ROOT, bundled_background_name, encode_uri_component,
+};
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::scene_editor::{
     BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
@@ -42,6 +49,10 @@ use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
+use super::backgrounds::{
+    BackgroundStyleSliders, PendingBackgroundReplace, StyleTarget, background_slot_tile,
+    background_style_popover, remove_background_confirm_copy, replace_background_dialog,
+};
 use crate::app::shell::Shell;
 
 pub type AppStudio = Studio<BackendClient>;
@@ -53,17 +64,32 @@ enum LoadState {
     Failed,
 }
 
-enum PendingDelete {
-    Banner { id: String },
-    Takeover { id: String, name: String },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameKind {
+    Banner,
+    Takeover,
+    Background,
 }
 
-/// A background the Images page imported this session (`backgrounds.import`).
+enum PendingDelete {
+    Banner {
+        id: String,
+    },
+    Takeover {
+        id: String,
+        name: String,
+    },
+    BackgroundSlot {
+        slot_id: String,
+        name: String,
+        applied: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
-struct ImportedBackground {
-    id: String,
-    name: String,
-    file_name: String,
+enum BackgroundRetry {
+    Slot(Option<String>),
+    Live(Option<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,12 +97,14 @@ struct ImportedBackground {
 struct BackgroundImportAnswer {
     id: String,
     asset_file_name: String,
+    thumbnail_file_name: Option<String>,
 }
 
 pub struct ImagesPanel {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     backend: watch::Receiver<BackendState>,
+    user_data_dir: PathBuf,
     connected: bool,
     session_active: bool,
     banners: Vec<Banner>,
@@ -90,15 +118,18 @@ pub struct ImagesPanel {
     background_pending: Option<String>,
     background_active: Option<Value>,
     background_refusal: Option<SwitchRefusal>,
-    background_retry: Option<Value>,
-    backgrounds: Vec<ImportedBackground>,
+    background_retry: Option<BackgroundRetry>,
+    pub(super) registry: BackgroundAssetRegistry,
     load_epoch: u64,
     rename: DialogHandle,
-    rename_banner: bool,
+    rename_kind: RenameKind,
     rename_id: Option<String>,
     rename_input: Option<Entity<InputState>>,
     delete: DialogHandle,
     pending_delete: Option<PendingDelete>,
+    pub(super) replace_dialog: DialogHandle,
+    pub(super) pending_replace: Option<PendingBackgroundReplace>,
+    pub(super) style_sliders: Option<BackgroundStyleSliders>,
     shell: Option<WeakEntity<Shell>>,
 }
 
@@ -107,6 +138,7 @@ impl ImagesPanel {
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
         backend: watch::Receiver<BackendState>,
+        user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let studio_watch = studio.clone();
@@ -124,6 +156,7 @@ impl ImagesPanel {
             studio,
             runtime,
             backend,
+            user_data_dir,
             connected: false,
             session_active: false,
             banners: Vec::new(),
@@ -138,14 +171,17 @@ impl ImagesPanel {
             background_active: None,
             background_refusal: None,
             background_retry: None,
-            backgrounds: Vec::new(),
+            registry: BackgroundAssetRegistry::default(),
             load_epoch: 0,
             rename: DialogHandle::new(false),
-            rename_banner: true,
+            rename_kind: RenameKind::Banner,
             rename_id: None,
             rename_input: None,
             delete: DialogHandle::new(false),
             pending_delete: None,
+            replace_dialog: DialogHandle::new(false),
+            pending_replace: None,
+            style_sliders: None,
             shell: None,
         };
         panel.rebuild(cx);
@@ -171,7 +207,9 @@ impl ImagesPanel {
         let snapshot = self.studio.snapshot();
         let session_active = snapshot.session.phase.is_active();
         let background_changed = self.background_active != snapshot.scenes.working_background;
+        let registry_changed = self.registry != snapshot.background_registry;
         self.background_active = snapshot.scenes.working_background;
+        self.registry = snapshot.background_registry;
         let was = self.connected;
         if self.connected != connected || self.session_active != session_active {
             self.connected = connected;
@@ -185,8 +223,8 @@ impl ImagesPanel {
             }
             cx.notify();
         }
-        // Scene commits must repaint the selected tile even while idle.
-        if background_changed {
+        // Scene commits and registry updates must repaint tiles even while idle.
+        if background_changed || registry_changed {
             cx.notify();
         }
     }
@@ -320,7 +358,7 @@ impl ImagesPanel {
     }
 
     fn open_rename_banner(&mut self, banner: &Banner, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_banner = true;
+        self.rename_kind = RenameKind::Banner;
         self.rename_id = Some(banner.id.clone());
         let input = self.rename_input(window, cx);
         input.update(cx, |input, cx| {
@@ -335,11 +373,27 @@ impl ImagesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rename_banner = false;
+        self.rename_kind = RenameKind::Takeover;
         self.rename_id = Some(screen.id.clone());
         let input = self.rename_input(window, cx);
         input.update(cx, |input, cx| {
             input.set_value(screen.name.clone(), window, cx);
+        });
+        self.rename.open(window, cx);
+    }
+
+    pub(super) fn open_rename_background(
+        &mut self,
+        asset_id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_kind = RenameKind::Background;
+        self.rename_id = Some(asset_id);
+        let input = self.rename_input(window, cx);
+        input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
         });
         self.rename.open(window, cx);
     }
@@ -355,17 +409,32 @@ impl ImagesPanel {
         if name.is_empty() {
             return;
         }
-        let banner = self.rename_banner;
+        let kind = self.rename_kind;
         self.rename.close(window, cx);
         self.rename_id = None;
-        if banner {
-            self.banner_request("banners.update", json!({ "id": id, "name": name }), cx);
-        } else {
-            self.screens_request(
-                "screens.rename",
-                json!({ "screenId": id, "name": name }),
-                cx,
-            );
+        match kind {
+            RenameKind::Banner => {
+                self.banner_request("banners.update", json!({ "id": id, "name": name }), cx);
+            }
+            RenameKind::Takeover => {
+                self.screens_request(
+                    "screens.rename",
+                    json!({ "screenId": id, "name": name }),
+                    cx,
+                );
+            }
+            RenameKind::Background => {
+                let studio = self.studio.clone();
+                let runtime = self.runtime.clone();
+                cx.spawn(async move |_, _| {
+                    let _ = runtime
+                        .spawn(async move {
+                            let _ = studio.rename_background_asset(&id, &name).await;
+                        })
+                        .await;
+                })
+                .detach();
+            }
         }
     }
 
@@ -396,6 +465,9 @@ impl ImagesPanel {
             }
             PendingDelete::Takeover { id, .. } => {
                 self.screens_request("screens.delete", json!({ "screenId": id }), cx);
+            }
+            PendingDelete::BackgroundSlot { slot_id, .. } => {
+                self.remove_background_slot(slot_id, cx);
             }
         }
     }
@@ -562,26 +634,23 @@ impl ImagesPanel {
         .detach();
     }
 
-    fn apply_background(&mut self, background: Option<Value>, cx: &mut Context<Self>) {
+    pub(super) fn apply_background_slot(
+        &mut self,
+        slot_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.background_pending.is_some() {
             return;
         }
-        self.background_pending = Some(
-            background
-                .as_ref()
-                .and_then(|value| value.get("assetId"))
-                .and_then(Value::as_str)
-                .unwrap_or("none")
-                .to_string(),
-        );
+        self.background_pending = Some(slot_id.clone().unwrap_or_else(|| "none".to_string()));
         self.background_refusal = None;
-        self.background_retry = background.clone();
+        self.background_retry = Some(BackgroundRetry::Slot(slot_id.clone()));
         cx.notify();
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime
-                .spawn(async move { studio.apply_working_background(background.as_ref()).await })
+                .spawn(async move { studio.apply_background_slot(slot_id.as_deref()).await })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.background_pending = None;
@@ -599,67 +668,256 @@ impl ImagesPanel {
         .detach();
     }
 
-    fn background_tile(
+    fn apply_live_background(&mut self, live_id: Option<String>, cx: &mut Context<Self>) {
+        if self.background_pending.is_some() {
+            return;
+        }
+        self.background_pending = Some(
+            live_id
+                .as_ref()
+                .map(|id| format!("live-{id}"))
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        self.background_refusal = None;
+        self.background_retry = Some(BackgroundRetry::Live(live_id.clone()));
+        cx.notify();
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move { studio.apply_live_background(live_id.as_deref()).await })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.background_pending = None;
+                panel.background_refusal = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(refusal)) => Some(refusal),
+                    Err(_) => Some(SwitchRefusal {
+                        code: BACKGROUND_NOT_APPLIED_CODE.to_string(),
+                        reason: BACKGROUND_TRY_AGAIN.to_string(),
+                    }),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_background(&mut self, cx: &mut Context<Self>) {
+        match self.background_retry.clone() {
+            Some(BackgroundRetry::Slot(slot_id)) => self.apply_background_slot(slot_id, cx),
+            Some(BackgroundRetry::Live(live_id)) => self.apply_live_background(live_id, cx),
+            None => {}
+        }
+    }
+
+    pub(super) fn request_remove_background_slot(
+        &mut self,
+        slot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scene_asset_id = self
+            .background_active
+            .as_ref()
+            .and_then(|bg| bg.get("assetId"))
+            .and_then(Value::as_str);
+        if !remove_slot_needs_confirm(&self.registry, &slot_id, scene_asset_id) {
+            self.remove_background_slot(slot_id, cx);
+            return;
+        }
+        let Some(slot) = self.registry.slot(&slot_id) else {
+            return;
+        };
+        let applied = self.registry.active_slot_id.as_deref() == Some(slot_id.as_str())
+            || (slot.asset_id.is_some() && slot.asset_id.as_deref() == scene_asset_id);
+        let name = slot_name(slot, &self.registry).to_string();
+        self.pending_delete = Some(PendingDelete::BackgroundSlot {
+            slot_id,
+            name,
+            applied,
+        });
+        self.delete.open(window, cx);
+    }
+
+    fn remove_background_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.remove_background_slot(&slot_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn restore_background_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.restore_background_slot_default(&slot_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn reset_background_style(&mut self, asset_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.reset_background_asset_style(&asset_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_style_patch(
+        &mut self,
+        target: StyleTarget,
+        patch: BackgroundStylePatch,
+        cx: &mut Context<Self>,
+    ) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    match target {
+                        StyleTarget::Asset(asset_id) => {
+                            let _ = studio.set_background_asset_style(&asset_id, &patch).await;
+                        }
+                        StyleTarget::WorkingScene => {
+                            let _ = studio.apply_working_background_style(&patch).await;
+                        }
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn choose_replace_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_replace.as_mut() {
+            pending.chosen_slot_id = slot_id;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_replace_background(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_replace = None;
+        self.replace_dialog.close(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_replace_background(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_replace.take() else {
+            return;
+        };
+        self.replace_dialog.close(window, cx);
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio
+                        .import_background_into_slot(&pending.chosen_slot_id, pending.asset)
+                        .await;
+                })
+                .await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn live_background_tile(
         &self,
+        live_id: &'static str,
         name: SharedString,
-        live: bool,
         picture: Option<ImageSource>,
-        background: Value,
         t: &Theme,
         cx: &Context<Self>,
     ) -> MediaCard {
-        let id = if live {
-            format!(
-                "live-bg-{}",
-                background["live"]["id"].as_str().unwrap_or_default()
-            )
-        } else {
-            format!(
-                "bg-asset-{}",
-                background["assetId"].as_str().unwrap_or_default()
-            )
-        };
         let selected = self
             .background_active
             .as_ref()
-            .and_then(|v| v.get("assetId"))
-            == background.get("assetId");
-        let pending = self.background_pending.as_deref() == background["assetId"].as_str();
+            .and_then(|v| v.get("live"))
+            .and_then(|live| live.get("id"))
+            .and_then(Value::as_str)
+            == Some(live_id);
+        let pending = self.background_pending.as_deref() == Some(&format!("live-{live_id}"));
         let entity = cx.entity();
-        picture_tile(id.into(), name.clone(), live, picture, t)
-            .selected(selected)
-            .disabled(!self.connected || self.background_pending.is_some())
-            .accessibility_label(name)
-            .when(selected || pending, |tile| {
-                tile.child(
-                    div().absolute().top(px(6.)).right(px(6.)).child(
-                        Badge::new(if pending {
-                            "Applying…"
-                        } else {
-                            assets::STATUS_ACTIVE
-                        })
-                        .variant(BadgeVariant::Outline),
-                    ),
-                )
-            })
-            .on_click(move |_, _, cx| {
-                entity.update(cx, |panel, cx| {
-                    panel.apply_background(
-                        if selected {
-                            None
-                        } else {
-                            Some(background.clone())
-                        },
-                        cx,
-                    );
-                });
-            })
+        picture_tile(
+            SharedString::from(format!("live-bg-{live_id}")),
+            name.clone(),
+            true,
+            picture,
+            t,
+        )
+        .selected(selected)
+        .disabled(!self.connected || self.background_pending.is_some())
+        .accessibility_label(name)
+        .when(selected || pending, |tile| {
+            tile.child(
+                div().absolute().top(px(6.)).left(px(6.)).child(
+                    Badge::new(if pending {
+                        "Applying…"
+                    } else {
+                        assets::STATUS_ACTIVE
+                    })
+                    .variant(if pending {
+                        BadgeVariant::Outline
+                    } else {
+                        BadgeVariant::Default
+                    }),
+                ),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            entity.update(cx, |panel, cx| {
+                panel.apply_live_background(
+                    if selected {
+                        None
+                    } else {
+                        Some(live_id.to_string())
+                    },
+                    cx,
+                );
+            });
+        })
     }
 
-    fn import_background(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn import_background(
+        &mut self,
+        explicit_slot_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.background_importing || !self.connected {
             return;
         }
+        let target = match explicit_slot_id {
+            Some(slot_id) => Some(BackgroundImportTarget::Slot { slot_id }),
+            None => background_import_target(&self.registry),
+        };
+        let Some(target) = target else {
+            return;
+        };
         self.background_importing = true;
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -671,7 +929,7 @@ impl ImagesPanel {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let path = match picked.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 _ => None,
@@ -684,6 +942,7 @@ impl ImagesPanel {
                 return;
             };
             let name = background_name_from_path(&path);
+            let studio_import = studio.clone();
             let job = runtime.spawn(async move {
                 let bootstrap = backend
                     .borrow()
@@ -697,7 +956,7 @@ impl ImagesPanel {
                     IssueOptions::default(),
                 )
                 .await?;
-                let value = studio
+                let value = studio_import
                     .backend()
                     .sources_request(
                         "backgrounds.import",
@@ -707,21 +966,57 @@ impl ImagesPanel {
                     .map_err(|error| error.message)?;
                 let imported: BackgroundImportAnswer =
                     serde_json::from_value(value).map_err(|error| error.to_string())?;
-                Ok::<ImportedBackground, String>(ImportedBackground {
-                    id: imported.id,
+                let asset_url = format!(
+                    "{MANAGED_BACKGROUND_ROOT}{}",
+                    encode_uri_component(&imported.asset_file_name)
+                );
+                let thumb_file = imported
+                    .thumbnail_file_name
+                    .as_deref()
+                    .unwrap_or(&imported.asset_file_name);
+                let thumb_url = format!(
+                    "{MANAGED_BACKGROUND_ROOT}{}",
+                    encode_uri_component(thumb_file)
+                );
+                let now = chrono::Utc::now().to_rfc3339();
+                Ok::<BackgroundAsset, String>(create_imported_asset(
+                    imported.id,
                     name,
-                    file_name: imported.asset_file_name,
-                })
+                    asset_url,
+                    Some(thumb_url),
+                    now,
+                ))
             });
             let result = job.await;
-            let _ = this.update(cx, |panel, cx| {
+            let _ = this.update_in(cx, |panel, window, cx| {
                 panel.background_importing = false;
-                if let Ok(Ok(imported)) = result
-                    && !panel.backgrounds.iter().any(|row| row.id == imported.id)
-                {
-                    panel.backgrounds.push(imported);
+                if let Ok(Ok(asset)) = result {
+                    match target {
+                        BackgroundImportTarget::Replace {
+                            preselected_slot_id,
+                        } => {
+                            panel.pending_replace = Some(PendingBackgroundReplace {
+                                asset,
+                                chosen_slot_id: preselected_slot_id,
+                            });
+                            panel.replace_dialog.open(window, cx);
+                        }
+                        BackgroundImportTarget::Slot { slot_id } => {
+                            let studio = panel.studio.clone();
+                            let runtime = panel.runtime.clone();
+                            cx.spawn(async move |_, _| {
+                                let _ = runtime
+                                    .spawn(async move {
+                                        let _ = studio
+                                            .import_background_into_slot(&slot_id, asset)
+                                            .await;
+                                    })
+                                    .await;
+                            })
+                            .detach();
+                        }
+                    }
                 }
-
                 cx.notify();
             });
         })
@@ -834,12 +1129,72 @@ fn picture_tile(
         )
 }
 
+fn style_from_scene_background(raw: &Value) -> BackgroundStyle {
+    let base = default_background_style();
+    let num = |key: &str, fallback: f64| raw.get(key).and_then(Value::as_f64).unwrap_or(fallback);
+    let fit = raw
+        .get("fit")
+        .and_then(Value::as_str)
+        .and_then(BackgroundFit::parse)
+        .unwrap_or(base.fit);
+    BackgroundStyle {
+        fit,
+        scale: num("scale", base.scale),
+        offset_x: num("offsetX", base.offset_x),
+        offset_y: num("offsetY", base.offset_y),
+        blur_px: num("blurPx", base.blur_px),
+        dim_percent: num("dimPercent", base.dim_percent),
+        saturation_percent: num("saturationPercent", base.saturation_percent),
+        vignette_percent: num("vignettePercent", base.vignette_percent),
+        visibility_percent: num("visibilityPercent", base.visibility_percent),
+    }
+}
+
 impl Render for ImagesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
         let offline = !self.connected;
         let entity = cx.entity();
         let session_lock = self.session_active;
+
+        // Sync the Adjust-style sliders to the active picture slot (or the
+        // scene's kept picture background when its slot was removed).
+        let active_slot_asset = self
+            .registry
+            .active_slot_id
+            .as_deref()
+            .and_then(|id| self.registry.slot(id))
+            .and_then(|slot| slot_asset(slot, &self.registry))
+            .cloned();
+        let scene_is_picture = self
+            .background_active
+            .as_ref()
+            .is_some_and(|bg| !bg.get("live").is_some_and(Value::is_object));
+        if let Some(asset) = &active_slot_asset {
+            let mut sliders = self
+                .style_sliders
+                .take()
+                .unwrap_or_else(|| BackgroundStyleSliders::new(cx));
+            sliders.sync(
+                StyleTarget::Asset(asset.id.clone()),
+                asset.style_defaults,
+                window,
+                cx,
+            );
+            self.style_sliders = Some(sliders);
+        } else if scene_is_picture && let Some(background) = self.background_active.clone() {
+            let mut sliders = self
+                .style_sliders
+                .take()
+                .unwrap_or_else(|| BackgroundStyleSliders::new(cx));
+            sliders.sync(
+                StyleTarget::WorkingScene,
+                style_from_scene_background(&background),
+                window,
+                cx,
+            );
+            self.style_sliders = Some(sliders);
+        }
 
         let mut notices = div().flex().flex_col().gap(px(8.));
         if offline {
@@ -870,63 +1225,40 @@ impl Render for ImagesPanel {
                     icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                 })
                 .child(assets::background_import_label(bg_importing))
-                .on_click(move |_, _, cx| {
-                    entity.update(cx, |panel, cx| panel.import_background(cx));
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |panel, cx| panel.import_background(None, window, cx));
                 })
         };
-        // The presets Videorc ships (`BUNDLED_BACKGROUND_MANIFEST`, from
-        // `videorc_app_core::bundled`), then the pictures imported here.
+        // The ten curated slots (`videorc.backgroundAssets`, empty slots
+        // included) rendered in `<Gallery rowsOfFive>`.
         let bundled = &videorc_app_core::bundled::current().backgrounds;
-        let presets: Vec<(&str, &str, std::path::PathBuf)> = BUNDLED_BACKGROUNDS
-            .iter()
-            .filter_map(|(id, file)| {
-                let path = bundled.join(file);
-                let name = bundled_background_name(id)?;
-                path.is_file().then_some((*id, name, path))
-            })
-            .collect();
-        let image_tiles = if presets.is_empty() && self.backgrounds.is_empty() {
-            Empty::new()
-                .title(assets::ADD_IMAGE)
-                .description("Import a PNG, JPEG or WebP for your scenes.")
-                .child(bg_import_btn("images-import-bg-empty"))
-                .into_any_element()
-        } else {
-            // `<Gallery rowsOfFive>`: at most five 16:9 tiles a row, by width.
-            let mut grid = Gallery::new("images-gallery-pictures").rows_of_five(true);
-            for (id, name, path) in presets {
-                grid = grid.child(self.background_tile(
-                    SharedString::from(name),
-                    false,
-                    Some(ImageSource::from(path)),
-                    json!({"assetId": id}),
-                    t,
-                    cx,
-                ));
-            }
-            for row in &self.backgrounds {
-                grid = grid.child(self.background_tile(
-                    SharedString::from(row.name.clone()),
-                    false,
-                    None,
-                    json!({"assetId": row.id, "fileName": row.file_name}),
-                    t,
-                    cx,
-                ));
-            }
-            grid.into_any_element()
-        };
+        let imported_dir = self.user_data_dir.join("background-assets");
+        let mut grid = Gallery::new("images-gallery-pictures").rows_of_five(true);
+        for slot in &self.registry.slots {
+            grid = grid.child(background_slot_tile(
+                slot,
+                &self.registry,
+                bundled,
+                &imported_dir,
+                offline,
+                bg_importing,
+                self.background_pending.as_deref(),
+                t,
+                entity.clone(),
+                self.style_sliders.as_ref(),
+            ));
+        }
+        let image_tiles = grid.into_any_element();
         // Backgrounds: the Live group, then the Images group, each a label
         // over its gallery (`flex flex-col gap-2`).
         let mut live_grid = Gallery::new("images-gallery-live").rows_of_five(true);
         for id in assets::live_backgrounds_offered() {
             // The default look's thumbnail (`liveBackgroundThumbnail`), the
             // same embedded still first-run shows.
-            live_grid = live_grid.child(self.background_tile(
+            live_grid = live_grid.child(self.live_background_tile(
+                id,
                 SharedString::from(assets::live_background_name(id)),
-                true,
                 crate::screens::first_run::pictures::live_thumb(id).map(ImageSource::from),
-                assets::live_background_style(id).expect("offered background has a default look"),
                 t,
                 cx,
             ));
@@ -953,9 +1285,7 @@ impl Render for ImagesPanel {
                     .variant(ButtonVariant::Outline)
                     .disabled(offline)
                     .on_click(move |_, _, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.apply_background(panel.background_retry.clone(), cx)
-                        });
+                        entity.update(cx, |panel, cx| panel.retry_background(cx));
                     }),
             };
             background_feedback = background_feedback.child(
@@ -967,39 +1297,67 @@ impl Render for ImagesPanel {
             );
         }
         if let Some(background) = &self.background_active {
-            let asset = background["assetId"].as_str().unwrap_or_default();
-            let name = background
-                .get("live")
-                .and_then(|live| live["id"].as_str())
-                .map(assets::live_background_name)
-                .or_else(|| bundled_background_name(asset))
-                .or_else(|| {
-                    self.backgrounds
-                        .iter()
-                        .find(|row| row.id == asset)
-                        .map(|row| row.name.as_str())
+            let asset_id = background["assetId"].as_str().unwrap_or_default();
+            let live_label = background.get("live").and_then(|live| {
+                let id = live.get("id")?.as_str()?;
+                let look = live.get("look").and_then(Value::as_str).unwrap_or_default();
+                Some(if look.is_empty() {
+                    assets::live_background_name(id).to_string()
+                } else {
+                    assets::live_background_label(id, look)
                 })
-                .unwrap_or("Background");
-            let entity = entity.clone();
-            background_feedback = background_feedback.child(
+            });
+            let is_live = live_label.is_some();
+            let name = live_label
+                .or_else(|| {
+                    self.registry
+                        .assets
+                        .get(asset_id)
+                        .map(|asset| asset.name.clone())
+                })
+                .or_else(|| bundled_background_name(asset_id).map(str::to_string))
+                .unwrap_or_else(|| "A background this scene kept".to_string());
+            let mut row = div().flex().items_center().gap(px(8.)).child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(hsla(t.muted_foreground))
                     .child(SharedString::from(format!(
                         "{} {name}",
                         assets::IN_THIS_SCENE
-                    )))
-                    .child(
-                        Button::new("images-background-clear")
-                            .label(assets::USE_NO_BACKGROUND)
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(offline || self.background_pending.is_some())
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |panel, cx| panel.apply_background(None, cx));
-                            }),
-                    ),
+                    ))),
             );
+            if !is_live && let Some(sliders) = self.style_sliders.as_ref() {
+                let (style, target) = match &active_slot_asset {
+                    Some(asset) => (asset.style_defaults, StyleTarget::Asset(asset.id.clone())),
+                    None => (
+                        style_from_scene_background(background),
+                        StyleTarget::WorkingScene,
+                    ),
+                };
+                row = row.child(background_style_popover(
+                    SharedString::from("images-scene-bg-style"),
+                    SharedString::from(name),
+                    style,
+                    target,
+                    offline,
+                    t,
+                    entity.clone(),
+                    sliders,
+                ));
+            }
+            let clear_entity = entity.clone();
+            row = row.child(
+                Button::new("images-background-clear")
+                    .label(assets::USE_NO_BACKGROUND)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(offline || self.background_pending.is_some())
+                    .on_click(move |_, _, cx| {
+                        clear_entity.update(cx, |panel, cx| panel.apply_background_slot(None, cx));
+                    }),
+            );
+            background_feedback = background_feedback.child(row);
         }
         let backgrounds = PanelSection::new("images-backgrounds")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
@@ -1378,10 +1736,22 @@ impl Render for ImagesPanel {
             }
         }
 
-        let rename_title = if self.rename_banner {
-            assets::RENAME_ELLIPSIS
-        } else {
-            assets::TAKEOVER_NAME
+        let (rename_title, rename_label, rename_save) = match self.rename_kind {
+            RenameKind::Banner => (
+                assets::RENAME_ELLIPSIS,
+                "Banner name",
+                videorc_app_core::soundboard::SAVE,
+            ),
+            RenameKind::Takeover => (
+                assets::TAKEOVER_NAME,
+                assets::TAKEOVER_NAME,
+                assets::SAVE_TAKEOVER_NAME,
+            ),
+            RenameKind::Background => (
+                assets::RENAME_ELLIPSIS,
+                "Background name",
+                videorc_app_core::soundboard::SAVE,
+            ),
         };
         let rename_input = self
             .rename_input
@@ -1390,13 +1760,7 @@ impl Render for ImagesPanel {
         let rename_dialog = Dialog::new("images-rename", &self.rename, rename_title)
             .size(DialogSize::Sm)
             .child(
-                Input::new("images-rename-name", &rename_input).accessibility_label(
-                    if self.rename_banner {
-                        "Banner name"
-                    } else {
-                        assets::TAKEOVER_NAME
-                    },
-                ),
+                Input::new("images-rename-name", &rename_input).accessibility_label(rename_label),
             )
             .footer(
                 Button::new("images-rename-cancel")
@@ -1411,11 +1775,7 @@ impl Render for ImagesPanel {
             )
             .footer(
                 Button::new("images-rename-save")
-                    .label(if self.rename_banner {
-                        videorc_app_core::soundboard::SAVE
-                    } else {
-                        assets::SAVE_TAKEOVER_NAME
-                    })
+                    .label(rename_save)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1424,8 +1784,12 @@ impl Render for ImagesPanel {
                     }),
             );
 
-        let (delete_title, delete_description) = match &self.pending_delete {
-            Some(PendingDelete::Banner { .. }) => (assets::DELETE_BANNER_TITLE.to_string(), None),
+        let (delete_title, delete_description, delete_confirm_label) = match &self.pending_delete {
+            Some(PendingDelete::Banner { .. }) => (
+                assets::DELETE_BANNER_TITLE.to_string(),
+                None,
+                assets::DELETE_BANNER,
+            ),
             Some(PendingDelete::Takeover { name, .. }) => (
                 format!(
                     "{}{name}{}",
@@ -1433,11 +1797,34 @@ impl Render for ImagesPanel {
                     assets::DELETE_TAKEOVER_SUFFIX
                 ),
                 Some(assets::DELETE_TAKEOVER_DESCRIPTION),
+                assets::DELETE_TAKEOVER,
             ),
-            None => (assets::DELETE_BANNER_TITLE.to_string(), None),
+            Some(PendingDelete::BackgroundSlot { name, applied, .. }) => {
+                let (title, desc) = remove_background_confirm_copy(*applied, name);
+                (title, Some(desc), assets::REMOVE_BACKGROUND)
+            }
+            None => (
+                assets::DELETE_BANNER_TITLE.to_string(),
+                None,
+                assets::DELETE_BANNER,
+            ),
         };
-        let mut delete_dialog =
-            Dialog::new("images-delete", &self.delete, delete_title).size(DialogSize::Sm);
+        let weak_delete_close = entity.downgrade();
+        let mut delete_dialog = Dialog::new("images-delete", &self.delete, delete_title)
+            .size(DialogSize::Sm)
+            .on_open_change(move |open, _, _, cx| {
+                if !open {
+                    let weak = weak_delete_close.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |panel, cx| {
+                            if !panel.delete.is_open() {
+                                panel.pending_delete = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            });
         if let Some(description) = delete_description {
             delete_dialog = delete_dialog.child(
                 div()
@@ -1463,10 +1850,7 @@ impl Render for ImagesPanel {
             )
             .footer(
                 Button::new("images-delete-confirm")
-                    .label(match &self.pending_delete {
-                        Some(PendingDelete::Takeover { .. }) => assets::DELETE_TAKEOVER,
-                        _ => assets::DELETE_BANNER,
-                    })
+                    .label(delete_confirm_label)
                     .variant(ButtonVariant::Destructive)
                     .on_click({
                         let entity = entity.clone();
@@ -1475,6 +1859,9 @@ impl Render for ImagesPanel {
                         }
                     }),
             );
+
+        let replace_dialog =
+            replace_background_dialog(self, bundled, &imported_dir, t, entity.clone());
 
         div()
             .id("images-page")
@@ -1514,5 +1901,6 @@ impl Render for ImagesPanel {
             )
             .child(rename_dialog)
             .child(delete_dialog)
+            .child(replace_dialog)
     }
 }
