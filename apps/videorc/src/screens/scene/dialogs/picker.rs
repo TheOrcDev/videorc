@@ -34,6 +34,7 @@ use videorc_app_core::studio::sources_page::GrantAction;
 use videorc_app_core::studio::transport::transport_active;
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::chrome::focus_ring;
 use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
@@ -537,8 +538,21 @@ impl SceneDialogs {
             Some(meta) => format!("{title}, {meta}"),
             None => title.clone(),
         });
+        // A tab stop with the kit's focus ring, taken by Enter or Space as a
+        // click is (#2651): the cards were plain divs, so Tab skipped them.
+        let ring = focus_ring(t);
+        let key_pick = pick.clone();
         div()
             .id(id)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.shadow(vec![ring]))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.toggle_pick(key_pick.clone(), cx);
+                    cx.stop_propagation();
+                }
+            }))
             .role(gpui::Role::Button)
             .aria_label(name)
             .aria_toggled(if selected {

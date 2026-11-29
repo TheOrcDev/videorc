@@ -136,6 +136,7 @@ pub struct Notes {
     pinned: bool,
     pin_error: Option<PinError>,
     focus: FocusHandle,
+    _tab_focus: Subscription,
     _bounds: Subscription,
     _text: Subscription,
 }
@@ -179,6 +180,7 @@ impl Notes {
             ProtectionResult::Protected | ProtectionResult::AlreadyProtected
         );
         Self {
+            _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             text,
             scale,
@@ -309,6 +311,8 @@ fn pin_error_for_platform() -> PinError {
         PinError::Unavailable
     }
 }
+
+use crate::app::tab_focus::TabRoot as _;
 
 impl Render for Notes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -484,6 +488,9 @@ impl Render for Notes {
             );
         }
 
-        WindowFrame::new().child(root.child(status))
+        div()
+            .size_full()
+            .tab_root(cx)
+            .child(WindowFrame::new().child(root.child(status)))
     }
 }

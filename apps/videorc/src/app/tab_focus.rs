@@ -1,0 +1,102 @@
+//! Tab and Shift-Tab move the focus in every window (parity issue #2649; in
+//! Electron Tab works everywhere).
+//!
+//! GPUI moves focus along tab stops (`Window::focus_next` / `focus_prev`) but
+//! binds no key to them. gpui-base ships the binding in its `Root` view, which
+//! this app does not use: its windows' root views are typed (`WindowHandle`
+//! of `Shell`, `Notes`, …), so each root view carries the same two actions
+//! instead:
+//!
+//! - [`TabRoot::tab_root`] on the root element: the `TabRoot` key context and
+//!   the two actions, so a Tab from any focused control reaches them;
+//! - [`install`] in the root view's constructor: Tab while *nothing* has focus
+//!   (GPUI dispatches such a key from above every key context, so the
+//!   bindings above match nothing there), as gpui-base's `Root` does.
+//!
+//! A modal (a Dialog's focus trap) keeps the focus inside, by the same walk
+//! gpui-base's `Root` makes: advance until the focus is inside the trap.
+//! Text fields and the strips' own arrow keys are untouched: a key a focused
+//! control binds is taken by it before it bubbles here.
+
+use gpui::{Action, App, Context, InteractiveElement, KeyBinding, Subscription, Window, actions};
+
+actions!(videorc_tab_focus, [FocusNextControl, FocusPrevControl]);
+
+const CONTEXT: &str = "TabRoot";
+
+/// Binds the two keys; once, before a window opens.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", FocusNextControl, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", FocusPrevControl, Some(CONTEXT)),
+    ]);
+}
+
+/// Moves the focus one tab stop, keeping it inside an open focus trap.
+fn advance(window: &mut Window, cx: &mut App, forward: bool) {
+    let step: fn(&mut Window, &mut App) = if forward {
+        Window::focus_next
+    } else {
+        Window::focus_prev
+    };
+    let Some(trap) = gpui_base::active_focus_trap(window, cx) else {
+        step(window, cx);
+        return;
+    };
+    step(window, cx);
+    // GPUI's tab order can cycle short of the whole window, so the walk ends
+    // at the first repeated stop, not only on a return to where it began.
+    let mut seen = Vec::new();
+    while !trap.contains_focused(window, cx) {
+        let focused = window.focused(cx);
+        if seen.contains(&focused) {
+            trap.focus(window, cx);
+            break;
+        }
+        seen.push(focused);
+        step(window, cx);
+    }
+}
+
+/// Tab and Shift-Tab with nothing focused. Keep the subscription for the
+/// life of the root view.
+pub fn install<V: 'static>(window: &Window, cx: &mut Context<V>) -> Subscription {
+    let handle = window.window_handle();
+    cx.observe_keystrokes(move |_, event, window, cx| {
+        // Only a key no binding took, in this window, with nothing focused.
+        if event.action.is_some()
+            || window.window_handle() != handle
+            || window.focused(cx).is_some()
+        {
+            return;
+        }
+        let bound_to = |action: &dyn Action, cx: &App| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_action(action)
+                .any(|binding| {
+                    binding.match_keystrokes(std::slice::from_ref(&event.keystroke)) == Some(false)
+                })
+        };
+        if bound_to(&FocusNextControl, cx) {
+            advance(window, cx, true);
+        } else if bound_to(&FocusPrevControl, cx) {
+            advance(window, cx, false);
+        }
+    })
+}
+
+/// A window's root element takes Tab and Shift-Tab.
+pub trait TabRoot: InteractiveElement + Sized {
+    fn tab_root<V: 'static>(self, cx: &mut Context<V>) -> Self {
+        self.key_context(CONTEXT)
+            .on_action(cx.listener(|_, _: &FocusNextControl, window, cx| {
+                advance(window, cx, true);
+            }))
+            .on_action(cx.listener(|_, _: &FocusPrevControl, window, cx| {
+                advance(window, cx, false);
+            }))
+    }
+}
+
+impl<E: InteractiveElement + Sized> TabRoot for E {}

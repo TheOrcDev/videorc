@@ -114,7 +114,9 @@ impl RenderOnce for Slider {
         // The keys work while this handle has focus; one per slider state.
         let focus: FocusHandle = window
             .use_keyed_state(ElementId::View(self.state.entity_id()), cx, |_, cx| {
-                cx.focus_handle()
+                // A tab stop, so Tab reaches the slider and the arrow keys
+                // move it (gpui's default handle is not one).
+                cx.focus_handle().tab_stop(true)
             })
             .read(cx)
             .clone();

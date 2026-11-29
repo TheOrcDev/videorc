@@ -438,6 +438,7 @@ pub struct StreamManager {
     /// one colour the artifact gate looks for (`comments-window-set-smoke-marker`).
     smoke_marker: Option<gpui::Hsla>,
     focus: FocusHandle,
+    _tab_focus: Subscription,
     _bounds: Subscription,
     /// Sidekick's Reply, recap, Show on stream and Jump to message.
     _sidekick: Subscription,
@@ -600,6 +601,7 @@ impl StreamManager {
             .detach();
         }
         Self {
+            _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             studio,
             runtime,
@@ -1054,6 +1056,8 @@ impl StreamManager {
     }
 }
 
+use crate::app::tab_focus::TabRoot as _;
+
 impl Render for StreamManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
@@ -1126,128 +1130,132 @@ impl Render for StreamManager {
                     }),
             );
         let marker = self.smoke_marker;
-        WindowFrame::new().child(
-            div()
-                .size_full()
-                .relative()
-                .flex()
-                .flex_col()
-                .track_focus(&self.focus)
-                .key_context(KEY_CONTEXT)
-                .on_action(cx.listener(
-                    |this, _: &crate::screens::notifications::ToggleNotifications, _, cx| {
-                        this.notices.update(cx, |centre, cx| centre.toggle(cx))
-                    },
-                ))
-                .on_action(cx.listener(|this, _: &ShowSidekick, window, cx| {
-                    this.run(PaneKey::ShowSidekick, window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &SearchChat, window, cx| {
-                    this.run(PaneKey::SearchChat, window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &WriteInChat, window, cx| {
-                    this.run(PaneKey::WriteInChat, window, cx)
-                }))
-                .child(WindowHeader::new(TITLE).mac(mac))
-                .children(self.history.as_ref().map(|(title, started)| {
-                    let entity = cx.entity();
-                    div()
-                        .id("history-bar")
-                        .flex()
-                        .flex_none()
-                        .h(px(32.))
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(12.))
-                        .border_b_1()
-                        .border_color(hsla(t.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(px(12.))
-                                .text_color(hsla(t.muted_foreground))
-                                .child(format!("{title} · {started}")),
-                        )
-                        .child(
-                            Button::new("back-to-live")
-                                .label("Back to live")
-                                .variant(ButtonVariant::Outline)
-                                .on_click(move |_, _, cx| {
-                                    entity.update(cx, |sm, cx| sm.back_to_live(cx));
-                                }),
-                        )
-                }))
-                .child({
-                    let this = cx.entity().downgrade();
-                    let layout = self.stats_layout.clone();
-                    let hidden = self.screen_hidden;
-                    stats_bar(t, &self.stats, &layout, width, hidden, move |next, app| {
-                        let _ = this.update(app, |sm, cx| sm.apply_stats_layout(next, cx));
+        div().size_full().tab_root(cx).child(
+            WindowFrame::new().child(
+                div()
+                    .size_full()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .track_focus(&self.focus)
+                    .key_context(KEY_CONTEXT)
+                    .on_action(cx.listener(
+                        |this, _: &crate::screens::notifications::ToggleNotifications, _, cx| {
+                            this.notices.update(cx, |centre, cx| centre.toggle(cx))
+                        },
+                    ))
+                    .on_action(cx.listener(|this, _: &ShowSidekick, window, cx| {
+                        this.run(PaneKey::ShowSidekick, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &SearchChat, window, cx| {
+                        this.run(PaneKey::SearchChat, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &WriteInChat, window, cx| {
+                        this.run(PaneKey::WriteInChat, window, cx)
+                    }))
+                    .child(WindowHeader::new(TITLE).mac(mac))
+                    .children(self.history.as_ref().map(|(title, started)| {
+                        let entity = cx.entity();
+                        div()
+                            .id("history-bar")
+                            .flex()
+                            .flex_none()
+                            .h(px(32.))
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .border_b_1()
+                            .border_color(hsla(t.border))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.))
+                                    .text_color(hsla(t.muted_foreground))
+                                    .child(format!("{title} · {started}")),
+                            )
+                            .child(
+                                Button::new("back-to-live")
+                                    .label("Back to live")
+                                    .variant(ButtonVariant::Outline)
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |sm, cx| sm.back_to_live(cx));
+                                    }),
+                            )
+                    }))
+                    .child({
+                        let this = cx.entity().downgrade();
+                        let layout = self.stats_layout.clone();
+                        let hidden = self.screen_hidden;
+                        stats_bar(t, &self.stats, &layout, width, hidden, move |next, app| {
+                            let _ = this.update(app, |sm, cx| sm.apply_stats_layout(next, cx));
+                        })
                     })
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .flex()
-                        .flex_row()
-                        .children(regions),
-                )
-                .child(status_bar(
-                    t,
-                    self.notices.clone(),
-                    &self.studio.live_chat_now().providers,
-                    pinned,
-                    hidden,
-                    hide_method,
-                    screen_hidden,
-                    screen_blocked,
-                    width,
-                    // `clipAvailable` (`stream-manager.tsx`): never in history.
-                    !self.facts.in_history && self.studio.clip_available_now(),
-                    move |next, _, window, app| {
-                        let _ = pin.update(app, |this, cx| this.set_pinned(next, window, cx));
-                    },
-                    move |next, _, window, app| {
-                        let _ = hide.update(app, |this, cx| this.set_hidden(next, window, cx));
-                    },
-                    move |window, app| {
-                        let _ = clear.update(app, |this, cx| this.request_clear(window, cx));
-                    },
-                    move |seconds, _window, app| {
-                        let _ = clip.update(app, |this, _| this.mark_clip(seconds));
-                    },
-                    move |hide, _window, app| {
-                        let _ = screen.update(app, |this, cx| this.set_screen_hidden(hide, cx));
-                    },
-                    anchor,
-                    move |corner, _window, app| {
-                        let _ = corner_pick.update(app, |this, cx| this.pick_anchor(corner, cx));
-                    },
-                    banners,
-                    move |id, show, _window, app| {
-                        let _ = banner.update(app, |this, cx| this.set_banner_shown(id, show, cx));
-                    },
-                    move |_window, app| {
-                        let _ = banner_all.update(app, |this, cx| this.hide_all_banners(cx));
-                    },
-                    sounds,
-                    move |id, _window, app| {
-                        let _ = sound.update(app, |this, _| this.play_sound(id));
-                    },
-                    move |_window, app| {
-                        let _ = sound_stop.update(app, |this, _| this.stop_all_sounds());
-                    },
-                ))
-                .child(clear_dialog)
-                .child(self.notices.read(cx).toasts())
-                .when_some(marker, |root, color| {
-                    root.child(div().absolute().inset_0().bg(color))
-                }),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_row()
+                            .children(regions),
+                    )
+                    .child(status_bar(
+                        t,
+                        self.notices.clone(),
+                        &self.studio.live_chat_now().providers,
+                        pinned,
+                        hidden,
+                        hide_method,
+                        screen_hidden,
+                        screen_blocked,
+                        width,
+                        // `clipAvailable` (`stream-manager.tsx`): never in history.
+                        !self.facts.in_history && self.studio.clip_available_now(),
+                        move |next, _, window, app| {
+                            let _ = pin.update(app, |this, cx| this.set_pinned(next, window, cx));
+                        },
+                        move |next, _, window, app| {
+                            let _ = hide.update(app, |this, cx| this.set_hidden(next, window, cx));
+                        },
+                        move |window, app| {
+                            let _ = clear.update(app, |this, cx| this.request_clear(window, cx));
+                        },
+                        move |seconds, _window, app| {
+                            let _ = clip.update(app, |this, _| this.mark_clip(seconds));
+                        },
+                        move |hide, _window, app| {
+                            let _ = screen.update(app, |this, cx| this.set_screen_hidden(hide, cx));
+                        },
+                        anchor,
+                        move |corner, _window, app| {
+                            let _ =
+                                corner_pick.update(app, |this, cx| this.pick_anchor(corner, cx));
+                        },
+                        banners,
+                        move |id, show, _window, app| {
+                            let _ =
+                                banner.update(app, |this, cx| this.set_banner_shown(id, show, cx));
+                        },
+                        move |_window, app| {
+                            let _ = banner_all.update(app, |this, cx| this.hide_all_banners(cx));
+                        },
+                        sounds,
+                        move |id, _window, app| {
+                            let _ = sound.update(app, |this, _| this.play_sound(id));
+                        },
+                        move |_window, app| {
+                            let _ = sound_stop.update(app, |this, _| this.stop_all_sounds());
+                        },
+                    ))
+                    .child(clear_dialog)
+                    .child(self.notices.read(cx).toasts())
+                    .when_some(marker, |root, color| {
+                        root.child(div().absolute().inset_0().bg(color))
+                    }),
+            ),
         )
     }
 }

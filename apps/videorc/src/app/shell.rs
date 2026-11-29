@@ -187,6 +187,7 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
 }
 
 pub struct Shell {
+    _tab_focus: gpui::Subscription,
     page: PageId,
     backend: Entity<Mirror<StatusLine>>,
     connection: Entity<Mirror<String>>,
@@ -543,6 +544,7 @@ impl Shell {
         )
         .detach();
         Self {
+            _tab_focus: super::tab_focus::install(window, cx),
             page: PageId::Studio,
             backend,
             connection,
@@ -1289,6 +1291,8 @@ impl Shell {
     }
 }
 
+use super::tab_focus::TabRoot as _;
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
@@ -1311,6 +1315,7 @@ impl Render for Shell {
         }
         let root = div()
             .size_full()
+            .tab_root(cx)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.notice_hub.update(cx, |hub, _| hub.pressed())),
