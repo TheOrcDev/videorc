@@ -275,6 +275,8 @@ export function acquirePortLock({
   return acquirePorts({ ports: [port], waitMs, pollMs, log, label, waitKnob })
 }
 let smokeLock
+/** Does this process hold the smoke host lock (taken by an earlier launch, kept for the process lifetime)? */
+export const hostSmokeLockHeld = () => smokeLock !== undefined
 export async function acquireHostSmokeLock({ log, env = process.env, pollMs } = {}) {
   if (process.platform === 'win32' || env.VIDEORC_SMOKE_HOST_LOCK === '0') return noop()
   if (smokeLock) return smokeLock

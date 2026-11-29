@@ -244,6 +244,8 @@ function lockAgeMs(lockPath, now) {
 
 // What this process holds, for `requireAppRunLock` and the exit hooks.
 let held = null
+/** Does this process hold the app-run lock it took itself? */
+export const appRunLockHeld = () => held !== null
 let hooked = false
 
 function installReleaseHooks() {

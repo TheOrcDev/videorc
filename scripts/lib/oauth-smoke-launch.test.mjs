@@ -9,6 +9,8 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import test from 'node:test'
 import { PassThrough } from 'node:stream'
 
+import { forgetBuiltDevBackends } from './app-launcher.mjs'
+
 const realSetTimeout = globalThis.setTimeout
 const realClearTimeout = globalThis.clearTimeout
 const scripts = ['smoke-oauth-app.mjs', 'smoke-oauth-guards-app.mjs']
@@ -26,6 +28,8 @@ function bounded(promise) {
 }
 
 async function observeCaller(t, script, scenario) {
+  // Each scenario stands for one script run in its own process: no backend counts as built yet.
+  forgetBuiltDevBackends()
   const fixtureRoot = mkdtempSync(join(tmpdir(), 'videorc-oauth-launch-test-'))
   const environmentKeys = [
     'VIDEORC_SMOKE_HOST_LOCK',

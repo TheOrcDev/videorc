@@ -396,6 +396,100 @@ test('launch preparation orders prebuild, release, app-run lock, host lock, memo
   }
 })
 
+test('a launch never prebuilds while its process holds the smoke locks: the second launch skips the build', async () => {
+  // A script that launches twice keeps the host lock from the first launch (it lasts for the process). Its second
+  // prebuild would queue for a build slot while holding that lock and the app-run lock, blocking every other smoke.
+  const events = []
+  const held = { run: false, host: false }
+  const builtKeys = new Set()
+  const launch = (extra = {}) =>
+    prepareSmokeLaunch({
+      dev: true,
+      env: {},
+      onLine: (line) => events.push(`line: ${line}`),
+      builtKeys,
+      holdsLocks: () => held.run || held.host,
+      live: () => {},
+      memory: () => {},
+      appRunLock: () => {
+        held.run = true
+      },
+      hostLock: () => {
+        held.host = true
+      },
+      buildSlot: async (fn) => {
+        events.push(`slot (run lock held: ${held.run}, host lock held: ${held.host})`)
+        await fn()
+      },
+      prebuild: () => events.push('build'),
+      ...extra
+    })
+  await launch()
+  assert.deepEqual(events, ['slot (run lock held: false, host lock held: false)', 'build'])
+  assert.deepEqual(held, { run: true, host: true }, 'both locks are held after the first launch')
+  events.length = 0
+  await launch()
+  assert.equal(
+    events.some((event) => event.startsWith('slot') || event === 'build'),
+    false,
+    'the second launch never enters the build-slot queue while it holds the locks'
+  )
+  assert.match(events[0], /^line: \[smoke:prebuild\] skipped: this process already built/)
+})
+
+test('a launch that holds no smoke lock prepares as before, even for a backend this process built', async () => {
+  const builtKeys = new Set()
+  let builds = 0
+  const launch = () =>
+    prepareSmokeLaunch({
+      dev: true,
+      env: {},
+      builtKeys,
+      holdsLocks: () => false,
+      live: () => {},
+      memory: () => {},
+      appRunLock: () => {},
+      hostLock: () => {},
+      buildSlot: async (fn) => fn(),
+      prebuild: () => {
+        builds++
+      }
+    })
+  await launch()
+  await launch()
+  assert.equal(builds, 2)
+})
+
+test('a failed prebuild is not remembered: the next launch builds again, still before any lock', async () => {
+  const builtKeys = new Set()
+  const events = []
+  const base = {
+    dev: true,
+    env: {},
+    builtKeys,
+    live: () => {},
+    memory: () => {},
+    appRunLock: () => events.push('run-lock'),
+    hostLock: () => events.push('host-lock'),
+    buildSlot: async (fn) => fn()
+  }
+  await assert.rejects(
+    prepareSmokeLaunch({
+      ...base,
+      prebuild: () => {
+        events.push('build-fails')
+        throw new Error('backend build failed')
+      }
+    }),
+    /backend build failed/
+  )
+  assert.deepEqual(events, ['build-fails'], 'no lock was taken for a launch whose build failed')
+  assert.equal(builtKeys.size, 0)
+  await prepareSmokeLaunch({ ...base, prebuild: () => events.push('build') })
+  assert.deepEqual(events, ['build-fails', 'build', 'run-lock', 'host-lock'])
+  assert.equal(builtKeys.size, 1)
+})
+
 portTest('port zero cannot accidentally disable mutual exclusion', async () => {
   await assert.rejects(acquirePortLock({ port: 0 }), /Invalid VIDEORC_SMOKE_LOCK_PORT/)
 })
