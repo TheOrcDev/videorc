@@ -1087,9 +1087,18 @@ impl Preview {
         self.apply_windows_visibility();
     }
 
-    /// The docked slot, for the Studio page: the video where the layer
-    /// shows, and the words while no frame does.
-    pub fn docked_slot(entity: &Entity<Self>, cx: &App) -> AnyElement {
+    /// The docked slot, for the Studio page and Scene canvas: the video where
+    /// the layer shows, and the words while no frame does. `corner_ground` is
+    /// the opaque colour around the slot's rounded corners so macOS's square
+    /// `NativeView` cutout never exposes the black window backing outside
+    /// [`SLOT_RADIUS`].
+    pub fn docked_slot(
+        entity: &Entity<Self>,
+        corner_ground: videorc_kit::tokens::Color,
+        cx: &App,
+    ) -> AnyElement {
+        #[cfg(not(target_os = "macos"))]
+        let _ = corner_ground;
         let preview = entity.read(cx);
         let mut slot = div()
             .relative()
@@ -1102,7 +1111,12 @@ impl Preview {
             && let Some(native) = preview.native.as_ref()
         {
             let weak = entity.downgrade();
-            slot = slot.child(native.docked.native.clone()).child(
+            if docked_native_shown(preview.mode, preview.closed) {
+                slot = slot
+                    .child(native.docked.native.clone())
+                    .child(docked_corner_mask(corner_ground, SLOT_RADIUS as f32));
+            }
+            slot = slot.child(
                 canvas(
                     move |bounds, window, cx| {
                         let geometry = macos::geometry_of(window, bounds, cx);
@@ -1706,6 +1720,32 @@ fn output_size(snapshot: &videorc_app_core::StudioSnapshot) -> (u32, u32) {
     (video.width, video.height)
 }
 
+/// Whether the docked slot mounts the live native view right now: only while
+/// docked and open. Painting GPUI's `NativeView` while closed punches a square
+/// cutout through the window surface down to the black window backing, leaving
+/// black square corners behind the rounded closed card in light theme.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn docked_native_shown(mode: WindowMode, closed: bool) -> bool {
+    mode == WindowMode::Docked && !closed
+}
+
+/// Covers the four square corner triangles outside `radius` that GPUI's
+/// `NativeView` cutout erases on macOS, restoring `ground` cleanly around the
+/// rounded video in both themes. Clipped by the slot's `overflow_hidden`, only
+/// the four spandrels outside the inner `radius` arc remain visible.
+#[cfg(target_os = "macos")]
+fn docked_corner_mask(ground: videorc_kit::tokens::Color, radius: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(-radius))
+        .left(px(-radius))
+        .right(px(-radius))
+        .bottom(px(-radius))
+        .rounded(px(radius * 2.0))
+        .border(px(radius))
+        .border_color(hsla(ground))
+}
+
 /// A slot's words: the title, and the detail when there is one.
 fn words_card(words: PreviewWords) -> impl IntoElement {
     let mut card = div()
@@ -1820,5 +1860,15 @@ mod scene_committer_tests {
     #[test]
     fn an_element_stopped_at_quit_hands_nothing_to_the_follower() {
         assert_eq!(scene_committer(PreviewLife::StoppedAtQuit), None);
+    }
+
+    #[test]
+    fn docked_native_view_hides_while_closed_or_floating() {
+        use super::{WindowMode, docked_native_shown};
+
+        assert!(docked_native_shown(WindowMode::Docked, false));
+        assert!(!docked_native_shown(WindowMode::Docked, true));
+        assert!(!docked_native_shown(WindowMode::Floating, false));
+        assert!(!docked_native_shown(WindowMode::Floating, true));
     }
 }

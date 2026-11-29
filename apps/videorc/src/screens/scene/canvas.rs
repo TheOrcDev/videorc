@@ -265,7 +265,11 @@ impl ScenePage {
             .aspect_ratio(aspect)
             .rounded(px(CANVAS_RADIUS));
         if live {
-            canvas_box = canvas_box.child(crate::preview::Preview::docked_slot(&self.preview, cx));
+            canvas_box = canvas_box.child(crate::preview::Preview::docked_slot(
+                &self.preview,
+                t.glass_solid,
+                cx,
+            ));
         }
         let layer = self.stage_layer(live, window, cx);
         canvas_box = canvas_box.child(
