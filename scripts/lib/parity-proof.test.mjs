@@ -569,6 +569,7 @@ test('a scenario cleanup runs after success, after a throwing body, and never ma
   )
   assert.equal(both.error.message, 'step failed')
   assert.equal(both.cleanupError.message, 'restore failed')
+})
 
 test('a row can require a description and a disabled node: the reason a disabled button gives (P607)', () => {
   const dump = (button) =>
