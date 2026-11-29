@@ -365,8 +365,11 @@ fn check_bundle(
 }
 
 /// The installed app's version when it is already the update's version or a
-/// later one. An installed version that can't be read doesn't stop the
-/// install: the staged app is still checked against the feed.
+/// later one, by semver precedence: a prerelease is below its release and
+/// prereleases are ordered (`2.0.0-beta.2` is newer than `2.0.0-beta.1`),
+/// and build metadata is ignored. An installed version that can't be read
+/// doesn't stop the install: the staged app is still checked against the
+/// feed.
 fn installed_is_not_older(plan: &ApplyPlan) -> Option<String> {
     let installed = bundle_version(&plan.installed)?;
     let (Ok(found), Ok(update)) = (
@@ -375,8 +378,7 @@ fn installed_is_not_older(plan: &ApplyPlan) -> Option<String> {
     ) else {
         return None;
     };
-    ((found.major, found.minor, found.patch) >= (update.major, update.minor, update.patch))
-        .then_some(installed)
+    found.cmp_precedence(&update).is_ge().then_some(installed)
 }
 
 /// Checks the unpacked app and swaps it in. The copy that is swapped in is
@@ -1067,6 +1069,48 @@ mod tests {
                 }
                 .to_string(),
                 format!("the update was not installed: version {in_place} is already in place")
+            );
+        }
+    }
+
+    #[test]
+    fn a_prerelease_steps_forward_by_semver_precedence() {
+        // Newer: the next prerelease, and the release over its prerelease.
+        for (in_place, update) in [("2.0.0-beta.1", "2.0.0-beta.2"), ("2.0.0-beta.1", "2.0.0")] {
+            let scratch = Scratch::new();
+            let plan = ApplyPlan {
+                version: update.to_string(),
+                ..fixture(&scratch)
+            };
+            fs::remove_dir_all(&plan.installed).unwrap();
+            make_bundle(&plan.installed, in_place);
+            fs::remove_dir_all(&plan.staged).unwrap();
+            make_bundle(&plan.staged, update);
+            let outcome = apply_update(&plan, &mut FakeSystem::default());
+            assert_eq!(outcome.failure, None, "{in_place} -> {update}");
+            assert_eq!(said(&plan.installed), format!("#!/bin/sh\necho {update}\n"));
+        }
+        // Not newer: back to a prerelease, the same prerelease, and the same
+        // version with other build metadata.
+        for (in_place, update) in [
+            ("2.0.0", "2.0.0-beta.2"),
+            ("2.0.0-beta.2", "2.0.0-beta.2"),
+            ("2.0.0+42", "2.0.0+43"),
+        ] {
+            let scratch = Scratch::new();
+            let plan = ApplyPlan {
+                version: update.to_string(),
+                ..fixture(&scratch)
+            };
+            fs::remove_dir_all(&plan.installed).unwrap();
+            make_bundle(&plan.installed, in_place);
+            let outcome = apply_update(&plan, &mut FakeSystem::default());
+            assert_eq!(
+                outcome.failure,
+                Some(ApplyFailure::NotNewer {
+                    installed: in_place.to_string()
+                }),
+                "{in_place} -> {update}"
             );
         }
     }

@@ -1020,8 +1020,10 @@ mod mac {
         let plan = launch_plan(&facts);
 
         let (quit, _) = watch::channel(false);
-        let profile = (user_data_dir != videorc_app_core::paths::default_user_data_dir())
-            .then(|| user_data_dir.to_path_buf());
+        let profile = relaunch_profile(
+            user_data_dir,
+            &videorc_app_core::paths::default_user_data_dir(),
+        );
         let updates = Arc::new(MacUpdates {
             installed,
             folders,
@@ -1157,6 +1159,16 @@ mod mac {
         }
     }
 
+    /// The data folder the relaunch after an install opens on: `None` for
+    /// the default one, else the folder as a whole path. The helper takes
+    /// only whole paths, and it runs from another folder, so a relative
+    /// `--profile work` is made whole here, against this app's own folder.
+    fn relaunch_profile(user_data_dir: &Path, default: &Path) -> Option<PathBuf> {
+        let whole = std::path::absolute(user_data_dir).unwrap_or_else(|_| user_data_dir.into());
+        let default = std::path::absolute(default).unwrap_or_else(|_| default.into());
+        (whole != default).then_some(whole)
+    }
+
     /// The last helper's lines go to the updater's log once.
     fn read_last_install(path: &Path, say: &dyn Fn(&str)) {
         let Ok(text) = fs::read_to_string(path) else {
@@ -1171,6 +1183,19 @@ mod mac {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_relaunch_opens_on_a_whole_path_and_never_names_the_default_folder() {
+            let default = Path::new("/Users/me/Library/Application Support/Videorc");
+            assert_eq!(relaunch_profile(default, default), None);
+            assert_eq!(
+                relaunch_profile(Path::new("/tmp/work"), default),
+                Some(PathBuf::from("/tmp/work"))
+            );
+            let relative = relaunch_profile(Path::new("work"), default).unwrap();
+            assert!(relative.is_absolute(), "{}", relative.display());
+            assert_eq!(relative, std::env::current_dir().unwrap().join("work"));
+        }
 
         #[test]
         fn the_updaters_folders_live_in_the_data_directory() {
