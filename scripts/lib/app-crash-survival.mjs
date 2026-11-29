@@ -220,3 +220,26 @@ export function startByteTimelineTap({ listenPort, targetPort, now = Date.now })
     })
   })
 }
+
+/**
+ * Where the smoke runs: macOS, Linux and Windows. Node's
+ * `process.kill(pid, 'SIGKILL')` is a SIGKILL on POSIX and `TerminateProcess`
+ * on Windows, the same hard kill a crash is; nothing here needs `ps`,
+ * signals beyond that, or process groups (the launcher's stop is
+ * `taskkill /PID <pid> /T /F` on Windows, #2665).
+ */
+export const CRASH_SMOKE_PLATFORMS = Object.freeze(['darwin', 'linux', 'win32'])
+
+/** What the hard kill is called on `platform`, for the log and the report. */
+export function hardKillName(platform = process.platform) {
+  return platform === 'win32' ? 'TerminateProcess' : 'SIGKILL'
+}
+
+/**
+ * Whether the 1-minute load average means anything on `platform`: Windows has
+ * none (`os.loadavg()` is always zeros there), so the load gate is skipped and
+ * the run says so instead of passing a meaningless check.
+ */
+export function loadGateApplies(platform = process.platform) {
+  return platform !== 'win32'
+}

@@ -9,7 +9,10 @@ import {
   largestByteGap,
   startByteTimelineTap,
   studioBackendPid,
-  studioShowsSession
+  studioShowsSession,
+  CRASH_SMOKE_PLATFORMS,
+  hardKillName,
+  loadGateApplies
 } from './app-crash-survival.mjs'
 
 const SESSION = 'session-1'
@@ -237,3 +240,22 @@ async function waitFor(condition, timeoutMs = 2_000) {
     await new Promise((done) => setTimeout(done, 10))
   }
 }
+
+describe('the smoke on Windows', () => {
+  it('runs on macOS, Linux and Windows only', () => {
+    assert.deepEqual([...CRASH_SMOKE_PLATFORMS], ['darwin', 'linux', 'win32'])
+    assert.equal(CRASH_SMOKE_PLATFORMS.includes('freebsd'), false)
+  })
+
+  it('names the hard kill per platform: TerminateProcess on Windows', () => {
+    assert.equal(hardKillName('win32'), 'TerminateProcess')
+    assert.equal(hardKillName('darwin'), 'SIGKILL')
+    assert.equal(hardKillName('linux'), 'SIGKILL')
+  })
+
+  it('skips the load gate where there is no load average', () => {
+    assert.equal(loadGateApplies('win32'), false)
+    assert.equal(loadGateApplies('darwin'), true)
+    assert.equal(loadGateApplies('linux'), true)
+  })
+})

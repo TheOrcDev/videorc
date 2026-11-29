@@ -24,8 +24,9 @@
 // `force-app-panic` smoke command) instead of SIGKILL, and also judges
 // S4.M2's crash record and its one bell notice.
 // Evidence: <state dir>/crash-survival-report.json.
-// macOS and Linux only (POSIX signals). App runs wait for a 1-minute load
-// under VIDEORC_SMOKE_MAX_LOAD (default 30).
+// macOS, Linux and Windows (the hard kill is TerminateProcess there). App runs
+// wait for a 1-minute load under VIDEORC_SMOKE_MAX_LOAD (default 30); Windows
+// has no load average, so there is no wait there.
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -34,9 +35,12 @@ import { loadavg, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import {
+  CRASH_SMOKE_PLATFORMS,
   crashSurvivalGaps,
   formatCrashSurvivalGaps,
+  hardKillName,
   largestByteGap,
+  loadGateApplies,
   startByteTimelineTap,
   studioBackendPid,
   studioShowsSession
@@ -79,9 +83,12 @@ const ffprobePath = env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
 const receiverPort = number('VIDEORC_SMOKE_RTMP_PORT', 14935)
 const tapPort = receiverPort + 1
 
-if (process.platform !== 'darwin' && process.platform !== 'linux') {
-  throw new Error('smoke:gpui-app-crash-survival runs on macOS and Linux (it sends SIGKILL).')
+if (!CRASH_SMOKE_PLATFORMS.includes(process.platform)) {
+  throw new Error(
+    `smoke:gpui-app-crash-survival runs on macOS, Linux and Windows, not ${process.platform}.`
+  )
 }
+const HARD_KILL = hardKillName()
 if (env.VIDEORC_APP && env.VIDEORC_APP !== 'gpui') {
   throw new Error(
     `smoke:gpui-app-crash-survival drives the GPUI app, not VIDEORC_APP=${env.VIDEORC_APP}.`
@@ -110,6 +117,10 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 const log = (line) => console.log(`[crash-survival] ${line}`)
 
 async function waitForQuietMac() {
+  if (!loadGateApplies()) {
+    log('no load average on Windows: the load gate is skipped')
+    return null
+  }
   const deadline = Date.now() + number('VIDEORC_SMOKE_MAX_LOAD_WAIT_MS', 3_600_000)
   for (;;) {
     const load = loadavg()[0]
@@ -319,7 +330,7 @@ try {
   // children are left to do whatever they do.
   const backendPid = first.backend.pid
   const killedAtMs = Date.now()
-  observed.crash = { mode: crashMode }
+  observed.crash = { mode: crashMode, platform: process.platform, hardKill: HARD_KILL }
   if (crashMode === 'panic') {
     try {
       await requestSmokeCommand(first.smoke, 'force-app-panic', {}, { timeoutMs: 5_000 })
@@ -337,8 +348,9 @@ try {
       `app ${first.appPid} panicked (gone ${observed.crash.appExitedMs} ms after the command); watching backend ${backendPid} for ${watchMs} ms`
     )
   } else {
+    // SIGKILL on POSIX, TerminateProcess on Windows: the app's own pid only.
     process.kill(first.appPid, 'SIGKILL')
-    log(`SIGKILL app ${first.appPid}; watching backend ${backendPid} for ${watchMs} ms`)
+    log(`${HARD_KILL} app ${first.appPid}; watching backend ${backendPid} for ${watchMs} ms`)
   }
   let exitedAtMs = null
   while (Date.now() - killedAtMs < watchMs) {
