@@ -1880,6 +1880,17 @@ fn handoff_budget(microphone_delay_frames: u64, playout_delay: Duration) -> Dura
         + playout_delay
 }
 
+/// How far before now the silence watchdog's reference window ends (issue
+/// 1064): the chunk under judgement reached the cursor the microphone offset
+/// plus the playout delay after it was captured, and a margin keeps a word
+/// WASAPI heard after that chunk out of the window.
+fn microphone_reference_lag(microphone_delay_frames: u64, playout_delay: Duration) -> Duration {
+    Duration::from_nanos(
+        microphone_delay_frames.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+    ) + playout_delay
+        + REFERENCE_ALIGNMENT_MARGIN
+}
+
 enum HandoffPurpose {
     Commit,
     Release {
@@ -6623,6 +6634,12 @@ fn run_bus_owned(
                 && !draining.load(Ordering::Acquire)
                 && !settings.load().muted
                 && stats.input_state() == NativeAudioInputState::Live;
+            // A retired or draining microphone no longer owns capture: close
+            // its reader too. A muted one keeps it; the device stays open.
+            if producer.is_none() || draining.load(Ordering::Acquire) {
+                microphone_reference = None;
+                microphone_reference_generation = None;
+            }
             // A new generation is a new (or reopened) device: read it again.
             if eligible && microphone_reference_generation != Some(generation) {
                 let device_name = shared
@@ -6635,14 +6652,15 @@ fn run_bus_owned(
                 microphone_reference_generation = Some(generation);
             }
             // The window the chunk under judgement was captured in: it ends
-            // the playout delay (and a margin) before now.
+            // the microphone offset plus the playout delay (and a margin)
+            // before now, the delay the bus put on the chunk.
             let reference = || {
                 microphone_reference
                     .as_ref()
                     .map_or(ReferenceHearing::Unknown, |reference| {
                         reference.hearing(
                             Instant::now(),
-                            playout_delay + REFERENCE_ALIGNMENT_MARGIN,
+                            microphone_reference_lag(timing.microphone_delay_frames, playout_delay),
                             MICROPHONE_SILENCE_HOLD.saturating_sub(REFERENCE_ALIGNMENT_MARGIN),
                         )
                     })
@@ -7719,6 +7737,22 @@ mod tests {
                 watchdog.observe(peak, super::CHUNK_FRAMES as u64, eligible, || hearing)
             })
             .collect()
+    }
+
+    /// The reference window moves back by the microphone offset too: with a
+    /// +850 ms offset the chunk under judgement was captured 850 ms earlier.
+    #[test]
+    fn the_reference_window_ends_before_the_delayed_chunk() {
+        let playout = Duration::from_millis(120);
+        assert_eq!(
+            microphone_reference_lag(0, playout),
+            playout + REFERENCE_ALIGNMENT_MARGIN
+        );
+        let offset_frames = u64::from(NATIVE_AUDIO_SAMPLE_RATE) * 850 / 1_000;
+        assert_eq!(
+            microphone_reference_lag(offset_frames, playout),
+            Duration::from_millis(850) + playout + REFERENCE_ALIGNMENT_MARGIN
+        );
     }
 
     /// A C920 in a quiet room sits at one 16-bit step through DirectShow and
