@@ -345,8 +345,83 @@ fn unix_start(pid: u32) -> UnixProcess {
     look
 }
 
+/// macOS: `sysctl(KERN_PROC_PID)` first, which answers for a zombie too
+/// (`proc_pidinfo` fails on one, measured on the sentinel), then
+/// `proc_pidinfo` if the sysctl answer can't be read.
 #[cfg(target_os = "macos")]
 fn unix_start_once(pid: u32) -> UnixProcess {
+    macos_kinfo(pid).unwrap_or_else(|| macos_bsdinfo(pid))
+}
+
+/// `kinfo_proc` begins with `extern_proc`: `p_starttime` (a `timeval`, the
+/// `p_un` union) at 0, `p_stat` at 36, `p_pid` at 40 on 64-bit macOS. libc
+/// has no `kinfo_proc` for Apple, so the fields are read at those offsets,
+/// and the pid read back must be the one asked for (a layout check).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_kinfo_parse(bytes: &[u8], pid: u32) -> Option<UnixProcess> {
+    const STARTTIME_SEC: usize = 0;
+    const STARTTIME_USEC: usize = 8;
+    const STAT: usize = 36;
+    const PID: usize = 40;
+    const SZOMB: u8 = 5;
+    let i32_at = |offset: usize| -> Option<i32> {
+        Some(i32::from_ne_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let i64_at = |offset: usize| -> Option<i64> {
+        Some(i64::from_ne_bytes(
+            bytes.get(offset..offset + 8)?.try_into().ok()?,
+        ))
+    };
+    if i32_at(PID)? != pid as i32 {
+        return None;
+    }
+    if *bytes.get(STAT)? == SZOMB {
+        return Some(UnixProcess::Gone);
+    }
+    let seconds = i64_at(STARTTIME_SEC)?;
+    let micros = i32_at(STARTTIME_USEC)?;
+    if seconds <= 0 || !(0..1_000_000).contains(&micros) {
+        return Some(UnixProcess::Running(None));
+    }
+    Some(UnixProcess::Running(Some(
+        (seconds as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(micros as u64),
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_kinfo(pid: u32) -> Option<UnixProcess> {
+    let mut name = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
+    // kinfo_proc is 648 bytes on 64-bit macOS; room to spare.
+    let mut buffer = [0u8; 1024];
+    let mut size: libc::size_t = buffer.len();
+    // SAFETY: a four-element MIB, and a buffer whose size is passed with it.
+    let result = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as libc::c_uint,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    macos_kinfo_parse(&buffer[..size.min(buffer.len())], pid)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bsdinfo(pid: u32) -> UnixProcess {
     // SAFETY: a zeroed plain struct, and its exact size passed with it.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -752,6 +827,36 @@ mod tests {
         let _ = child.wait();
         assert_eq!(look, UnixProcess::Gone, "a zombie reads as {look:?}");
         assert!(!alive, "a zombie supervisor reads as alive");
+    }
+
+    #[test]
+    fn macos_kinfo_reads_the_start_the_state_and_checks_the_pid() {
+        let kinfo = |sec: i64, usec: i32, stat: u8, pid: i32| {
+            let mut bytes = vec![0u8; 648];
+            bytes[0..8].copy_from_slice(&sec.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&usec.to_ne_bytes());
+            bytes[36] = stat;
+            bytes[40..44].copy_from_slice(&pid.to_ne_bytes());
+            bytes
+        };
+        // SRUN (2): running, start = sec * 1e6 + usec.
+        assert_eq!(
+            macos_kinfo_parse(&kinfo(1_700_000_000, 250, 2, 4242), 4242),
+            Some(UnixProcess::Running(Some(1_700_000_000_000_250)))
+        );
+        // SZOMB (5): gone.
+        assert_eq!(
+            macos_kinfo_parse(&kinfo(1_700_000_000, 250, 5, 4242), 4242),
+            Some(UnixProcess::Gone)
+        );
+        // Another pid at the pid offset: the layout is not what we think.
+        assert_eq!(
+            macos_kinfo_parse(&kinfo(1_700_000_000, 250, 2, 7), 4242),
+            None
+        );
+        // An empty answer (no such process) or a short one.
+        assert_eq!(macos_kinfo_parse(&[], 4242), None);
+        assert_eq!(macos_kinfo_parse(&[0u8; 20], 4242), None);
     }
 
     #[test]
