@@ -47,6 +47,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { repoRoot, stopProcess } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { startFakeUpdateFeed } from './lib/fake-update-feed.mjs'
+import { buildMacUpdate } from './lib/gpui-update-feed.mjs'
 
 if (process.platform !== 'darwin') {
   throw new Error('The GPUI updater smoke runs on macOS (the install is the macOS driver).')
@@ -119,10 +120,12 @@ if (buildDir) {
 const appFingerprint = () => `${sha256(appExecutable)}:${sha256(backendBinary)}`
 const before = appFingerprint()
 
-// The update's payload: a small app bundle the zip unpacks to, at the newer
-// version, the same bundle id, and no signature (so the check refuses it).
-function updateZip() {
-  const staging = join(output, 'payload')
+// The update's payload: a small app bundle the zip unpacks to, at the version a
+// scenario names, the same bundle id, and no signature (so the check refuses it).
+// The zip and the feed file are made by the release's own generator
+// (`scripts/lib/gpui-update-feed.mjs`), and the fake feed serves its folder as it is.
+async function generateUpdate(releaseVersion) {
+  const staging = join(output, 'payload', releaseVersion)
   const app = join(staging, 'Videorc.app', 'Contents')
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(join(app, 'MacOS'), { recursive: true })
@@ -133,28 +136,29 @@ function updateZip() {
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>${executable}</string>
 <key>CFBundleIdentifier</key><string>${bundleId}</string>
-<key>CFBundleShortVersionString</key><string>${newerVersion}</string>
-<key>CFBundleVersion</key><string>${newerVersion}</string>
+<key>CFBundleShortVersionString</key><string>${releaseVersion}</string>
+<key>CFBundleVersion</key><string>${releaseVersion}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 `
   )
   writeFileSync(join(app, 'MacOS', executable), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-  const zip = join(output, `Videorc-${newerVersion}-mac-arm64.zip`)
-  rmSync(zip, { force: true })
-  execFileSync('ditto', ['-c', '-k', '--keepParent', join(staging, 'Videorc.app'), zip])
-  return readFileSync(zip)
+  const out = join(output, 'feed', releaseVersion)
+  rmSync(out, { recursive: true, force: true })
+  // The stand-in executable is a script, not Mach-O: name the architecture.
+  await buildMacUpdate({ app: join(staging, 'Videorc.app'), out, arch: 'arm64' })
+  return out
 }
-const zipBytes = updateZip()
+const newerFeed = await generateUpdate(newerVersion)
+const currentFeed = await generateUpdate(version)
 const zipName = `Videorc-${newerVersion}-mac-arm64.zip`
 
 const feed = await startFakeUpdateFeed()
-log(`feed on ${feed.url}; zip ${zipBytes.length} bytes`)
+log(`feed on ${feed.url}; serving the generator's output for ${newerVersion}`)
 
 const scenarios = {
   newer: {
-    setup: () =>
-      feed.publish({ version: newerVersion, files: [{ name: zipName, bytes: zipBytes }] }),
+    setup: () => feed.publishDir(newerFeed),
     expect: {
       zipRequests: 1,
       lines: [
@@ -165,7 +169,7 @@ const scenarios = {
   },
   tampered: {
     setup: () => {
-      feed.publish({ version: newerVersion, files: [{ name: zipName, bytes: zipBytes }] })
+      feed.publishDir(newerFeed)
       feed.tamperDownloads()
     },
     expect: {
@@ -181,11 +185,7 @@ const scenarios = {
     expect: { zipRequests: 0, lines: [/\[updater\] no update for this build/] }
   },
   current: {
-    setup: () =>
-      feed.publish({
-        version,
-        files: [{ name: `Videorc-${version}-mac-arm64.zip`, bytes: zipBytes }]
-      }),
+    setup: () => feed.publishDir(currentFeed),
     expect: { zipRequests: 0, lines: [] }
   }
 }

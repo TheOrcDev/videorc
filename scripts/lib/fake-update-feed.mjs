@@ -7,44 +7,20 @@
 // published (404), bytes that are not what the feed promised, a slow download.
 // It records every request, so a rehearsal proves what the app asked for.
 
-import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { join } from 'node:path'
 
-export const MACOS_FEED_FILE = 'latest-mac.yml'
-export const WINDOWS_FEED_FILE = 'latest.yml'
+import {
+  MACOS_FEED_FILE,
+  WINDOWS_FEED_FILE,
+  sha512Base64,
+  updateInfoYaml
+} from './gpui-update-feed.mjs'
 
-/** SHA-512 of `bytes`, base64: the feed's digest. */
-export function sha512Base64(bytes) {
-  return createHash('sha512').update(bytes).digest('base64')
-}
-
-/**
- * The feed file electron-builder writes: `version`, `files` (url, sha512,
- * size), `path`, `sha512` and `releaseDate`. Exactly the shape
- * `videorc-updater`'s `parse_update_info` reads (a golden in its tests).
- *
- * @param {{version:string, files:{name:string, bytes:Buffer}[], path?:string, releaseDate?:string}} release
- */
-export function updateInfoYaml({ version, files, path, releaseDate = '2026-11-28T12:00:00.000Z' }) {
-  if (files.length === 0) throw new Error('a release names at least one file')
-  const primary = path ?? files[0].name
-  const entry = files.find((file) => file.name === primary)
-  if (!entry) throw new Error(`path ${primary} is not one of the files`)
-  const lines = [`version: ${version}`, 'files:']
-  for (const file of files) {
-    lines.push(
-      `  - url: ${file.name}`,
-      `    sha512: ${sha512Base64(file.bytes)}`,
-      `    size: ${file.bytes.length}`
-    )
-  }
-  lines.push(
-    `path: ${primary}`,
-    `sha512: ${sha512Base64(entry.bytes)}`,
-    `releaseDate: '${releaseDate}'`
-  )
-  return `${lines.join('\n')}\n`
-}
+// The format is written in one place, the generator the release uses
+// (`gpui-update-feed.mjs`); this server only serves what it wrote.
+export { MACOS_FEED_FILE, WINDOWS_FEED_FILE, sha512Base64, updateInfoYaml }
 
 /**
  * Serves one release at a time on 127.0.0.1.
@@ -52,7 +28,7 @@ export function updateInfoYaml({ version, files, path, releaseDate = '2026-11-28
  * @param {{port?:number}} [options]
  */
 export async function startFakeUpdateFeed({ port = 0 } = {}) {
-  /** @type {{version:string, files:{name:string, bytes:Buffer}[], path?:string}|null} */
+  /** @type {{version:string, files:{name:string, bytes:Buffer}[], path?:string, feedYaml?:string}|null} */
   let release = null
   let tamper = false
   let downloadDelayMs = 0
@@ -71,7 +47,7 @@ export async function startFakeUpdateFeed({ port = 0 } = {}) {
       return
     }
     if (path === MACOS_FEED_FILE || path === WINDOWS_FEED_FILE) {
-      answer(200, Buffer.from(updateInfoYaml(release)), 'text/yaml')
+      answer(200, Buffer.from(release.feedYaml ?? updateInfoYaml(release)), 'text/yaml')
       return
     }
     const file = release.files.find((candidate) => candidate.name === path)
@@ -107,6 +83,28 @@ export async function startFakeUpdateFeed({ port = 0 } = {}) {
     publish(next) {
       release = next
       tamper = false
+    },
+    /**
+     * Publish a folder the generator wrote (`scripts/make-gpui-update-feed.mjs`):
+     * its feed file is served exactly as written, and every other file in it is a
+     * download. Replaces any earlier release.
+     */
+    publishDir(dir) {
+      const names = readdirSync(dir)
+      const feedName = [MACOS_FEED_FILE, WINDOWS_FEED_FILE].find((name) => names.includes(name))
+      if (!feedName) throw new Error(`${dir} holds no ${MACOS_FEED_FILE} or ${WINDOWS_FEED_FILE}`)
+      const feedYaml = readFileSync(join(dir, feedName), 'utf8')
+      const version = /^version: (.+)$/m.exec(feedYaml)?.[1]
+      if (!version) throw new Error(`${feedName} names no version`)
+      release = {
+        version,
+        feedYaml,
+        files: names
+          .filter((name) => name !== feedName)
+          .map((name) => ({ name, bytes: readFileSync(join(dir, name)) }))
+      }
+      tamper = false
+      return { version, feedName }
     },
     /** Nothing published: every address answers 404, as videorc.com does before the feed exists. */
     unpublish() {

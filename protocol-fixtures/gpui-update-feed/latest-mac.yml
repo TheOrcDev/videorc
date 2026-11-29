@@ -1,0 +1,8 @@
+version: 9.9.9
+files:
+  - url: Videorc-9.9.9-mac-arm64.zip
+    sha512: ZzsMsrOVQBkhVWouykhD43hA0mi3X3jsSoJdAmm5nEf8dgptZQNq4VZxGe/J+XAr7l4LWwnr/oR1OjCZSBoZJQ==
+    size: 15
+path: Videorc-9.9.9-mac-arm64.zip
+sha512: ZzsMsrOVQBkhVWouykhD43hA0mi3X3jsSoJdAmm5nEf8dgptZQNq4VZxGe/J+XAr7l4LWwnr/oR1OjCZSBoZJQ==
+releaseDate: '2026-11-29T12:00:00.000Z'
