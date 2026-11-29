@@ -1180,20 +1180,18 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use serde_json::json;
     use tokio::runtime::Handle;
     use tokio::sync::watch;
     use videorc_app_core::BackendState;
-    use videorc_app_core::client::BackendSocket;
     use videorc_app_core::desktop::permission_restart::{BackendRestarter, SupervisorRestarter};
     use videorc_app_core::interruption::{
         InterruptionAction, LoopbackHttp, run_interrupting_action,
     };
     use videorc_app_core::supervisor::SupervisorRestart;
     use videorc_app_core::updater::feed::{
-        FeedDriver, Installer, PilotGrant, SharedLog, background_checks, own_thread,
+        FeedDriver, Installer, SharedLog, background_checks, own_thread,
     };
     use videorc_app_core::updater::rules::feed::{
         FeedFile, UpdateInfo, Version, WINDOWS_FEED_FILE, verify_download,
@@ -1209,7 +1207,7 @@ mod win {
         effective_publisher_names, launch_windows_installer,
     };
     use videorc_app_core::updater::rules::windows_pilot::{
-        PilotConfigError, UpdaterEnvironment, WindowsPilotUpdateGrant, WindowsUpdaterStartupConfig,
+        PilotConfigError, UpdaterEnvironment, WindowsUpdaterStartupConfig,
         consume_windows_updater_startup_config,
     };
     use videorc_app_core::updater::rules::windows_signature::{
@@ -1221,9 +1219,6 @@ mod win {
 
     /// Electron's reason for the lease.
     const INSTALL_REASON: &str = "Installing a downloaded Videorc update.";
-    /// Electron's timeout for requesting a signed-in Windows pilot grant.
-    const PILOT_GRANT_TIMEOUT: Duration = Duration::from_secs(20);
-    const PILOT_GRANT_METHOD: &str = "account.windows_pilot_update_token";
     /// Win32 `FILE_SHARE_READ`: blocks other processes from opening the verified
     /// installer for write or delete while still letting PowerShell and
     /// `CreateProcess` read/execute it.
@@ -1467,51 +1462,11 @@ mod win {
         }
     }
 
-    fn account_pilot_grant(
-        runtime: Handle,
-        backend: watch::Receiver<BackendState>,
-        log: SharedLog,
-    ) -> PilotGrant {
-        Arc::new(move || {
-            let bootstrap = backend.borrow().bootstrap().cloned()?;
-            let result = runtime.block_on(async move {
-                let socket = BackendSocket::connect(
-                    &bootstrap.admin(),
-                    PILOT_GRANT_TIMEOUT,
-                    PILOT_GRANT_TIMEOUT,
-                )
-                .await
-                .ok()?;
-                let answer = socket
-                    .request_with_timeout(PILOT_GRANT_METHOD, json!({}), PILOT_GRANT_TIMEOUT)
-                    .await;
-                socket.close().await;
-                answer.ok()
-            });
-            let value = match result {
-                Some(value) => value,
-                None => {
-                    log.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .warn("Windows pilot access unavailable");
-                    return None;
-                }
-            };
-            let token = value.get("token")?.as_str()?.to_string();
-            let expires_at = value
-                .get("expiresAt")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            Some(WindowsPilotUpdateGrant { token, expires_at })
-        })
-    }
-
     pub fn start(
         runtime: &Handle,
         user_data_dir: &Path,
         restart: SupervisorRestart,
-        backend: watch::Receiver<BackendState>,
+        _backend: watch::Receiver<BackendState>,
         packaged: bool,
         log: SharedLog,
     ) -> Arc<Updater> {
@@ -1567,7 +1522,6 @@ mod win {
         };
 
         let downloads = user_data_dir.join("updater").join("download");
-        let is_local = bases.is_local();
         let Some(transport) = HttpTransport::new(
             runtime.clone(),
             bases,
@@ -1598,19 +1552,25 @@ mod win {
             log: log.clone(),
         };
 
-        let grant = if operator_pilot.is_none() && !is_local {
-            Some(account_pilot_grant(runtime.clone(), backend, log.clone()))
-        } else {
-            None
-        };
+        // The GPUI app never reads Electron's feeds (plan 220 P5-D6,
+        // `second_feed.rs`). The Windows pilot feed (`/api/updates/windows-pilot/`)
+        // serves Electron's installer under the same file name and publisher, so
+        // neither the operator's pin nor the signed-in account's probe is wired:
+        // either would install Electron over this app once Electron's pilot runs
+        // a higher version. The operator's token is still stripped from the
+        // environment at start-up (`capture_startup_env`). A GPUI pilot channel
+        // needs its own route on the web first (an owner decision).
+        if operator_pilot.is_some() {
+            warn(
+                "VIDEORC_WINDOWS_PILOT_UPDATE pins Electron's pilot feed; this app reads only its own feed",
+            );
+        }
 
-        let driver = FeedDriver::with_pilot(
+        let driver = FeedDriver::new(
             transport,
             current,
             UpdatePlatform::Windows,
             WINDOWS_FEED_FILE,
-            operator_pilot,
-            grant,
             Arc::new(installer),
             log,
             own_thread(),
@@ -1676,5 +1636,31 @@ mod win {
             }
         }
         drop(ready.lock_file);
+    }
+}
+
+/// The GPUI app never reads Electron's feeds (plan 220 P5-D6). Electron's
+/// Windows pilot feed serves Electron's installer under the same file name and
+/// publisher as this app's, so a probe of it would install Electron over the
+/// GPUI app. The Windows module only compiles on Windows; this reads its source
+/// so every platform's tests catch the probe coming back.
+#[cfg(test)]
+mod never_electrons_pilot_feed {
+    const SOURCE: &str = include_str!("update_feed.rs");
+
+    #[test]
+    fn the_updater_never_wires_electrons_windows_pilot_feed() {
+        for needle in [
+            concat!("FeedDriver::with_", "pilot("),
+            concat!("account_pilot_", "grant"),
+            concat!("windows_pilot_update_", "token"),
+            concat!("WINDOWS_PILOT_UPDATE_", "URL"),
+        ] {
+            assert!(
+                !SOURCE.contains(needle),
+                "update_feed.rs wires Electron's Windows pilot feed ({needle}); \
+                 the GPUI app reads only its own feed"
+            );
+        }
     }
 }
