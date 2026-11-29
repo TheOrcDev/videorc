@@ -41,7 +41,7 @@ export const SCENARIOS = [
   {
     id: 'watchdog-cards',
     steps: [{ cmd: ['studio-watchdog-seed', { alerts: [CLOUD_ALERT, MIC_MUTED_ALERT] }] }],
-    close: clearWatchdog
+    finally: clearWatchdog
   },
   {
     id: 'watchdog-kebab',
@@ -50,12 +50,12 @@ export const SCENARIOS = [
       { click: { name: 'More for YouTube stream stopped' } }
     ],
     menuWalk: 2,
-    close: clearWatchdog
+    finally: clearWatchdog
   },
   {
     id: 'watchdog-seen',
     steps: [{ cmd: ['studio-watchdog-seed', { alerts: [SEEN_ALERT] }] }],
-    close: clearWatchdog
+    finally: clearWatchdog
   }
 ]
 
