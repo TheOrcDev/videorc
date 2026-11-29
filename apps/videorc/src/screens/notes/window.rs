@@ -2,7 +2,7 @@
 //! textarea, text size, Keep on top, and the capture-hidden footer.
 
 use gpui::{
-    App, AppContext, Context, FocusHandle, Global, Subscription, Window, WindowHandle, div,
+    App, AppContext, Context, FocusHandle, Global, Role, Subscription, Window, WindowHandle, div,
     prelude::*, px,
 };
 use gpui_base::input::InputEvent;
@@ -14,6 +14,7 @@ use videorc_app_core::notes::{
 use videorc_kit::{
     alert::{Alert, AlertVariant},
     button::{Button, ButtonSize, ButtonVariant},
+    label::static_text,
     pin_window_button::PinWindowButton,
     segmented_control::{Segment, SegmentedControl},
     status_bar::StatusBar,
@@ -326,9 +327,17 @@ impl Render for Notes {
         let this = cx.entity().downgrade();
         let text_size = scale.px();
 
-        let mut status = StatusBar::new().leading(div().child(words));
+        // The footer's words reach the accessibility tree: the count and the capture line as text (a plain string has no
+        // node), the save state as a status (its name is its words, and a change of it is announced).
+        let mut status = StatusBar::new().leading(div().child(static_text(words)));
         if !self.load_failed {
-            status = status.leading(div().child(save_words));
+            status = status.leading(
+                div()
+                    .id("notes-save-state")
+                    .role(Role::Status)
+                    .aria_label(save_words)
+                    .child(save_words),
+            );
         }
         if self.capture_protected {
             status = status.leading(
@@ -336,7 +345,7 @@ impl Render for Notes {
                     .min_w(px(0.))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(HIDDEN_FROM_CAPTURE),
+                    .child(static_text(HIDDEN_FROM_CAPTURE)),
             );
         }
         status = status
@@ -378,7 +387,7 @@ impl Render for Notes {
                         div()
                             .text_size(px(11.))
                             .text_color(hsla(t.foreground))
-                            .child(error.words())
+                            .child(static_text(error.words()))
                     }))
                     .child(
                         PinWindowButton::new("notes-keep-on-top")
@@ -446,7 +455,7 @@ impl Render for Notes {
                             .flex_1()
                             .min_w(px(0.))
                             .text_size(px(12.))
-                            .child(LOAD_FAILED),
+                            .child(static_text(LOAD_FAILED)),
                     )
                     .child(
                         Button::new("notes-load-retry")
@@ -476,7 +485,7 @@ impl Render for Notes {
                             .flex_1()
                             .min_w(px(0.))
                             .text_size(px(12.))
-                            .child(SAVE_FAILED),
+                            .child(static_text(SAVE_FAILED)),
                     )
                     .child(
                         Button::new("notes-save-retry")
