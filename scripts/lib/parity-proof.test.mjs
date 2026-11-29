@@ -13,8 +13,10 @@ import {
   isInside,
   lookParams,
   nodeName,
+  menuItemTab,
   parseHidIdleTime,
   personIsPresent,
+  radioGroupLabels,
   renderSummary,
   shiftTabExpectation,
   waitForQuiet
@@ -268,12 +270,12 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
   assert.equal(walk(['x', 'y'], { tabWalkSkipped: 'a person was there' }).tab, 'skipped')
 })
 
-test('the default row set is the 45 I18 lines, each in a scenario, and the private states are the pickers', () => {
-  assert.equal(ROWS.length, 45)
-  assert.equal(new Set(ROWS.map((row) => row.row)).size, 45)
+test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
+  assert.equal(ROWS.length, 62)
+  assert.equal(new Set(ROWS.map((row) => row.row)).size, 62)
   const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
   for (const row of ROWS) {
-    assert.ok(['control', 'text'].includes(row.kind), row.row)
+    assert.ok(['control', 'text', 'menu-item'].includes(row.kind), row.row)
     assert.doesNotThrow(() => new RegExp(row.label), row.row)
     for (const state of row.states) assert.ok(scenarioIds.has(state), `${row.row}: ${state}`)
   }
@@ -314,9 +316,18 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     assert.match(summary, /\| P249 \| "Open Sources" cog \| control \| studio-idle \|/)
     assert.doesNotMatch(summary, /Secret Window Title/)
     assert.equal(existsSync(join(run, 'private')), false, 'private/ is deleted with the summary')
+    // A second --summarize never replaces the summary the first wrote, unless --overwrite says so.
+    const again = spawnSync(process.execPath, [script, '--summarize', run, '--out', out], {
+      encoding: 'utf8'
+    })
+    assert.notEqual(again.status, 0)
+    assert.match(again.stderr, /summary\.md exists/)
+    execFileSync(process.execPath, [script, '--summarize', run, '--out', out, '--overwrite'], {
+      encoding: 'utf8'
+    })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 45)
+    assert.equal(rows.length, 62)
 
     const refused = spawnSync(
       process.execPath,
@@ -344,4 +355,104 @@ test('--keep-private keeps the private folder', () => {
   } finally {
     rmSync(out, { recursive: true, force: true })
   }
+})
+
+test('a radio group is one Tab stop: reaching any radio of the group counts for all of them', () => {
+  const radio = (label, depth = 2) => ({
+    role: 'radio-button',
+    label,
+    focus: true,
+    focused: false,
+    depth
+  })
+  const nodes = [
+    { role: 'radio-group', label: 'Screen framing', focus: false, focused: false, depth: 1 },
+    radio('Fill'),
+    radio('Fit'),
+    { role: 'button', label: 'Other', focus: true, focused: false, depth: 1 },
+    radio('Alone', 1)
+  ]
+  assert.deepEqual(radioGroupLabels(nodes, 1), ['Fill', 'Fit'])
+  assert.deepEqual(radioGroupLabels(nodes, 2), ['Fill', 'Fit'])
+  assert.deepEqual(radioGroupLabels(nodes, 3), ['Other'])
+  assert.deepEqual(radioGroupLabels(nodes, 4), ['Alone'])
+  const spec = {
+    row: 'P327',
+    title: 'Fill / Fit',
+    kind: 'control',
+    states: ['s'],
+    label: '^Fill$',
+    role: 'radio-button'
+  }
+  const verdict = (walk) =>
+    buildVerdicts({
+      rows: [spec],
+      readState: () => ({ nodes, result: { tabWalk: walk }, shots: allShots, private: false })
+    })[0]
+  assert.equal(
+    verdict(['button Search', 'radio-button Fit']).tab,
+    'reached',
+    'the selected radio is the stop'
+  )
+  assert.equal(verdict(['button Search', 'button Other']).tab, 'not reached')
+})
+
+test('a menu item passes on the WAI-ARIA menu pattern: named, its trigger is a Tab stop, the arrow walk visits it', () => {
+  const base = {
+    label: 'Rename…',
+    triggerLabel: 'Actions for Demo',
+    triggerWalk: ['button Search', 'button Actions for Demo']
+  }
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…', 'menu-item Change screen…'] }),
+    'reached'
+  )
+  assert.equal(menuItemTab({ ...base, walk: undefined }), 'not run')
+  assert.equal(
+    menuItemTab({ ...base, walk: ['(none)', '(none)'] }),
+    'UNPROVEN',
+    'no highlight signal in the tree'
+  )
+  assert.equal(menuItemTab({ ...base, walk: ['menu-item Duplicate'] }), 'not reached')
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…'], triggerWalk: ['button Search'] }),
+    'trigger not reached'
+  )
+  // The trigger is only judged when its state walked Tab.
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…'], triggerWalk: undefined }),
+    'reached'
+  )
+
+  const spec = {
+    row: 'P468',
+    title: 'Rename…',
+    kind: 'menu-item',
+    states: ['menu'],
+    label: '^Rename…$',
+    role: 'menu-item',
+    trigger: { state: 'idle', label: 'Actions for Demo' }
+  }
+  const item = { role: 'menu-item', label: 'Rename…', focus: false, focused: false, depth: 1 }
+  const read = (menuWalk, triggerWalk) => (id) =>
+    id === 'menu'
+      ? { nodes: [item], result: { menuWalk }, shots: allShots, private: false }
+      : { nodes: [], result: { tabWalk: triggerWalk }, shots: allShots, private: false }
+  const ok = buildVerdicts({
+    rows: [spec],
+    readState: read(['menu-item Rename…'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(ok.pass, true, 'a menu item needs no focus action of its own')
+  assert.equal(ok.verdict, 'PASS')
+  const bad = buildVerdicts({
+    rows: [spec],
+    readState: read(['menu-item Delete'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(bad.pass, false)
+  assert.match(bad.why, /arrow walk never highlighted it/)
+  const unproven = buildVerdicts({
+    rows: [spec],
+    readState: read(['(none)'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(unproven.verdict, 'PASS (arrows UNPROVEN)')
 })

@@ -98,6 +98,30 @@ export function flatTree(tree) {
   )
 }
 
+/**
+ * The labels of the radio buttons in the same group as `nodes[index]` (a run of sibling radio-buttons). A radio group is one
+ * Tab stop (the selected radio; arrow keys move inside it), so a walk that reached any of them reached the group.
+ */
+export function radioGroupLabels(nodes, index) {
+  const me = nodes[index]
+  if (me?.role !== 'radio-button') return [me?.label]
+  let start = index
+  while (
+    start > 0 &&
+    nodes[start - 1].role === 'radio-button' &&
+    nodes[start - 1].depth === me.depth
+  )
+    start--
+  let end = index
+  while (
+    end + 1 < nodes.length &&
+    nodes[end + 1].role === 'radio-button' &&
+    nodes[end + 1].depth === me.depth
+  )
+    end++
+  return nodes.slice(start, end + 1).map((node) => node.label)
+}
+
 /** What a Tab walk calls a stop: `role label`. */
 export function stopName(node) {
   return `${node.role} ${node.label}`.trim()
@@ -123,6 +147,22 @@ export function shiftTabExpectation(walk, steps, maxTabs) {
 const RECORD_SHOTS = Object.freeze(['dark', 'light', 'contrast'])
 
 /**
+ * A menu item follows the WAI-ARIA menu pattern: Tab reaches the menu's trigger, then arrows move between the items and
+ * Enter or Space activate one, so the item needs no focus action of its own. A menu-item line passes with the item's name,
+ * a Tab stop on its trigger (spec.trigger: { state, label }) and an arrow walk (the state's `menuWalk`, the highlighted
+ * item after each ArrowDown) that visited the item.
+ */
+export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
+  if (!Array.isArray(walk)) return 'not run'
+  if (!walk.some((stop) => stop !== '(none)')) return 'UNPROVEN'
+  if (!walk.some((stop) => stop.includes(label))) return 'not reached'
+  if (Array.isArray(triggerWalk) && !triggerWalk.some((stop) => stop.includes(triggerLabel))) {
+    return 'trigger not reached'
+  }
+  return 'reached'
+}
+
+/**
  * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
  * source, role: string|null }. `readState(id)` returns { nodes, result, shots, private } for a swept state (nodes
  * from collectNodes, result the state's `-result.json`, shots { dark, light, contrast } booleans, private whether
@@ -136,11 +176,11 @@ export function buildVerdicts({ rows, readState }) {
     let found = null
     for (const id of spec.states) {
       const state = readState(id)
-      const node = state?.nodes?.find(
+      const at = state?.nodes?.findIndex(
         (candidate) => rx.test(candidate.label) && (!spec.role || candidate.role === spec.role)
       )
-      if (node) {
-        found = { id, node, state }
+      if (at >= 0) {
+        found = { id, node: state.nodes[at], index: at, state }
         break
       }
     }
@@ -159,17 +199,41 @@ export function buildVerdicts({ rows, readState }) {
     else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
 
     let tab = 'n/a'
-    if (spec.kind === 'control') {
+    if (spec.kind === 'menu-item') {
+      const trigger = spec.trigger ? readState(spec.trigger.state) : null
+      tab = menuItemTab({
+        walk: result.menuWalk,
+        label: found?.node.label ?? '',
+        triggerWalk: trigger?.result?.tabWalk,
+        triggerLabel: spec.trigger?.label ?? ''
+      })
+      if (found && (tab === 'not reached' || tab === 'trigger not reached')) {
+        reasons.push(
+          tab === 'not reached'
+            ? 'the arrow walk never highlighted it'
+            : 'its menu trigger was not reached by Tab'
+        )
+      }
+    } else if (spec.kind === 'control') {
       const walk = result.tabWalk
       if (result.tabWalkSkipped) tab = 'skipped'
       else if (!Array.isArray(walk)) tab = 'not run'
       else if (walk.length < 2 || (walk.length === 1 && walk[0] === '(none)')) tab = 'UNPROVEN'
-      else if (found && walk.some((stop) => stop.includes(found.node.label))) tab = 'reached'
+      else if (
+        found &&
+        radioGroupLabels(found.state.nodes, found.index).some((label) =>
+          walk.some((stop) => stop.includes(label))
+        )
+      )
+        tab = 'reached'
       else tab = 'not reached'
       if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
     }
     const pass = reasons.length === 0
-    const tabNote = tab === 'reached' || tab === 'n/a' ? '' : ` (Tab ${tab})`
+    const tabNote =
+      tab === 'reached' || tab === 'n/a'
+        ? ''
+        : ` (${spec.kind === 'menu-item' ? 'arrows' : 'Tab'} ${tab})`
     return {
       row: spec.row,
       title: spec.title,

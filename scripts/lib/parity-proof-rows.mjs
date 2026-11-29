@@ -55,7 +55,26 @@ export const SCENARIOS = [
   },
   { id: 'sc-change', open: sceneTab, steps: menu('Change screen…'), close: closeDlg },
   { id: 'sc-src-screen', open: sceneTab, steps: chip('Select Test pattern'), close: [] },
-  { id: 'sc-src-banner', open: sceneTab, steps: chip('Select banner-lower-third'), close: [] }
+  { id: 'sc-src-banner', open: sceneTab, steps: chip('Select banner-lower-third'), close: [] },
+  // C5: Scene page states beyond the I18 set (freeform editor, the four overlay inspectors, the banner's timing).
+  {
+    id: 'sc-freeform',
+    open: sceneTab,
+    steps: [{ click: { name: 'Select Test pattern' } }, { click: { name: 'Freeform' } }],
+    close: [{ click: { name: 'Screen only' }, opt: true }]
+  },
+  { id: 'sc-overlay-highlight', open: sceneTab, steps: chip('Select Highlight'), close: [] },
+  { id: 'sc-overlay-captions', open: sceneTab, steps: chip('Select Captions, off'), close: [] },
+  { id: 'sc-overlay-avatar', open: sceneTab, steps: chip('Select Avatar, off'), close: [] },
+  { id: 'sc-overlay-chat', open: sceneTab, steps: chip('Select Chat, off'), close: [] },
+  // The Scene actions menu, walked with arrows (WAI-ARIA menu pattern).
+  {
+    id: 'sc-menu-walk',
+    open: sceneTab,
+    steps: [{ click: { name: 'Actions for Demo' } }],
+    menuWalk: 9,
+    close: [{ key: 'Escape' }]
+  }
 ]
 
 export const PRIVATE_STATES = Object.freeze([
@@ -228,62 +247,6 @@ export const ROWS = [
     role: null
   },
   {
-    row: 'P468',
-    title: '"Rename…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Rename…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P469',
-    title: '"Change screen…" (menu)',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Change screen…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P470',
-    title: '"Set key…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Set key…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P472',
-    title: '"Save audio to scene"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Save audio to scene',
-    role: 'menu-item'
-  },
-  {
-    row: 'P473',
-    title: '"Guests in the room…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Guests in the room…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P474',
-    title: '"Duplicate"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Duplicate$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P475',
-    title: '"Delete" (destructive)',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Delete$',
-    role: 'menu-item'
-  },
-  {
     row: 'P476',
     title: 'Dialog "Delete scene?"',
     kind: 'control',
@@ -426,5 +389,206 @@ export const ROWS = [
     states: ['studio-idle'],
     label: '^Follow the app in front$',
     role: 'switch'
+  },
+  // C5: Scene and Studio page lines proved by the sweep with the real Tab walk.
+  {
+    row: 'P515',
+    title: 'Chip badges: the state word in each chip name',
+    kind: 'control',
+    states: ['sc-idle'],
+    label: '^Select (Captions|Avatar|Chat), off$',
+    role: 'button'
+  },
+  {
+    row: 'P535',
+    title: '"Undo" button',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^Undo$',
+    role: 'button'
+  },
+  {
+    row: 'P539',
+    title: '"Snap" toggle (Freeform)',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^Snap$',
+    role: 'button'
+  },
+  {
+    row: 'P540',
+    title: '"Show preview here" (dock the live preview)',
+    kind: 'control',
+    states: ['sc-idle'],
+    label: '^Show preview here$',
+    role: 'button'
+  },
+  {
+    row: 'P547',
+    title: 'Placement "Reset" button',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^Reset$',
+    role: 'button'
+  },
+  {
+    row: 'P549',
+    title: 'Position and size: X input',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^X percent of canvas$',
+    role: 'text-input'
+  },
+  {
+    row: 'P550',
+    title: 'Aspect lock button',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^(Lock|Unlock) aspect ratio$',
+    role: 'button'
+  },
+  {
+    row: 'P555',
+    title: 'Nudge d-pad (Nudge source up)',
+    kind: 'control',
+    states: ['sc-freeform'],
+    label: '^Nudge source up$',
+    role: 'button'
+  },
+  {
+    row: 'P589',
+    title: 'Overlay inspector section title',
+    kind: 'text',
+    states: ['sc-overlay-highlight'],
+    label: '^Highlight$',
+    role: 'heading'
+  },
+  {
+    row: 'P592',
+    title: '"Show on stream" switch',
+    kind: 'control',
+    states: ['sc-overlay-highlight'],
+    label: '^Show on stream$',
+    role: 'switch'
+  },
+  {
+    row: 'P593',
+    title: '"Show in recording" switch',
+    kind: 'control',
+    states: ['sc-overlay-highlight'],
+    label: '^Show in recording$',
+    role: 'switch'
+  },
+  {
+    row: 'P594',
+    title: 'Captions row "Live captions"',
+    kind: 'control',
+    states: ['sc-overlay-captions'],
+    label: '^Live captions, ',
+    role: 'button'
+  },
+  {
+    row: 'P595',
+    title: '"Snap to" overlay placement',
+    kind: 'control',
+    states: ['sc-overlay-highlight'],
+    label: '^Top left$',
+    role: 'button'
+  },
+  {
+    row: 'P597',
+    title: 'Banner row "Show" / "Hide"',
+    kind: 'control',
+    states: ['sc-idle'],
+    label: '^(Show|Hide) banner-',
+    role: 'button'
+  },
+  {
+    row: 'P607',
+    title: 'Banner order: "Bring to front"',
+    kind: 'control',
+    states: ['sc-src-banner'],
+    label: '^Bring to front$',
+    role: 'button'
+  },
+  {
+    row: 'P608',
+    title: 'Banner "Timing" collapsible',
+    kind: 'control',
+    states: ['sc-src-banner'],
+    label: '^Timing$',
+    role: 'button'
+  },
+  {
+    row: 'P625',
+    title: 'Studio Scenes section: "Edit scene"',
+    kind: 'control',
+    states: ['studio-idle'],
+    label: '^Edit scene$',
+    role: 'button'
+  },
+  // The scene actions menu items: named, the trigger is a Tab stop, the arrow walk visits them.
+  {
+    row: 'P468',
+    title: '"Rename…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Rename…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P469',
+    title: '"Change screen…" (menu)',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Change screen…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P470',
+    title: '"Set key…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Set key…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P472',
+    title: '"Save audio to scene"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Save audio to scene$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P473',
+    title: '"Guests in the room…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Guests in the room…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P474',
+    title: '"Duplicate"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Duplicate$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P475',
+    title: '"Delete" (destructive)',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Delete$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
   }
 ]
