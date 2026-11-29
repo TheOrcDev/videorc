@@ -1223,4 +1223,18 @@ mod tests {
         reconciling.operation_state = Some("needs-reconciliation".into());
         assert!(start_repair(&reconciling).is_none());
     }
+
+    #[test]
+    fn a_platform_time_reads_as_a_local_date_time_and_other_text_is_kept() {
+        let shown = local_date_time("2026-12-15T10:00:00Z");
+        // en-US `toLocaleString()`: "12/15/2026, 11:00:00 AM" in some zone.
+        assert!(
+            shown.starts_with("12/15/2026, ")
+                || shown.starts_with("12/14/2026, ")
+                || shown.starts_with("12/16/2026, "),
+            "{shown}"
+        );
+        assert!(shown.ends_with("AM") || shown.ends_with("PM"), "{shown}");
+        assert_eq!(local_date_time("not a time"), "not a time");
+    }
 }
