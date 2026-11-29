@@ -297,8 +297,13 @@ test('the backend-only steps run first, then the build and the launch check, the
   const labels = steps.map((step) => step.label)
   const build = labels.indexOf('build the GPUI app and its backend')
   const check = labels.indexOf('check the GPUI app and the files beside it')
+  // The check is itself an app step (it carries the app's environment), so it is
+  // the first of them; the first real smoke follows it.
   const firstApp = steps.findIndex((step) => !step.skip && step.env?.VIDEORC_APP === 'gpui')
-  assert.ok(build > 0 && check === build + 1 && firstApp === check + 1)
+  const firstSmoke = steps.findIndex(
+    (step, index) => index > check && !step.skip && step.env?.VIDEORC_APP === 'gpui'
+  )
+  assert.ok(build > 0 && check === build + 1 && firstApp === check && firstSmoke === check + 1)
   assert.deepEqual(steps[build].args, [
     'build',
     '--release',
@@ -307,8 +312,9 @@ test('the backend-only steps run first, then the build and the launch check, the
     '-p',
     'videorc-app'
   ])
-  assert.deepEqual(steps[check].args, ['scripts/check-gpui-launch.mjs', '--binary', WIN_BINARY])
-  assert.equal(steps[firstApp].env.VIDEORC_DEV_BACKEND_PROFILE, 'release')
+  assert.deepEqual(steps[check].args, ['scripts/check-gpui-launch.mjs'])
+  assert.equal(steps[check].env.VIDEORC_GPUI_APP_BINARY, WIN_BINARY)
+  assert.equal(steps[firstSmoke].env.VIDEORC_DEV_BACKEND_PROFILE, 'release')
   // The Rust tests stay before the build, as in Electron's list.
   assert.ok(labels.indexOf('complete Windows backend test suite') < build)
 })
@@ -451,5 +457,79 @@ test('launchDevApp says what is missing before it spawns the GPUI app', async ()
     )
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the binary never travels on a command line: cmd.exe would split its spaces and run its metacharacters', () => {
+  const hostile = 'C:\\Program Files\\Videorc & calc\\Videorc.exe'
+  const steps = gpuiWindowsGateSteps({
+    steps: electronSteps(),
+    binary: hostile,
+    ffmpegDir: 'C:\\Program Files\\ffmpeg'
+  })
+  for (const step of steps.filter((candidate) => !candidate.skip)) {
+    assert.ok(!step.args.some((arg) => arg.includes(hostile)), `${step.label}: binary in args`)
+  }
+  const check = steps.find((step) => step.label === 'check the GPUI app and the files beside it')
+  assert.equal(check.env.VIDEORC_GPUI_APP_BINARY, hostile)
+  // And the check reads it from there.
+  assert.equal(gpuiAppBinaryPath({ env: check.env, platform: 'win32' }), hostile)
+})
+
+test('after a failed build the launch check is moot, and does not replace the build as the reason', () => {
+  const steps = gpuiWindowsGateSteps({
+    steps: electronSteps(),
+    binary: WIN_BINARY,
+    ffmpegDir: 'D:\\ffmpeg'
+  })
+  const build = steps.find((step) => step.label === 'build the GPUI app and its backend')
+  const check = steps.find((step) => step.label === 'check the GPUI app and the files beside it')
+  assert.deepEqual(gpuiStepDecision(check, build), {
+    action: 'skip',
+    reason: 'not run: build the GPUI app and its backend failed'
+  })
+  assert.deepEqual(gpuiStepDecision(check), { action: 'run' })
+})
+
+test('check-gpui-launch with --binary and no value is a usage error, not a crash', () => {
+  for (const args of [['--binary'], ['--binary', ''], ['--binary', '  ']]) {
+    const run = spawnSync(process.execPath, [checkScript, ...args], { encoding: 'utf8' })
+    assert.equal(run.status, 1, args.join(' '))
+    assert.match(run.stderr, /--binary needs a path/)
+    assert.doesNotMatch(run.stderr, /TypeError/)
+  }
+})
+
+test('check-gpui-launch reads the binary from the environment, as the gate runner gives it', () => {
+  const whole = fakeGpuiFolder()
+  try {
+    const run = spawnSync(process.execPath, [checkScript], {
+      encoding: 'utf8',
+      env: { ...process.env, VIDEORC_APP: 'gpui', VIDEORC_GPUI_APP_BINARY: whole.binary }
+    })
+    assert.equal(run.status, 0, run.stderr)
+    assert.ok(run.stdout.includes(whole.binary))
+  } finally {
+    rmSync(whole.dir, { recursive: true, force: true })
+  }
+})
+
+test('no runnable GPUI step carries a path in its arguments (every path goes by environment)', () => {
+  const steps = gpuiWindowsGateSteps({
+    steps: buildWindowsLocalGateSteps({
+      repoRoot: 'C:\\Program Files\\work',
+      useExistingCandidate: true,
+      packagedAppExecutable: 'C:\\Program Files\\V\\Videorc.exe',
+      acceptanceDir: 'output/x'
+    }),
+    binary: 'C:\\Program Files\\V\\Videorc.exe',
+    ffmpegDir: 'C:\\ff'
+  })
+  for (const step of steps.filter((candidate) => !candidate.skip)) {
+    const paths = step.args.filter(
+      (arg) => /[\\/]/.test(arg) && !arg.startsWith('scripts/') && !arg.startsWith('--')
+    )
+    assert.deepEqual(paths, [], step.label)
+    assert.ok(!step.args.some((arg) => /\s/.test(arg) && !arg.startsWith('--')), step.label)
   }
 })

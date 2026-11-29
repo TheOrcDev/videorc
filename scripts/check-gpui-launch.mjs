@@ -6,13 +6,22 @@
 //
 //   node scripts/check-gpui-launch.mjs [--binary <Videorc.exe>]
 //
-// Without --binary it checks what the launcher would start (`gpuiAppBinaryPath`).
+// Without --binary it checks what the launcher would start (`gpuiAppBinaryPath`:
+// VIDEORC_GPUI_APP_BINARY, else target/<profile>/Videorc).
 import { existsSync } from 'node:fs'
 
 import { gpuiAppBinaryPath, gpuiLaunchProblems, gpuiSiblingPaths } from './lib/app-launcher.mjs'
 
 const at = process.argv.indexOf('--binary')
-const binary = at >= 0 ? process.argv[at + 1] : gpuiAppBinaryPath()
+const given = at >= 0 ? process.argv[at + 1] : undefined
+if (at >= 0 && !given?.trim()) {
+  console.error(
+    '[gpui-launch] --binary needs a path: node scripts/check-gpui-launch.mjs --binary <Videorc.exe>'
+  )
+  process.exit(1)
+}
+// The gate runner names the binary in VIDEORC_GPUI_APP_BINARY (never as an argument).
+const binary = given ?? gpuiAppBinaryPath()
 const { problems, warnings } = gpuiLaunchProblems({ binary, exists: existsSync })
 const siblings = gpuiSiblingPaths({ binary })
 console.log(`[gpui-launch] app ${siblings.app}`)

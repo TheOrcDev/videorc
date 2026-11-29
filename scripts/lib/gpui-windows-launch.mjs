@@ -92,7 +92,13 @@ export function gpuiWindowsGateSteps({
     label: 'check the GPUI app and the files beside it',
     stopOnFail: true,
     command: 'node',
-    args: ['scripts/check-gpui-launch.mjs', '--binary', binary]
+    // The binary goes in the environment, never on the command line: the runner
+    // starts steps through cmd.exe on Windows, which splits a path with spaces and
+    // runs & | ^ % in it. The environment also marks this an app step, so a failed
+    // build makes it moot (gpuiStepDecision) instead of running against a stale
+    // binary.
+    args: ['scripts/check-gpui-launch.mjs'],
+    env: { VIDEORC_APP: 'gpui', VIDEORC_GPUI_APP_BINARY: binary }
   }
   const converted = steps.map((step) => {
     const reason = gpuiGateSkipReason(step.label)
