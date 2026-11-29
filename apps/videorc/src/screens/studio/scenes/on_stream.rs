@@ -17,6 +17,7 @@ use videorc_app_core::studio::scene_on_stream::{
 };
 use videorc_app_core::studio::sources_page::GrantAction;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::select::{Select, SelectOption};
 use videorc_kit::theme::{TypeScale, faded_over, hsla, with_alpha};
@@ -172,7 +173,7 @@ fn field(
                                     .type_scale(text::LABEL)
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(label),
+                                    .child(static_text(label)),
                             )
                             .children(status),
                     )
@@ -181,11 +182,14 @@ fn field(
                             .type_scale(text::META)
                             .text_color(muted)
                             .line_clamp(2)
-                            .child(description.into()),
+                            .child(static_text(description)),
                     )
-                    .children(
-                        note.map(|note| div().type_scale(text::META).text_color(muted).child(note)),
-                    ),
+                    .children(note.map(|note| {
+                        div()
+                            .type_scale(text::META)
+                            .text_color(muted)
+                            .child(static_text(note))
+                    })),
             )
             .child(
                 div()
@@ -203,7 +207,7 @@ fn quiet_line(words: impl Into<SharedString>, t: &Theme) -> Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words.into())
+        .child(static_text(words))
 }
 
 /// Fill or Fit (`ScreenFramingControl`): its name and line, the two
@@ -489,6 +493,7 @@ impl ScenesSection {
                     .id("scene-on-stream-name")
                     .role(Role::Heading)
                     .aria_level(3)
+                    .aria_label(format!("{} {}", copy::ON_STREAM, view.name))
                     .flex()
                     .items_center()
                     .gap(px(4.))

@@ -1137,6 +1137,7 @@ impl Render for StudioPage {
                     .id("studio-preview-title")
                     .role(Role::Heading)
                     .aria_level(2)
+                    .aria_label(title)
                     .pb(px(4.))
                     .type_scale(text::SECTION)
                     .text_color(hsla(theme.foreground))

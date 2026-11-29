@@ -109,7 +109,7 @@ impl ScenePage {
 
         let mut section = PanelSection::new("scene-canvas")
             .title(copy::CANVAS_TITLE)
-            .description(editor.canvas_description.clone());
+            .description_text(editor.canvas_description.clone());
 
         // P513: which stream's overlays the canvas places.
         if let Some(vertical) = editor.overlays_on {

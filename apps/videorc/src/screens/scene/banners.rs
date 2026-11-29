@@ -239,7 +239,7 @@ impl ScenePage {
                         .when(!advice.sharp, |line| {
                             line.child(icon(IconName::Warning, 14., hsla(t.warning)))
                         })
-                        .child(advice.verdict_line.clone()),
+                        .child(videorc_kit::label::static_text(advice.verdict_line.clone())),
                 ),
         );
         // P604 (an HTML banner's page status) is the note above until the

@@ -160,7 +160,7 @@ impl ScenePage {
             .icon(adjust_icon(t))
             .title(view.title.clone());
         if let Some(description) = &view.description {
-            section = section.description(description.clone());
+            section = section.description_text(description.clone());
         }
         section
             .children(self.visibility_row(view, cx))
