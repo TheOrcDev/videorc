@@ -295,6 +295,8 @@ impl ChatPane {
             }
         })
         .detach();
+        cx.on_release(|pane, cx| pane.drop_all_pictures(cx))
+            .detach();
         let mut pane = Self {
             studio,
             runtime,
@@ -631,50 +633,39 @@ impl ChatPane {
         cx.notify();
     }
 
-    /// Cache every image drawn by the rows on screen.
+    /// Release every cached picture when the Stream Manager chat pane drops so
+    /// decoded `RenderImage` textures leave the GPU atlas.
+    fn drop_all_pictures(&mut self, cx: &mut App) {
+        for (_, picture) in Rc::make_mut(&mut self.pictures).drain() {
+            picture.release(cx);
+        }
+    }
+
+    /// Cache images drawn by the chat rows, newest first, strictly capped at
+    /// `MEDIA_CACHE`. Evicted entries release their GPU textures through
+    /// `cx.drop_image` (`Picture::release`).
     fn warm_media(&mut self, cx: &mut Context<Self>) {
         let mut wanted: Vec<(String, bool)> = Vec::new();
-        for message in &self.messages {
+        for message in self.messages.iter().rev() {
             let row = videorc_app_core::stream_manager::rows::ManagerRow::new(
                 message,
                 videorc_app_core::chat::highlight::RowHighlight::default(),
                 self.live,
                 &self.mention_names,
             );
-            for (url, as_gif) in row.image_requests() {
-                if !self.pictures.contains_key(&url)
-                    && !wanted.iter().any(|(existing, _)| existing == &url)
-                {
-                    wanted.push((url, as_gif));
-                }
-            }
+            wanted.extend(row.image_requests());
         }
-        if self.pictures.len() + wanted.len() > MEDIA_CACHE {
-            let keep: std::collections::HashSet<String> = self
-                .messages
-                .iter()
-                .flat_map(|message| {
-                    let row = videorc_app_core::stream_manager::rows::ManagerRow::new(
-                        message,
-                        videorc_app_core::chat::highlight::RowHighlight::default(),
-                        self.live,
-                        &self.mention_names,
-                    );
-                    row.image_requests().into_iter().map(|(url, _)| url)
-                })
-                .collect();
-            Rc::make_mut(&mut self.pictures).retain(|url, _| keep.contains(url));
+        let (to_load, evicted) =
+            plan_media_cache(Rc::make_mut(&mut self.pictures), wanted, MEDIA_CACHE);
+        for picture in evicted {
+            picture.release(cx);
         }
-        for (url, as_gif) in wanted {
+        for (url, as_gif) in to_load {
             self.load_picture(url, as_gif, cx);
         }
     }
 
     fn load_picture(&mut self, url: String, as_gif: bool, cx: &mut Context<Self>) {
-        if self.pictures.contains_key(&url) {
-            return;
-        }
-        Rc::make_mut(&mut self.pictures).insert(url.clone(), Picture::Loading);
         let backend = self.studio.backend().clone();
         let remote = url.clone();
         let kind = chat_media::cache_kind_for_url(&remote, as_gif);
@@ -685,11 +676,24 @@ impl ChatPane {
             Some(chat_media::decoded_picture(bytes, local, renderer))
         });
         cx.spawn(async move |this, cx| {
-            let picture = job.await.ok().flatten().unwrap_or(Picture::Failed);
+            let mut picture = Some(job.await.ok().flatten().unwrap_or(Picture::Failed));
             let _ = this.update(cx, |pane, cx| {
-                Rc::make_mut(&mut pane.pictures).insert(url, picture);
-                cx.notify();
+                if let Some(loaded) = picture.take() {
+                    let dropped = finish_media_load(
+                        Rc::make_mut(&mut pane.pictures),
+                        url,
+                        loaded,
+                        MEDIA_CACHE,
+                    );
+                    if let Some(dropped) = dropped {
+                        dropped.release(cx);
+                    }
+                    cx.notify();
+                }
             });
+            if let Some(orphaned) = picture.take() {
+                cx.update(|cx| orphaned.release(cx));
+            }
         })
         .detach();
     }
@@ -1650,4 +1654,194 @@ fn sign_in_rows(
         list = list.child(line);
     }
     Some(list.into_any_element())
+}
+
+/// Reconcile `pictures` against `wanted_newest_first` under a hard `cap`:
+/// - keeps at most `cap` unique URLs (prioritizing newest messages first),
+/// - extracts every evicted entry so the caller can release its GPU texture
+///   with `cx.drop_image` (`Picture::release`),
+/// - reserves `Picture::Loading` for each missing URL in the kept set and
+///   returns the list of URLs to fetch.
+fn plan_media_cache(
+    pictures: &mut HashMap<String, Picture>,
+    wanted_newest_first: Vec<(String, bool)>,
+    cap: usize,
+) -> (Vec<(String, bool)>, Vec<Picture>) {
+    let mut keep = std::collections::HashSet::new();
+    let mut unique_wanted = Vec::new();
+    for (url, as_gif) in wanted_newest_first {
+        if keep.len() >= cap {
+            break;
+        }
+        if keep.insert(url.clone()) {
+            unique_wanted.push((url, as_gif));
+        }
+    }
+
+    let stale_keys: Vec<String> = pictures
+        .keys()
+        .filter(|url| !keep.contains(*url))
+        .cloned()
+        .collect();
+    let mut evicted = Vec::with_capacity(stale_keys.len());
+    for key in stale_keys {
+        if let Some(picture) = pictures.remove(&key) {
+            evicted.push(picture);
+        }
+    }
+
+    let mut to_load = Vec::new();
+    for (url, as_gif) in unique_wanted {
+        if pictures.len() >= cap {
+            break;
+        }
+        if !pictures.contains_key(&url) {
+            pictures.insert(url.clone(), Picture::Loading);
+            to_load.push((url, as_gif));
+        }
+    }
+    (to_load, evicted)
+}
+
+/// Complete an in-flight media fetch. If the URL was evicted while the fetch
+/// ran (no longer `Picture::Loading`), refuses insertion so the cache cannot
+/// creep past `cap` and returns the loaded [`Picture`] so the caller can
+/// release its GPU texture immediately.
+fn finish_media_load(
+    pictures: &mut HashMap<String, Picture>,
+    url: String,
+    picture: Picture,
+    cap: usize,
+) -> Option<Picture> {
+    if !matches!(pictures.get(&url), Some(Picture::Loading)) || pictures.len() > cap {
+        return Some(picture);
+    }
+    pictures.insert(url, picture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_ready(route: &str) -> Picture {
+        Picture::Ready {
+            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1])),
+            route: Some(route.to_string()),
+        }
+    }
+
+    #[test]
+    fn media_cache_eviction_collects_dropped_entries_and_holds_cap() {
+        let mut cache = HashMap::new();
+        let initial = vec![
+            ("https://cdn.example/3.png".into(), false),
+            ("https://cdn.example/2.png".into(), false),
+            ("https://cdn.example/1.png".into(), false),
+        ];
+        let (to_load, evicted) = plan_media_cache(&mut cache, initial, 2);
+        assert!(evicted.is_empty());
+        assert_eq!(to_load.len(), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("https://cdn.example/3.png"));
+        assert!(cache.contains_key("https://cdn.example/2.png"));
+        assert!(!cache.contains_key("https://cdn.example/1.png"));
+
+        assert!(
+            finish_media_load(
+                &mut cache,
+                "https://cdn.example/3.png".into(),
+                fake_ready("http://127.0.0.1:1/3"),
+                2,
+            )
+            .is_some_and(|prev| matches!(prev, Picture::Loading))
+        );
+        assert!(
+            finish_media_load(
+                &mut cache,
+                "https://cdn.example/2.png".into(),
+                fake_ready("http://127.0.0.1:1/2"),
+                2,
+            )
+            .is_some_and(|prev| matches!(prev, Picture::Loading))
+        );
+
+        // Newer URL 4 pushes out URL 2; evicted entry must be returned for release/drop_image.
+        let next = vec![
+            ("https://cdn.example/4.png".into(), false),
+            ("https://cdn.example/3.png".into(), false),
+            ("https://cdn.example/2.png".into(), false),
+        ];
+        let (to_load, evicted) = plan_media_cache(&mut cache, next, 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(to_load, vec![("https://cdn.example/4.png".into(), false)]);
+        assert_eq!(evicted.len(), 1);
+        assert!(matches!(
+            &evicted[0],
+            Picture::Ready {
+                route: Some(route),
+                ..
+            } if route == "http://127.0.0.1:1/2"
+        ));
+    }
+
+    #[test]
+    fn media_cache_stale_load_after_eviction_never_reinserts_and_returns_for_drop() {
+        let mut cache = HashMap::new();
+        let (to_load, _) = plan_media_cache(
+            &mut cache,
+            vec![
+                ("https://cdn.example/a.png".into(), false),
+                ("https://cdn.example/b.png".into(), false),
+            ],
+            2,
+        );
+        assert_eq!(to_load.len(), 2);
+
+        // Evict `b` before its async fetch finishes.
+        let (_, evicted) = plan_media_cache(
+            &mut cache,
+            vec![
+                ("https://cdn.example/c.png".into(), false),
+                ("https://cdn.example/a.png".into(), false),
+            ],
+            2,
+        );
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("https://cdn.example/b.png"));
+
+        // Late completion for `b` must be refused and returned so the caller drops it.
+        let dropped = finish_media_load(
+            &mut cache,
+            "https://cdn.example/b.png".into(),
+            fake_ready("http://127.0.0.1:1/b"),
+            2,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("https://cdn.example/b.png"));
+        assert!(matches!(
+            dropped,
+            Some(Picture::Ready {
+                route: Some(route),
+                ..
+            }) if route == "http://127.0.0.1:1/b"
+        ));
+    }
+
+    #[test]
+    fn media_cache_clear_evicts_every_entry_for_drop() {
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://cdn.example/a.png".into(),
+            fake_ready("http://127.0.0.1:1/a"),
+        );
+        cache.insert(
+            "https://cdn.example/b.png".into(),
+            fake_ready("http://127.0.0.1:1/b"),
+        );
+        let (to_load, evicted) = plan_media_cache(&mut cache, Vec::new(), 2);
+        assert!(to_load.is_empty());
+        assert!(cache.is_empty());
+        assert_eq!(evicted.len(), 2);
+    }
 }
