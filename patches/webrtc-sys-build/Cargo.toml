@@ -1,0 +1,25 @@
+# Videorc's copy of webrtc-sys-build 0.3.21 (livekit/rust-sdks, Apache-2.0),
+# patched in through the root Cargo.toml's [patch.crates-io]. The one change:
+# the prebuilt libwebrtc archive is checked against a pinned SHA-256 before it
+# is unpacked, and the build fails closed otherwise (plan 260 review
+# 2026-11-28, I10). The diff against the published crate is
+# `patches/webrtc-sys-build.patch`.
+[package]
+name = "webrtc-sys-build"
+version = "0.3.21"
+edition = "2021"
+license = "Apache-2.0"
+description = "Build utilities when working with libwebrtc"
+repository = "https://github.com/livekit/rust-sdks"
+publish = false
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
+zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+regex = "1.0"
+scratch = "1.0"
+fs2 = "0.4"
+semver = "1.0"
+anyhow = "1.0"
+# Videorc patch: the archive's SHA-256.
+sha2 = "0.10"
