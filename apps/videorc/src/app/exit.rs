@@ -138,20 +138,22 @@ impl ExitGuard {
         }
     }
 
-    /// The main window goes (P1513, P1514). On macOS the app stays in the
-    /// Dock, as Electron's does (`window-all-closed` quits only elsewhere):
-    /// the other windows close with it, as Electron's Studio `closed`
-    /// handler closes the detached ones, and the main window hides until
-    /// the Dock brings it back ([`Self::show_main_window`]). Elsewhere it
-    /// closes, and the last window closing quits (`main.rs`).
+    /// The main window goes (P1513, P1514): Close Window (⌘W), "End
+    /// livestream, then close" ([`Self::exit_after_livestream_ended`]), and
+    /// on macOS the close button. On every platform the other windows close
+    /// with it, as Electron's Studio `closed` handler closes the detached
+    /// ones (#978). On macOS the app stays in the Dock, as Electron's does
+    /// (`window-all-closed` quits only elsewhere): the main window hides
+    /// until the Dock brings it back ([`Self::show_main_window`]). Elsewhere
+    /// it closes too, and the last window closing quits (`main.rs`); without
+    /// the others going first, an open Stream Manager or Notes kept the app
+    /// running with no Studio (review I19).
     fn close_main(main: AnyWindowHandle, cx: &mut App) {
+        Self::close_others(main, cx);
         #[cfg(target_os = "macos")]
-        {
-            Self::close_others(main, cx);
-            let _ = main.update(cx, |_, window, _| {
-                crate::platform::macos::hide_window(window)
-            });
-        }
+        let _ = main.update(cx, |_, window, _| {
+            crate::platform::macos::hide_window(window)
+        });
         #[cfg(not(target_os = "macos"))]
         let _ = main.update(cx, |_, window, _| window.remove_window());
     }
