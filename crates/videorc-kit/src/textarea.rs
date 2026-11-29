@@ -14,8 +14,8 @@
 use gpui::{
     App, ElementId, Entity, Focusable, IntoElement, Pixels, SharedString, Window, prelude::*, px,
 };
-use gpui_base::input::InputEditorStyle;
 pub use gpui_base::input::TextareaState;
+use gpui_base::input::{InputAccessibility, InputEditorStyle};
 
 use crate::{
     chrome::ring_outline,
@@ -187,6 +187,13 @@ impl RenderOnce for Textarea {
                 .relative()
                 .child(ring_outline(focus_ring, radius::CHIP));
         }
+        // The editor only reaches the accessibility tree once it is given its semantics (as `Input` does): without this
+        // a multi-line field has no node, no name and no text for a screen reader or the UI driver (the Notes window's
+        // editor, P1038). The label is the field's own, set by the call site.
+        let semantics = InputAccessibility::new(Some(gpui::Role::MultilineTextInput))
+            .with_label(self.accessibility_label.clone());
+        self.state
+            .update(cx, |state, _| state.set_accessibility(semantics));
         if let Some(label) = self.accessibility_label {
             frame = frame.accessibility_label(label);
         }
