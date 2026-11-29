@@ -295,6 +295,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "studio-room-fixture-devices",
     "studio-state",
     "studio-stop",
+    // Debug-only parity/smoke seam: seeds fake watchdog alert cards in Studio
+    // (`P176`-`P182`). Refused in release builds and never in packaged apps.
+    "studio-watchdog-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

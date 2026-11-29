@@ -102,6 +102,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-shortcut",
     "studio-state",
     "studio-stop",
+    "studio-watchdog-seed",
 ];
 
 /// Every command the app's window handlers take, Electron's names and the
