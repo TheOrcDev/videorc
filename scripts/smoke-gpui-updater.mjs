@@ -34,11 +34,12 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -67,7 +68,10 @@ if (!existsSync(join(sourceBundle, 'Contents', 'Info.plist'))) {
   throw new Error(`${sourceBundle} is not an app bundle; pass --app <bundle>.`)
 }
 
-const outputRoot = resolve(process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? tmpdir())
+// Evidence stays in the repo's output/ (untracked), never the system temp folder.
+const outputRoot = resolve(
+  process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(repoRoot, 'output', 'gpui-updater')
+)
 mkdirSync(outputRoot, { recursive: true })
 const output = mkdtempSync(join(outputRoot, 'videorc-gpui-updater-'))
 const report = { source: sourceBundle, output, scenarios: [], failures: [] }
@@ -79,6 +83,14 @@ const plist = (bundle, key) =>
   execFileSync('plutil', ['-extract', key, 'raw', join(bundle, 'Contents', 'Info.plist')], {
     encoding: 'utf8'
   }).trim()
+// What is in a folder (nothing when it does not exist).
+const leftIn = (folder) => {
+  try {
+    return readdirSync(folder)
+  } catch {
+    return []
+  }
+}
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
 
 const version = plist(sourceBundle, 'CFBundleShortVersionString')
@@ -145,7 +157,9 @@ const scenarios = {
       feed.publish({ version: newerVersion, files: [{ name: zipName, bytes: zipBytes }] }),
     expect: {
       zipRequests: 1,
-      lines: [/isn't signed by Videorc|not signed by|signature/i],
+      lines: [
+        /\[updater\] The downloaded update isn't signed by Videorc, so it wasn't installed\.$/
+      ],
       refused: true
     }
   },
@@ -156,13 +170,15 @@ const scenarios = {
     },
     expect: {
       zipRequests: 1,
-      lines: [/didn't match what was published|sha-512|SHA-512/i],
+      lines: [
+        /\[updater\] The downloaded update didn't match what was published, so it wasn't installed\.$/
+      ],
       refused: true
     }
   },
   unpublished: {
     setup: () => feed.unpublish(),
-    expect: { zipRequests: 0, lines: [/no update for this build/i] }
+    expect: { zipRequests: 0, lines: [/\[updater\] no update for this build/] }
   },
   current: {
     setup: () =>
@@ -176,9 +192,13 @@ const scenarios = {
 
 // The app runs in its own process group: a killed smoke must not leave it behind.
 let runningApp = null
+let heldLock = null
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.once(signal, () => {
-    const done = () => process.exit(130)
+    const done = () => {
+      heldLock?.release()
+      process.exit(130)
+    }
     if (runningApp) stopProcess(runningApp).then(done, done)
     else done()
   })
@@ -191,7 +211,7 @@ async function runScenario(name) {
   const profile = join(output, name)
   mkdirSync(profile, { recursive: true })
   const lines = []
-  const lock = await requireAppRunLock({ lane: `gpui-updater-${name}` })
+  heldLock = await requireAppRunLock({ lane: `gpui-updater-${name}` })
   let app = null
   try {
     // The bundle is launched as it is (a packaged app prints no smoke markers,
@@ -228,7 +248,9 @@ async function runScenario(name) {
     if (scenario.expect.zipRequests === 0) {
       await delay(4_000)
     } else {
-      const verdict = /isn't signed|didn't match|couldn't|is downloaded, checked and ready/i
+      // The updater's own lines only: the app and its backend print plenty else.
+      const verdict =
+        /\[updater\].*(isn't signed|didn't match|couldn't|is downloaded, checked and ready)/
       const verdictDeadline = Date.now() + 120_000
       while (!lines.some((line) => verdict.test(line)) && Date.now() < verdictDeadline) {
         await delay(500)
@@ -237,7 +259,8 @@ async function runScenario(name) {
   } finally {
     if (app) await stopProcess(app)
     runningApp = null
-    lock.release()
+    heldLock.release()
+    heldLock = null
   }
 
   const updaterLines = lines.filter((line) => line.includes('[updater]'))
@@ -261,8 +284,17 @@ async function runScenario(name) {
     failures.push('an up-to-date app downloaded something')
   }
   for (const pattern of scenario.expect.lines) {
-    const text = [...updaterLines, ...lines].join('\n')
-    if (!pattern.test(text)) failures.push(`no app line matches ${pattern}`)
+    if (!updaterLines.some((line) => pattern.test(line))) {
+      failures.push(`no updater line matches ${pattern}`)
+    }
+  }
+  // A refused update leaves nothing behind: the download and the staging folders
+  // are empty (or gone) afterwards.
+  if (scenario.expect.refused) {
+    for (const folder of ['download', 'videorc-update']) {
+      const left = leftIn(join(profile, 'user-data', 'updater', folder))
+      if (left.length > 0) failures.push(`the ${folder} folder still holds ${left.join(', ')}`)
+    }
   }
   if (!result.appUntouched) failures.push('the app copy changed: nothing may be installed here')
   result.failures = failures

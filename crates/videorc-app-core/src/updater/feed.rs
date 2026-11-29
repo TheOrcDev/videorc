@@ -65,6 +65,15 @@ pub fn own_thread() -> Spawn {
     })
 }
 
+/// What a panic said (`panic!("..")` carries a `&str` or a `String`).
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
 /// The updater's last lines, shared with the support bundle.
 pub type SharedLog = Arc<Mutex<UpdaterLog>>;
 
@@ -178,7 +187,10 @@ impl<T: Transport + Send + 'static> UpdaterDriver for FeedDriver<T> {
         let account_grant = self.account_grant.clone();
         let log = self.log.clone();
         (self.spawn)(Box::new(move || {
-            {
+            // A panic on this thread (a bug in the transport or the unpacking) must
+            // not leave the row on "Downloading" for good: it is a failure the
+            // streamer sees, with the detail in the updater's log.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut flow = flow.lock().unwrap_or_else(PoisonError::into_inner);
                 check_and_download(
                     &mut *flow,
@@ -187,6 +199,17 @@ impl<T: Transport + Send + 'static> UpdaterDriver for FeedDriver<T> {
                     &log,
                     &reporter,
                 );
+            }));
+            if let Err(panic) = outcome {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .error(&format!(
+                        "the update check crashed: {}",
+                        panic_message(panic.as_ref())
+                    ));
+                reporter.status(UpdateStatus::Error {
+                    message: "The update check failed unexpectedly.".to_string(),
+                });
             }
             reporter.check_ended();
         }));
@@ -324,6 +347,8 @@ mod tests {
         mirror: Option<Result<String, UpdateFailure>>,
         pilot: Option<Result<String, UpdateFailure>>,
         primary_download: Option<UpdateFailure>,
+        /// The first feed request panics (a bug in the transport).
+        panic_on_first_feed: bool,
         package: Vec<u8>,
         asked: Arc<Mutex<Vec<String>>>,
     }
@@ -340,6 +365,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("feed {} {feed_file}", route(source)));
+            if std::mem::take(&mut self.panic_on_first_feed) {
+                panic!("the transport broke");
+            }
             let answer = match source {
                 FeedSource::Public(FeedRoute::Primary) => self.primary.clone(),
                 FeedSource::Public(FeedRoute::Mirror) => self.mirror.clone(),
@@ -463,6 +491,39 @@ mod tests {
             lines(&log)
                 .iter()
                 .any(|line| line == "update 0.41.0 is downloaded, checked and ready")
+        );
+    }
+
+    #[test]
+    fn a_panic_on_the_updaters_thread_is_a_failure_not_a_stuck_check() {
+        let (updater, log) = updater(
+            Fixture {
+                panic_on_first_feed: true,
+                primary: Some(Ok(feed("0.41.0", PACKAGE))),
+                package: PACKAGE.to_vec(),
+                ..Fixture::default()
+            },
+            Arc::new(Platform::default()),
+        );
+        updater.check();
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Error {
+                message: "The update check failed unexpectedly.".into()
+            }
+        );
+        assert!(
+            lines(&log)
+                .iter()
+                .any(|line| line == "the update check crashed: the transport broke")
+        );
+        // The check ended: the next one runs (and finds the update).
+        updater.check();
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Downloaded {
+                version: "0.41.0".into()
+            }
         );
     }
 
