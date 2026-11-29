@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       artifacts:
-        description: Build downloadable Linux debug app, backend and MCP bridge binaries
+        description: Build downloadable Linux and Windows debug app, backend and MCP bridge binaries
         type: boolean
         required: false
         default: false
@@ -151,3 +151,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows debug app, backend and MCP bridge
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p videorc-app --bin Videorc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Bundle executable Windows debug binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'gpui-windows-x64'
+          if (Test-Path $artifactDir) { Remove-Item -Recurse -Force $artifactDir }
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+          foreach ($bin in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe')) {
+            $src = Join-Path 'target\debug' $bin
+            if (-not (Test-Path -Path $src -PathType Leaf)) {
+              throw "Expected Windows debug binary missing: $src"
+            }
+            if ((Get-Item $src).Length -le 0) {
+              throw "Expected Windows debug binary is empty: $src"
+            }
+            Copy-Item -Path $src -Destination (Join-Path $artifactDir $bin) -Force
+          }
+          Copy-Item -Path 'Cargo.lock' -Destination (Join-Path $artifactDir 'Cargo.lock') -Force
+          Set-Content -Path (Join-Path $artifactDir 'SOURCE_SHA') -Value $env:GITHUB_SHA -Encoding Ascii
+
+      - name: Upload Windows debug binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-windows-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/gpui-windows-x64
+          if-no-files-found: error
+          retention-days: 3
