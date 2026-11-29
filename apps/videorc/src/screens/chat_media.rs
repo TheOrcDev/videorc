@@ -168,7 +168,7 @@ fn emote_stack(
                     observer,
                     overlay_url,
                     "comment-emote",
-                    img(ImageSource::from(image))
+                    img(image)
                         .h(px(height_px))
                         .w_auto()
                         .max_w(px(96.))
@@ -188,7 +188,7 @@ fn emote_img(
     height_px: f32,
 ) -> AnyElement {
     match pictures.get(url).and_then(Picture::ready) {
-        Some(image) => img(ImageSource::from(image))
+        Some(image) => img(image)
             .h(px(height_px))
             .w_auto()
             .max_w(px(96.))
@@ -211,7 +211,7 @@ fn gif_block(gif: &Gif, pictures: &HashMap<String, Picture>, height_px: f32) -> 
             .items_center()
             .h(px(height_px))
             .child(
-                img(ImageSource::from(image))
+                img(image)
                     .h_full()
                     .w_auto()
                     .max_w_full()
