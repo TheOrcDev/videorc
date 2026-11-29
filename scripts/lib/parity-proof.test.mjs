@@ -13,6 +13,7 @@ import {
   isInside,
   lookParams,
   nodeName,
+  menuItemTab,
   parseHidIdleTime,
   personIsPresent,
   radioGroupLabels,
@@ -274,7 +275,7 @@ test('the default row set is the 45 I18 lines plus the C5 lines, each in a scena
   assert.equal(new Set(ROWS.map((row) => row.row)).size, 62)
   const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
   for (const row of ROWS) {
-    assert.ok(['control', 'text'].includes(row.kind), row.row)
+    assert.ok(['control', 'text', 'menu-item'].includes(row.kind), row.row)
     assert.doesNotThrow(() => new RegExp(row.label), row.row)
     for (const state of row.states) assert.ok(scenarioIds.has(state), `${row.row}: ${state}`)
   }
@@ -394,4 +395,64 @@ test('a radio group is one Tab stop: reaching any radio of the group counts for 
     'the selected radio is the stop'
   )
   assert.equal(verdict(['button Search', 'button Other']).tab, 'not reached')
+})
+
+test('a menu item passes on the WAI-ARIA menu pattern: named, its trigger is a Tab stop, the arrow walk visits it', () => {
+  const base = {
+    label: 'Rename…',
+    triggerLabel: 'Actions for Demo',
+    triggerWalk: ['button Search', 'button Actions for Demo']
+  }
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…', 'menu-item Change screen…'] }),
+    'reached'
+  )
+  assert.equal(menuItemTab({ ...base, walk: undefined }), 'not run')
+  assert.equal(
+    menuItemTab({ ...base, walk: ['(none)', '(none)'] }),
+    'UNPROVEN',
+    'no highlight signal in the tree'
+  )
+  assert.equal(menuItemTab({ ...base, walk: ['menu-item Duplicate'] }), 'not reached')
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…'], triggerWalk: ['button Search'] }),
+    'trigger not reached'
+  )
+  // The trigger is only judged when its state walked Tab.
+  assert.equal(
+    menuItemTab({ ...base, walk: ['menu-item Rename…'], triggerWalk: undefined }),
+    'reached'
+  )
+
+  const spec = {
+    row: 'P468',
+    title: 'Rename…',
+    kind: 'menu-item',
+    states: ['menu'],
+    label: '^Rename…$',
+    role: 'menu-item',
+    trigger: { state: 'idle', label: 'Actions for Demo' }
+  }
+  const item = { role: 'menu-item', label: 'Rename…', focus: false, focused: false, depth: 1 }
+  const read = (menuWalk, triggerWalk) => (id) =>
+    id === 'menu'
+      ? { nodes: [item], result: { menuWalk }, shots: allShots, private: false }
+      : { nodes: [], result: { tabWalk: triggerWalk }, shots: allShots, private: false }
+  const ok = buildVerdicts({
+    rows: [spec],
+    readState: read(['menu-item Rename…'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(ok.pass, true, 'a menu item needs no focus action of its own')
+  assert.equal(ok.verdict, 'PASS')
+  const bad = buildVerdicts({
+    rows: [spec],
+    readState: read(['menu-item Delete'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(bad.pass, false)
+  assert.match(bad.why, /arrow walk never highlighted it/)
+  const unproven = buildVerdicts({
+    rows: [spec],
+    readState: read(['(none)'], ['button Actions for Demo'])
+  })[0]
+  assert.equal(unproven.verdict, 'PASS (arrows UNPROVEN)')
 })

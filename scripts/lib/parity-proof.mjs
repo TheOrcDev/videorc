@@ -147,6 +147,22 @@ export function shiftTabExpectation(walk, steps, maxTabs) {
 const RECORD_SHOTS = Object.freeze(['dark', 'light', 'contrast'])
 
 /**
+ * A menu item follows the WAI-ARIA menu pattern: Tab reaches the menu's trigger, then arrows move between the items and
+ * Enter or Space activate one, so the item needs no focus action of its own. A menu-item line passes with the item's name,
+ * a Tab stop on its trigger (spec.trigger: { state, label }) and an arrow walk (the state's `menuWalk`, the highlighted
+ * item after each ArrowDown) that visited the item.
+ */
+export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
+  if (!Array.isArray(walk)) return 'not run'
+  if (!walk.some((stop) => stop !== '(none)')) return 'UNPROVEN'
+  if (!walk.some((stop) => stop.includes(label))) return 'not reached'
+  if (Array.isArray(triggerWalk) && !triggerWalk.some((stop) => stop.includes(triggerLabel))) {
+    return 'trigger not reached'
+  }
+  return 'reached'
+}
+
+/**
  * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
  * source, role: string|null }. `readState(id)` returns { nodes, result, shots, private } for a swept state (nodes
  * from collectNodes, result the state's `-result.json`, shots { dark, light, contrast } booleans, private whether
@@ -183,7 +199,22 @@ export function buildVerdicts({ rows, readState }) {
     else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
 
     let tab = 'n/a'
-    if (spec.kind === 'control') {
+    if (spec.kind === 'menu-item') {
+      const trigger = spec.trigger ? readState(spec.trigger.state) : null
+      tab = menuItemTab({
+        walk: result.menuWalk,
+        label: found?.node.label ?? '',
+        triggerWalk: trigger?.result?.tabWalk,
+        triggerLabel: spec.trigger?.label ?? ''
+      })
+      if (found && (tab === 'not reached' || tab === 'trigger not reached')) {
+        reasons.push(
+          tab === 'not reached'
+            ? 'the arrow walk never highlighted it'
+            : 'its menu trigger was not reached by Tab'
+        )
+      }
+    } else if (spec.kind === 'control') {
       const walk = result.tabWalk
       if (result.tabWalkSkipped) tab = 'skipped'
       else if (!Array.isArray(walk)) tab = 'not run'
@@ -199,7 +230,10 @@ export function buildVerdicts({ rows, readState }) {
       if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
     }
     const pass = reasons.length === 0
-    const tabNote = tab === 'reached' || tab === 'n/a' ? '' : ` (Tab ${tab})`
+    const tabNote =
+      tab === 'reached' || tab === 'n/a'
+        ? ''
+        : ` (${spec.kind === 'menu-item' ? 'arrows' : 'Tab'} ${tab})`
     return {
       row: spec.row,
       title: spec.title,

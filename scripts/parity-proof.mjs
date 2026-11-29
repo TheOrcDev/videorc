@@ -550,6 +550,21 @@ try {
     log(`${scenarioId}: walked ${walk.length} stop(s)`)
   }
 
+  // A menu is walked with arrows (the WAI-ARIA menu pattern): ArrowDown `count` times from the open menu, recording the
+  // focused item after each press. Injected keys only.
+  const walkMenu = async (scenarioId, count, result) => {
+    const walk = []
+    for (let i = 0; i < count; i++) {
+      await ui.press('ArrowDown').catch(() => {})
+      await sleep(250)
+      walk.push(focusedStop(await command('ui-tree', { depth: 40 }).catch(() => null)))
+    }
+    result.menuWalk = walk
+    log(
+      `${scenarioId}: arrow walk ${walk.length} step(s), ${walk.filter((stop) => stop !== '(none)').length} highlighted`
+    )
+  }
+
   const only = values.only ? values.only.split(',') : null
   for (const scenario of scenarioSet.filter((entry) => !only || only.includes(entry.id))) {
     currentId = scenario.id
@@ -582,7 +597,9 @@ try {
             )
             ;(hit ? result.found : result.missing).push(String(expected))
           }
-          if (values.tabwalk || values.keywalk) {
+          if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
+            await walkMenu(scenario.id, scenario.menuWalk, result)
+          } else if (values.tabwalk || values.keywalk) {
             if (values.tabwalk && !(await waitForQuietMac(scenario.id))) {
               result.tabWalkSkipped = 'a person was at the Mac (HIDIdleTime under 120 s) for 30 min'
               log(`${scenario.id}: Tab walk skipped, a person is at the Mac`)

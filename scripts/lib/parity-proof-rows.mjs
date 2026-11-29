@@ -66,7 +66,15 @@ export const SCENARIOS = [
   { id: 'sc-overlay-highlight', open: sceneTab, steps: chip('Select Highlight'), close: [] },
   { id: 'sc-overlay-captions', open: sceneTab, steps: chip('Select Captions, off'), close: [] },
   { id: 'sc-overlay-avatar', open: sceneTab, steps: chip('Select Avatar, off'), close: [] },
-  { id: 'sc-overlay-chat', open: sceneTab, steps: chip('Select Chat, off'), close: [] }
+  { id: 'sc-overlay-chat', open: sceneTab, steps: chip('Select Chat, off'), close: [] },
+  // The Scene actions menu, walked with arrows (WAI-ARIA menu pattern).
+  {
+    id: 'sc-menu-walk',
+    open: sceneTab,
+    steps: [{ click: { name: 'Actions for Demo' } }],
+    menuWalk: 9,
+    close: [{ key: 'Escape' }]
+  }
 ]
 
 export const PRIVATE_STATES = Object.freeze([
@@ -237,62 +245,6 @@ export const ROWS = [
     states: ['studio-lower'],
     label: '^Only you hear sounds',
     role: null
-  },
-  {
-    row: 'P468',
-    title: '"Rename…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Rename…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P469',
-    title: '"Change screen…" (menu)',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Change screen…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P470',
-    title: '"Set key…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Set key…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P472',
-    title: '"Save audio to scene"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Save audio to scene',
-    role: 'menu-item'
-  },
-  {
-    row: 'P473',
-    title: '"Guests in the room…"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Guests in the room…$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P474',
-    title: '"Duplicate"',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Duplicate$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P475',
-    title: '"Delete" (destructive)',
-    kind: 'control',
-    states: ['sc-menu'],
-    label: '^Delete$',
-    role: 'menu-item'
   },
   {
     row: 'P476',
@@ -574,5 +526,69 @@ export const ROWS = [
     states: ['studio-idle'],
     label: '^Edit scene$',
     role: 'button'
+  },
+  // The scene actions menu items: named, the trigger is a Tab stop, the arrow walk visits them.
+  {
+    row: 'P468',
+    title: '"Rename…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Rename…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P469',
+    title: '"Change screen…" (menu)',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Change screen…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P470',
+    title: '"Set key…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Set key…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P472',
+    title: '"Save audio to scene"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Save audio to scene$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P473',
+    title: '"Guests in the room…"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Guests in the room…$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P474',
+    title: '"Duplicate"',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Duplicate$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
+  },
+  {
+    row: 'P475',
+    title: '"Delete" (destructive)',
+    kind: 'menu-item',
+    states: ['sc-menu-walk'],
+    label: '^Delete$',
+    role: 'menu-item',
+    trigger: { state: 'sc-idle', label: 'Actions for Demo' }
   }
 ]
