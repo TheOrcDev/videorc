@@ -61,12 +61,14 @@ except for an urgent problem (#1909).
 
 The 45 lines ticked on 2026-11-28 from shots and tree labels alone were checked again: dark, light and Increase Contrast
 window shots, the accessible name (the label in the app's accessibility tree, not a VoiceOver listening test) and the
-`focus` action. 23 hold their tick. 22 are unticked:
+`focus` action. 23 held their tick. 22 were unticked; 8 of them are ticked again (below), 14 stay unticked:
 
-- **No `focus` action** (14): the scene picker's cards (P303, P305, P307, P308, P490, P494, P496) and the scene actions
-  menu items (P468, P469, P470, P472, P473, P474, P475). Gap: [#2651](https://github.com/TheOrcDev/videorc/issues/2651).
-- **No accessibility node** (8): static text and headings (P318, P319, P321, P326, P340, P512, P545, P603).
-  Gap: [#2652](https://github.com/TheOrcDev/videorc/issues/2652).
+- **No `focus` action** (14, unticked): the scene picker's cards (P303, P305, P307, P308, P490, P494, P496) and the scene
+  actions menu items (P468, P469, P470, P472, P473, P474, P475). Gap: [#2651](https://github.com/TheOrcDev/videorc/issues/2651).
+- **No accessibility node** (8, ticked again by [#2652](https://github.com/TheOrcDev/videorc/issues/2652): static text and
+  headings now have `label` and named `heading` nodes, from videorc-ui#117 and the app sites): P318, P319, P321, P326,
+  P340, P512, P545, P603. Re-swept on the fixed build, all eight show their words in the tree, in dark, light and
+  Increase Contrast.
 
 **Keyboard reach is unproven for every ticked control line**: GPUI has no Tab or Shift-Tab traversal
 ([#2649](https://github.com/TheOrcDev/videorc/issues/2649)), so no tick or untick here rests on it. Once it is wired, the
@@ -502,15 +504,15 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P318 | "On stream: {name}" header | Edits save into this scene | `renderer/components/studio/scene-on-stream.tsx:236` | [ ] | [ ] | [ ] |
-| P319 | "Screen" field description/note | What scene shows | `renderer/components/studio/scene-on-stream.tsx:245` | [ ] | [ ] | [ ] |
+| P318 | "On stream: {name}" header | Edits save into this scene | `renderer/components/studio/scene-on-stream.tsx:236` | [x] | [ ] | [ ] |
+| P319 | "Screen" field description/note | What scene shows | `renderer/components/studio/scene-on-stream.tsx:245` | [x] | [ ] | [ ] |
 | P320 | "Hide screen"/"Show screen" (with ⌃⌥H) | Privacy-hides screen in output | `renderer/components/studio/scene-on-stream.tsx:409` | [x] | [ ] | [ ] |
-| P321 | "Screen hidden" chip | Shows hidden state / room privacy status tooltip | `renderer/components/studio/scene-on-stream.tsx:261` | [ ] | [ ] | [ ] |
+| P321 | "Screen hidden" chip | Shows hidden state / room privacy status tooltip | `renderer/components/studio/scene-on-stream.tsx:261` | [x] | [ ] | [ ] |
 | P322 | "Change screen…" | Opens Change screen picker for on-air scene | `renderer/components/studio/scene-on-stream.tsx:134` | [x] | [ ] | [ ] |
 | P323 | Capture switch status / stand-in | Screen switch progress | `renderer/components/studio/scene-on-stream.tsx:271` | [ ] | [ ] | [ ] |
 | P324 | Screen Recording alert | Missing grant inline *(macOS)* | `renderer/components/studio/scene-on-stream.tsx:279` | [ ] | n/a | n/a |
 | P325 | "Layout" select (diagram + name, "Freeform") | Chooses scene layout; asks screen if needed | `renderer/components/studio/scene-on-stream.tsx:285` | [x] | [ ] | [ ] |
-| P326 | Camera line | Why camera layouts are off | `renderer/components/studio/scene-on-stream.tsx:334` | [ ] | [ ] | [ ] |
+| P326 | Camera line | Why camera layouts are off | `renderer/components/studio/scene-on-stream.tsx:334` | [x] | [ ] | [ ] |
 | P327 | "Framing" Fill / Fit | Screen framing (vertical or landscape) | `renderer/components/studio/scenes-gallery.tsx:68` | [x] | [ ] | [ ] |
 | P328 | "Vertical stream" subsection | 9:16 layout when simulcast armed | `renderer/components/studio/scene-on-stream.tsx:344` | [ ] | [ ] | [ ] |
 
@@ -538,7 +540,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P340 | "Soundboard" header description | Who hears sounds (session/monitor) | `renderer/lib/sounds.ts:127` | [ ] | [ ] | [ ] |
+| P340 | "Soundboard" header description | Who hears sounds (session/monitor) | `renderer/lib/sounds.ts:127` | [x] | [ ] | [ ] |
 | P341 | "Stop all" | Stops every playing sound | `renderer/components/stop-all-sounds-button.tsx:48` | [ ] | [ ] | [ ] |
 | P342 | Sound pads (6 columns) | "Play X"/"Stop X"; ring and progress | `renderer/components/sound-pad-board.tsx:112` | [ ] | [ ] | [ ] |
 | P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [ ] | [ ] | [ ] |
@@ -777,7 +779,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [ ] | [ ] | [ ] |
+| P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [x] | [ ] | [ ] |
 | P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [ ] | [ ] | [ ] |
 | P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [x] | [ ] | [ ] |
 | P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [ ] | [ ] | [ ] |
@@ -815,7 +817,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P543 | Empty "Inspector" ("Click a source, an overlay or a banner…") | Shown when nothing is selected | `renderer/components/tabs/layout-tab.tsx:1196-1202` | [ ] | [ ] | [ ] |
 | P544 | "Visible in scene" switch | Shows or hides the source; locked while live | `renderer/components/tabs/layout-tab.tsx:1776-1803` | [x] | [ ] | [ ] |
-| P545 | Full-canvas source compact panel | Says "Fills the whole canvas… Use Freeform…" | `renderer/components/tabs/layout-tab.tsx:1238-1266` | [ ] | [ ] | [ ] |
+| P545 | Full-canvas source compact panel | Says "Fills the whole canvas… Use Freeform…" | `renderer/components/tabs/layout-tab.tsx:1238-1266` | [x] | [ ] | [ ] |
 | P546 | "Screen size" slider (60–100%) | Sets the background's visibility around the screen | `renderer/components/scene/screen-size-field.tsx:11-12, 58-60; layout-tab.tsx:1260-1265` | [ ] | [ ] | [ ] |
 | P547 | "Placement" "Reset" button | Resets the source's transform | `renderer/components/tabs/layout-tab.tsx:1283-1302` | [ ] | [ ] | [ ] |
 | P548 | Placement description and lock reasons | Hint text, or "Position and size are locked…" / "…isn't available on this recording…" | `renderer/components/tabs/layout-tab.tsx:149-209` | [ ] | [ ] | [ ] |
@@ -893,7 +895,7 @@ until the runtime, visual and accessibility checks above can run.
 | P600 | Empty "No banners yet." + "Open Images" | Empty state | `renderer/components/scene/banner-inspector.tsx:238-246` | [ ] | [ ] | [ ] |
 | P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [x] | [ ] | [ ] |
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [ ] | [ ] |
-| P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [ ] | [ ] | [ ] |
+| P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [ ] | [ ] |
 | P604 | HTML overlay status line | Page loading, failed or blocked network | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | [ ] |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [ ] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [ ] |
