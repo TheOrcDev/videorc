@@ -175,6 +175,7 @@
     "smoke:portal-preview-proof": "node scripts/smoke-portal-preview-proof.mjs",
     "smoke:gpui-updater": "node scripts/smoke-gpui-updater.mjs",
     "rehearse:bridge-update": "node scripts/rehearse-bridge-update.mjs",
+    "crossover:proof": "node scripts/crossover-proof.mjs",
     "smoke:first-run": "node scripts/smoke-first-run-app.mjs",
     "smoke:remote-control": "node scripts/smoke-remote-control-app.mjs",
     "smoke:replay-buffer": "node scripts/smoke-replay-buffer-app.mjs",

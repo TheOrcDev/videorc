@@ -41,7 +41,6 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -50,6 +49,11 @@ import { repoRoot, stopProcess } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { bridgeConstants, judge, SCENARIOS } from './lib/bridge-rehearsal.mjs'
 import { sha512Base64, startFakeUpdateFeed } from './lib/fake-update-feed.mjs'
+import {
+  bundleUpdater,
+  plistValue as plist,
+  syntheticElectronCopy
+} from './lib/synthetic-electron.mjs'
 
 if (process.platform !== 'darwin') {
   throw new Error('The bridge rehearsal runs on macOS (a copy of Electron.app).')
@@ -88,69 +92,15 @@ const save = () =>
 
 const bridgeSource = readFileSync(join(desktop, 'src', 'main', 'updater-bridge.ts'), 'utf8')
 const constants = bridgeConstants(bridgeSource)
-const plist = (bundle, key) =>
-  execFileSync('plutil', ['-extract', key, 'raw', join(bundle, 'Contents', 'Info.plist')], {
-    encoding: 'utf8'
-  }).trim()
 const gpuiBundleId = plist(gpuiApp, 'CFBundleIdentifier')
 const electronVersion = '0.38.0'
 const gpuiVersion = '9.9.9'
 const zipName = `Videorc-${gpuiVersion}-mac-arm64.zip`
 
-// 1. The real updater, bundled. esbuild comes with electron-vite. The two modules
-//    that need the real app (the IPC registry, the safe console) are stubs; the
-//    rest of the updater is its own code.
-const esbuildRequire = createRequire(
-  realpathSync(join(desktop, 'node_modules', 'electron-vite', 'package.json'))
-)
-const esbuild = esbuildRequire('esbuild')
+// 1. The real updater, bundled (scripts/lib/synthetic-electron.mjs).
 const harness = join(output, 'harness')
-mkdirSync(harness, { recursive: true })
-writeFileSync(
-  join(harness, 'secure-ipc-stub.cjs'),
-  'exports.secureIpcHandle = () => {}\nexports.sendElectronEvent = () => {}\n'
-)
-writeFileSync(
-  join(harness, 'safe-console-stub.cjs'),
-  'const quiet = () => {}\nexports.safeConsole = { log: quiet, warn: quiet, error: quiet }\n'
-)
-await esbuild.build({
-  entryPoints: [join(desktop, 'src', 'main', 'updater.ts')],
-  outfile: join(harness, 'updater.cjs'),
-  bundle: true,
-  platform: 'node',
-  format: 'cjs',
-  target: 'node22',
-  external: ['electron'],
-  logLevel: 'warning',
-  plugins: [
-    {
-      name: 'rehearsal-stubs',
-      setup(build) {
-        build.onResolve({ filter: /^\.\/secure-ipc$/ }, () => ({
-          path: join(harness, 'secure-ipc-stub.cjs')
-        }))
-        build.onResolve({ filter: /^\.\/safe-console$/ }, () => ({
-          path: join(harness, 'safe-console-stub.cjs')
-        }))
-        // updater.ts default-imports electron-updater, a CommonJS package: Node (and
-        // electron-vite's build) hand back module.exports, esbuild's bundle would not.
-        build.onResolve({ filter: /^electron-updater$/ }, (args) =>
-          args.namespace === 'updater-shim'
-            ? undefined
-            : { path: 'shim', namespace: 'updater-shim' }
-        )
-        build.onLoad({ filter: /.*/, namespace: 'updater-shim' }, () => ({
-          contents:
-            "const real = require('electron-updater')\nmodule.exports = { __esModule: true, default: real, ...real }\n",
-          resolveDir: desktop,
-          loader: 'js'
-        }))
-      }
-    }
-  ]
-})
-log(`bundled updater.ts (${statSync(join(harness, 'updater.cjs')).size} bytes)`)
+const updaterCjs = await bundleUpdater({ desktop, outDir: harness })
+log(`bundled updater.ts (${statSync(updaterCjs).size} bytes)`)
 
 // 2. The update the GPUI feed serves: a real GPUI app bundle, zipped.
 const zipPath = join(harness, zipName)
@@ -182,53 +132,15 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 
 function packagedCopy(name, scenario) {
   const bundle = join(output, name, 'Videorc.app')
-  mkdirSync(dirname(bundle), { recursive: true })
-  // An APFS clone: fast and no extra space.
-  execFileSync('cp', ['-cR', electronApp, bundle])
-  const executable = join(bundle, 'Contents', 'MacOS', 'Videorc')
-  renameSync(
-    join(bundle, 'Contents', 'MacOS', plist(electronApp, 'CFBundleExecutable')),
-    executable
-  )
-  execFileSync('plutil', [
-    '-replace',
-    'CFBundleExecutable',
-    '-string',
-    'Videorc',
-    join(bundle, 'Contents', 'Info.plist')
-  ])
-  // Squirrel.Mac swaps in an update only for the bundle id it is running as: the
-  // bridge release's two apps share one. The copy takes the GPUI app's.
-  execFileSync('plutil', [
-    '-replace',
-    'CFBundleIdentifier',
-    '-string',
-    gpuiBundleId,
-    join(bundle, 'Contents', 'Info.plist')
-  ])
-  const resources = join(bundle, 'Contents', 'Resources')
-  const appDir = join(resources, 'app')
-  mkdirSync(appDir, { recursive: true })
-  writeFileSync(
-    join(appDir, 'package.json'),
-    `${JSON.stringify({ name: 'videorc', productName: 'Videorc', version: electronVersion, main: 'main.cjs' })}\n`
-  )
-  for (const file of ['main.cjs']) {
-    writeFileSync(
-      join(appDir, file),
-      readFileSync(join(repoRoot, 'scripts', 'lib', 'bridge-rehearsal-main.cjs'))
-    )
-  }
-  writeFileSync(join(appDir, 'updater.cjs'), readFileSync(join(harness, 'updater.cjs')))
-  // What electron-builder bakes into an installed build.
-  writeFileSync(
-    join(resources, 'app-update.yml'),
-    `provider: generic\nurl: ${electronFeed.url}\nupdaterCacheDirName: videorc-rehearsal-updater\n`
-  )
-  if (scenario.marker) writeFileSync(join(resources, constants.markerFile), '')
-  // Not re-signed: the executable's own (ad-hoc) signature is untouched, which is all
-  // a direct launch checks, and the npm Electron's frameworks cannot be re-sealed
-  // (its archive flattens their Versions links).
+  const executable = syntheticElectronCopy({
+    electronApp,
+    bundle,
+    bundleId: gpuiBundleId,
+    version: electronVersion,
+    updaterCjs,
+    feedUrl: electronFeed.url,
+    markerFile: scenario.marker ? constants.markerFile : null
+  })
   return { bundle, executable }
 }
 

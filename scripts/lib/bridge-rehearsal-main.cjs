@@ -4,7 +4,7 @@
 // "electron", so `app.isPackaged` is true, with the real updater.ts bundled next
 // to it as updater.cjs. No window, no backend: it starts the updater the way the
 // app does, waits for the check to settle, writes what it saw to verdict.json
-// and quits.
+// and quits (or, with REHEARSAL_HOLD=1, stays up until it is quit).
 const { app } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -19,6 +19,16 @@ const note = (level, message) => {
 
 // A check that is over: an update ready, none to get, or a failure.
 const SETTLED = new Set(['downloaded', 'not-available', 'error', 'unsupported'])
+
+// A quit that goes through here is the one that hands a downloaded update to the
+// installer (electron-updater installs on quit); a crossover run reads this file.
+app.on('before-quit', () => {
+  try {
+    fs.writeFileSync(path.join(out, 'before-quit'), '')
+  } catch {
+    // the folder is gone; nothing to say
+  }
+})
 
 // The window-less app must stay up until the check settles.
 app.on('window-all-closed', () => {})
@@ -56,5 +66,8 @@ app.whenReady().then(async () => {
       2
     )}\n`
   )
+  // A crossover run quits the app itself, the way a user does (a quit hands a
+  // downloaded update to the installer); a rehearsal exits at once.
+  if (process.env.REHEARSAL_HOLD === '1') return
   app.exit(0)
 })
