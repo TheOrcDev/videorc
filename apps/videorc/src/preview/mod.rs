@@ -181,6 +181,56 @@ pub struct Preview {
 /// captures started with no preview element; `setup_open` holds the
 /// captures back while first-run setup shows.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Who commits the Studio's scene to the engine (and starts its captures).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneCommitter {
+    /// The preview element's feed.
+    Element,
+    /// The app's scene follower (`follow_scene_without_preview`).
+    Follower,
+}
+
+/// Where the preview element is in its life, for [`scene_committer`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewLife {
+    /// The element started.
+    Started,
+    /// It didn't start, and never will: `Preview::retry` needs an element.
+    Failed,
+    /// It started and was stopped: only the quit does that
+    /// (`Preview::stop`, from `on_app_quit`); the backend stops next.
+    StoppedAtQuit,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl PreviewLife {
+    pub fn at_start(element_started: bool) -> Self {
+        if element_started {
+            Self::Started
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Who commits the scene, never both (a double commit would start the
+/// captures twice) and never neither while the app runs:
+/// - a started element commits for the app's life: its feed keeps committing
+///   while the Preview is closed or hidden (parked), after a surface loss or
+///   a reset, and through the watchdog's fallback;
+/// - a failed start leaves it to the follower for the app's life;
+/// - after the quit's stop nothing commits (the backend is stopping).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn scene_committer(life: PreviewLife) -> Option<SceneCommitter> {
+    match life {
+        PreviewLife::Started => Some(SceneCommitter::Element),
+        PreviewLife::Failed => Some(SceneCommitter::Follower),
+        PreviewLife::StoppedAtQuit => None,
+    }
+}
+
 pub fn follow_scene_without_preview(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
@@ -585,6 +635,7 @@ impl Preview {
     /// The preview element started: it commits the Studio's scene and its
     /// captures itself. Without one (a failed start), the app's scene
     /// follower does (`follow_scene_without_preview`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn element_started(&self) -> bool {
         self.native.is_some()
     }
@@ -1716,5 +1767,34 @@ mod tests {
             places.of(Host::Floating).map(|(r, _)| r),
             Some(rect(960.0, 540.0))
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_committer_tests {
+    use super::{PreviewLife, SceneCommitter, scene_committer};
+
+    #[test]
+    fn a_started_element_commits_the_scene_and_the_follower_stays_off() {
+        assert_eq!(PreviewLife::at_start(true), PreviewLife::Started);
+        assert_eq!(
+            scene_committer(PreviewLife::Started),
+            Some(SceneCommitter::Element)
+        );
+    }
+
+    /// The fallback Windows CI never exercises: a preview that didn't start.
+    #[test]
+    fn a_failed_start_leaves_the_scene_to_the_follower() {
+        assert_eq!(PreviewLife::at_start(false), PreviewLife::Failed);
+        assert_eq!(
+            scene_committer(PreviewLife::Failed),
+            Some(SceneCommitter::Follower)
+        );
+    }
+
+    #[test]
+    fn an_element_stopped_at_quit_hands_nothing_to_the_follower() {
+        assert_eq!(scene_committer(PreviewLife::StoppedAtQuit), None);
     }
 }

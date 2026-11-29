@@ -791,7 +791,10 @@ fn main() -> Result<()> {
                 // (Electron's `refreshPreview` skips them then). A started
                 // element (B1, route (d)) does it itself.
                 #[cfg(target_os = "windows")]
-                if !preview.read(cx).element_started() {
+                if preview::scene_committer(preview::PreviewLife::at_start(
+                    preview.read(cx).element_started(),
+                )) == Some(preview::SceneCommitter::Follower)
+                {
                     let (setup_tx, setup_rx) =
                         tokio::sync::watch::channel(first_run.read(cx).is_open());
                     cx.observe(&first_run, move |first_run, cx| {
