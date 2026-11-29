@@ -37,9 +37,10 @@ import {
 } from 'node:path'
 
 import './smoke-env.mjs'
-import { requireAppRunLock } from './app-run-lock.mjs'
+import { appRunLockHeld, requireAppRunLock } from './app-run-lock.mjs'
 import {
   acquireHostSmokeLock,
+  hostSmokeLockHeld,
   waitForHostMemory,
   waitWhileVideorcLive,
   withBuildSlot
@@ -510,6 +511,16 @@ export function releaseBackendFakeOriginRefusal(env = {}, processEnv = process.e
   )
 }
 
+// The dev backends this process has built (by prebuild spec). `acquireHostSmokeLock` keeps its lock for the whole
+// process, so a script that launches twice (the gallery's seed launch, then the run) takes the second launch's prebuild
+// while it still holds the host lock and the app-run lock: queued behind the build slots, that held both locks for 23
+// minutes and blocked every other smoke. A launch whose process already built the backend and still holds a smoke lock
+// skips the prebuild before it waits for a slot; without a held lock a launch prepares as before.
+const builtDevBackends = new Set()
+
+/** Forget the backends this process built, as a fresh process would: for tests that run several scripts in one. */
+export const forgetBuiltDevBackends = () => builtDevBackends.clear()
+
 export async function prepareSmokeLaunch({
   dev = true,
   env = process.env,
@@ -525,11 +536,25 @@ export async function prepareSmokeLaunch({
   appRunLock = requireAppRunLock,
   hostLock = acquireHostSmokeLock,
   memory = waitForHostMemory,
-  live = waitWhileVideorcLive
+  live = waitWhileVideorcLive,
+  builtKeys = builtDevBackends,
+  holdsLocks = () => hostSmokeLockHeld() || appRunLockHeld()
 } = {}) {
   const options = { env, log: onLine }
   await live(options)
-  if (dev && env.VIDEORC_SMOKE_SKIP_PREBUILD !== '1') await buildSlot(prebuild, options)
+  if (dev && env.VIDEORC_SMOKE_SKIP_PREBUILD !== '1') {
+    const spec = devBackendPrebuildSpec({ env })
+    const key = spec ? JSON.stringify([spec.command, spec.args, spec.cwd]) : null
+    if (key && builtKeys.has(key) && holdsLocks()) {
+      onLine?.(
+        '[smoke:prebuild] skipped: this process already built the backend for an earlier launch ' +
+          '(building again would wait for a build slot while this process holds the smoke locks)'
+      )
+    } else {
+      await buildSlot(prebuild, options)
+      if (key) builtKeys.add(key) // only after it built: a failed prebuild is tried again
+    }
+  }
   // Built before it is taken: never compile while holding the app-run lock.
   await appRunLock({ env, lane: env.VIDEORC_LANE || basename(process.argv[1] ?? 'smoke') })
   await hostLock(options)
