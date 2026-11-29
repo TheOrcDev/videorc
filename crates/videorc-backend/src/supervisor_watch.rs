@@ -131,12 +131,19 @@ pub(crate) fn session_running() -> bool {
 }
 
 /// Reads `VIDEORC_SUPERVISOR_PID` once, at start.
-pub(crate) fn init_from_env() {
-    let pid = std::env::var("VIDEORC_SUPERVISOR_PID")
-        .ok()
+/// A supervisor pid as `VIDEORC_SUPERVISOR_PID` gives it: a process id above
+/// 1 that fits a `pid_t`, or 0 (none). Above `i32::MAX` it would become a
+/// negative `pid_t`, and `kill(-1, 0)` succeeds (it signals every process the
+/// backend may signal), so the supervisor would look alive forever. Pure.
+pub(crate) fn parse_supervisor_pid(value: Option<&str>) -> u32 {
+    value
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|pid| *pid > 1)
-        .unwrap_or(0);
+        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
+        .unwrap_or(0)
+}
+
+pub(crate) fn init_from_env() {
+    let pid = parse_supervisor_pid(std::env::var("VIDEORC_SUPERVISOR_PID").ok().as_deref());
     #[cfg(unix)]
     let start = match unix_look(pid) {
         UnixProcess::Running(start) if pid > 1 => start,
@@ -152,8 +159,10 @@ pub(crate) fn init_from_env() {
 /// `backend.supervisor.adopt`: `pid` (a live app) is the supervisor from
 /// now on, and a hold ends.
 pub(crate) fn adopt(pid: u32) -> Result<(), String> {
-    if pid <= 1 {
-        return Err("The supervisor's pid must be a process id above 1.".to_string());
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(
+            "The supervisor's pid must be a process id above 1 that fits a pid_t.".to_string(),
+        );
     }
     if pid == std::process::id() {
         return Err("The backend can't supervise itself.".to_string());
@@ -168,6 +177,7 @@ pub(crate) fn adopt(pid: u32) -> Result<(), String> {
         pid,
         unix_look(pid),
         unix_look(std::process::id()).start(),
+        START_CLOCK_STEP_SLACK,
     )?);
     #[cfg(not(unix))]
     let start = {
@@ -279,21 +289,40 @@ pub(crate) fn unix_supervisor_alive(
     }
 }
 
+/// How far a start time may read *before* this backend's and still count as
+/// a relaunch, in the units [`UnixProcess`] start times use on this platform.
+/// macOS reads `p_starttime`, wall-clock microseconds: a small backwards
+/// clock step (NTP) between the backend's start and the relaunch can make the
+/// new app look older, so 2 s of slack. Linux reads ticks since boot, which
+/// never step back: no slack. A long-lived process (Finder, a shell) started
+/// minutes or days before the backend, far outside either.
+#[cfg(target_os = "macos")]
+pub(crate) const START_CLOCK_STEP_SLACK: u64 = 2_000_000;
+// Only adopt()'s Unix branch reads it; Windows watches the process handle.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const START_CLOCK_STEP_SLACK: u64 = 0;
+
 /// The identity an adopt records on Unix: the start time, or a refusal when
 /// the process is gone, its start time can't be read, or it started before
-/// this backend (`own_start`): the app that adopts is always a relaunch, so
-/// a long-lived process (Finder, a shell) never becomes the supervisor.
-/// Pure.
+/// this backend (`own_start`, less `slack` for a clock step): the app that
+/// adopts is always a relaunch, so a long-lived process (Finder, a shell)
+/// never becomes the supervisor. Pure.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn adopted_start(
     pid: u32,
     look: UnixProcess,
     own_start: Option<u64>,
+    slack: u64,
 ) -> Result<u64, String> {
     match look {
-        UnixProcess::Running(Some(start)) if own_start.is_some_and(|own| start < own) => Err(
-            format!("Process {pid} started before this backend, so it isn't a relaunched app."),
-        ),
+        UnixProcess::Running(Some(start))
+            if own_start.is_some_and(|own| start.saturating_add(slack) < own) =>
+        {
+            Err(format!(
+                "Process {pid} started before this backend, so it isn't a relaunched app."
+            ))
+        }
         UnixProcess::Running(Some(start)) => Ok(start),
         UnixProcess::Running(None) => Err(format!(
             "Process {pid}'s start time can't be read, so it can't be watched safely."
@@ -353,12 +382,21 @@ fn unix_start_once(pid: u32) -> UnixProcess {
     macos_kinfo(pid).unwrap_or_else(|| macos_bsdinfo(pid))
 }
 
+/// `sizeof(struct kinfo_proc)` on 64-bit macOS. An answer of any other size
+/// is not the struct the offsets below were taken from.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const KINFO_PROC_SIZE: usize = 648;
+
 /// `kinfo_proc` begins with `extern_proc`: `p_starttime` (a `timeval`, the
 /// `p_un` union) at 0, `p_stat` at 36, `p_pid` at 40 on 64-bit macOS. libc
 /// has no `kinfo_proc` for Apple, so the fields are read at those offsets,
-/// and the pid read back must be the one asked for (a layout check).
+/// only from an answer of exactly [`KINFO_PROC_SIZE`] bytes, and the pid read
+/// back must be the one asked for (two layout checks).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_kinfo_parse(bytes: &[u8], pid: u32) -> Option<UnixProcess> {
+    if bytes.len() != KINFO_PROC_SIZE {
+        return None;
+    }
     const STARTTIME_SEC: usize = 0;
     const STARTTIME_USEC: usize = 8;
     const STAT: usize = 36;
@@ -400,7 +438,8 @@ fn macos_kinfo(pid: u32) -> Option<UnixProcess> {
         libc::KERN_PROC_PID,
         pid as libc::c_int,
     ];
-    // kinfo_proc is 648 bytes on 64-bit macOS; room to spare.
+    // Room to spare: a larger answer than KINFO_PROC_SIZE is read and then
+    // refused by the parse, never truncated into a valid-looking one.
     let mut buffer = [0u8; 1024];
     let mut size: libc::size_t = buffer.len();
     // SAFETY: a four-element MIB, and a buffer whose size is passed with it.
@@ -417,7 +456,20 @@ fn macos_kinfo(pid: u32) -> Option<UnixProcess> {
     if result != 0 {
         return None;
     }
-    macos_kinfo_parse(&buffer[..size.min(buffer.len())], pid)
+    if size > buffer.len() {
+        return None;
+    }
+    // 0 is "no such process"; any other size but kinfo_proc's means this
+    // macOS changed the struct: say so once, then fall back to proc_pidinfo.
+    if size != 0 && size != KINFO_PROC_SIZE {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "[supervisor] sysctl(KERN_PROC_PID) answered {size} bytes, not kinfo_proc's {KINFO_PROC_SIZE}: reading the start time with proc_pidinfo instead"
+            );
+        }
+    }
+    macos_kinfo_parse(&buffer[..size], pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -857,6 +909,24 @@ mod tests {
         // An empty answer (no such process) or a short one.
         assert_eq!(macos_kinfo_parse(&[], 4242), None);
         assert_eq!(macos_kinfo_parse(&[0u8; 20], 4242), None);
+        // Any size but sizeof(kinfo_proc), even with the right pid at 40:
+        // the offsets belong to the 648-byte struct only.
+        for size in [44, 647, 649, 1024] {
+            let mut bytes = kinfo(1_700_000_000, 250, 2, 4242);
+            bytes.resize(size, 0);
+            assert_eq!(macos_kinfo_parse(&bytes, 4242), None, "{size} bytes");
+        }
+    }
+
+    /// The real kernel's answer is exactly KINFO_PROC_SIZE: a macOS whose
+    /// kinfo_proc changes size fails here instead of parsing wrong offsets.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_macos_answers_kern_proc_pid_with_the_struct_size_we_parse() {
+        assert!(matches!(
+            macos_kinfo(std::process::id()),
+            Some(UnixProcess::Running(Some(_)))
+        ));
     }
 
     #[test]
@@ -873,19 +943,110 @@ mod tests {
     #[test]
     fn an_adopt_records_the_start_time_or_refuses() {
         assert_eq!(
-            adopted_start(4242, UnixProcess::Running(Some(7)), None),
+            adopted_start(4242, UnixProcess::Running(Some(7)), None, 0),
             Ok(7)
         );
         // A relaunched app started after this backend: adopted.
         assert_eq!(
-            adopted_start(4242, UnixProcess::Running(Some(9)), Some(5)),
+            adopted_start(4242, UnixProcess::Running(Some(9)), Some(5), 0),
             Ok(9)
         );
         // One that started before it (Finder, a shell) never is.
-        assert!(adopted_start(4242, UnixProcess::Running(Some(3)), Some(5)).is_err());
+        assert!(adopted_start(4242, UnixProcess::Running(Some(3)), Some(5), 0).is_err());
         // Never pid-only after an adopt: that would reopen the reuse hole.
-        assert!(adopted_start(4242, UnixProcess::Running(None), Some(5)).is_err());
-        assert!(adopted_start(4242, UnixProcess::Gone, Some(5)).is_err());
+        assert!(adopted_start(4242, UnixProcess::Running(None), Some(5), 0).is_err());
+        assert!(adopted_start(4242, UnixProcess::Gone, Some(5), 0).is_err());
+    }
+
+    #[test]
+    fn a_small_backwards_clock_step_still_adopts_a_relaunch() {
+        // macOS start times are wall-clock microseconds.
+        const SECOND: u64 = 1_000_000;
+        let backend = 1_700_000_000 * SECOND;
+        let slack = 2 * SECOND;
+        // The clock stepped back 1.5 s between the backend's start and the
+        // relaunch: the new app reads 1.5 s older, inside the slack.
+        let relaunch = backend - 3 * SECOND / 2;
+        assert_eq!(
+            adopted_start(
+                4242,
+                UnixProcess::Running(Some(relaunch)),
+                Some(backend),
+                slack
+            ),
+            Ok(relaunch)
+        );
+        // Exactly the slack: still a relaunch. Past it, never.
+        assert!(
+            adopted_start(
+                4242,
+                UnixProcess::Running(Some(backend - slack)),
+                Some(backend),
+                slack
+            )
+            .is_ok()
+        );
+        assert!(
+            adopted_start(
+                4242,
+                UnixProcess::Running(Some(backend - slack - 1)),
+                Some(backend),
+                slack
+            )
+            .is_err()
+        );
+        // A shell started an hour earlier is far outside it.
+        assert!(
+            adopted_start(
+                4242,
+                UnixProcess::Running(Some(backend - 3600 * SECOND)),
+                Some(backend),
+                slack
+            )
+            .is_err()
+        );
+        // A start time near 0 never wraps around into "later".
+        assert!(adopted_start(4242, UnixProcess::Running(Some(u64::MAX)), Some(5), slack).is_ok());
+        assert!(
+            adopted_start(4242, UnixProcess::Running(Some(0)), Some(slack + 1), slack).is_err()
+        );
+    }
+
+    #[test]
+    fn a_supervisor_pid_must_fit_a_pid_t() {
+        assert_eq!(parse_supervisor_pid(Some("4242")), 4242);
+        assert_eq!(parse_supervisor_pid(Some(" 4242 ")), 4242);
+        assert_eq!(
+            parse_supervisor_pid(Some(&i32::MAX.to_string())),
+            i32::MAX as u32
+        );
+        // Above i32::MAX it would be a negative pid_t: kill(-1, 0) succeeds.
+        assert_eq!(
+            parse_supervisor_pid(Some(&(i32::MAX as u32 + 1).to_string())),
+            0
+        );
+        assert_eq!(parse_supervisor_pid(Some(&u32::MAX.to_string())), 0);
+        for none in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("0"),
+            Some("-5"),
+            Some("pid"),
+        ] {
+            assert_eq!(parse_supervisor_pid(none), 0, "{none:?}");
+        }
+        assert!(adopt(i32::MAX as u32 + 1).is_err());
+        assert!(adopt(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn the_clock_step_slack_is_two_seconds_on_macos_and_none_on_linux() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(START_CLOCK_STEP_SLACK, 2_000_000);
+        // Linux reads ticks since boot, which never step back.
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(START_CLOCK_STEP_SLACK, 0);
     }
 
     #[test]
