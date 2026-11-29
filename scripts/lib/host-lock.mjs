@@ -607,7 +607,15 @@ export async function waitForSentinelAdmission({
   pollMs = 15000,
   maxMs = number(env, 'VIDEORC_SENTINEL_YIELD_MAX_MS', 30 * 60 * 1000)
 } = {}) {
-  if (platform === 'win32' || env.CI === 'true' || env.VIDEORC_SENTINEL_YIELD === '0') return
+  // VIDEORC_HOLDS_CARGO_SERIAL: the caller (the sentinel's main runner) holds cargo-serial.lock, which the waiting
+  // admission needs. Yielding to it would wait for the admission while the admission waits for that lock.
+  if (
+    platform === 'win32' ||
+    env.CI === 'true' ||
+    env.VIDEORC_SENTINEL_YIELD === '0' ||
+    env.VIDEORC_HOLDS_CARGO_SERIAL === '1'
+  )
+    return
   const startedAt = Date.now()
   let noticed = false
   for (;;) {

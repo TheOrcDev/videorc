@@ -762,3 +762,74 @@ test('the slot queue never leaves a half ticket, drops old unreadable residue an
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('a caller that holds cargo-serial.lock never yields to a waiting admission', async () => {
+  const never = () => assert.fail('the sentinel must not be read')
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: { VIDEORC_HOLDS_CARGO_SERIAL: '1' },
+    read: never
+  })
+  // Without the marker the same waiter is read (and waits).
+  let reads = 0
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: {},
+    pollMs: 1,
+    read: () => (reads++ === 0 ? [{ id: 'x', pid: 1 }] : [])
+  })
+  assert.equal(reads, 2)
+})
+
+portTest('a runner holding cargo-serial and a waiting admission do not deadlock', async (t) => {
+  // The deadlock: the runner holds cargo-serial.lock and runs cargo through with-build-slot; the slot yields to a
+  // waiting admission; the admission waits for cargo-serial.lock. Simulated with a live waiting request.
+  const requests = mkdtempSync(join(tmpdir(), 'sentinel-requests-'))
+  const queue = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  t.after(() => {
+    rmSync(requests, { recursive: true, force: true })
+    rmSync(queue, { recursive: true, force: true })
+  })
+  const waiter = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })
+  t.after(() => stop(waiter))
+  writeFileSync(
+    join(requests, 'lane-waiting-result.json'),
+    JSON.stringify({
+      id: 'lane-waiting',
+      pid: waiter.pid,
+      status: 'waiting-for-exclusive-admission',
+      time: new Date(Date.now() + 1000).toISOString()
+    })
+  )
+  const base = await freePort()
+  const script = new URL('../with-build-slot.mjs', import.meta.url).pathname
+  const env = {
+    ...process.env,
+    CI: '',
+    VIDEORC_SENTINEL_YIELD: '',
+    VIDEORC_HOLDS_CARGO_SERIAL: '',
+    VIDEORC_BUILD_WHILE_LIVE: '1',
+    VIDEORC_SENTINEL_REQUESTS_DIR: requests,
+    VIDEORC_SMOKE_BUILD_SLOTS: '1',
+    VIDEORC_SMOKE_LOCK_PORT: String(base),
+    VIDEORC_SLOT_QUEUE_DIR: queue,
+    VIDEORC_SMOKE_BUILD_SLOT_HOLDER: ''
+  }
+  const run = (extra) =>
+    spawn(process.execPath, [script, process.execPath, '-e', '0'], {
+      env: { ...env, ...extra },
+      stdio: 'ignore'
+    })
+  // The runner's call (marker set): it goes straight through although the admission is waiting.
+  const runner = run({ VIDEORC_HOLDS_CARGO_SERIAL: '1' })
+  const [code] = await once(runner, 'exit')
+  assert.equal(code, 0)
+  // A lane's call (no marker) still yields to the waiting admission: it has not finished after 2.5 s.
+  const lane = run({})
+  t.after(() => stop(lane))
+  const finished = await Promise.race([
+    once(lane, 'exit').then(() => true),
+    delay(2500).then(() => false)
+  ])
+  assert.equal(finished, false)
+})
