@@ -258,8 +258,6 @@ impl<B: StudioBackend> Studio<B> {
     }
 }
 
-/// `streamReport.email.get` once, landed on the section under `request`:
-/// what the driver does next.
 /// A failed read's retries, on their own timer (2 s, 5 s, 15 s), until a
 /// newer read or save cancels them. They hold the backend only while a read
 /// runs (issue #2719): a strong hold across the sleeps kept the backend client
@@ -292,6 +290,8 @@ fn spawn_stream_report_retries<B: StudioBackend>(
     })
 }
 
+/// `streamReport.email.get` once, landed on the section under `request`:
+/// what the driver does next.
 async fn read_stream_report_once<B: StudioBackend>(
     backend: &B,
     tx: &watch::Sender<StreamReportStore>,
@@ -345,6 +345,47 @@ mod retry_tests {
             .await
             .expect("the retry task ended once its backend was gone")
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_the_studio_alive_a_failed_read_retries_and_lands_the_report() {
+        // A normal Stop: the Studio (and its backend) stays. The first read
+        // fails, the retry after 2 s answers, the report lands and the task
+        // ends on its own.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let backend = Arc::new(crate::studio::test_support::ScriptedLivestream {
+            fails_left: AtomicUsize::new(1),
+            answer: json!({ "signedIn": true, "email": "host@example.com", "enabled": true }),
+            calls: AtomicUsize::new(0),
+        });
+        let (tx, request) = store_waiting_for_a_retry();
+        let mut reports = tx.subscribe();
+        // The first read fails and asks for a retry, as `fetch_stream_report` sees.
+        let AfterReadFailure::RetryAfter(wait) =
+            read_stream_report_once(backend.as_ref(), &tx, request).await
+        else {
+            panic!("a failed first read asks for a retry");
+        };
+        reports.mark_unchanged();
+        let task = spawn_stream_report_retries(Arc::downgrade(&backend), tx.clone(), request, wait);
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the retry ended on its own once the report landed")
+            .unwrap();
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            2,
+            "the failed read, then one retry"
+        );
+        assert!(
+            reports.has_changed().unwrap(),
+            "the report landed on the section"
+        );
+        let state = reports.borrow_and_update().section.state.clone();
+        assert_eq!(
+            state.and_then(|state| state.email).as_deref(),
+            Some("host@example.com")
+        );
     }
 
     #[tokio::test(start_paused = true)]
