@@ -11,6 +11,7 @@ use videorc_app_core::scenes::model::{SavedScene, normalize_scene_visual, scene_
 use videorc_app_core::studio::scene_switch::ApplyOptions;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::select::{Select, SelectOption};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
@@ -274,7 +275,7 @@ impl SceneDialogs {
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(div().type_scale(text::LABEL).child(label))
+                .child(div().type_scale(text::LABEL).child(static_text(label)))
                 .child(control)
         };
         let mut body = div()
@@ -308,7 +309,7 @@ impl SceneDialogs {
                     .id("resolve-error")
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(error),
+                    .child(static_text_with_id("resolve-error-text", error)),
             );
         }
 

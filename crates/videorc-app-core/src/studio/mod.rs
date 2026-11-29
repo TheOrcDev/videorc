@@ -583,6 +583,10 @@ pub struct StudioSnapshot {
     pub background_registry: crate::assets::background_registry::BackgroundAssetRegistry,
     #[cfg(debug_assertions)]
     pub smoke_empty_takeovers: bool,
+    #[cfg(debug_assertions)]
+    pub smoke_screen_privacy: Option<videorc_protocol::ScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    pub smoke_room_screen_privacy: Option<scene_on_stream::RoomScreenPrivacy>,
 }
 
 /// What a start did.
@@ -779,6 +783,10 @@ struct Inner {
     smoke_microphone_notice_override: Option<MicrophoneNotice>,
     #[cfg(debug_assertions)]
     smoke_empty_takeovers_override: bool,
+    #[cfg(debug_assertions)]
+    smoke_screen_privacy_override: Option<videorc_protocol::ScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    smoke_room_screen_privacy_override: Option<scene_on_stream::RoomScreenPrivacy>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
@@ -1142,6 +1150,10 @@ impl<B: StudioBackend> Studio<B> {
             smoke_microphone_notice_override: None,
             #[cfg(debug_assertions)]
             smoke_empty_takeovers_override: false,
+            #[cfg(debug_assertions)]
+            smoke_screen_privacy_override: None,
+            #[cfg(debug_assertions)]
+            smoke_room_screen_privacy_override: None,
             live_due: None,
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
@@ -3292,6 +3304,27 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Debug-only smoke/parity seam (`studio-screen-privacy-seed`): seeds or
+    /// clears synthetic Hide screen disabled-reason and Room screen-privacy
+    /// chip/tooltip state (`P332`, `P333`).
+    #[cfg(debug_assertions)]
+    pub fn seed_screen_privacy_for_smoke(&self, seed: SmokeScreenPrivacySeed) {
+        {
+            let mut inner = self.lock();
+            if seed.clear {
+                inner.smoke_screen_privacy_override = None;
+                inner.smoke_room_screen_privacy_override = None;
+            }
+            if let Some(privacy) = seed.privacy {
+                inner.smoke_screen_privacy_override = privacy;
+            }
+            if let Some(room) = seed.room {
+                inner.smoke_room_screen_privacy_override = room;
+            }
+        }
+        self.publish();
+    }
+
     fn publish(&self) {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
@@ -3528,6 +3561,10 @@ impl<B: StudioBackend> Studio<B> {
             background_registry: inner.background_registry(),
             #[cfg(debug_assertions)]
             smoke_empty_takeovers: inner.smoke_empty_takeovers_override,
+            #[cfg(debug_assertions)]
+            smoke_screen_privacy: inner.smoke_screen_privacy_override.clone(),
+            #[cfg(debug_assertions)]
+            smoke_room_screen_privacy: inner.smoke_room_screen_privacy_override.clone(),
         }
     }
 }
@@ -3542,6 +3579,16 @@ pub struct SmokeNoticesSeed {
     pub microphone_notice: Option<Option<MicrophoneNotice>>,
     pub cloud_status: Option<Option<crate::livestream::cloud_status::CloudStatus>>,
     pub empty_takeovers: Option<bool>,
+}
+
+/// Debug-only smoke seed payload for Studio Hide screen disabled-reason and
+/// Room screen-privacy chip/tooltip state (`studio-screen-privacy-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeScreenPrivacySeed {
+    pub clear: bool,
+    pub privacy: Option<Option<videorc_protocol::ScreenPrivacy>>,
+    pub room: Option<Option<scene_on_stream::RoomScreenPrivacy>>,
 }
 
 /// What the toasts read about the session (S3.0f).
@@ -3927,5 +3974,52 @@ mod tests {
         });
         assert!(studio.cloud_now().status.is_none());
         assert!(!studio.snapshot().smoke_empty_takeovers);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_screen_privacy_for_smoke_sets_and_clears_overrides() {
+        use std::sync::Arc;
+
+        use crate::studio::scene_on_stream::RoomScreenPrivacy;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        studio.seed_screen_privacy_for_smoke(SmokeScreenPrivacySeed {
+            clear: false,
+            privacy: Some(Some(videorc_protocol::ScreenPrivacy {
+                hidden: false,
+                unavailable: Some("Hide screen isn't available on this recording.".to_string()),
+                ..videorc_protocol::ScreenPrivacy::default()
+            })),
+            room: Some(Some(RoomScreenPrivacy {
+                hidden: true,
+                status: Some("observed".to_string()),
+                source_blocked_at: Some("2026-11-29T20:00:00Z".to_string()),
+                observations: vec!["Guest Alex".to_string()],
+            })),
+        });
+
+        let snap = studio.snapshot();
+        assert_eq!(
+            snap.smoke_screen_privacy
+                .as_ref()
+                .and_then(|p| p.unavailable.as_deref()),
+            Some("Hide screen isn't available on this recording.")
+        );
+        assert_eq!(
+            snap.smoke_room_screen_privacy
+                .as_ref()
+                .and_then(|r| r.status.as_deref()),
+            Some("observed")
+        );
+
+        studio.seed_screen_privacy_for_smoke(SmokeScreenPrivacySeed {
+            clear: true,
+            ..SmokeScreenPrivacySeed::default()
+        });
+        let cleared = studio.snapshot();
+        assert!(cleared.smoke_screen_privacy.is_none());
+        assert!(cleared.smoke_room_screen_privacy.is_none());
     }
 }
