@@ -299,6 +299,10 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // (`P176`-`P182`). Compiled out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-watchdog-seed",
+    // Debug-only parity/smoke seam: seeds fake live source switch status
+    // (`P264`-`P267`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-live-sources-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

@@ -158,7 +158,8 @@ pub struct SwitchRequest {
 // ── The state the pickers read ───────────────────────────────────────────
 
 /// `LiveSourceSelectionState`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct LiveSourcesView {
     pub snapshot: Option<SessionSources>,
     pub pending: Option<SourceKind>,

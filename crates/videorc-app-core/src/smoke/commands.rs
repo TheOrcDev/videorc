@@ -81,6 +81,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-capture-configure",
     "studio-go-live",
     "studio-live-audio-hold",
+    #[cfg(debug_assertions)]
+    "studio-live-sources-seed",
     "studio-microphone-mute",
     "studio-performance-check",
     "studio-privacy-add-app",
@@ -771,6 +773,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_watchdog_seed_command() {
         let name = "studio-watchdog-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_live_sources_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-live-sources-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_live_sources_seed_command() {
+        let name = "studio-live-sources-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

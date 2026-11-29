@@ -94,6 +94,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-stop",
     #[cfg(debug_assertions)]
     "studio-watchdog-seed",
+    #[cfg(debug_assertions)]
+    "studio-live-sources-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1018,6 +1020,25 @@ impl StudioSmoke {
         self.studio.seed_watchdog_alerts_for_smoke(view);
         Ok(json!({ "seeded": true, "count": count }))
     }
+
+    #[cfg(debug_assertions)]
+    fn live_sources_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let view = if params.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<crate::studio::live_sources::LiveSourcesView>(
+                    Value::Object(params),
+                )
+                .map_err(|error| {
+                    format!("studio-live-sources-seed payload did not read: {error}")
+                })?,
+            )
+        };
+        let cleared = view.is_none();
+        self.studio.seed_live_sources_for_smoke(view);
+        Ok(json!({ "seeded": !cleared, "cleared": cleared }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1239,6 +1260,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-screen-privacy" => self.screen_privacy(params).await,
                 #[cfg(debug_assertions)]
                 "studio-watchdog-seed" => self.watchdog_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-live-sources-seed" => self.live_sources_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

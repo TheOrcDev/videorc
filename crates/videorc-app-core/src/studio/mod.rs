@@ -767,6 +767,8 @@ struct Inner {
     /// which epoch, and whether it counts a proof read), why each picker
     /// waits, and the returned picks already offered (`kind:id`).
     live_sources: live_sources::LiveSources,
+    #[cfg(debug_assertions)]
+    smoke_live_sources_override: Option<live_sources::LiveSourcesView>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
     announced_returns: Vec<String>,
@@ -1116,6 +1118,8 @@ impl<B: StudioBackend> Studio<B> {
             latency: latency::LatencyTracker::new(),
             scenes: scenes::ScenesCore::default(),
             live_sources: live_sources::LiveSources::default(),
+            #[cfg(debug_assertions)]
+            smoke_live_sources_override: None,
             live_due: None,
             source_reasons: [None, None, None],
             announced_returns: Vec::new(),
@@ -3345,6 +3349,13 @@ impl<B: StudioBackend> Studio<B> {
         );
         // S1.6a part 6c: as of the last publish (the publish refreshes it).
         let clips = inner.clips_view();
+        #[cfg(debug_assertions)]
+        let live_sources = inner
+            .smoke_live_sources_override
+            .clone()
+            .unwrap_or_else(|| inner.live_sources.view.clone());
+        #[cfg(not(debug_assertions))]
+        let live_sources = inner.live_sources.view.clone();
         let session = &inner.session;
         StudioSnapshot {
             connection: inner.connection.clone(),
@@ -3375,7 +3386,7 @@ impl<B: StudioBackend> Studio<B> {
             },
             record_latency: inner.latency.last.clone(),
             scenes: inner.scenes_view(),
-            live_sources: inner.live_sources.view.clone(),
+            live_sources,
             source_reasons: inner.source_reasons.clone(),
             captions_status: inner.captions_status.clone(),
             captions_suppressed_for_session: match &inner.captions_skip {

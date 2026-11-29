@@ -448,10 +448,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P264 | Status messages | "Checking source…", "Preparing X…", "Turning off…", "Restoring previous source…" | `renderer/components/studio/source-switch-status.tsx:37` | [ ] | [ ] | [ ] |
-| P265 | Unavailable messages | Choose again, or "Stop, then choose it again" *(Linux: locked during session (source-switch-status.tsx:33))* | `renderer/components/studio/source-switch-status.tsx:47` | [ ] | [ ] | [ ] |
-| P266 | Output check messages | "Source changed. Checking output…" / newer scene active | `renderer/components/studio/source-switch-status.tsx:51` | [ ] | [ ] | [ ] |
-| P267 | "Check again" | Retries source status | `renderer/components/studio/source-switch-status.tsx:62` | [ ] | [ ] | [ ] |
+| P264 | Status messages | "Checking source…", "Preparing X…", "Turning off…", "Restoring previous source…" | `renderer/components/studio/source-switch-status.tsx:37` | [x] | [ ] | [ ] |
+| P265 | Unavailable messages | Choose again, or "Stop, then choose it again" *(Linux: locked during session (source-switch-status.tsx:33))* | `renderer/components/studio/source-switch-status.tsx:47` | [x] | [ ] | [ ] |
+| P266 | Output check messages | "Source changed. Checking output…" / newer scene active | `renderer/components/studio/source-switch-status.tsx:51` | [x] | [ ] | [ ] |
+| P267 | "Check again" | Retries source status | `renderer/components/studio/source-switch-status.tsx:62` | [x] | [ ] | [ ] |
 
 ### Takeover section (session-panel.tsx TakeoverSection)
 
