@@ -492,6 +492,10 @@ const lstartAt = (ms) => {
 }
 
 test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still is', () => {
+  // These cases test the POSIX ps logic with an injected ps, so the platform is pinned: on Windows the real
+  // default (win32) deliberately skips ps (see the next test).
+  const posixAlive = (pid, request, options) =>
+    sentinelPidAlive(pid, request, { platform: 'linux', ...options })
   const ps = (fields) => (_pid, field) => fields[field] ?? ''
   const live = () => true
   const savedAtMs = Date.parse('2026-11-29T03:25:35Z')
@@ -500,7 +504,7 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
   const after = lstartAt(savedAtMs + 2 * 60 * 60 * 1000) // started 2 h after it
   // A healthy process that started before the request file was saved.
   assert.equal(
-    sentinelPidAlive(10, request, {
+    posixAlive(10, request, {
       isLive: live,
       run: ps({ stat: 'SN', lstart: before })
     }),
@@ -508,30 +512,24 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
   )
   // kill(pid, 0) succeeds for a zombie: the process was killed and not reaped.
   assert.equal(
-    sentinelPidAlive(10, request, {
+    posixAlive(10, request, {
       isLive: live,
       run: ps({ stat: 'Z', lstart: before })
     }),
     false
   )
-  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: ps({ stat: 'Z+' }) }), false)
+  assert.equal(posixAlive(10, request, { isLive: live, run: ps({ stat: 'Z+' }) }), false)
   // ps no longer knows it: gone between the two calls.
-  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: ps({}) }), false)
+  assert.equal(posixAlive(10, request, { isLive: live, run: ps({}) }), false)
   // A pid given to a process that started after the request file's last save.
   assert.equal(
-    sentinelPidAlive(10, request, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
+    posixAlive(10, request, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
     false
   )
   // No usable time on the request: the start-time check is skipped.
-  assert.equal(
-    sentinelPidAlive(10, {}, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
-    true
-  )
+  assert.equal(posixAlive(10, {}, { isLive: live, run: ps({ stat: 'S', lstart: after }) }), true)
   // kill(pid, 0) says gone.
-  assert.equal(
-    sentinelPidAlive(10, request, { isLive: () => false, run: ps({ stat: 'S' }) }),
-    false
-  )
+  assert.equal(posixAlive(10, request, { isLive: () => false, run: ps({ stat: 'S' }) }), false)
   // The folder read passes the request to the check, so a zombie's file does not hold the slot.
   const dir = sentinelDir({
     zombie: { pid: 10, status: 'waiting-for-exclusive-admission', time: request.time }
@@ -540,7 +538,7 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
     assert.deepEqual(
       readSentinelWaiters({
         dir,
-        isLive: (pid, req) => sentinelPidAlive(pid, req, { isLive: live, run: ps({ stat: 'Z' }) })
+        isLive: (pid, req) => posixAlive(pid, req, { isLive: live, run: ps({ stat: 'Z' }) })
       }),
       []
     )
