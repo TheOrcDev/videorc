@@ -130,7 +130,9 @@ export const SCENARIOS = [
       { click: { name: 'Vertical', role: 'radio-button' }, opt: true },
       { click: { name: 'Select Highlight' } }
     ],
-    close: [{ cmd: ['gallery-seed-vertical-stream', { on: false }], wait: 1500 }]
+    close: [{ cmd: ['gallery-seed-vertical-stream', { on: false }], wait: 1500 }],
+    // Also when a step above threw: a vertical stream left armed would change every later state.
+    finally: [{ cmd: ['gallery-seed-vertical-stream', { on: false }] }]
   },
   // The Scene actions menu, walked with arrows (WAI-ARIA menu pattern).
   {
