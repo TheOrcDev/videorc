@@ -2,9 +2,27 @@
 //! control. Disabled peers dim it; the cursor stays the arrow (desktop
 //! controls never take not-allowed).
 
-use gpui::{App, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    App, ElementId, FontWeight, IntoElement, SharedString, Text, Window, div, prelude::*, px,
+};
 
 use crate::theme::{Appearance, hsla, resolve};
+
+/// Words a screen reader can read: GPUI draws a plain string without telling
+/// assistive technology about it, so static text has no node in the
+/// accessibility tree. This is the same string as an accessible label node
+/// (`Role::Label`, its words as its name). The id comes from the words, so a
+/// call site needs none; give two equal strings in one parent different ids
+/// with [`static_text_with_id`].
+pub fn static_text(words: impl Into<SharedString>) -> Text {
+    let words = words.into();
+    Text::new(ElementId::Name(format!("text:{words}").into()), words)
+}
+
+/// [`static_text`] with an id of the caller's choosing.
+pub fn static_text_with_id(id: impl Into<ElementId>, words: impl Into<SharedString>) -> Text {
+    Text::new(id.into(), words.into())
+}
 
 #[derive(IntoElement)]
 pub struct Label {
@@ -47,6 +65,6 @@ impl RenderOnce for Label {
             .font_weight(FontWeight::MEDIUM)
             .text_color(hsla(t.foreground))
             .when(self.disabled, |label| label.opacity(0.5))
-            .child(self.words)
+            .child(static_text(self.words))
     }
 }

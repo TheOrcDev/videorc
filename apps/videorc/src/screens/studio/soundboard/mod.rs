@@ -563,7 +563,7 @@ impl Render for SoundboardSection {
 
         let mut section = PanelSection::new("studio-soundboard")
             .title(words::STUDIO_TITLE)
-            .description(desc)
+            .description_text(desc)
             .action(stop_action);
 
         if let Some(aux) = self.room_aux.as_ref() {
