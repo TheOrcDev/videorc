@@ -22,7 +22,7 @@
 //! path, so they never disagree.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// With no session, the backend exits this long after its supervisor dies
@@ -77,11 +77,34 @@ pub(crate) fn hold_limit() -> Duration {
     parse_hold_limit(std::env::var(HOLD_LIMIT_ENV).ok().as_deref())
 }
 
-/// The supervisor's pid (0: none, a bare `cargo run`).
-static SUPERVISOR_PID: AtomicU32 = AtomicU32::new(0);
+/// The app that supervises this backend: its pid (0: none, a bare `cargo
+/// run`) and, on Unix, its kernel start time when it was recorded, so a pid
+/// the OS hands to another process later never reads as the supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Supervisor {
+    pid: u32,
+    start: Option<u64>,
+}
+
+static SUPERVISOR: Mutex<Supervisor> = Mutex::new(Supervisor {
+    pid: 0,
+    start: None,
+});
 /// An app adopted this backend: its parent is launchd (or the subreaper) for
-/// good, so only the supervisor's pid says whether it lives.
+/// good, so only the supervisor's own identity says whether it lives.
 static ADOPTED: AtomicBool = AtomicBool::new(false);
+
+fn supervisor() -> Supervisor {
+    *SUPERVISOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_supervisor(next: Supervisor) {
+    *SUPERVISOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+}
 /// A recording or stream runs (or a take is finalizing). Published by the
 /// async tracker in `main.rs`; the watchdog thread reads it without the
 /// runtime.
@@ -104,7 +127,14 @@ pub(crate) fn init_from_env() {
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|pid| *pid > 1)
         .unwrap_or(0);
-    SUPERVISOR_PID.store(pid, Ordering::Release);
+    #[cfg(unix)]
+    let start = match unix_look(pid) {
+        UnixProcess::Running(start) if pid > 1 => start,
+        _ => None,
+    };
+    #[cfg(not(unix))]
+    let start = None;
+    set_supervisor(Supervisor { pid, start });
     #[cfg(windows)]
     windows_watch::open(pid);
 }
@@ -115,12 +145,23 @@ pub(crate) fn adopt(pid: u32) -> Result<(), String> {
     if pid <= 1 {
         return Err("The supervisor's pid must be a process id above 1.".to_string());
     }
-    if !process_alive(pid) {
-        return Err(format!("Process {pid} is not running."));
-    }
+    // The adopting app's identity, read now: from here on only that process
+    // (not whatever later holds its pid) counts as the supervisor.
+    // An identity that can't be read is refused, never taken as pid-only:
+    // after an adopt the parent-is-init rule no longer applies, so a pid-only
+    // watch would read a reused pid as the supervisor.
+    #[cfg(unix)]
+    let start = Some(adopted_start(pid, unix_look(pid))?);
+    #[cfg(not(unix))]
+    let start = {
+        if !process_alive(pid) {
+            return Err(format!("Process {pid} is not running."));
+        }
+        None
+    };
     #[cfg(windows)]
     windows_watch::open(pid);
-    SUPERVISOR_PID.store(pid, Ordering::Release);
+    set_supervisor(Supervisor { pid, start });
     ADOPTED.store(true, Ordering::Release);
     let held = HOLDING_SINCE
         .lock()
@@ -167,21 +208,125 @@ fn on_hold_started() {
     );
 }
 
+/// What one look at a pid finds on Unix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum UnixProcess {
+    /// Gone, a zombie, or not ours to signal (`EPERM`: another user's
+    /// process holds the pid now).
+    Gone,
+    /// Ours and running, with its kernel start time when it could be read.
+    Running(Option<u64>),
+}
+
 /// Whether the supervisor lives, on Unix. Pure. Launchd (or init) adopted
 /// this backend: the app that started it is gone, unless an app adopted it
-/// since (then only that app's pid counts). Under a Linux subreaper the
-/// parent never becomes 1, so the pid check alone catches the death.
+/// since (then only that app's identity counts). Under a Linux subreaper the
+/// parent never becomes 1, so the identity check alone catches the death. A
+/// running process whose start time differs from the recorded one holds a
+/// reused pid: the supervisor is gone (macOS pids wrap at 99,999).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn unix_supervisor_alive(
     parent_is_init: bool,
     adopted: bool,
     pid: u32,
-    pid_alive: impl Fn(u32) -> bool,
+    recorded_start: Option<u64>,
+    look: impl Fn(u32) -> UnixProcess,
 ) -> bool {
     if parent_is_init && !adopted {
         return false;
     }
-    pid <= 1 || pid_alive(pid)
+    if pid <= 1 {
+        return true;
+    }
+    match look(pid) {
+        UnixProcess::Gone => false,
+        UnixProcess::Running(Some(now)) => recorded_start.is_none_or(|recorded| recorded == now),
+        // The start time can't be read now (it always can for our own
+        // user's live process): never call a live supervisor dead on that.
+        UnixProcess::Running(None) => true,
+    }
+}
+
+/// The identity an adopt records on Unix: the start time, or a refusal when
+/// the process is gone or its start time can't be read. Pure.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn adopted_start(pid: u32, look: UnixProcess) -> Result<u64, String> {
+    match look {
+        UnixProcess::Running(Some(start)) => Ok(start),
+        UnixProcess::Running(None) => Err(format!(
+            "Process {pid}'s start time can't be read, so it can't be watched safely."
+        )),
+        UnixProcess::Gone => Err(format!("Process {pid} is not running.")),
+    }
+}
+
+/// `/proc/<pid>/stat`'s state and start time (field 22, clock ticks since
+/// boot), read after the command name's last `)`. Pure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn linux_stat(stat: &str) -> UnixProcess {
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return UnixProcess::Running(None);
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+        return UnixProcess::Gone;
+    }
+    // Field 3 (the state) is index 0, so field 22 is index 19.
+    UnixProcess::Running(fields.get(19).and_then(|field| field.parse().ok()))
+}
+
+#[cfg(unix)]
+fn unix_look(pid: u32) -> UnixProcess {
+    if pid <= 1 {
+        return UnixProcess::Gone;
+    }
+    // SAFETY: signal 0 only asks whether the process exists and is ours to
+    // signal; ESRCH (gone) and EPERM (another user's) both fail.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return UnixProcess::Gone;
+    }
+    unix_start(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn unix_start(pid: u32) -> UnixProcess {
+    // SAFETY: a zeroed plain struct, and its exact size passed with it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read != size {
+        return UnixProcess::Running(None);
+    }
+    if info.pbi_status == libc::SZOMB {
+        return UnixProcess::Gone;
+    }
+    UnixProcess::Running(Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn unix_start(pid: u32) -> UnixProcess {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => linux_stat(&stat),
+        Err(_) => UnixProcess::Running(None),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn unix_start(_pid: u32) -> UnixProcess {
+    UnixProcess::Running(None)
 }
 
 /// The supervisor died after a hold started (an adopt clears it): the take
@@ -194,34 +339,36 @@ fn was_holding() -> bool {
 }
 
 fn supervisor_alive() -> bool {
-    let pid = SUPERVISOR_PID.load(Ordering::Acquire);
+    let Supervisor { pid, start } = supervisor();
     #[cfg(unix)]
     {
         unix_supervisor_alive(
             std::os::unix::process::parent_id() == 1,
             ADOPTED.load(Ordering::Acquire),
             pid,
-            process_alive,
+            start,
+            unix_look,
         )
     }
     #[cfg(windows)]
     {
-        // No supervisor (a bare `cargo run`): nothing to watch.
+        // The handle is bound to the process itself, so no start time is
+        // needed. No supervisor (a bare `cargo run`): nothing to watch.
+        let _ = start;
         pid <= 1 || windows_watch::alive()
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = pid;
+        let _ = (pid, start);
         true
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: signal 0 only checks that the process exists.
-        let result = unsafe { libc::kill(pid as i32, 0) };
-        !(result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+        matches!(unix_look(pid), UnixProcess::Running(_))
     }
     #[cfg(windows)]
     {
@@ -434,33 +581,83 @@ mod tests {
         assert_eq!(parse_hold_limit(Some("soon")), DEFAULT_HOLD_LIMIT);
     }
 
+    const STARTED: Option<u64> = Some(1_700_000_000_000_000);
+
     #[test]
     fn on_unix_launchd_as_parent_means_the_app_is_gone_until_an_app_adopts() {
-        let alive = |_| true;
-        assert!(!unix_supervisor_alive(true, false, 4242, alive));
-        assert!(unix_supervisor_alive(true, true, 4242, alive));
-        assert!(unix_supervisor_alive(false, false, 4242, alive));
+        let alive = |_| UnixProcess::Running(STARTED);
+        assert!(!unix_supervisor_alive(true, false, 4242, STARTED, alive));
+        assert!(unix_supervisor_alive(true, true, 4242, STARTED, alive));
+        assert!(unix_supervisor_alive(false, false, 4242, STARTED, alive));
     }
 
     #[test]
     fn under_a_linux_subreaper_the_dead_pid_alone_says_the_app_is_gone() {
         // The parent is the subreaper, never 1.
-        let dead = |_| false;
-        assert!(!unix_supervisor_alive(false, false, 4242, dead));
-        assert!(!unix_supervisor_alive(false, true, 4242, dead));
+        let dead = |_| UnixProcess::Gone;
+        assert!(!unix_supervisor_alive(false, false, 4242, STARTED, dead));
+        assert!(!unix_supervisor_alive(false, true, 4242, STARTED, dead));
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_the_supervisor() {
+        // The adopting app crashed and its pid went to another process: alive,
+        // but started at another time. The hold must start.
+        let reused = |_| UnixProcess::Running(Some(1_700_000_999_000_000));
+        assert!(!unix_supervisor_alive(false, true, 4242, STARTED, reused));
+        assert!(!unix_supervisor_alive(false, false, 4242, STARTED, reused));
+        // The same process, still running: supervised.
+        let same = |_| UnixProcess::Running(STARTED);
+        assert!(unix_supervisor_alive(false, true, 4242, STARTED, same));
+        // An unreadable start time never makes a live supervisor dead.
+        let unreadable = |_| UnixProcess::Running(None);
+        assert!(unix_supervisor_alive(
+            false, true, 4242, STARTED, unreadable
+        ));
     }
 
     #[test]
     fn with_no_supervisor_pid_only_launchd_as_parent_counts() {
         // A bare `cargo run`: nothing to watch but the parent.
         let never = |_| panic!("no pid to check");
-        assert!(unix_supervisor_alive(false, false, 0, never));
-        assert!(!unix_supervisor_alive(true, false, 0, never));
+        assert!(unix_supervisor_alive(false, false, 0, None, never));
+        assert!(!unix_supervisor_alive(true, false, 0, None, never));
     }
 
     #[test]
-    fn this_process_is_alive() {
+    fn linux_stat_reads_the_state_and_start_time() {
+        // Fields from 3 on; starttime is field 22. The command may hold ") ".
+        let stat = |state: &str| {
+            format!(
+                "4242 (videorc ) (x)) {state} 1 4242 4242 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 9 0 987654 1000 50"
+            )
+        };
+        assert_eq!(linux_stat(&stat("S")), UnixProcess::Running(Some(987_654)));
+        assert_eq!(linux_stat(&stat("R")), UnixProcess::Running(Some(987_654)));
+        assert_eq!(
+            linux_stat(&stat("Z")),
+            UnixProcess::Gone,
+            "a zombie is gone"
+        );
+        assert_eq!(linux_stat("garbage"), UnixProcess::Running(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_process_runs_with_a_start_time_and_another_users_pid_is_not_ours() {
+        let first = unix_look(std::process::id());
+        assert!(matches!(first, UnixProcess::Running(Some(_))), "{first:?}");
+        assert_eq!(
+            unix_look(std::process::id()),
+            first,
+            "the start time is stable"
+        );
         assert!(process_alive(std::process::id()));
+        // Pid 1 belongs to root: EPERM, so never our supervisor (unless the
+        // tests run as root, as in some containers).
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(unix_look(1), UnixProcess::Gone);
+        }
     }
 
     #[cfg(windows)]
@@ -475,6 +672,14 @@ mod tests {
         );
         windows_watch::open(0);
         assert!(!windows_watch::alive());
+    }
+
+    #[test]
+    fn an_adopt_records_the_start_time_or_refuses() {
+        assert_eq!(adopted_start(4242, UnixProcess::Running(Some(7))), Ok(7));
+        // Never pid-only after an adopt: that would reopen the reuse hole.
+        assert!(adopted_start(4242, UnixProcess::Running(None)).is_err());
+        assert!(adopted_start(4242, UnixProcess::Gone).is_err());
     }
 
     #[test]
