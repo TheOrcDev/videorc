@@ -824,15 +824,12 @@ fn main() -> Result<()> {
                         })
                     });
                 }
-                // Windows: when the preview element didn't start, nothing
-                // commits the scene or starts its captures; the follower
-                // does, and holds the captures while first-run setup shows
-                // (Electron's `refreshPreview` skips them then). A started
-                // element (B1, route (d)) does it itself.
-                #[cfg(target_os = "windows")]
-                if preview::scene_committer(preview::PreviewLife::at_start(
-                    preview.read(cx).element_started(),
-                )) == Some(preview::SceneCommitter::Follower)
+                // A started element commits the scene but starts no capture,
+                // so the scene's captures start at launch beside it, on
+                // every platform. Windows: when the element didn't start,
+                // nothing commits the scene either; the follower does both.
+                // Either way the captures wait while first-run setup shows
+                // (Electron's `refreshPreview` skips them then).
                 {
                     let (setup_tx, setup_rx) =
                         tokio::sync::watch::channel(first_run.read(cx).is_open());
@@ -840,12 +837,35 @@ fn main() -> Result<()> {
                         setup_tx.send_replace(first_run.read(cx).is_open());
                     })
                     .detach();
-                    preview::follow_scene_without_preview(
-                        &studio,
-                        &preview_runtime,
-                        preview_logger.clone(),
-                        setup_rx,
-                    );
+                    #[cfg(not(target_os = "windows"))]
+                    if preview.read(cx).element_started() {
+                        preview::start_scene_captures_at_launch(
+                            &studio,
+                            &preview_runtime,
+                            setup_rx,
+                        );
+                    }
+                    #[cfg(target_os = "windows")]
+                    match preview::scene_committer(preview::PreviewLife::at_start(
+                        preview.read(cx).element_started(),
+                    )) {
+                        Some(preview::SceneCommitter::Follower) => {
+                            preview::follow_scene_without_preview(
+                                &studio,
+                                &preview_runtime,
+                                preview_logger.clone(),
+                                setup_rx,
+                            );
+                        }
+                        Some(preview::SceneCommitter::Element) => {
+                            preview::start_scene_captures_at_launch(
+                                &studio,
+                                &preview_runtime,
+                                setup_rx,
+                            );
+                        }
+                        None => {}
+                    }
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
                 let session = cx.new(|cx| {

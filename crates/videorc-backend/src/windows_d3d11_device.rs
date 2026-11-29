@@ -3279,6 +3279,12 @@ mod runtime {
         /// Shared with the clients: the session composes the preview while
         /// it is set, even with no presenter configured.
         preview_handover_active: Arc<AtomicBool>,
+        /// Plan 260 D17/R2: the Preview read back for the CPU preview ring
+        /// while one wants it (`preview_cpu_readback.rs`).
+        cpu_readback: Option<crate::windows_d3d11_cpu_readback::WindowsD3d11CpuReadback>,
+        /// The read-back failed this generation (logged once; retried on the
+        /// next frame).
+        cpu_readback_failed: bool,
         /// Encoder ownership counters survive successful shutdown/removal so
         /// the final authority snapshot includes drain/flush timeout evidence.
         retired_encoder_counters: WindowsD3d11MediaRuntimeCounters,
@@ -3306,6 +3312,8 @@ mod runtime {
                 preview_handover: None,
                 preview_handover_tokens: 0,
                 preview_handover_active: Arc::new(AtomicBool::new(false)),
+                cpu_readback: None,
+                cpu_readback_failed: false,
                 retired_encoder_counters: WindowsD3d11MediaRuntimeCounters::default(),
                 stage_timers: WindowsD3d11MediaStageTimers::default(),
             })
@@ -3973,7 +3981,9 @@ mod runtime {
                 || metadata.adapter_luid != self.selection.adapter_luid
                 || metadata.role != WindowsD3d11MediaRole::Preview
                 || metadata.format != WindowsD3d11TextureFormat::Bgra8Unorm
-                || (preview_generation == 0 && !self.preview_handover_active())
+                || (preview_generation == 0
+                    && !self.preview_handover_active()
+                    && !crate::preview_cpu_readback::readback().wanted())
             {
                 return Err(WindowsD3d11Error::new(
                     WindowsD3d11ErrorCode::InvalidLease,
@@ -4683,8 +4693,15 @@ mod runtime {
                         &texture_pool,
                         &mut media_runtime,
                     );
+                    read_back_preview_frame(
+                        generation,
+                        &frame,
+                        &device,
+                        &texture_pool,
+                        &mut media_runtime,
+                    );
                     // Generation 0 is a frame composed for the hand-over
-                    // alone (no presenter configured).
+                    // or the read-back alone (no presenter configured).
                     if frame.preview_generation != 0 {
                         let presented = present_preview_frame(
                             generation,
@@ -4740,6 +4757,11 @@ mod runtime {
         media_runtime
             .preview_handover_active
             .store(false, AtomicOrdering::Release);
+        // This generation's last read-back frame is not the program any more:
+        // the CPU preview ring goes back to the compositor's frames.
+        if media_runtime.cpu_readback.take().is_some() {
+            crate::preview_cpu_readback::readback().clear();
+        }
         drop(media_runtime);
         drop(texture_pool);
         drop(device);
@@ -4801,6 +4823,78 @@ mod runtime {
             media_runtime
                 .preview_handover_active
                 .store(false, AtomicOrdering::Release);
+        }
+    }
+
+    /// Plan 260 D17/R2: reads the frame back for the CPU preview ring while
+    /// one wants it (`preview_cpu_readback.rs`); never waits on the GPU. A
+    /// failure drops the staging textures (logged once per generation) and
+    /// the next frame tries again; the presenter and the session carry on.
+    fn read_back_preview_frame(
+        generation: u64,
+        frame: &WindowsD3d11QueuedPreviewFrame,
+        device: &WindowsD3d11Device,
+        texture_pool: &WindowsD3d11TexturePoolOwner,
+        media_runtime: &mut WindowsD3d11MediaRuntimeState,
+    ) {
+        use crate::windows_d3d11_cpu_readback::{WindowsD3d11CpuReadback, bgra_size};
+        let readback = crate::preview_cpu_readback::readback();
+        if !readback.wanted() {
+            media_runtime.cpu_readback = None;
+            return;
+        }
+        let metadata = frame.ticket.metadata();
+        let stepped = validate_preview_frame(generation, frame, device)
+            .and_then(|()| texture_pool.texture_for_ticket(&frame.ticket))
+            .and_then(|texture| {
+                let failed = |operation: &str, error: windows::core::Error| {
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::CompositorUnavailable,
+                        format!("CPU preview read-back: {operation} failed: {error}"),
+                    )
+                };
+                let (width, height) = bgra_size(texture).ok_or_else(|| {
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::InvalidLease,
+                        "CPU preview read-back: the Preview texture is not single-sample BGRA",
+                    )
+                })?;
+                if !media_runtime
+                    .cpu_readback
+                    .as_ref()
+                    .is_some_and(|staging| staging.fits(width, height))
+                {
+                    media_runtime.cpu_readback = Some(
+                        WindowsD3d11CpuReadback::create(device.raw_device(), texture)
+                            .map_err(|error| failed("staging CreateTexture2D", error))?,
+                    );
+                }
+                let staging = media_runtime
+                    .cpu_readback
+                    .as_mut()
+                    .expect("the staging textures exist");
+                staging
+                    .step(
+                        device.immediate_context(),
+                        texture,
+                        metadata.width,
+                        metadata.height,
+                        metadata.sequence,
+                        frame.scene_revision,
+                        frame.offered_at,
+                    )
+                    .map_err(|error| failed("Map", error))
+            });
+        match stepped {
+            Ok(Some(read_back)) => readback.publish(read_back),
+            Ok(None) => {}
+            Err(error) => {
+                if !media_runtime.cpu_readback_failed {
+                    media_runtime.cpu_readback_failed = true;
+                    tracing::warn!("{error}");
+                }
+                media_runtime.cpu_readback = None;
+            }
         }
     }
 

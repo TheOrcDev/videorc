@@ -1,0 +1,320 @@
+//! The Windows half of `preview_cpu_readback.rs` (plan 260 D17/R2): a D3D11
+//! session's Preview texture, read back for the CPU preview ring. Everything
+//! here runs on the D3D11 media thread, which owns the immediate context.
+//!
+//! Two staging textures take turns: each Preview frame is copied into one,
+//! and the other, copied a frame earlier, is mapped with
+//! `D3D11_MAP_FLAG_DO_NOT_WAIT`. A copy the GPU has not finished is skipped
+//! (`DXGI_ERROR_WAS_STILL_DRAWING`), never waited for, so the session's
+//! encoders never queue behind the Preview.
+
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+
+use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame};
+
+/// What a copy in a staging texture is of.
+struct Pending {
+    sequence: u64,
+    width: u32,
+    height: u32,
+    scene_revision: Option<u64>,
+    captured_at: Instant,
+}
+
+/// The two staging textures for one Preview size.
+pub(crate) struct WindowsD3d11CpuReadback {
+    width: u32,
+    height: u32,
+    staging: [ID3D11Texture2D; 2],
+    pending: [Option<Pending>; 2],
+    /// The texture the next copy goes into.
+    next: usize,
+    last_copy: Option<Instant>,
+}
+
+/// A BGRA texture's size, or `None` for any other format.
+pub(crate) fn bgra_size(texture: &ID3D11Texture2D) -> Option<(u32, u32)> {
+    let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a valid texture and out pointer.
+    unsafe { texture.GetDesc(&mut descriptor) };
+    (descriptor.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+        && descriptor.SampleDesc.Count == 1
+        && descriptor.Width > 0
+        && descriptor.Height > 0)
+        .then_some((descriptor.Width, descriptor.Height))
+}
+
+impl WindowsD3d11CpuReadback {
+    /// Two staging textures shaped like `texture` (BGRA, one sample).
+    pub(crate) fn create(
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+    ) -> windows::core::Result<Self> {
+        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a valid texture and out pointer.
+        unsafe { texture.GetDesc(&mut descriptor) };
+        descriptor.MipLevels = 1;
+        descriptor.ArraySize = 1;
+        descriptor.Usage = D3D11_USAGE_STAGING;
+        descriptor.BindFlags = 0;
+        descriptor.MiscFlags = 0;
+        descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let make = || -> windows::core::Result<ID3D11Texture2D> {
+            let mut staging = None;
+            // SAFETY: a valid descriptor and out pointer on the media thread.
+            unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
+            staging.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
+        };
+        Ok(Self {
+            width: descriptor.Width,
+            height: descriptor.Height,
+            staging: [make()?, make()?],
+            pending: [None, None],
+            next: 0,
+            last_copy: None,
+        })
+    }
+
+    /// Whether these staging textures take a `width`×`height` texture.
+    pub(crate) fn fits(&self, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height
+    }
+
+    /// One Preview frame (`width`×`height` of `texture` are the program):
+    /// maps the previous copy if the GPU has finished it, and copies this
+    /// frame when one is due. Returns the mapped frame (`id` 0: the
+    /// hand-off assigns it).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        sequence: u64,
+        scene_revision: Option<u64>,
+        captured_at: Instant,
+    ) -> windows::core::Result<Option<ReadbackFrame>> {
+        let previous = 1 - self.next;
+        let mapped = if self.pending[previous].is_some() {
+            self.map(context, previous)?
+        } else {
+            None
+        };
+        let due = self
+            .last_copy
+            .is_none_or(|at| at.elapsed() >= READBACK_INTERVAL);
+        if due {
+            // SAFETY: same-device textures of one size and format (`fits`),
+            // on the thread that owns the immediate context. The flush hands
+            // the copy to the GPU now: left in the context's command buffer,
+            // the next step's non-blocking map would find it still pending
+            // until some other work flushed it (about 4 fps, measured).
+            unsafe {
+                context.CopyResource(&self.staging[self.next], texture);
+                context.Flush();
+            }
+            self.pending[self.next] = Some(Pending {
+                sequence,
+                width: width.min(self.width),
+                height: height.min(self.height),
+                scene_revision,
+                captured_at,
+            });
+            self.last_copy = Some(Instant::now());
+            self.next = previous;
+        }
+        Ok(mapped)
+    }
+
+    /// The copy in `slot` as tight BGRA rows, or `None` while the GPU is
+    /// still drawing it (it stays pending).
+    fn map(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        slot: usize,
+    ) -> windows::core::Result<Option<ReadbackFrame>> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: a staging texture this module made, mapped for reading on
+        // the media thread and unmapped below before anything else runs.
+        let result = unsafe {
+            context.Map(
+                &self.staging[slot],
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+        };
+        match result {
+            Ok(()) => {}
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(error) => {
+                self.pending[slot] = None;
+                return Err(error);
+            }
+        }
+        let Some(pending) = self.pending[slot].take() else {
+            // SAFETY: mapped just above.
+            unsafe { context.Unmap(&self.staging[slot], 0) };
+            return Ok(None);
+        };
+        let row = pending.width as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        let mut bgra = Vec::with_capacity(row * pending.height as usize);
+        if !mapped.pData.is_null() && pitch >= row {
+            for y in 0..pending.height as usize {
+                // SAFETY: the mapping holds `height` rows of `RowPitch`
+                // bytes, each at least `row` long (checked above).
+                let source = unsafe {
+                    std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
+                };
+                bgra.extend_from_slice(source);
+            }
+        }
+        // SAFETY: mapped just above.
+        unsafe { context.Unmap(&self.staging[slot], 0) };
+        if bgra.len() != row * pending.height as usize {
+            return Ok(None);
+        }
+        Ok(Some(ReadbackFrame {
+            id: 0,
+            sequence: pending.sequence,
+            width: pending.width,
+            height: pending.height,
+            bgra,
+            scene_revision: pending.scene_revision,
+            captured_at: pending.captured_at,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! On a real (or WARP) device: a frame drawn red comes back red after
+    //! one more step, and a still-drawing copy is never waited for.
+    use super::*;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11RenderTargetView,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn device() -> (ID3D11Device, ID3D11DeviceContext) {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .unwrap();
+        (device.unwrap(), context.unwrap())
+    }
+
+    fn filled(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        (width, height): (u32, u32),
+        rgba: [f32; 4],
+    ) -> ID3D11Texture2D {
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut texture)) }.unwrap();
+        let texture = texture.unwrap();
+        let mut view: Option<ID3D11RenderTargetView> = None;
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut view)) }.unwrap();
+        unsafe { context.ClearRenderTargetView(&view.unwrap(), &rgba) };
+        texture
+    }
+
+    #[test]
+    fn a_frame_comes_back_one_step_later_as_tight_bgra_rows() {
+        let (device, context) = device();
+        let red = filled(&device, &context, (64, 36), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(bgra_size(&red), Some((64, 36)));
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &red).unwrap();
+        assert!(readback.fits(64, 36));
+        assert!(!readback.fits(64, 37));
+        let now = Instant::now();
+        let first = readback
+            .step(&context, &red, 64, 36, 1, Some(9), now)
+            .unwrap();
+        assert!(first.is_none(), "nothing copied before the first step");
+
+        // The next step maps the first copy; WARP may still be drawing it,
+        // so step until it lands (each step is non-blocking).
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let frame = loop {
+            std::thread::sleep(READBACK_INTERVAL);
+            let green = filled(&device, &context, (64, 36), [0.0, 1.0, 0.0, 1.0]);
+            if let Some(frame) = readback
+                .step(&context, &green, 64, 36, 2, None, Instant::now())
+                .unwrap()
+            {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+        };
+        assert_eq!(frame.sequence, 1, "the first copy, one step late");
+        assert_eq!(frame.scene_revision, Some(9));
+        assert_eq!((frame.width, frame.height), (64, 36));
+        assert_eq!(frame.bgra.len(), 64 * 36 * 4);
+        assert_eq!(&frame.bgra[..4], &[0, 0, 255, 255], "BGRA red");
+        assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn copies_are_paced_to_the_previews_rate() {
+        let (device, context) = device();
+        let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture).unwrap();
+        let now = Instant::now();
+        readback
+            .step(&context, &texture, 16, 16, 1, None, now)
+            .unwrap();
+        // A second frame at once is not copied: the slot it would use
+        // stays empty, and anything mapped is the first frame.
+        let second = readback
+            .step(&context, &texture, 16, 16, 2, None, now)
+            .unwrap();
+        assert!(
+            readback.pending[readback.next].is_none(),
+            "frame 2 was not copied"
+        );
+        if let Some(frame) = second {
+            assert_eq!(frame.sequence, 1);
+        }
+    }
+}

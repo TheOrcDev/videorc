@@ -177,7 +177,8 @@ pub struct Preview {
     smoke_slots: [Option<gpui::Bounds<gpui::Pixels>>; 2],
 }
 
-/// Who commits the Studio's scene to the engine (and starts its captures).
+/// Who commits the Studio's scene to the engine. The follower also starts
+/// its captures; with the element, `start_scene_captures_at_launch` does.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneCommitter {
@@ -241,6 +242,49 @@ pub fn follow_scene_without_preview(
     setup_open: watch::Receiver<bool>,
 ) {
     scene_follower::follow(studio, runtime, logger, setup_open);
+}
+
+/// Electron's `refreshPreview` at launch where the preview element commits
+/// the scene (every platform): the element's feed only commits it
+/// (`scene.load_from_capture_config` starts no capture), so the scene's
+/// camera and screen start here, once, as soon as the Studio has a scene
+/// and first-run setup (`setup_open`) is closed. Without it the camera never
+/// opened at launch: the Clips ring refused (`replay-sources-not-ready`), a
+/// camera scene's Record was refused for a camera with no frames, and its
+/// Preview waited for one, until a Camera pick. B1 gave Windows its element,
+/// so Windows' follower, which starts them where no element does, no longer
+/// runs there either.
+pub fn start_scene_captures_at_launch(
+    studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
+    runtime: &tokio::runtime::Handle,
+    mut setup_open: watch::Receiver<bool>,
+) {
+    use videorc_app_core::studio::preview_scene::preview_scene_request;
+
+    let studio = studio.clone();
+    runtime.spawn(async move {
+        let mut snapshots = studio.watch();
+        loop {
+            let has_scene = preview_scene_request(&snapshots.borrow_and_update(), false).is_some();
+            if has_scene && !*setup_open.borrow_and_update() {
+                studio.start_scene_captures().await;
+                return;
+            }
+            tokio::select! {
+                changed = snapshots.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = setup_open.changed() => {
+                    if changed.is_err() {
+                        // The window is gone: nothing to start for.
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 impl Preview {
@@ -635,9 +679,10 @@ impl Preview {
         self.permission_words().or_else(|| words::phase(self.phase))
     }
 
-    /// The preview element started: it commits the Studio's scene and its
-    /// captures itself. Without one (a failed start), the app's scene
-    /// follower does (`follow_scene_without_preview`).
+    /// The preview element started: it commits the Studio's scene itself
+    /// (its captures start at launch, `start_scene_captures_at_launch`).
+    /// Without one (a failed start), the app's scene follower does both
+    /// (`follow_scene_without_preview`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn element_started(&self) -> bool {
         self.native.is_some()

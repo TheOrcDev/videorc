@@ -216,6 +216,9 @@ mod preflight;
 mod preview_bmp;
 mod preview_buddy_layer;
 mod preview_camera;
+// Only a Windows D3D11 session publishes into it; the ring reads it everywhere.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod preview_cpu_readback;
 mod preview_cpu_ring;
 mod preview_handover;
 mod preview_screen;
@@ -305,6 +308,8 @@ mod windows_crash_dump;
 mod windows_d3d11_capture;
 #[allow(dead_code)]
 mod windows_d3d11_compositor;
+#[cfg(target_os = "windows")]
+mod windows_d3d11_cpu_readback;
 #[allow(dead_code)]
 mod windows_d3d11_device;
 #[allow(dead_code)]

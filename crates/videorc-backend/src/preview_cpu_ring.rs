@@ -45,6 +45,7 @@ use videorc_protocol::{PreviewCpuRing, PreviewCpuRingStatus};
 
 use crate::backend_authority::BackendRole;
 use crate::compositor::{CompositorFrameStore, CompositorPixelFormat};
+use crate::preview_cpu_readback::{CpuPreviewReadback, ReadbackDemand, ReadbackFrame};
 use crate::protocol::{ClientCommand, ServerResponse};
 use crate::state::AppState;
 use crate::virtual_camera::{PixelDemand, PixelDemandGuard};
@@ -120,6 +121,11 @@ struct Output {
     /// The compositor's pixel demand (the preview's ring); none for a ring
     /// whose frames come from elsewhere (the playback's, `playback_cpu_ring`).
     _demand: Option<PixelDemandGuard>,
+    /// The Preview's ring asks a Windows D3D11 session for its frames.
+    _readback: Option<ReadbackDemand>,
+    /// The writer's wake, held strongly here only (the read-back holds it
+    /// weakly).
+    _waker: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Drop for Output {
@@ -173,14 +179,19 @@ impl PreviewCpuRingService {
     /// Opens the ring for `owner` (a socket's tag): the writer thread starts
     /// and holds pixel demand. A second open by the same owner answers the
     /// current status; another owner's is refused.
-    pub fn open(
+    ///
+    /// With `readback`, the ring also asks a Windows D3D11 session for its
+    /// Preview read back (`preview_cpu_readback.rs`) and writes those frames
+    /// while they are fresh: the CPU compositor is suspended for the session.
+    pub(crate) fn open(
         self: &Arc<Self>,
         owner: u64,
         pixel_demand: PixelDemand,
         picker: StorePicker,
         scene_of: SceneOfFrame,
+        readback: Option<Arc<CpuPreviewReadback>>,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, Some(pixel_demand), picker, Some(scene_of))
+        self.open_with(owner, Some(pixel_demand), picker, Some(scene_of), readback)
     }
 
     /// [`Self::open`] for a ring whose frames come from a store something
@@ -191,7 +202,7 @@ impl PreviewCpuRingService {
         owner: u64,
         picker: StorePicker,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, None, picker, None)
+        self.open_with(owner, None, picker, None, None)
     }
 
     fn open_with(
@@ -200,6 +211,7 @@ impl PreviewCpuRingService {
         pixel_demand: Option<PixelDemand>,
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
+        readback: Option<Arc<CpuPreviewReadback>>,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         {
             let mut current = self
@@ -226,10 +238,21 @@ impl PreviewCpuRingService {
         }
         let shared = Arc::new(Shared::default());
         let demand = pixel_demand.map(|demand| demand.hold());
+        // The read-back's publish wakes this writer; the Output holds the
+        // only strong reference, so a closed ring is never woken.
+        let wake_shared = Arc::downgrade(&shared);
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(shared) = wake_shared.upgrade() {
+                shared.wake();
+            }
+        });
+        let readback_demand = readback
+            .as_ref()
+            .map(|readback| readback.hold(Arc::downgrade(&waker)));
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("videorc-preview-ring".to_string())
-            .spawn(move || Writer::new(thread_shared, picker, scene_of).run())
+            .spawn(move || Writer::new(thread_shared, picker, scene_of, readback).run())
             .map_err(|error| {
                 *self
                     .owner
@@ -244,6 +267,8 @@ impl PreviewCpuRingService {
             shared,
             thread: Some(thread),
             _demand: demand,
+            _readback: readback_demand,
+            _waker: waker,
         });
         Ok((
             self.status(),
@@ -352,9 +377,13 @@ pub async fn open(
             .ok()
             .and_then(|compositor| compositor.scene_revision_of_frame(sequence))
     });
-    state
-        .preview_cpu_ring
-        .open(owner, pixel_demand, picker, scene_of)
+    state.preview_cpu_ring.open(
+        owner,
+        pixel_demand,
+        picker,
+        scene_of,
+        Some(crate::preview_cpu_readback::readback().clone()),
+    )
 }
 
 /// The compositor's tick, after a publish.
@@ -434,13 +463,21 @@ struct Writer {
     /// slot moving between windows changes size several times in a second).
     retired: Vec<(Instant, RingWriter)>,
     generation: u64,
+    /// A Windows D3D11 session's Preview, read back (the Preview's ring).
+    readback: Option<Arc<CpuPreviewReadback>>,
+    last_readback: Option<u64>,
 }
 
 /// How long a replaced ring's memory file stays open after its retirement.
 const RETIRED_GRACE: Duration = Duration::from_secs(3);
 
 impl Writer {
-    fn new(shared: Arc<Shared>, picker: StorePicker, scene_of: Option<SceneOfFrame>) -> Self {
+    fn new(
+        shared: Arc<Shared>,
+        picker: StorePicker,
+        scene_of: Option<SceneOfFrame>,
+        readback: Option<Arc<CpuPreviewReadback>>,
+    ) -> Self {
         Self {
             shared,
             picker,
@@ -450,7 +487,79 @@ impl Writer {
             ring: None,
             retired: Vec::new(),
             generation: 0,
+            readback,
+            last_readback: None,
         }
+    }
+
+    /// While a Windows D3D11 session's read-back is fresh, it is the program:
+    /// its newest frame is written in the compositor's place (the compositor
+    /// is suspended for the session, and a stray frame of its own would
+    /// flip the ring between two sizes). `false` when there is none and the
+    /// compositor's frames are looked at instead.
+    fn write_readback(&mut self) -> bool {
+        let Some(frame) = self
+            .readback
+            .as_ref()
+            .and_then(|readback| readback.newer_than(None))
+        else {
+            return false;
+        };
+        if self.last_readback == Some(frame.id) {
+            self.shared
+                .counters
+                .frames_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.last_readback = Some(frame.id);
+        self.write_readback_frame(&frame);
+        true
+    }
+
+    fn write_readback_frame(&mut self, frame: &ReadbackFrame) {
+        let (width, height) = crate::preview_cpu_readback::ring_size(frame.width, frame.height);
+        let ring_fits = self
+            .ring
+            .as_ref()
+            .is_some_and(|ring| ring.info().width == width && ring.info().height == height);
+        if !ring_fits && !self.replace_ring(width, height) {
+            return;
+        }
+        let age = frame.captured_at.elapsed();
+        let captured_at_micros =
+            videorc_preview_ring::now_micros().saturating_sub(age.as_micros() as u64);
+        let Some(ring) = self.ring.as_mut() else {
+            return;
+        };
+        let Some(mut slot) = ring.begin() else {
+            self.shared
+                .counters
+                .frames_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let started = Instant::now();
+        if !crate::preview_cpu_readback::write_ring_bgra(frame, slot.pixels_mut()) {
+            self.shared
+                .counters
+                .frames_without_pixels
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let convert_us = started.elapsed().as_micros() as u64;
+        slot.publish_with_scene(frame.sequence, captured_at_micros, frame.scene_revision);
+        let counters = &self.shared.counters;
+        counters.frames_written.fetch_add(1, Ordering::Relaxed);
+        counters
+            .convert_us_last
+            .store(convert_us, Ordering::Relaxed);
+        counters
+            .convert_us_max
+            .fetch_max(convert_us, Ordering::Relaxed);
+        counters
+            .last_source_sequence
+            .store(frame.sequence, Ordering::Relaxed);
     }
 
     fn run(mut self) {
@@ -465,6 +574,9 @@ impl Writer {
     fn tick(&mut self) {
         self.retired
             .retain(|(retired_at, _)| retired_at.elapsed() < RETIRED_GRACE);
+        if self.write_readback() {
+            return;
+        }
         if let Some(store) = (self.picker)() {
             let changed = self
                 .last_store
@@ -929,6 +1041,11 @@ mod tests {
     use crate::frame_store::FrameStore;
     use std::sync::Mutex as StdMutex;
 
+    /// One writer test at a time: a ring's shared-memory name is the
+    /// process id and its generation, so two services in one test process
+    /// would both create generation 1 under the same name.
+    static RING_TESTS: StdMutex<()> = StdMutex::new(());
+
     fn noise(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
         (0..len)
@@ -1137,6 +1254,9 @@ mod tests {
 
     #[test]
     fn the_writer_publishes_the_stores_cpu_frames_and_retires_on_close() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
         let (width, height) = (8_u32, 4_u32);
         let publish = |sequence: u64, fill: u8| {
@@ -1161,6 +1281,7 @@ mod tests {
                 Box::new(move || Some(picker_store.clone())),
                 // Frame 1 was drawn from scene 5000, frame 2 from none known.
                 Box::new(|sequence| (sequence == 1).then_some(5000)),
+                None,
             )
             .unwrap();
         assert!(status.open);
@@ -1226,7 +1347,13 @@ mod tests {
         let other = Arc::new(PixelDemand::new());
         assert!(
             service
-                .open(8, (*other).clone(), Box::new(|| None), Box::new(|_| None))
+                .open(
+                    8,
+                    (*other).clone(),
+                    Box::new(|| None),
+                    Box::new(|_| None),
+                    None
+                )
                 .is_err()
         );
         drop(owner);
@@ -1236,5 +1363,110 @@ mod tests {
             reader.wait_newer(2, Duration::from_secs(5)),
             videorc_preview_ring::Wait::Retired
         ));
+    }
+
+    /// Plan 260 D17/R2: during a Windows D3D11 session the compositor's
+    /// frames carry no pixels; the session's Preview, read back, is written
+    /// instead (halved above 1280 wide), and the ring goes back to the
+    /// compositor once the read-back stops.
+    #[test]
+    fn a_d3d11_sessions_read_back_preview_is_written_in_the_compositors_place() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        let (width, height) = (8_u32, 4_u32);
+        store.lock().unwrap().publish(
+            1,
+            width,
+            height,
+            CompositorPixelFormat::yuv420p_cpu_buffer(),
+            Instant::now(),
+            vec![128; i420_len(width, height)],
+        );
+        let readback = Arc::new(CpuPreviewReadback::default());
+        let service = Arc::new(PreviewCpuRingService::default());
+        let picker_store = store.clone();
+        let (_, owner) = service
+            .open(
+                9,
+                PixelDemand::new(),
+                Box::new(move || Some(picker_store.clone())),
+                Box::new(|_| None),
+                Some(readback.clone()),
+            )
+            .unwrap();
+        assert!(
+            readback.wanted(),
+            "the Preview's ring asks for the read-back"
+        );
+        let wait_ring = |width: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(ring) = service.status().ring
+                    && ring.width == width
+                {
+                    break ring;
+                }
+                assert!(Instant::now() < deadline, "no {width}-wide ring within 5 s");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_ring(8);
+
+        // The session's 1282x4 Preview (blue-green): a 641x2 ring.
+        let mut bgra = Vec::new();
+        for _ in 0..1282 * 4 {
+            bgra.extend_from_slice(&[200, 100, 0, 255]);
+        }
+        readback.publish(ReadbackFrame {
+            id: 0,
+            sequence: 40,
+            width: 1282,
+            height: 4,
+            bgra,
+            scene_revision: Some(77),
+            captured_at: Instant::now(),
+        });
+        let ring = wait_ring(641);
+        assert_eq!(ring.height, 2);
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+            name: ring.handle.clone(),
+            bytes: ring.bytes,
+        })
+        .unwrap();
+        assert!(matches!(
+            reader.wait_newer(0, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::NewFrame(_)
+        ));
+        {
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.source_sequence, 40);
+            assert_eq!(leased.scene_revision, Some(77));
+            assert_eq!(&leased.pixels()[..4], &[200, 100, 0, 255]);
+        }
+
+        // A compositor frame while the read-back is fresh is not written:
+        // the ring keeps the session's size.
+        store.lock().unwrap().publish(
+            2,
+            width,
+            height,
+            CompositorPixelFormat::yuv420p_cpu_buffer(),
+            Instant::now(),
+            vec![16; i420_len(width, height)],
+        );
+        service.notify_frame();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(service.status().ring.map(|ring| ring.width), Some(641));
+
+        // The session ends: once the read-back is stale the compositor's
+        // newest frame is written again.
+        readback.clear();
+        service.notify_frame();
+        wait_ring(8);
+        drop(owner);
+        assert!(!readback.wanted(), "the close let go of the read-back");
     }
 }
