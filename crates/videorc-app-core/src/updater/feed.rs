@@ -33,7 +33,7 @@ use videorc_updater::mirror::UpdateFailure;
 use videorc_updater::status::{
     BACKGROUND_RECHECK_INTERVAL_MS, UpdateStatus, should_auto_download, should_background_recheck,
 };
-use videorc_updater::windows_pilot::WindowsPilotUpdateGrant;
+use videorc_updater::windows_pilot::{WindowsPilotUpdateGrant, WindowsPilotUpdaterConfig};
 
 use super::{Reporter, Updater, UpdaterDriver};
 
@@ -96,17 +96,15 @@ fn note(log: &Mutex<UpdaterLog>, status: &UpdateStatus) {
     }
 }
 
-/// The GPUI app has no Windows pilot grant yet (WC-4.3): the pilot feed is
-/// never asked.
-fn no_pilot_grant() -> Option<WindowsPilotUpdateGrant> {
-    None
-}
+/// Asks the signed-in account for a short-lived Windows pilot update grant.
+pub type PilotGrant = Arc<dyn Fn() -> Option<WindowsPilotUpdateGrant> + Send + Sync>;
 
 /// One check, then the download of what it found, each status said as the
 /// flow sets it.
 fn check_and_download<T: Transport>(
     flow: &mut UpdateFlow<T>,
     installer: &dyn Installer,
+    account_grant: Option<&PilotGrant>,
     log: &Mutex<UpdaterLog>,
     reporter: &Reporter,
 ) {
@@ -114,7 +112,7 @@ fn check_and_download<T: Transport>(
         note(log, status);
         reporter.status(status.clone());
     };
-    let mut grant = no_pilot_grant;
+    let mut grant = || account_grant.and_then(|fetch| fetch());
     flow.check_all_feeds(&mut grant, &mut on_status);
     if should_auto_download(flow.status()) {
         let mut admit = |info: &UpdateInfo| installer.admit(info);
@@ -126,13 +124,14 @@ fn check_and_download<T: Transport>(
 pub struct FeedDriver<T: Transport + Send + 'static> {
     flow: Arc<Mutex<UpdateFlow<T>>>,
     installer: Arc<dyn Installer>,
+    account_grant: Option<PilotGrant>,
     log: SharedLog,
     spawn: Spawn,
 }
 
 impl<T: Transport + Send + 'static> FeedDriver<T> {
     /// `current` is this build's release version; `feed_file` the
-    /// platform's (`latest-mac.yml`).
+    /// platform's (`latest-mac.yml` or `latest.yml`).
     pub fn new(
         transport: T,
         current: Version,
@@ -142,10 +141,30 @@ impl<T: Transport + Send + 'static> FeedDriver<T> {
         log: SharedLog,
         spawn: Spawn,
     ) -> Self {
-        let flow = UpdateFlow::new(transport, current, platform, feed_file, None);
+        Self::with_pilot(
+            transport, current, platform, feed_file, None, None, installer, log, spawn,
+        )
+    }
+
+    /// Like [`Self::new`], with optional Windows operator pilot config and
+    /// signed-in account pilot grant callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_pilot(
+        transport: T,
+        current: Version,
+        platform: UpdatePlatform,
+        feed_file: &'static str,
+        operator_pilot: Option<WindowsPilotUpdaterConfig>,
+        account_grant: Option<PilotGrant>,
+        installer: Arc<dyn Installer>,
+        log: SharedLog,
+        spawn: Spawn,
+    ) -> Self {
+        let flow = UpdateFlow::new(transport, current, platform, feed_file, operator_pilot);
         Self {
             flow: Arc::new(Mutex::new(flow)),
             installer,
+            account_grant,
             log,
             spawn,
         }
@@ -156,11 +175,18 @@ impl<T: Transport + Send + 'static> UpdaterDriver for FeedDriver<T> {
     fn check(&self, reporter: Reporter) {
         let flow = self.flow.clone();
         let installer = self.installer.clone();
+        let account_grant = self.account_grant.clone();
         let log = self.log.clone();
         (self.spawn)(Box::new(move || {
             {
                 let mut flow = flow.lock().unwrap_or_else(PoisonError::into_inner);
-                check_and_download(&mut *flow, installer.as_ref(), &log, &reporter);
+                check_and_download(
+                    &mut *flow,
+                    installer.as_ref(),
+                    account_grant.as_ref(),
+                    &log,
+                    &reporter,
+                );
             }
             reporter.check_ended();
         }));
@@ -263,10 +289,11 @@ pub async fn background_checks(updater: Weak<Updater>) {
 mod tests {
     use std::io::Cursor;
 
-    use videorc_updater::feed::{FeedFile, MACOS_FEED_FILE, sha512_base64};
+    use videorc_updater::feed::{FeedFile, MACOS_FEED_FILE, WINDOWS_FEED_FILE, sha512_base64};
     use videorc_updater::flow::FeedSource;
     use videorc_updater::mirror::FeedRoute;
     use videorc_updater::status::{UnsupportedReason, UpdaterEvent};
+    use videorc_updater::windows_pilot::windows_pilot_updater_config;
 
     use super::*;
 
@@ -295,6 +322,7 @@ mod tests {
     struct Fixture {
         primary: Option<Result<String, UpdateFailure>>,
         mirror: Option<Result<String, UpdateFailure>>,
+        pilot: Option<Result<String, UpdateFailure>>,
         primary_download: Option<UpdateFailure>,
         package: Vec<u8>,
         asked: Arc<Mutex<Vec<String>>>,
@@ -315,7 +343,7 @@ mod tests {
             let answer = match source {
                 FeedSource::Public(FeedRoute::Primary) => self.primary.clone(),
                 FeedSource::Public(FeedRoute::Mirror) => self.mirror.clone(),
-                FeedSource::Pilot(_) => None,
+                FeedSource::Pilot(_) => self.pilot.clone(),
             };
             answer.unwrap_or(Err(UpdateFailure::Other))
         }
@@ -518,6 +546,7 @@ mod tests {
                 primary_download: Some(UpdateFailure::Transport),
                 package: PACKAGE.to_vec(),
                 asked: asked.clone(),
+                ..Fixture::default()
             },
             Arc::new(Platform::default()),
         );
@@ -644,5 +673,100 @@ mod tests {
         drop(updater);
         tokio::time::sleep(half_hour).await;
         assert!(silent.is_finished());
+    }
+
+    fn windows_feed(version: &str, bytes: &[u8]) -> String {
+        format!(
+            "version: {version}\nfiles:\n  - url: Videorc-{version}-win-x64.exe\n    sha512: {}\n    size: {}\npath: Videorc-{version}-win-x64.exe\n",
+            sha512_base64(bytes),
+            bytes.len()
+        )
+    }
+
+    #[test]
+    fn windows_driver_reads_latest_yml_and_falls_back_to_account_pilot_when_unpublished() {
+        let platform = Arc::new(Platform::default());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let grant: PilotGrant = Arc::new(|| {
+            Some(WindowsPilotUpdateGrant {
+                token: "wpu1.signed-in-token".to_string(),
+                expires_at: "2026-12-01T00:00:00.000Z".to_string(),
+            })
+        });
+        let driver = FeedDriver::with_pilot(
+            Fixture {
+                primary: Some(Err(UpdateFailure::MissingFeed)),
+                pilot: Some(Ok(windows_feed("0.41.0", PACKAGE))),
+                package: PACKAGE.to_vec(),
+                asked: asked.clone(),
+                ..Fixture::default()
+            },
+            Version::parse("0.40.0").unwrap(),
+            UpdatePlatform::Windows,
+            WINDOWS_FEED_FILE,
+            None,
+            Some(grant),
+            platform.clone(),
+            new_log(),
+            inline(),
+        );
+        let updater = Updater::new(driver, UpdateStatus::Idle);
+        updater.check();
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Downloaded {
+                version: "0.41.0".into()
+            }
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                "feed primary latest.yml".to_string(),
+                "feed pilot latest.yml".to_string(),
+                "download pilot Videorc-0.41.0-win-x64.exe".to_string(),
+            ]
+        );
+        assert_eq!(*platform.admitted.lock().unwrap(), vec!["0.41.0"]);
+        assert!(updater.install(false));
+        assert_eq!(*platform.installed.lock().unwrap(), vec!["0.41.0"]);
+    }
+
+    #[test]
+    fn windows_operator_pilot_mode_pins_checks_to_the_pilot_feed() {
+        let token = "p".repeat(40);
+        let operator = windows_pilot_updater_config(Some("1"), Some(&token), true).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let driver = FeedDriver::with_pilot(
+            Fixture {
+                primary: Some(Ok(windows_feed("0.99.0", PACKAGE))),
+                pilot: Some(Ok(windows_feed("0.41.0", PACKAGE))),
+                package: PACKAGE.to_vec(),
+                asked: asked.clone(),
+                ..Fixture::default()
+            },
+            Version::parse("0.40.0").unwrap(),
+            UpdatePlatform::Windows,
+            WINDOWS_FEED_FILE,
+            operator,
+            None,
+            Arc::new(Platform::default()),
+            new_log(),
+            inline(),
+        );
+        let updater = Updater::new(driver, UpdateStatus::Idle);
+        updater.check();
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Downloaded {
+                version: "0.41.0".into()
+            }
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                "feed pilot latest.yml".to_string(),
+                "download pilot Videorc-0.41.0-win-x64.exe".to_string(),
+            ]
+        );
     }
 }

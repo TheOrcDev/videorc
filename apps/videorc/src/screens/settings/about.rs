@@ -106,7 +106,7 @@ impl SettingsScreen {
                                     .child(
                                         div()
                                             .font_family(videorc_kit::theme::FONT_MONO)
-                                            .child(crate::APP_VERSION),
+                                            .child(crate::app::update_feed::running_version()),
                                     ),
                             )
                             .child(
