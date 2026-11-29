@@ -2114,7 +2114,16 @@ mod tests {
 
     #[cfg(unix)]
     fn wait_for_input_state(session: &NativeAudioCaptureSession, expected: NativeAudioInputState) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        wait_for_input_state_within(session, expected, Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    fn wait_for_input_state_within(
+        session: &NativeAudioCaptureSession,
+        expected: NativeAudioInputState,
+        within: Duration,
+    ) {
+        let deadline = Instant::now() + within;
         while session.input_state() != expected && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -2214,42 +2223,72 @@ mod tests {
         assert_eq!(session.input_state(), NativeAudioInputState::Stopped);
     }
 
+    /// A brief callback gap keeps the take; a confirmed stall is terminal.
+    ///
+    /// The writer thread paces on the wall clock, so this test must not depend on
+    /// how promptly it runs. Two things it used to depend on, and no longer does:
+    ///
+    /// - The stall timeout (and the gaps inside it) were 250 ms and 75 ms. A
+    ///   runner that stalls the test thread, or the writer, for a few hundred ms
+    ///   turned the "brief gap" into a confirmed stall. It is now 1 s with 100 ms
+    ///   gaps, as the other source-loss tests use.
+    /// - The test probed for the disconnect by sending a frame every 5 ms after
+    ///   `SourceLost` appeared. Every probe is an *arrival*. When the late second
+    ///   frame was refused by the timeline (behind the cursor: the writer was
+    ///   delayed), the bus reported the non-terminal `TimelineRejected` loss (the
+    ///   input stays open by design, plan 076), and the probing kept it open for
+    ///   good: `got Ok(())` (Linux CI run 46223001492, #2601). The classification
+    ///   itself is pinned without any clock by `microphone_loss_reason`'s tests in
+    ///   session_audio.rs. Here nothing is sent while the bus gives the input up:
+    ///   it must see a full stall timeout of silence, after which the loss is
+    ///   terminal and the receiver is gone. A probe is sent only after that.
     #[cfg(unix)]
     #[test]
     fn brief_native_audio_gap_recovers_but_confirmed_stall_is_source_loss() {
+        const STALL: Duration = Duration::from_secs(1);
         let path = test_fifo_path("source-stall");
         create_native_audio_fifo(&path).unwrap();
         let reader = start_fifo_drain(&path);
         let (source, sender, _stats) = test_native_audio_source();
-        let session =
-            attach_fifo_writer_with_stall_timeout(source, path, None, Duration::from_millis(250));
+        let session = attach_fifo_writer_with_stall_timeout(source, path, None, STALL);
         prime_test_source(&session, &sender);
 
         sender.send(frame(480)).unwrap();
-        thread::sleep(Duration::from_millis(75));
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(session.input_state(), NativeAudioInputState::Live);
         sender.send(frame(480)).unwrap();
-        thread::sleep(Duration::from_millis(75));
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(
             session.input_state(),
             NativeAudioInputState::Live,
             "a recoverable callback gap must not sacrifice the rest of the take"
         );
 
-        wait_for_input_state(&session, NativeAudioInputState::SourceLost);
-        assert!(session.source_loss_after_ms().unwrap() >= 250);
-        let disconnect_deadline = Instant::now() + Duration::from_secs(1);
+        // Silence from here on: the loss needs a whole stall timeout of it.
+        wait_for_input_state_within(
+            &session,
+            NativeAudioInputState::SourceLost,
+            Duration::from_secs(10),
+        );
+        assert!(session.source_loss_after_ms().unwrap() >= STALL.as_millis() as u64);
+        let give_up = Instant::now() + Duration::from_secs(10);
         loop {
+            // At least a full stall timeout without a frame, then one probe. A probe
+            // is itself an arrival, so a probe that finds the input still open is
+            // followed by another full silence (the writer was late), never by a
+            // stream of probes.
+            thread::sleep(STALL + Duration::from_millis(250));
             match sender.try_send(frame(480)) {
                 Err(mpsc::TrySendError::Disconnected(_)) => break,
-                Ok(()) | Err(mpsc::TrySendError::Full(_))
-                    if Instant::now() < disconnect_deadline =>
-                {
-                    thread::sleep(Duration::from_millis(5));
-                }
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) if Instant::now() < give_up => {}
                 outcome => panic!("source loss must remain terminal, got {outcome:?}"),
             }
         }
+        assert_eq!(
+            session.input_state(),
+            NativeAudioInputState::SourceLost,
+            "a lost source stays lost"
+        );
         drop(session);
         assert!(!reader.join().unwrap().is_empty());
     }
