@@ -64,12 +64,14 @@ pub(crate) fn verdict(
     Verdict::Exit
 }
 
-/// [`HOLD_LIMIT_ENV`] read as seconds, clamped to 1 s..24 h; the default
+/// [`HOLD_LIMIT_ENV`] read as seconds, clamped to 1 s..[`DEFAULT_HOLD_LIMIT`]
+/// (it only ever shortens the hold, e.g. for the crash smoke: a leaked
+/// environment variable can never keep devices held longer); the default
 /// otherwise. Pure.
 pub(crate) fn parse_hold_limit(value: Option<&str>) -> Duration {
     value
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map(|seconds| Duration::from_secs(seconds.clamp(1, 24 * 60 * 60)))
+        .map(|seconds| Duration::from_secs(seconds.clamp(1, DEFAULT_HOLD_LIMIT.as_secs())))
         .unwrap_or(DEFAULT_HOLD_LIMIT)
 }
 
@@ -112,6 +114,14 @@ static SESSION_RUNNING: AtomicBool = AtomicBool::new(false);
 /// When the current hold started.
 static HOLDING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Whether a session runs, for the hold and for an adopt: an active
+/// session that is not the Clips replay ring alone (`replay_only`; a
+/// stream-only session is not, since `StartSessionParams::replay_only`
+/// needs both record and stream off), or a take still finalizing. Pure.
+pub(crate) fn session_counts(active_replay_only: Option<bool>, finalizing: bool) -> bool {
+    active_replay_only == Some(false) || finalizing
+}
+
 pub(crate) fn set_session_running(running: bool) {
     SESSION_RUNNING.store(running, Ordering::Release);
 }
@@ -144,6 +154,9 @@ pub(crate) fn init_from_env() {
 pub(crate) fn adopt(pid: u32) -> Result<(), String> {
     if pid <= 1 {
         return Err("The supervisor's pid must be a process id above 1.".to_string());
+    }
+    if pid == std::process::id() {
+        return Err("The backend can't supervise itself.".to_string());
     }
     // The adopting app's identity, read now: from here on only that process
     // (not whatever later holds its pid) counts as the supervisor.
@@ -243,8 +256,11 @@ pub(crate) fn unix_supervisor_alive(
         UnixProcess::Gone => false,
         UnixProcess::Running(Some(now)) => recorded_start.is_none_or(|recorded| recorded == now),
         // The start time can't be read now (it always can for our own
-        // user's live process): never call a live supervisor dead on that.
-        UnixProcess::Running(None) => true,
+        // user's live process, after the retries in `unix_start`). With an
+        // identity on record that is no proof the supervisor still runs, and
+        // a Supervised verdict has no limit: gone. With none on record (a
+        // start-up read failed) only the pid and the parent rule remain.
+        UnixProcess::Running(None) => recorded_start.is_none(),
     }
 }
 
@@ -289,8 +305,23 @@ fn unix_look(pid: u32) -> UnixProcess {
     unix_start(pid)
 }
 
-#[cfg(target_os = "macos")]
+/// [`unix_start_once`], retried twice 10 ms apart while unreadable, so a
+/// transient read failure never reads a live supervisor as gone.
+#[cfg(unix)]
 fn unix_start(pid: u32) -> UnixProcess {
+    let mut look = unix_start_once(pid);
+    for _ in 0..2 {
+        if look != UnixProcess::Running(None) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        look = unix_start_once(pid);
+    }
+    look
+}
+
+#[cfg(target_os = "macos")]
+fn unix_start_once(pid: u32) -> UnixProcess {
     // SAFETY: a zeroed plain struct, and its exact size passed with it.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -317,7 +348,7 @@ fn unix_start(pid: u32) -> UnixProcess {
 }
 
 #[cfg(target_os = "linux")]
-fn unix_start(pid: u32) -> UnixProcess {
+fn unix_start_once(pid: u32) -> UnixProcess {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => linux_stat(&stat),
         Err(_) => UnixProcess::Running(None),
@@ -325,7 +356,7 @@ fn unix_start(pid: u32) -> UnixProcess {
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn unix_start(_pid: u32) -> UnixProcess {
+fn unix_start_once(_pid: u32) -> UnixProcess {
     UnixProcess::Running(None)
 }
 
@@ -574,10 +605,8 @@ mod tests {
         assert_eq!(parse_hold_limit(None), DEFAULT_HOLD_LIMIT);
         assert_eq!(parse_hold_limit(Some("30")), Duration::from_secs(30));
         assert_eq!(parse_hold_limit(Some(" 0 ")), Duration::from_secs(1));
-        assert_eq!(
-            parse_hold_limit(Some("999999")),
-            Duration::from_secs(24 * 60 * 60)
-        );
+        assert_eq!(parse_hold_limit(Some("999999")), DEFAULT_HOLD_LIMIT);
+        assert_eq!(parse_hold_limit(Some("901")), DEFAULT_HOLD_LIMIT);
         assert_eq!(parse_hold_limit(Some("soon")), DEFAULT_HOLD_LIMIT);
     }
 
@@ -609,11 +638,17 @@ mod tests {
         // The same process, still running: supervised.
         let same = |_| UnixProcess::Running(STARTED);
         assert!(unix_supervisor_alive(false, true, 4242, STARTED, same));
-        // An unreadable start time never makes a live supervisor dead.
+        // An unreadable start time, with an identity on record, is no proof
+        // the supervisor still runs: gone (a Supervised verdict has no cap).
         let unreadable = |_| UnixProcess::Running(None);
-        assert!(unix_supervisor_alive(
+        assert!(!unix_supervisor_alive(
             false, true, 4242, STARTED, unreadable
         ));
+        assert!(!unix_supervisor_alive(
+            false, false, 4242, STARTED, unreadable
+        ));
+        // With none on record (a start-up read failed), the pid alone.
+        assert!(unix_supervisor_alive(false, false, 4242, None, unreadable));
     }
 
     #[test]
@@ -674,6 +709,37 @@ mod tests {
         assert!(!windows_watch::alive());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_zombie_supervisor_is_gone() {
+        // A child that exited and was not reaped yet: kill(pid, 0) still
+        // succeeds, so the zombie check (SZOMB on macOS, state Z on Linux, or
+        // an unreadable start time) must call it gone.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unix_look(pid) != UnixProcess::Gone && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Still unreaped here, so the pid can't have been reused yet.
+        let look = unix_look(pid);
+        let alive = unix_supervisor_alive(false, true, pid, STARTED, unix_look);
+        let _ = child.wait();
+        assert_eq!(look, UnixProcess::Gone, "a zombie reads as {look:?}");
+        assert!(!alive, "a zombie supervisor reads as alive");
+    }
+
+    #[test]
+    fn a_stream_or_a_recording_is_a_session_but_the_clips_ring_alone_is_not() {
+        assert!(
+            session_counts(Some(false), false),
+            "a recording or a stream"
+        );
+        assert!(!session_counts(Some(true), false), "the Clips ring alone");
+        assert!(!session_counts(None, false));
+        assert!(session_counts(None, true), "a take still finalizing");
+    }
+
     #[test]
     fn an_adopt_records_the_start_time_or_refuses() {
         assert_eq!(adopted_start(4242, UnixProcess::Running(Some(7))), Ok(7));
@@ -688,5 +754,7 @@ mod tests {
         assert!(adopt(1).is_err());
         // A pid far beyond any live process on a test machine.
         assert!(adopt(u32::MAX - 7).is_err());
+        // Never itself: a backend watching its own pid would hold forever.
+        assert!(adopt(std::process::id()).is_err());
     }
 }

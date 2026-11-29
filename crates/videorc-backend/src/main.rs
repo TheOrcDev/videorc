@@ -466,6 +466,10 @@ impl std::io::Write for FailSilentStderr {
 /// This is the final edge used when a supervisor or graceful runtime is
 /// already unresponsive; even best-effort stderr can block on a full pipe.
 fn hard_abort_after_delay(grace: Duration) -> ! {
+    // S4.M1: an exit is under way. The rendezvous goes now, so the abort
+    // (which skips the teardown that withdraws it) never leaves the token
+    // file behind for a backend that is gone.
+    backend_rendezvous::withdraw();
     std::thread::sleep(grace);
     // `process::exit` runs Rust/C runtime cleanup and registered exit handlers;
     // either can wait on the same wedged stdio/runtime state. `abort` skips
@@ -1258,14 +1262,17 @@ async fn shutdown_signal(state: AppState) {
 fn spawn_session_tracker(state: AppState) {
     tokio::spawn(async move {
         loop {
-            let recording = state
+            let replay_only = state
                 .recording
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|active| !active.replay_only);
+                .map(|active| active.replay_only);
             let finalizing = state.ffmpeg_work.snapshot().finalizing_active;
-            supervisor_watch::set_session_running(recording || finalizing);
+            supervisor_watch::set_session_running(supervisor_watch::session_counts(
+                replay_only,
+                finalizing,
+            ));
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });

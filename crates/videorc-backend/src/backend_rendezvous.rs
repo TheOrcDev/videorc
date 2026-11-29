@@ -52,8 +52,16 @@ struct Rendezvous<'a> {
     written_at: i64,
 }
 
-/// The bootstrap last written, for the rewrite on adopt.
+/// The bootstrap last written, for the rewrite on adopt. Every write, the
+/// rewrite and the withdraw hold this lock throughout, so a rewrite racing
+/// the shutdown can never put the file back after it was withdrawn.
 static WRITTEN: Mutex<Option<(PathBuf, BackendBootstrap)>> = Mutex::new(None);
+
+fn written() -> std::sync::MutexGuard<'static, Option<(PathBuf, BackendBootstrap)>> {
+    WRITTEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// The path [`PATH_ENV`] names, when it is an absolute path. Pure.
 pub(crate) fn path_from(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -67,22 +75,18 @@ pub(crate) fn path_from_env() -> Option<PathBuf> {
 
 /// After READY: writes the rendezvous and remembers it for [`rewrite_adopted`].
 pub(crate) fn publish(path: &Path, bootstrap: &BackendBootstrap) -> Result<()> {
+    let mut held = written();
     write(path, bootstrap, None)?;
-    *WRITTEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        Some((path.to_path_buf(), bootstrap.clone()));
+    *held = Some((path.to_path_buf(), bootstrap.clone()));
     Ok(())
 }
 
 /// After an adopt: the same backend, now supervised by `supervisor_pid`.
 pub(crate) fn rewrite_adopted(supervisor_pid: u32) {
-    let written = WRITTEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if let Some((path, bootstrap)) = written
-        && let Err(error) = write(&path, &bootstrap, Some(supervisor_pid))
+    let held = written();
+    // Withdrawn already (the backend is shutting down): nothing to rewrite.
+    if let Some((path, bootstrap)) = held.as_ref()
+        && let Err(error) = write(path, bootstrap, Some(supervisor_pid))
     {
         tracing::warn!("[supervisor] the rendezvous was not rewritten: {error:#}");
     }
@@ -90,11 +94,8 @@ pub(crate) fn rewrite_adopted(supervisor_pid: u32) {
 
 /// The backend is shutting down: no app should find it any more.
 pub(crate) fn withdraw() {
-    let written = WRITTEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some((path, _)) = written {
+    let mut held = written();
+    if let Some((path, _)) = held.take() {
         remove(&path);
     }
 }
@@ -128,7 +129,16 @@ pub(crate) fn write(
         file.sync_all()?;
         drop(file);
         replace(&temporary, path)
-            .with_context(|| format!("Could not move the rendezvous to {}", path.display()))
+            .with_context(|| format!("Could not move the rendezvous to {}", path.display()))?;
+        // The rename itself survives a power cut only once the folder's
+        // entry is on disk too.
+        #[cfg(unix)]
+        if let Some(folder) = path.parent() {
+            std::fs::File::open(folder)
+                .and_then(|folder| folder.sync_all())
+                .with_context(|| format!("Could not sync {}", folder.display()))?;
+        }
+        Ok(())
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -390,5 +400,12 @@ mod tests {
         only_the_file(&dir);
         withdraw();
         assert!(!path.exists(), "a shutting-down backend is never found");
+        // A rewrite after the withdraw (an adopt racing the shutdown) never
+        // puts the file back.
+        rewrite_adopted(778);
+        assert!(
+            !path.exists(),
+            "a rewrite after the withdraw recreated the file"
+        );
     }
 }
