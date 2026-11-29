@@ -415,5 +415,9 @@ mod tests {
             adopt_request_proof(TOKEN, CHALLENGE, 900),
             "7f3655970f10518d75055e66c9b4215d1bc9e2a2505cf787081eb4dd6e47804e"
         );
+        assert_eq!(
+            adopt_answer(TOKEN, CHALLENGE, 900, true, 4242, Some(7)),
+            "72a63a63bc70b34c7db65de3180e1a0f637c4f5956e58b05389d5b18c1f9af72"
+        );
     }
 }

@@ -145,15 +145,27 @@ pub async fn prove(
     token: &str,
     check: &PeerCheck,
 ) -> Result<(), ProofFailure> {
+    prove_within(host, port, token, check, PROOF_TIMEOUT).await
+}
+
+/// [`prove`] with its own budget: the shutdown preparation gives a busy
+/// backend (a 4K take finalizing) the preparation's own time to answer.
+pub async fn prove_within(
+    host: &str,
+    port: u16,
+    token: &str,
+    check: &PeerCheck,
+    budget: Duration,
+) -> Result<(), ProofFailure> {
     let challenge = challenge();
     let path = format!(
         "{}?challenge={challenge}&key={}",
         backend_proof::PROVE_PATH,
         check.key.as_str()
     );
-    let (status, body) = tokio::time::timeout(PROOF_TIMEOUT, request(host, port, "GET", &path))
+    let (status, body) = tokio::time::timeout(budget, request(host, port, "GET", &path))
         .await
-        .map_err(|_| ProofFailure::Unreachable(format!("no answer within {PROOF_TIMEOUT:?}")))?
+        .map_err(|_| ProofFailure::Unreachable(format!("no answer within {budget:?}")))?
         .map_err(ProofFailure::Unreachable)?;
     check_answer(token, check, &challenge, status, &body)
 }
@@ -180,6 +192,14 @@ pub(crate) mod tests {
     pub async fn squatter(
         answer: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> (u16, Arc<Mutex<Vec<u8>>>) {
+        squatter_after(Duration::ZERO, answer).await
+    }
+
+    /// [`squatter`] that answers `delay` late (without blocking the runtime).
+    pub async fn squatter_after(
+        delay: Duration,
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, Arc<Mutex<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -203,6 +223,7 @@ pub(crate) mod tests {
                                 .collect::<String>()
                         })
                         .unwrap_or_default();
+                    tokio::time::sleep(delay).await;
                     let body = answer(&challenge);
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -289,6 +310,33 @@ pub(crate) mod tests {
             !received.contains(TOKEN),
             "the token reached the squatter: {received}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_backend_gets_the_budget_its_caller_gives() {
+        // A backend busy finalizing a take answers its proof late: the
+        // shutdown preparation's own budget must cover it.
+        let (port, received) = squatter_after(Duration::from_millis(400), |challenge| {
+            let proof =
+                backend_proof::prove_answer(TOKEN, ProofKey::Renderer, challenge, 4242, Some(7));
+            serde_json::json!({ "pid": 4242, "start": 7, "proof": proof }).to_string()
+        })
+        .await;
+        let short = prove_within(
+            "127.0.0.1",
+            port,
+            TOKEN,
+            &check(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(short.name(), "proof-unreachable");
+        assert_eq!(
+            prove_within("127.0.0.1", port, TOKEN, &check(), Duration::from_secs(5)).await,
+            Ok(())
+        );
+        assert!(!String::from_utf8_lossy(&received.lock().unwrap()).contains(TOKEN));
     }
 
     #[tokio::test]

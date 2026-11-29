@@ -53,6 +53,9 @@ pub const ROOM_HOST_BACKEND: &str = "backend";
 const STDERR_TAIL_LINES: usize = 60;
 /// S4.M1: where the backend writes its rendezvous (`crate::adoption`).
 pub const RENDEZVOUS_PATH_ENV: &str = "VIDEORC_BACKEND_RENDEZVOUS_PATH";
+/// The shutdown preparation's budget, its proof included: finalizing a long
+/// take can take a while.
+const SHUTDOWN_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
 /// How often an adopted backend's exact identity is probed for its exit.
 const ADOPTED_EXIT_POLL: Duration = Duration::from_millis(500);
 
@@ -1198,12 +1201,16 @@ impl BackendProcess {
         };
         // S4.M1 follow-up: the admin token goes to the port only once the
         // port proves it is this backend; otherwise the signals below stop it.
+        // The proof gets the preparation's own budget: a busy but live
+        // backend (a 4K take finalizing) must not lose its graceful stop to a
+        // short proof timeout.
         let proved = if self.exit_status.is_none() {
-            crate::peer_proof::prove(
+            crate::peer_proof::prove_within(
                 &self.bootstrap.host,
                 self.bootstrap.port,
                 &self.bootstrap.admin_token,
                 &self.bootstrap.peer_check(ProofKey::Admin),
+                SHUTDOWN_PREPARATION_BUDGET,
             )
             .await
         } else {
@@ -1221,7 +1228,7 @@ impl BackendProcess {
                 self.bootstrap.admin_token, request_id
             );
             match tokio::time::timeout(
-                Duration::from_secs(20),
+                SHUTDOWN_PREPARATION_BUDGET,
                 http_post(&self.bootstrap.host, self.bootstrap.port, &path),
             )
             .await

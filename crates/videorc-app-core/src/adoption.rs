@@ -396,7 +396,7 @@ pub async fn try_adopt(
                 logger.info(format!(
                     "Backend pid {pid} is not adopted ({}); it is stopped as before.",
                     match outcome {
-                        Attempt::Verified { .. } => "no session runs".to_string(),
+                        Attempt::Verified { .. } => "the backend answered a proved 'not adopted': no session runs, or it refused this adopter".to_string(),
                         Attempt::Unverified(reason) => reason,
                     }
                 ));

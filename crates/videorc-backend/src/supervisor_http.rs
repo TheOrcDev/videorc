@@ -141,32 +141,32 @@ pub(crate) fn adopt_response(
             serde_json::json!({ "error": "replayed-challenge" }),
         );
     }
-    match adopt(query.pid) {
-        Ok(adopted) => {
-            let (pid, start) = backend;
-            (
-                StatusCode::OK,
-                serde_json::json!({
-                    "adopted": adopted,
-                    "sessionRunning": supervisor_watch::session_running(),
-                    "pid": pid,
-                    "start": start,
-                    "answer": backend_proof::adopt_answer(
-                        admin_token,
-                        &query.challenge,
-                        query.pid,
-                        adopted,
-                        pid,
-                        start,
-                    ),
-                }),
-            )
-        }
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": error }),
-        ),
-    }
+    // A refusal (an adopter too old, gone, or unreadable) is final, so it is
+    // answered as a proved "not adopted" with its reason: the adopter stops at
+    // once instead of retrying a verdict that will not change.
+    let (adopted, reason) = match adopt(query.pid) {
+        Ok(adopted) => (adopted, None),
+        Err(error) => (false, Some(error)),
+    };
+    let (pid, start) = backend;
+    (
+        StatusCode::OK,
+        serde_json::json!({
+            "adopted": adopted,
+            "sessionRunning": supervisor_watch::session_running(),
+            "reason": reason,
+            "pid": pid,
+            "start": start,
+            "answer": backend_proof::adopt_answer(
+                admin_token,
+                &query.challenge,
+                query.pid,
+                adopted,
+                pid,
+                start,
+            ),
+        }),
+    )
 }
 
 pub(crate) async fn adopt_handler(
@@ -264,6 +264,32 @@ mod tests {
         );
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.get("answer").is_none());
+    }
+
+    #[test]
+    fn a_refused_adopter_gets_a_proved_final_not_adopted() {
+        let c = challenge(4);
+        let proof = backend_proof::adopt_request_proof(ADMIN, &c, 900);
+        let (status, body) = adopt_response(
+            ADMIN,
+            &query(900, &c, proof),
+            |_| true,
+            |_| Err("Process 900 started before this backend.".to_string()),
+            (4242, Some(7)),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["adopted"], false);
+        assert!(body["reason"].as_str().unwrap().contains("started before"));
+        let answer = body["answer"].as_str().unwrap();
+        assert!(backend_proof::verify_adopt_answer(
+            ADMIN,
+            &c,
+            900,
+            false,
+            4242,
+            Some(7),
+            answer
+        ));
     }
 
     #[test]

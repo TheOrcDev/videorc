@@ -349,15 +349,21 @@ pub(crate) fn linux_stat(stat: &str) -> UnixProcess {
 /// This backend's own kernel start time (the identity the token-free
 /// proofs bind to, `crate::supervisor_http`); `None` where it can't be read
 /// (Windows has the process handle instead).
+/// Read once, at the first ask (the bootstrap's), so every proof and the
+/// `READY` line name the same identity: a later transient read failure must
+/// never make this backend disown itself.
 pub(crate) fn own_start() -> Option<u64> {
-    #[cfg(unix)]
-    {
-        unix_look(std::process::id()).start()
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    static OWN_START: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OWN_START.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            unix_look(std::process::id()).start()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
 }
 
 #[cfg(unix)]
