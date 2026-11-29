@@ -102,9 +102,10 @@ export const SCENARIOS = [
   {
     id: 'sc-banner-front',
     open: sceneTab,
+    // The click moves the banner to the front, which disables the very button the driver then waits on again.
     steps: [
       { click: { name: 'Select banner-lower-third' } },
-      { click: { name: 'Bring to front' } }
+      { click: { name: 'Bring to front' }, opt: true }
     ],
     close: []
   },
@@ -129,7 +130,9 @@ export const SCENARIOS = [
       { click: { name: 'Vertical', role: 'radio-button' }, opt: true },
       { click: { name: 'Select Highlight' } }
     ],
-    close: [{ cmd: ['gallery-seed-vertical-stream', { on: false }], wait: 1500 }]
+    close: [{ cmd: ['gallery-seed-vertical-stream', { on: false }], wait: 1500 }],
+    // Also when a step above threw: a vertical stream left armed would change every later state.
+    finally: [{ cmd: ['gallery-seed-vertical-stream', { on: false }] }]
   },
   // The Scene actions menu, walked with arrows (WAI-ARIA menu pattern).
   {
@@ -624,6 +627,23 @@ export const ROWS = [
     label: '^Top left$',
     role: 'button'
   },
+  // P513: the "Overlays on" segmented control, seen with a vertical stream armed (the same state as P595).
+  ...['Horizontal', 'Vertical'].map((word) => ({
+    row: 'P513',
+    title: `"Overlays on" segmented control: ${word}`,
+    kind: 'control',
+    states: ['sc-vertical-snap'],
+    label: `^${word}$`,
+    role: 'radio-button'
+  })),
+  {
+    row: 'P513',
+    title: '"Overlays on" segmented control: the group',
+    kind: 'text',
+    states: ['sc-vertical-snap'],
+    label: '^Overlays on$',
+    role: 'radio-group'
+  },
   {
     row: 'P607',
     title: 'Banner order: "Send to back" (the banner is at the front)',
@@ -634,11 +654,24 @@ export const ROWS = [
   },
   {
     row: 'P607',
-    title: 'Banner order: "Bring to front" present and disabled at the front',
+    title:
+      'Banner order: "Bring to front" disabled at the front, with its reason as the description',
     kind: 'text',
     states: ['sc-banner-front'],
     label: '^Bring to front$',
-    role: 'button'
+    role: 'button',
+    disabled: true,
+    description: '^This banner is already in front\\.$'
+  },
+  {
+    row: 'P607',
+    title: 'Banner order: "Send to back" disabled at the back, with its reason as the description',
+    kind: 'text',
+    states: ['sc-src-banner'],
+    label: '^Send to back$',
+    role: 'button',
+    disabled: true,
+    description: '^This banner is already at the back\\.$'
   },
   ...['Off', '10 s', '30 s', '1 min', '5 min'].map((word) => ({
     row: 'P608',

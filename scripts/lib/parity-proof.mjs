@@ -100,6 +100,8 @@ export function collectNodes(tree) {
       focused: node.focused === true,
       // The tree reports `enabled: false` for a disabled control (a dump from before 2026-11-29 said enabled for all).
       enabled: node.enabled !== false,
+      // What a screen reader reads after the name (a disabled button's reason, for one).
+      description: node.description ?? '',
       depth
     })
     for (const child of node.children ?? []) walk(child, depth + 1)
@@ -222,6 +224,18 @@ export function buildVerdicts({ rows, readState }) {
     }
     if (!found) reasons.push('no node with this name in the tree')
     else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
+    // A row may also name the description the node must carry and whether it must be disabled (P607: a disabled
+    // button says why, to a screen reader, not only on hover).
+    if (
+      found &&
+      spec.description &&
+      !new RegExp(spec.description).test(found.node.description ?? '')
+    ) {
+      reasons.push('node has no matching description')
+    }
+    if (found && spec.disabled === true && found.node.enabled !== false) {
+      reasons.push('node is not disabled')
+    }
 
     let tab = 'n/a'
     if (spec.kind === 'menu-item') {

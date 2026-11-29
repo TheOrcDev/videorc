@@ -297,7 +297,11 @@ impl ScenePage {
             .disabled(banner.in_front || blocked)
             .on_click(cx.listener(|this, _, _, cx| this.move_selected_banner(true, cx)));
         if banner.in_front {
-            front = front.tooltip(inspector_copy::BANNER_IN_FRONT_REASON);
+            // The reason is the tooltip's words and the button's description: a
+            // screen reader or a keyboard user reaches it without hovering.
+            front = front
+                .tooltip(inspector_copy::BANNER_IN_FRONT_REASON)
+                .accessibility_description(inspector_copy::BANNER_IN_FRONT_REASON);
         }
         let mut back = Button::new("scene-banner-back")
             .label(copy::SEND_TO_BACK)
@@ -305,7 +309,9 @@ impl ScenePage {
             .disabled(banner.at_back || blocked)
             .on_click(cx.listener(|this, _, _, cx| this.move_selected_banner(false, cx)));
         if banner.at_back {
-            back = back.tooltip(inspector_copy::BANNER_AT_BACK_REASON);
+            back = back
+                .tooltip(inspector_copy::BANNER_AT_BACK_REASON)
+                .accessibility_description(inspector_copy::BANNER_AT_BACK_REASON);
         }
         section = section.child(labelled(
             copy::ORDER,
