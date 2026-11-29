@@ -76,6 +76,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "select-layout-preset",
     "select-microphone-device",
     "select-screen-device",
+    "studio-ai-consent",
     "studio-capture-configure",
     "studio-go-live",
     "studio-live-audio-hold",

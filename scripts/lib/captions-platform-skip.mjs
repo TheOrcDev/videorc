@@ -50,6 +50,24 @@ export async function captionsPlatformUnavailableReason(evalJs) {
   return captionsPlatformReasonFromProbe(await evalJs(CAPTIONS_PLATFORM_PROBE_JS))
 }
 
+/**
+ * Ask the running GPUI app (C8), which has no renderer to `eval-js` into:
+ * its `runtime-info` smoke command answers the app's platform and the app's
+ * own reason (`captions_platform_unavailable_reason`, the same rule as
+ * `captions-preflight.ts`). `command(name)` sends one smoke command. A
+ * missing field fails the probe, as an unanswered renderer probe does.
+ */
+export async function captionsPlatformUnavailableReasonGpui(command) {
+  const info = await command('runtime-info')
+  return captionsPlatformReasonFromProbe({
+    platform: info?.platform ?? null,
+    reason:
+      info && Object.hasOwn(info, 'captionsPlatformUnavailableReason')
+        ? info.captionsPlatformUnavailableReason
+        : undefined
+  })
+}
+
 /** The one SKIP line a caption smoke prints for the part it didn't run. */
 export function captionsSkipLine(smoke, part, reason) {
   if (!reason) throw new Error('A captions SKIP needs the product reason.')

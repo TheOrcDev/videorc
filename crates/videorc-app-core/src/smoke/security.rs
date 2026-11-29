@@ -171,6 +171,10 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
 /// surface) instead.
 pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notifications-state",
+    // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
+    // what Electron's smokes seed with `eval-js` before a reload
+    // (`smoke:buddy-act`).
+    "studio-ai-consent",
     // C8: the support bundle's `runtimeInfo` (platform, app, the backend
     // crash records on disk), what Electron's smokes read with `eval-js
     // window.videorc.getRuntimeInfo()` (`smoke:backend-resilience`).
