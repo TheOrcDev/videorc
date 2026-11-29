@@ -380,6 +380,66 @@ fn system_zone() -> Option<Zone> {
     zone(Zone::try_system().ok()?.iana_name()?)
 }
 
+/// `systemTimeZone`: the IANA name a new event's times are in (issue 2663):
+/// the zone [`fresh_metadata`] reads its wall clock from, so the time the
+/// dialog shows and the zone it sends agree. "UTC" when the system names no
+/// zone the bundled rules know.
+pub fn system_time_zone() -> String {
+    Zone::try_system()
+        .ok()
+        .and_then(|system| system.iana_name().map(str::to_string))
+        .filter(|name| zone(name).is_some())
+        .unwrap_or_else(|| "UTC".into())
+}
+
+/// `ScheduleStreamDialog.submit`'s values: the dialog's metadata as the
+/// backend's `EventMetadata` reads it. X is never made for kids and always
+/// has a planned end after its start (the dialog has no end field, so a
+/// start moved past the end gets the usual two hours); YouTube has neither
+/// a planned end nor a replay switch.
+pub fn submission_metadata(provider: &str, requested: &Requested) -> Value {
+    let mut values = requested.clone();
+    if provider == "x" {
+        values.made_for_kids = false;
+        let end_after_start = values
+            .planned_end_local
+            .as_deref()
+            .is_some_and(|end| !end.is_empty() && end > values.local_start.as_str());
+        if !end_after_start {
+            values.planned_end_local = Some(default_planned_end(&values.local_start));
+        }
+        values.available_for_replay = Some(values.available_for_replay.unwrap_or(true));
+    } else {
+        values.planned_end_local = None;
+        values.available_for_replay = None;
+    }
+    serde_json::to_value(values).unwrap_or(Value::Null)
+}
+
+/// The Schedule dialog's save (`state.mutate(published ? 'update' :
+/// 'saveDraft', …)`): its action and params. A draft is new only at revision
+/// 0, so only then does it name its provider; the backend fills the
+/// operation id.
+pub fn save_params(
+    provider: &str,
+    account_id: &str,
+    event_id: &str,
+    expected_revision: u64,
+    published: bool,
+    metadata: Value,
+) -> (&'static str, Value) {
+    let mut params = json!({
+        "eventId": event_id,
+        "expectedRevision": expected_revision,
+        "accountId": account_id,
+        "metadata": metadata,
+    });
+    if !published && expected_revision == 0 {
+        params["provider"] = json!(provider);
+    }
+    (if published { "update" } else { "saveDraft" }, params)
+}
+
 /// Where a wall time falls in a zone, in seconds east of UTC.
 enum WallOffsets {
     Once(i32),
@@ -840,6 +900,91 @@ pub fn select_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 2663: the backend's `EventMetadata` denies unknown fields and
+    /// needs every one it names, so the dialog sends all of them, a real
+    /// zone, and the privacy chosen (never a hard-coded "public").
+    #[test]
+    fn a_submission_carries_the_whole_metadata_in_its_zone() {
+        let requested = Requested {
+            title: "Launch".into(),
+            privacy: "private".into(),
+            local_start: "2035-01-01T12:00".into(),
+            time_zone: "America/New_York".into(),
+            planned_end_local: Some("2035-01-01T14:00".into()),
+            available_for_replay: Some(true),
+            ..Requested::default()
+        };
+        let youtube = submission_metadata("youtube", &requested);
+        assert_eq!(youtube["privacy"], "private");
+        assert_eq!(youtube["timeZone"], "America/New_York");
+        assert_eq!(youtube["plannedEndLocal"], Value::Null);
+        assert_eq!(youtube["availableForReplay"], Value::Null);
+        let mut keys: Vec<_> = youtube.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "availableForReplay",
+                "description",
+                "localStart",
+                "madeForKids",
+                "offsetChoice",
+                "plannedEndLocal",
+                "privacy",
+                "thumbnailAssetId",
+                "timeZone",
+                "title"
+            ]
+        );
+
+        let x = submission_metadata(
+            "x",
+            &Requested {
+                made_for_kids: true,
+                local_start: "2035-01-01T15:00".into(),
+                ..requested.clone()
+            },
+        );
+        assert_eq!(x["madeForKids"], false);
+        assert_eq!(
+            x["plannedEndLocal"], "2035-01-01T17:00",
+            "an end before the start moves"
+        );
+        assert_eq!(x["availableForReplay"], true);
+        assert_eq!(
+            submission_metadata("x", &requested)["plannedEndLocal"],
+            "2035-01-01T14:00",
+            "an end after the start stays"
+        );
+    }
+
+    #[test]
+    fn a_new_draft_names_its_provider_and_a_published_event_updates() {
+        let (action, params) = save_params("youtube", "acc", "ev", 0, false, json!({}));
+        assert_eq!(action, "saveDraft");
+        assert_eq!(params["provider"], "youtube");
+        assert_eq!(params["eventId"], "ev");
+        assert_eq!(params["expectedRevision"], 0);
+        assert!(params.get("requested").is_none());
+
+        let (action, params) = save_params("youtube", "acc", "ev", 2, false, json!({}));
+        assert_eq!(action, "saveDraft");
+        assert!(
+            params.get("provider").is_none(),
+            "a saved draft keeps its provider"
+        );
+
+        let (action, params) = save_params("youtube", "acc", "ev", 3, true, json!({}));
+        assert_eq!(action, "update");
+        assert!(params.get("provider").is_none());
+    }
+
+    #[test]
+    fn the_system_zone_is_one_the_bundled_rules_know() {
+        let name = system_time_zone();
+        assert!(name == "UTC" || zone(&name).is_some(), "{name}");
+    }
 
     fn event(provider: &str, lifecycle: &str) -> Event {
         Event {

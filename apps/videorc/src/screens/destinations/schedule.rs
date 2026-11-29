@@ -1,9 +1,9 @@
 //! Schedule / Edit dialog (`ScheduleStreamDialog`, P860–P876).
 
 use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
-use serde_json::json;
-use videorc_app_core::livestream::scheduled::{self, Event};
+use videorc_app_core::livestream::scheduled::{self, Event, Requested};
 use videorc_app_core::livestream::scheduled_copy as copy;
+use videorc_app_core::studio::scheduled::ScheduleSubmission;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::field::Field as KitField;
@@ -16,11 +16,46 @@ use videorc_kit::tokens::text;
 use super::DestinationsPanel;
 use crate::screens::dialogs::after_open_change;
 
+/// `BroadcastInfoFields`' privacy choices, in Electron's order.
+const PRIVACY_ITEMS: [(&str, &str); 3] = [
+    ("private", "Private"),
+    ("unlisted", "Unlisted"),
+    ("public", "Public"),
+];
+
+/// `AUDIENCE_ITEMS`.
+const AUDIENCE_ITEMS: [(&str, &str); 2] = [
+    ("false", "No, not made for kids"),
+    ("true", "Yes, made for kids"),
+];
+
+/// `broadcastPrivacyHint`.
+fn privacy_hint(privacy: &str) -> &'static str {
+    match privacy {
+        "public" => "Anyone can find it on YouTube.",
+        "unlisted" => "Only people with the link can watch it on YouTube.",
+        _ => "Only you can watch it on YouTube.",
+    }
+}
+
 pub(super) struct ScheduleEditor {
     pub provider: String,
-    pub event_id: Option<String>,
-    pub revision: serde_json::Value,
+    /// Opened from an existing event (Edit), not Schedule.
+    pub editing: bool,
+    /// A new event's id is made when the dialog opens, so a retry after a
+    /// failed schedule saves the same draft instead of making another.
+    pub event_id: String,
+    pub revision: u64,
+    /// On its platform already: a save is an update.
+    pub published: bool,
     pub account_id: String,
+    /// The fields this dialog doesn't edit (zone, offset choice, thumbnail,
+    /// X's planned end and replay) as the event or a fresh one has them.
+    pub metadata: Requested,
+    pub privacy: String,
+    /// `None` until chosen: YouTube asks every stream (as Electron's
+    /// "Choose audience").
+    pub made_for_kids: Option<bool>,
     pub title: Entity<InputState>,
     pub description: Entity<TextareaState>,
     pub start: Entity<InputState>,
@@ -46,46 +81,60 @@ impl DestinationsPanel {
             .account(&provider)
             .map(|a| a.account_id.clone())
             .unwrap_or_default();
-        let (event_id, revision, account_id, title_value, description_value, start_value) =
-            if let Some(event) = &event {
-                (
-                    Some(event.id.clone()),
-                    event.revision.clone(),
-                    event
-                        .account_id
-                        .clone()
-                        .unwrap_or_else(|| default_account.clone()),
-                    event.requested.title.clone(),
-                    event.requested.description.clone(),
-                    event.requested.local_start.clone(),
-                )
-            } else {
-                let meta = scheduled::fresh_metadata(&provider, chrono::Utc::now(), "Etc/UTC");
-                (
-                    None,
-                    serde_json::Value::Null,
-                    default_account,
-                    meta.title,
-                    meta.description,
-                    meta.local_start,
-                )
-            };
+        let editing = event.is_some();
+        let (event_id, revision, published, account_id, metadata, made_for_kids) = match &event {
+            Some(event) => (
+                event.id.clone(),
+                event.revision.as_u64().unwrap_or(0),
+                event.provider_event_id.is_some(),
+                event
+                    .account_id
+                    .clone()
+                    .unwrap_or_else(|| default_account.clone()),
+                event.requested.clone(),
+                Some(event.requested.made_for_kids),
+            ),
+            None => (
+                uuid::Uuid::new_v4().to_string(),
+                0,
+                false,
+                default_account,
+                // Issue 2663: the wall clock and the zone it is in come from
+                // the same place, this computer's zone.
+                scheduled::fresh_metadata(
+                    &provider,
+                    chrono::Utc::now(),
+                    &scheduled::system_time_zone(),
+                ),
+                None,
+            ),
+        };
         title.update(cx, |input, cx| {
-            input.set_value(title_value, window, cx);
+            input.set_value(metadata.title.clone(), window, cx);
         });
         description.update(cx, |input, cx| {
-            input.set_value(description_value, window, cx);
+            input.set_value(metadata.description.clone(), window, cx);
         });
         start.update(cx, |input, cx| {
-            input.set_value(start_value, window, cx);
+            input.set_value(metadata.local_start.clone(), window, cx);
         });
+        let privacy = if metadata.privacy.is_empty() {
+            "private".to_string()
+        } else {
+            metadata.privacy.clone()
+        };
         let dialog = DialogHandle::new(false);
         dialog.open(window, cx);
         self.schedule = Some(ScheduleEditor {
             provider,
+            editing,
             event_id,
             revision,
+            published,
             account_id,
+            metadata,
+            privacy,
+            made_for_kids,
             title,
             description,
             start,
@@ -120,7 +169,7 @@ impl DestinationsPanel {
         let entity = cx.entity();
         let label = scheduled::provider_label(&editor.provider);
         let noun = scheduled::provider_noun(&editor.provider);
-        let heading = if editor.event_id.is_some() {
+        let heading = if editor.editing {
             copy::edit_title(label, noun)
         } else {
             copy::schedule_on(label)
@@ -153,7 +202,7 @@ impl DestinationsPanel {
                 .child({
                     let mut select = Select::new("schedule-account")
                         .accessibility_label("Channel")
-                        .disabled(editor.event_id.is_some() || accounts.is_empty())
+                        .disabled(editor.editing || editor.revision > 0 || accounts.is_empty())
                         .width(220.0)
                         .value(Some(SharedString::from(editor.account_id.clone())))
                         .on_change({
@@ -173,7 +222,7 @@ impl DestinationsPanel {
                     select
                 }),
         );
-        let body = body
+        let mut body = body
             .child(
                 KitField::new("schedule-title").label("Title").child(
                     Input::new("schedule-title-input", &editor.title)
@@ -189,16 +238,88 @@ impl DestinationsPanel {
                             .accessibility_label("Description")
                             .disabled(editor.saving),
                     ),
-            )
-            .child(
-                KitField::new("schedule-start")
-                    .label("Date and time")
-                    .child(
-                        Input::new("schedule-start-input", &editor.start)
-                            .accessibility_label("Date and time")
-                            .disabled(editor.saving),
-                    ),
             );
+        // X broadcasts are always public, so only YouTube asks.
+        if editor.provider != "x" {
+            body = body.child(
+                KitField::new("schedule-privacy")
+                    .label("Privacy")
+                    .description(privacy_hint(&editor.privacy))
+                    .child({
+                        let mut select = Select::new("schedule-privacy-select")
+                            .accessibility_label("Privacy")
+                            .disabled(editor.saving)
+                            .width(220.0)
+                            .value(Some(SharedString::from(editor.privacy.clone())))
+                            .on_change({
+                                let entity = entity.clone();
+                                move |value: SharedString, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(editor) = this.schedule.as_mut() {
+                                            editor.privacy = value.to_string();
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        for (value, item) in PRIVACY_ITEMS {
+                            select = select.option(value, item);
+                        }
+                        select
+                    }),
+            );
+        }
+        body = body.child(
+            KitField::new("schedule-start")
+                .label("Date and time")
+                .description(scheduled::time_zone_label(
+                    &editor.metadata.time_zone,
+                    chrono::Utc::now(),
+                ))
+                .child(
+                    Input::new("schedule-start-input", &editor.start)
+                        .accessibility_label("Date and time")
+                        .disabled(editor.saving),
+                ),
+        );
+        if editor.provider != "x" {
+            body = body.child(
+                KitField::new("schedule-audience")
+                    .label("Made for kids")
+                    .description(if editor.published {
+                        "Change audience in YouTube Studio, then refresh."
+                    } else {
+                        "YouTube asks every stream to say whether it's made for kids."
+                    })
+                    .child({
+                        let mut select = Select::new("schedule-audience-select")
+                            .accessibility_label("Made for kids")
+                            .placeholder("Choose audience")
+                            .disabled(editor.saving || editor.published)
+                            .width(220.0)
+                            .value(
+                                editor
+                                    .made_for_kids
+                                    .map(|kids| SharedString::from(kids.to_string())),
+                            )
+                            .on_change({
+                                let entity = entity.clone();
+                                move |value: SharedString, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(editor) = this.schedule.as_mut() {
+                                            editor.made_for_kids = Some(value.as_ref() == "true");
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        for (value, item) in AUDIENCE_ITEMS {
+                            select = select.option(value, item);
+                        }
+                        select
+                    }),
+            );
+        }
 
         let mut dialog = Dialog::new("schedule-stream", &editor.dialog, heading)
             .size(DialogSize::Lg)
@@ -212,7 +333,7 @@ impl DestinationsPanel {
                     .child(error.clone()),
             );
         }
-        let submit_label = if editor.event_id.is_some() {
+        let submit_label = if editor.published {
             copy::update_noun(noun)
         } else {
             copy::schedule_on(label)
@@ -248,66 +369,96 @@ impl DestinationsPanel {
                     .disabled(editor.saving)
                     .on_click({
                         let entity = entity.clone();
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| this.submit_schedule(window, cx));
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.submit_schedule(cx));
                         }
                     }),
             )
             .into_any_element()
     }
 
-    fn submit_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = &self.schedule else {
+    /// Issue 2663: the form's metadata, whole, through `saveDraft` (or
+    /// `update`) and then `schedule`, as Electron's dialog sends it.
+    fn submit_schedule(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.schedule.as_mut() else {
             return;
         };
-        let provider = editor.provider.clone();
-        let account_id = editor.account_id.clone();
         let title = editor.title.read(cx).value().to_string();
         let description = editor.description.read(cx).value().to_string();
-        let local_start = editor.start.read(cx).value().to_string();
-        let event_id = editor.event_id.clone();
-        let revision = editor.revision.clone();
-        if let Some(editor) = self.schedule.as_mut() {
-            editor.saving = true;
-            editor.error = None;
+        let audience = editor
+            .made_for_kids
+            .map(|kids| kids.to_string())
+            .unwrap_or_default();
+        if let Some(reason) = scheduled::schedule_blocked_reason(&scheduled::ScheduleForm {
+            provider: &editor.provider,
+            account_id: &editor.account_id,
+            title: &title,
+            description: &description,
+            audience: &audience,
+            // The dialog has no end field: the submission moves an end the
+            // start passed (`submission_metadata`).
+            planned_end_error: None,
+            time_error: None,
+            resolving: false,
+        }) {
+            editor.error = Some(reason);
+            cx.notify();
+            return;
         }
+        let metadata = Requested {
+            title,
+            description,
+            local_start: editor.start.read(cx).value().trim().to_string(),
+            privacy: editor.privacy.clone(),
+            made_for_kids: editor.made_for_kids.unwrap_or(false),
+            ..editor.metadata.clone()
+        };
+        let submission = ScheduleSubmission {
+            provider: editor.provider.clone(),
+            account_id: editor.account_id.clone(),
+            event_id: editor.event_id.clone(),
+            expected_revision: editor.revision,
+            published: editor.published,
+            metadata,
+        };
+        editor.saving = true;
+        editor.error = None;
         cx.notify();
         let studio = self.studio.clone();
-        let action = if event_id.is_some() {
-            "update"
-        } else {
-            "schedule"
-        };
-        let mut params = json!({
-            "provider": provider,
-            "accountId": account_id,
-            "requested": {
-                "title": title,
-                "description": description,
-                "localStart": local_start,
-                "privacy": "public",
-                "madeForKids": false,
-            },
+        let job = self.runtime.spawn(async move {
+            match studio.scheduled_submit(submission).await {
+                Ok(()) => Ok(()),
+                // The event as saved so far: a retry carries on with its
+                // revision and, once published, updates it.
+                Err(failure) => {
+                    let latest = studio.scheduled_event(&failure.event_id).await.ok();
+                    Err((failure.message, latest))
+                }
+            }
         });
-        if let Some(id) = &event_id {
-            params["eventId"] = json!(id);
-            params["expectedRevision"] = revision;
-        }
-        let _ = window;
         cx.spawn(async move |this, cx| {
-            let result = studio.scheduled_mutate(action, params).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(_) => {
-                    this.schedule = None;
-                    cx.notify();
-                }
-                Err(error) => {
-                    if let Some(editor) = this.schedule.as_mut() {
-                        editor.saving = false;
-                        editor.error = Some(error.message);
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(())) => this.schedule = None,
+                    Ok(Err((message, latest))) => {
+                        if let Some(editor) = this.schedule.as_mut() {
+                            editor.saving = false;
+                            editor.error = Some(message);
+                            if let Some(latest) = latest {
+                                editor.revision = latest.revision.as_u64().unwrap_or(0);
+                                editor.published = latest.provider_event_id.is_some();
+                            }
+                        }
                     }
-                    cx.notify();
+                    Err(_) => {
+                        if let Some(editor) = this.schedule.as_mut() {
+                            editor.saving = false;
+                            editor.error = Some(copy::RECONNECTING.to_string());
+                        }
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();

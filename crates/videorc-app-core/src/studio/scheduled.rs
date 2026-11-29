@@ -48,6 +48,26 @@ pub fn scheduled_user_error(error: &RpcError, verb: &'static str, object: &'stat
     ))
 }
 
+/// What the Schedule dialog sends. A new event gets its id when the dialog
+/// opens, so a retry after a failed schedule saves the same draft again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmission {
+    pub provider: String,
+    pub account_id: String,
+    pub event_id: String,
+    pub expected_revision: u64,
+    pub published: bool,
+    pub metadata: scheduled::Requested,
+}
+
+/// A failed submit: the form's sentence, and the event to read back for the
+/// revision a retry needs (a draft may have been saved before the failure).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmitFailure {
+    pub message: String,
+    pub event_id: String,
+}
+
 /// Upcoming's state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScheduledState {
@@ -430,6 +450,69 @@ impl<B: StudioBackend> Studio<B> {
     /// flight, or a Show's room (never the Clips ring alone).
     pub fn scheduled_go_live_locked(&self) -> bool {
         scheduled::use_for_go_live_locked(&self.snapshot().session, self.talk_show_room_open())
+    }
+
+    /// `ScheduleStreamDialog.submit(true)` (issue 2663): save the draft (or
+    /// update a published event), read it back, and schedule it on its
+    /// platform when it isn't there yet. On a failure, the event as the
+    /// backend now holds it comes back with the form's sentence, so a retry
+    /// carries on with the draft already saved instead of making another.
+    pub async fn scheduled_submit(
+        &self,
+        submission: ScheduleSubmission,
+    ) -> Result<(), ScheduleSubmitFailure> {
+        let ScheduleSubmission {
+            provider,
+            account_id,
+            event_id,
+            expected_revision,
+            published,
+            metadata,
+        } = submission;
+        let (action, params) = scheduled::save_params(
+            &provider,
+            &account_id,
+            &event_id,
+            expected_revision,
+            published,
+            scheduled::submission_metadata(&provider, &metadata),
+        );
+        let result: Result<(), RpcError> = async {
+            self.scheduled_mutate(action, params).await?;
+            let saved = self.scheduled_event(&event_id).await?;
+            if !published && saved.provider_event_id.is_none() {
+                self.scheduled_mutate(
+                    "schedule",
+                    json!({ "eventId": saved.id, "expectedRevision": saved.revision }),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        result.map_err(|error| {
+            let copy = user_error_message(
+                Failure::Rpc(&error),
+                Some(UserErrorContext {
+                    action: if published { "update" } else { "save" },
+                    object: "the event",
+                }),
+            );
+            ScheduleSubmitFailure {
+                message: error_text(&copy),
+                event_id: event_id.clone(),
+            }
+        })
+    }
+
+    /// `request('get', { eventId })`: one saved event.
+    pub async fn scheduled_event(&self, event_id: &str) -> Result<Event, RpcError> {
+        let value = self
+            .scheduled_request("get", json!({ "eventId": event_id }))
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            RpcError::new(methods::SCHEDULED_GET, "invalid-event", error.to_string())
+        })
     }
 
     /// Use for Go Live: the event on its signed-in destination, saved.
