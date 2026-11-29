@@ -210,6 +210,9 @@ const SLOT_STATE: usize = 0;
 const SLOT_FRAME_ID: usize = 8;
 const SLOT_SOURCE_SEQUENCE: usize = 16;
 const SLOT_CAPTURED_AT: usize = 24;
+/// The scene revision the frame was drawn from, 0 when unknown (revisions
+/// are millisecond stamps, never 0). Written before the frame is published.
+const SLOT_SCENE_REVISION: usize = 32;
 const SLOT_STATE_FREE: u32 = 0;
 const SLOT_STATE_WRITING: u32 = 1;
 const SLOT_STATE_READY: u32 = 2;
@@ -498,7 +501,22 @@ impl SlotWrite<'_> {
     /// `captured_at_micros` is the frame's monotonic stamp (the reader
     /// measures its age with the same clock, `now_micros`).
     pub fn publish(self, source_sequence: u64, captured_at_micros: u64) -> u64 {
+        self.publish_with_scene(source_sequence, captured_at_micros, None)
+    }
+
+    /// [`Self::publish`] with the scene revision the frame was drawn from,
+    /// which the reader hands back on its lease (the layout-intent proof
+    /// that a committed scene is on screen).
+    pub fn publish_with_scene(
+        self,
+        source_sequence: u64,
+        captured_at_micros: u64,
+        scene_revision: Option<u64>,
+    ) -> u64 {
         let layout = &self.writer.layout;
+        layout
+            .slot_u64(self.slot, SLOT_SCENE_REVISION)
+            .store(scene_revision.unwrap_or(0), Ordering::Relaxed);
         layout
             .slot_u64(self.slot, SLOT_SOURCE_SEQUENCE)
             .store(source_sequence, Ordering::Relaxed);
@@ -625,12 +643,21 @@ impl RingReader {
                     .layout
                     .slot_u64(slot, SLOT_CAPTURED_AT)
                     .load(Ordering::Relaxed);
+                let scene_revision = match self
+                    .layout
+                    .slot_u64(slot, SLOT_SCENE_REVISION)
+                    .load(Ordering::Relaxed)
+                {
+                    0 => None,
+                    revision => Some(revision),
+                };
                 return Some(LeasedFrame {
                     reader: self,
                     slot,
                     frame_id,
                     source_sequence,
                     captured_at_micros,
+                    scene_revision,
                 });
             }
             lease.store(0, Ordering::SeqCst);
@@ -646,6 +673,8 @@ pub struct LeasedFrame<'a> {
     pub frame_id: u64,
     pub source_sequence: u64,
     pub captured_at_micros: u64,
+    /// The scene revision the frame was drawn from, when the writer knew it.
+    pub scene_revision: Option<u64>,
 }
 
 impl LeasedFrame<'_> {
@@ -765,6 +794,7 @@ mod tests {
             assert_eq!(leased.frame_id, 1);
             assert_eq!(leased.source_sequence, 900);
             assert_eq!(leased.captured_at_micros, 1234);
+            assert_eq!(leased.scene_revision, None);
             assert_eq!(
                 (leased.width(), leased.height(), leased.stride()),
                 (64, 8, 256)
@@ -774,6 +804,24 @@ mod tests {
             drop(leased);
             assert_eq!(writer.reader_lease(), 0);
             assert_eq!(writer.frames_written(), 1);
+        }
+
+        #[test]
+        fn a_frame_carries_the_scene_revision_it_was_drawn_from() {
+            let mut writer = RingWriter::create(4, 64, 8, 3).unwrap();
+            let reader = RingReader::open(writer.handle()).unwrap();
+            let mut slot = writer.begin().unwrap();
+            slot.pixels_mut().fill(0x22);
+            slot.publish_with_scene(901, 10, Some(1_795_900_000_123));
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.scene_revision, Some(1_795_900_000_123));
+            drop(leased);
+            // The next frame in the same slot set, with no revision known,
+            // reads None rather than the previous frame's.
+            let mut slot = writer.begin().unwrap();
+            slot.pixels_mut().fill(0x33);
+            slot.publish(902, 20);
+            assert_eq!(reader.lease_latest().unwrap().scene_revision, None);
         }
 
         #[test]

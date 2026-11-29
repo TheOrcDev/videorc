@@ -133,6 +133,7 @@ fn failed(logger: Logger) -> Preview {
         studio: None,
         scrolled_away: false,
         smoke_slots: [None, None],
+        output: (1920, 1080),
     }
 }
 
@@ -199,13 +200,25 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
     let mut status = element.status_watch();
     let phase = status.borrow().phase;
     let mut snapshots = studio.watch();
+    let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
         // A performance check holds the picture: the watchdog stands down.
+        // The floating window follows the output's aspect
+        // (`setPreviewWindowAspectRatio`): a vertical preset makes it portrait.
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while snapshots.changed().await.is_ok() {
-                let held = super::check_holds_preview(&snapshots.borrow_and_update());
+                let (held, next) = {
+                    let snapshot = snapshots.borrow_and_update();
+                    (
+                        super::check_holds_preview(&snapshot),
+                        super::output_size(&snapshot),
+                    )
+                };
                 if this
-                    .update(cx, |preview, _| preview.set_check_hold(held))
+                    .update(cx, |preview, cx| {
+                        preview.set_check_hold(held);
+                        preview.set_output_linux(next, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -261,6 +274,7 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             studio: Some(words_studio),
             scrolled_away: false,
             smoke_slots: [None, None],
+            output,
         }
     })
 }
@@ -472,6 +486,9 @@ impl Preview {
                 native.floating = Some(handle);
                 native.attach_pending = Some(Host::Floating);
                 let _ = handle.update(cx, |_, window, _| window.refresh());
+                // `applyPreviewWindowAspect` on open: the window takes the
+                // output's aspect (a vertical preset opens it portrait).
+                self.conform_floating_linux(cx);
             }
             Err(error) => self.logger.log(
                 Level::Error,
@@ -479,6 +496,62 @@ impl Preview {
             ),
         }
         cx.notify();
+    }
+
+    /// The output's size changed (a vertical preset, a new profile): the
+    /// floating window takes its aspect, as Electron's
+    /// `preview-window:set-aspect-ratio` does.
+    pub(super) fn set_output_linux(&mut self, output: (u32, u32), cx: &mut Context<Self>) {
+        if self.output == output {
+            return;
+        }
+        self.output = output;
+        self.conform_floating_linux(cx);
+    }
+
+    /// `conformPreviewWindowToAspect`: the floating window's content takes the
+    /// output's aspect now, the width kept and the height derived, or the
+    /// display's height taken and the width derived (a vertical preset makes
+    /// a portrait window). GPUI resizes the window itself, on X11 and on
+    /// Wayland; a compositor may still answer with its own size.
+    fn conform_floating_linux(&self, cx: &mut Context<Self>) {
+        use videorc_app_core::desktop::window_frames::conform_content_to_aspect;
+        let Some(handle) = self.native.as_ref().and_then(|native| native.floating) else {
+            return;
+        };
+        let (width, height) = self.output;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let ratio = f64::from(width) / f64::from(height);
+        let planned = handle.update(cx, |_, window, cx| {
+            let viewport = window.viewport_size();
+            let content = (
+                f64::from(f32::from(viewport.width)),
+                f64::from(f32::from(viewport.height)),
+            );
+            // The most content height the display leaves: its usable height
+            // less a title bar's worth.
+            let room = window
+                .display(cx)
+                .map(|display| f64::from(f32::from(display.visible_bounds().size.height)) - 48.0)
+                .unwrap_or(0.0);
+            let size = conform_content_to_aspect(content, ratio, 0.0, room);
+            if let Some((new_width, new_height)) = size {
+                window.resize(gpui::size(px(new_width as f32), px(new_height as f32)));
+            }
+            (content, size)
+        });
+        if let Ok((content, Some(size))) = planned {
+            self.logger.log(
+                Level::Info,
+                &format!(
+                    "[preview] the Preview window takes the output's {width}x{height}: \
+                     {:.0}x{:.0} -> {:.0}x{:.0}",
+                    content.0, content.1, size.0, size.1
+                ),
+            );
+        }
     }
 
     /// Docks the preview back and closes its window (the Studio's button).
@@ -616,7 +689,13 @@ impl Render for FloatingPreview {
             .upgrade()
             .and_then(|preview| preview.read(cx).floating_words());
         let preview = self.preview.clone();
+        // The window's one node for the smoke driver's accessibility tree
+        // (a window with no named node reads as "not drawn yet" and a click
+        // into it waits forever); the video itself is not an a11y element.
         let slot = div()
+            .id("preview-window-video")
+            .role(gpui::Role::Group)
+            .aria_label("Preview")
             .size_full()
             .relative()
             .bg(hsla(DARK.video_ground))

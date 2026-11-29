@@ -512,6 +512,7 @@ impl Reader {
             let (width, height, stride) = (leased.width(), leased.height(), leased.stride());
             let captured_at_micros = leased.captured_at_micros;
             let source_sequence = leased.source_sequence;
+            let scene_revision = leased.scene_revision;
             // S4.2c: the presenter first (it only needs the slot's index and
             // answers when the server has read it), then the upload.
             #[cfg(target_os = "linux")]
@@ -631,6 +632,7 @@ impl Reader {
             // The upload's staging copy is done and the presenter no longer
             // reads the slot: it goes back to the writer.
             drop(leased);
+            let mut scene_proof: Option<(u64, f64)> = None;
             if shown && let Ok(mut t) = self.telemetry.lock() {
                 let age_ms = videorc_preview_ring::now_micros().saturating_sub(captured_at_micros)
                     as f64
@@ -643,9 +645,33 @@ impl Reader {
                 t.presented_frame_id = source_sequence;
                 t.frame_width = width;
                 t.frame_height = height;
-                t.note_commit(commit_at.unwrap_or_else(Instant::now));
+                let committed_at = commit_at.unwrap_or_else(Instant::now);
+                t.note_commit(committed_at);
                 t.note_latency(age_ms);
                 t.cpu_last_source_sequence = Some(source_sequence);
+                // The scene the frame was drawn from, as the macOS feed
+                // records it: `presentedSceneRevision`, and the
+                // layout-intent proof that a committed scene is on screen.
+                if let Some(revision) = scene_revision {
+                    t.presented_scene_revision = Some(revision);
+                    if let Some(commit) = t.last_scene_commit.as_mut()
+                        && commit.on_screen_at.is_none()
+                        && revision >= commit.revision
+                    {
+                        commit.on_screen_at = Some(committed_at);
+                        if let Some(ms) = commit.latency_ms() {
+                            scene_proof = Some((commit.revision, ms));
+                        }
+                    }
+                }
+            }
+            if let Some((revision, ms)) = scene_proof {
+                self.logger.log(
+                    Level::Info,
+                    &format!(
+                        "[preview] scene revision {revision} on screen {ms:.0} ms after its commit"
+                    ),
+                );
             }
             last_id = leased_id;
         }

@@ -56,13 +56,13 @@ const LAYOUTS = [
 ]
 
 // Plan 260 Phase 3: on the GPUI app the preview is watched in its own window
-// (macOS; it docks only into the Studio), the stored layout and canvas come
+// (macOS and Linux; it docks only into the Studio), the stored layout and canvas come
 // from `studio-scenes-state`, and the surface scene is the Studio's committed
 // scene (`preview-surface-scene-state`).
 const gpuiApp = smokeAppIsGpui()
-if (gpuiApp && process.platform !== 'darwin') {
+if (gpuiApp && process.platform !== 'darwin' && process.platform !== 'linux') {
   console.log(
-    'Layout source loop SKIP: the GPUI Preview window opens only on macOS so far, and the docked Preview hides off the Studio.'
+    'Layout source loop SKIP: the GPUI Preview window opens only on macOS and Linux so far, and the docked Preview hides off the Studio.'
   )
   process.exit(0)
 }
