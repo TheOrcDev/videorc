@@ -80,7 +80,8 @@ const { values } = parseArgs({
     camera: { type: 'boolean', default: false },
     'max-tabs': { type: 'string', default: '120' },
     'keep-private': { type: 'boolean', default: false },
-    summarize: { type: 'string' }
+    summarize: { type: 'string' },
+    overwrite: { type: 'boolean', default: false }
   }
 })
 
@@ -147,7 +148,15 @@ function writeSummary(runDir, build) {
 }
 
 if (values.summarize) {
-  writeSummary(resolve(values.summarize), values.build)
+  const dir = resolve(values.summarize)
+  // A finished run's private states are gone (their records were deleted with the summary), so a rebuilt summary
+  // would judge those lines as missing: never replace the summary a run wrote unless asked.
+  if (existsSync(join(dir, 'summary.md')) && !values.overwrite) {
+    throw new Error(
+      `${join(dir, 'summary.md')} exists; --summarize --overwrite replaces it (lines whose states were private will then read as missing).`
+    )
+  }
+  writeSummary(dir, values.build)
   process.exit(0)
 }
 

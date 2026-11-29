@@ -15,6 +15,7 @@ import {
   nodeName,
   parseHidIdleTime,
   personIsPresent,
+  radioGroupLabels,
   renderSummary,
   shiftTabExpectation,
   waitForQuiet
@@ -268,9 +269,9 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
   assert.equal(walk(['x', 'y'], { tabWalkSkipped: 'a person was there' }).tab, 'skipped')
 })
 
-test('the default row set is the 45 I18 lines, each in a scenario, and the private states are the pickers', () => {
-  assert.equal(ROWS.length, 45)
-  assert.equal(new Set(ROWS.map((row) => row.row)).size, 45)
+test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
+  assert.equal(ROWS.length, 62)
+  assert.equal(new Set(ROWS.map((row) => row.row)).size, 62)
   const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
   for (const row of ROWS) {
     assert.ok(['control', 'text'].includes(row.kind), row.row)
@@ -314,9 +315,18 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     assert.match(summary, /\| P249 \| "Open Sources" cog \| control \| studio-idle \|/)
     assert.doesNotMatch(summary, /Secret Window Title/)
     assert.equal(existsSync(join(run, 'private')), false, 'private/ is deleted with the summary')
+    // A second --summarize never replaces the summary the first wrote, unless --overwrite says so.
+    const again = spawnSync(process.execPath, [script, '--summarize', run, '--out', out], {
+      encoding: 'utf8'
+    })
+    assert.notEqual(again.status, 0)
+    assert.match(again.stderr, /summary\.md exists/)
+    execFileSync(process.execPath, [script, '--summarize', run, '--out', out, '--overwrite'], {
+      encoding: 'utf8'
+    })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 45)
+    assert.equal(rows.length, 62)
 
     const refused = spawnSync(
       process.execPath,
@@ -344,4 +354,44 @@ test('--keep-private keeps the private folder', () => {
   } finally {
     rmSync(out, { recursive: true, force: true })
   }
+})
+
+test('a radio group is one Tab stop: reaching any radio of the group counts for all of them', () => {
+  const radio = (label, depth = 2) => ({
+    role: 'radio-button',
+    label,
+    focus: true,
+    focused: false,
+    depth
+  })
+  const nodes = [
+    { role: 'radio-group', label: 'Screen framing', focus: false, focused: false, depth: 1 },
+    radio('Fill'),
+    radio('Fit'),
+    { role: 'button', label: 'Other', focus: true, focused: false, depth: 1 },
+    radio('Alone', 1)
+  ]
+  assert.deepEqual(radioGroupLabels(nodes, 1), ['Fill', 'Fit'])
+  assert.deepEqual(radioGroupLabels(nodes, 2), ['Fill', 'Fit'])
+  assert.deepEqual(radioGroupLabels(nodes, 3), ['Other'])
+  assert.deepEqual(radioGroupLabels(nodes, 4), ['Alone'])
+  const spec = {
+    row: 'P327',
+    title: 'Fill / Fit',
+    kind: 'control',
+    states: ['s'],
+    label: '^Fill$',
+    role: 'radio-button'
+  }
+  const verdict = (walk) =>
+    buildVerdicts({
+      rows: [spec],
+      readState: () => ({ nodes, result: { tabWalk: walk }, shots: allShots, private: false })
+    })[0]
+  assert.equal(
+    verdict(['button Search', 'radio-button Fit']).tab,
+    'reached',
+    'the selected radio is the stop'
+  )
+  assert.equal(verdict(['button Search', 'button Other']).tab, 'not reached')
 })

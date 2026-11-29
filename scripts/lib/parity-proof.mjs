@@ -98,6 +98,30 @@ export function flatTree(tree) {
   )
 }
 
+/**
+ * The labels of the radio buttons in the same group as `nodes[index]` (a run of sibling radio-buttons). A radio group is one
+ * Tab stop (the selected radio; arrow keys move inside it), so a walk that reached any of them reached the group.
+ */
+export function radioGroupLabels(nodes, index) {
+  const me = nodes[index]
+  if (me?.role !== 'radio-button') return [me?.label]
+  let start = index
+  while (
+    start > 0 &&
+    nodes[start - 1].role === 'radio-button' &&
+    nodes[start - 1].depth === me.depth
+  )
+    start--
+  let end = index
+  while (
+    end + 1 < nodes.length &&
+    nodes[end + 1].role === 'radio-button' &&
+    nodes[end + 1].depth === me.depth
+  )
+    end++
+  return nodes.slice(start, end + 1).map((node) => node.label)
+}
+
 /** What a Tab walk calls a stop: `role label`. */
 export function stopName(node) {
   return `${node.role} ${node.label}`.trim()
@@ -136,11 +160,11 @@ export function buildVerdicts({ rows, readState }) {
     let found = null
     for (const id of spec.states) {
       const state = readState(id)
-      const node = state?.nodes?.find(
+      const at = state?.nodes?.findIndex(
         (candidate) => rx.test(candidate.label) && (!spec.role || candidate.role === spec.role)
       )
-      if (node) {
-        found = { id, node, state }
+      if (at >= 0) {
+        found = { id, node: state.nodes[at], index: at, state }
         break
       }
     }
@@ -164,7 +188,13 @@ export function buildVerdicts({ rows, readState }) {
       if (result.tabWalkSkipped) tab = 'skipped'
       else if (!Array.isArray(walk)) tab = 'not run'
       else if (walk.length < 2 || (walk.length === 1 && walk[0] === '(none)')) tab = 'UNPROVEN'
-      else if (found && walk.some((stop) => stop.includes(found.node.label))) tab = 'reached'
+      else if (
+        found &&
+        radioGroupLabels(found.state.nodes, found.index).some((label) =>
+          walk.some((stop) => stop.includes(label))
+        )
+      )
+        tab = 'reached'
       else tab = 'not reached'
       if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
     }
