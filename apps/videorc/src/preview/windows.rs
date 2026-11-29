@@ -132,8 +132,9 @@ fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
 
 /// Starts the element on the CPU ring with its image presenter attached.
 /// A refused start leaves the slot saying the preview failed, with the
-/// reason in the log, never a silent downgrade; the Studio's scene is still
-/// committed then (`scene_follower`), as the feed would have.
+/// reason in the log, never a silent downgrade; the app's scene follower
+/// commits the Studio's scene then (`Preview::element_started`), as the
+/// feed would have.
 pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
     let PreviewSetup {
         runtime,
