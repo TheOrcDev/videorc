@@ -174,6 +174,54 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
     }
 }
 
+/// Pure coordinate pointer commands act directly on window points and never
+/// inspect the accessibility tree, so they do not wait for a non-empty tree.
+fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
+    !matches!(
+        request,
+        UiDriverRequest::Click { point: Some(_), .. } | UiDriverRequest::Drag { .. }
+    )
+}
+
+/// Dispatches pure coordinate pointer commands (`ui-click` with a point,
+/// `ui-drag`) directly on the window without consulting the accessibility tree.
+fn dispatch_coordinate_pointer(
+    request: &UiDriverRequest,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Value> {
+    match request {
+        UiDriverRequest::Click {
+            point: Some((x, y)),
+            modifiers,
+            ..
+        } => {
+            let held = modifiers_of(modifiers);
+            pointer_click(point(px(*x as f32), px(*y as f32)), held, window, cx);
+            Some(json!({ "clicked": true, "x": x, "y": y }))
+        }
+        UiDriverRequest::Drag {
+            from,
+            to,
+            steps,
+            modifiers,
+            ..
+        } => {
+            let held = modifiers_of(modifiers);
+            pointer_drag(*from, *to, *steps, held, window, cx);
+            Some(json!({
+                "dragged": true,
+                "fromX": from.0,
+                "fromY": from.1,
+                "toX": to.0,
+                "toY": to.1,
+                "steps": steps,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn attempt(request: &UiDriverRequest, cx: &mut App) -> Result<Attempt, String> {
     let shell = shell(cx)?;
     match request {
@@ -195,6 +243,11 @@ fn attempt(request: &UiDriverRequest, cx: &mut App) -> Result<Attempt, String> {
     let mut wake: Option<NativeWindow> = None;
     let outcome = handle
         .update(cx, |_, window, cx| {
+            if !needs_accessibility_tree(request) {
+                let done = dispatch_coordinate_pointer(request, window, cx)
+                    .expect("validated: coordinate pointer request");
+                return Ok(Attempt::Done(done));
+            }
             if !window.is_a11y_enabled() {
                 return Err(
                     "This app runs without accessibility (Application::new_inaccessible), so \
@@ -250,6 +303,9 @@ fn look(
             tree.visible_text(SHOWN_TEXT_LIMIT)
         ))
     };
+    if let Some(done) = dispatch_coordinate_pointer(request, window, cx) {
+        return Ok(Attempt::Done(done));
+    }
     // The window's node alone: the tree is activating but the frame that
     // builds its content has not been drawn yet (seen on X11 right after
     // launch). Wait for it, as the other commands do.
@@ -288,16 +344,11 @@ fn look(
         }
         UiDriverRequest::Click {
             selector,
-            point: at,
             via,
             modifiers,
             ..
         } => {
             let held = modifiers_of(modifiers);
-            if let Some((x, y)) = *at {
-                pointer_click(point(px(x as f32), px(y as f32)), held, window, cx);
-                return Ok(Attempt::Done(json!({ "clicked": true, "x": x, "y": y })));
-            }
             let selector = selector.as_ref().expect("validated: selector or point");
             let Some(node) = selector.find(tree) else {
                 return Ok(missing(selector));
@@ -319,23 +370,8 @@ fn look(
                 }
             }
         }
-        UiDriverRequest::Drag {
-            from,
-            to,
-            steps,
-            modifiers,
-            ..
-        } => {
-            let held = modifiers_of(modifiers);
-            pointer_drag(*from, *to, *steps, held, window, cx);
-            Ok(Attempt::Done(json!({
-                "dragged": true,
-                "fromX": from.0,
-                "fromY": from.1,
-                "toX": to.0,
-                "toY": to.1,
-                "steps": steps,
-            })))
+        UiDriverRequest::Drag { .. } => {
+            unreachable!("coordinate drags are dispatched before the tree guard")
         }
         UiDriverRequest::Focus { selector, .. } => {
             let Some(node) = selector.find(tree) else {
@@ -883,5 +919,66 @@ mod tests {
         );
         assert!(resize_params(&params(json!({"width": 50}))).is_err());
         assert!(resize_params(&params(json!({"depth": 1}))).is_err());
+    }
+
+    #[test]
+    fn coordinate_pointer_requests_do_not_require_an_accessibility_tree() {
+        let click_point = validate_ui_driver_request(
+            "ui-click",
+            json!({ "window": "preview", "x": 480, "y": 270 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&click_point));
+
+        let drag = validate_ui_driver_request(
+            "ui-drag",
+            json!({
+                "window": "preview",
+                "fromX": 100,
+                "fromY": 100,
+                "toX": 200,
+                "toY": 200
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&drag));
+
+        let click_selector = validate_ui_driver_request(
+            "ui-click",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&click_selector));
+
+        let tree = validate_ui_driver_request(
+            "ui-tree",
+            json!({ "window": "preview" }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&tree));
+
+        let find = validate_ui_driver_request(
+            "ui-find",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&find));
+
+        let focus = validate_ui_driver_request(
+            "ui-focus",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&focus));
     }
 }
