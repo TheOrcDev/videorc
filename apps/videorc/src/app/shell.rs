@@ -780,6 +780,11 @@ impl Shell {
         if self.page != page {
             self.settings
                 .update(cx, |settings, cx| settings.disarm_shortcut(cx));
+            // The Scene page's stage lets go of its selection hold (review
+            // I20), as the other pages hear `set_active(false)`.
+            if self.page == PageId::Layouts {
+                self.scene.update(cx, |scene, cx| scene.left(cx));
+            }
             self.page = page;
             self.library.update(cx, |library, cx| {
                 library.set_active(page == PageId::Library, window, cx)
