@@ -572,6 +572,8 @@ fn main() -> Result<()> {
         videorc_kit::init(cx);
         // Tab and Shift-Tab move the focus in every window (#2649).
         app::tab_focus::init(cx);
+        // Tab accepts the selected Stream Manager chat completion when open (#2725).
+        screens::stream_manager::chat::init_composer_keys(cx);
         // P1510: macOS's spelling for every text field's right-click menu.
         #[cfg(target_os = "macos")]
         videorc_kit::input::text_menu::set_spelling(Rc::new(platform::macos::spelling::MacSpelling), cx);

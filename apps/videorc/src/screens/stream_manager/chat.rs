@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, IntoElement, ScrollHandle,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, Focusable, IntoElement, KeyBinding, ScrollHandle,
+    SharedString, Subscription, Window, actions, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -123,6 +123,48 @@ impl HighlightAnchor {
 const COMPOSER_PLACEHOLDER: &str = "Message, /marker [title] or /clip…";
 const COMPOSER_PLACEHOLDER_LOCAL: &str = "/marker [title], /clip · Local commands";
 
+actions!(videorc_chat_composer, [AcceptComposerCompletion]);
+
+/// Key context set on the composer wrapper only while the completion popup is
+/// open. Paired with `Input` and bound after `app::tab_focus::init`, so `Tab`
+/// accepts the selected completion instead of leaving the composer (#2725).
+const COMPOSER_COMPLETIONS_CONTEXT: &str = "ChatComposerCompletions";
+const COMPOSER_COMPLETIONS_INPUT_PREDICATE: &str = "ChatComposerCompletions > Input";
+
+fn composer_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        "tab",
+        AcceptComposerCompletion,
+        Some(COMPOSER_COMPLETIONS_INPUT_PREDICATE),
+    )]
+}
+
+/// Binds composer completion keys. Call once after `app::tab_focus::init`.
+pub fn init_composer_keys(cx: &mut App) {
+    cx.bind_keys(composer_bindings());
+}
+
+/// Electron `chat-pane.tsx`: with completions showing, Enter accepts the
+/// selected completion only when the trimmed draft is not already that
+/// completion (case-insensitive); otherwise Enter submits the draft.
+fn should_accept_completion_on_enter(draft: &str, selected: &ComposerCompletion) -> bool {
+    !draft.trim().eq_ignore_ascii_case(selected.value)
+}
+
+fn completion_draft_value(row: &ComposerCompletion) -> Option<String> {
+    if row.value == EDIT_CHAT_COMMANDS {
+        return None;
+    }
+    if matches!(
+        row.value,
+        "/marker" | "/banner" | "/sound" | "/sidekick" | "/buddy"
+    ) {
+        Some(format!("{} ", row.value))
+    } else {
+        Some(row.value.to_string())
+    }
+}
+
 /// The chat pane: filter bar, rows, empty body and composer.
 pub struct ChatPane {
     studio: SharedStudio,
@@ -223,7 +265,10 @@ impl ChatPane {
             InputEvent::PressEnter { .. } => {
                 let draft = state.read(cx).value().to_string();
                 let completions = composer_completions(&draft);
-                if let Some(row) = completions.get(this.completion_index) {
+                if let Some(row) = completions
+                    .get(this.completion_index)
+                    .filter(|row| should_accept_completion_on_enter(&draft, row))
+                {
                     this.apply_completion(row, cx);
                 } else {
                     this.send_draft(cx);
@@ -902,21 +947,24 @@ impl ChatPane {
     }
 
     fn apply_completion(&mut self, row: &ComposerCompletion, cx: &mut Context<Self>) {
-        if row.value == EDIT_CHAT_COMMANDS {
-            // Settings → Chat commands waits on that page's driver.
-            self.completion_index = 0;
-            cx.notify();
-            return;
+        if let Some(value) = completion_draft_value(row) {
+            self.pending_draft = Some(value);
         }
-        let value = if matches!(
-            row.value,
-            "/marker" | "/banner" | "/sound" | "/sidekick" | "/buddy"
-        ) {
-            format!("{} ", row.value)
-        } else {
-            row.value.to_string()
+        self.completion_index = 0;
+        cx.notify();
+    }
+
+    fn accept_selected_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.draft.read(cx).value().to_string();
+        let completions = composer_completions(&draft);
+        let Some(row) = completions.get(self.completion_index) else {
+            return;
         };
-        self.pending_draft = Some(value);
+        if let Some(value) = completion_draft_value(row) {
+            self.pending_draft = None;
+            self.draft
+                .update(cx, |state, cx| state.set_value(&value, window, cx));
+        }
         self.completion_index = 0;
         cx.notify();
     }
@@ -1523,10 +1571,22 @@ impl Render for ChatPane {
                                 .gap(px(6.))
                                 .children(send_to)
                                 .child(
-                                    div().flex_1().min_w(px(0.)).child(
-                                        Input::new("chat-draft", &self.draft)
-                                            .accessibility_label("Message or local command"),
-                                    ),
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .when(!completions.is_empty(), |wrap| {
+                                            wrap.key_context(COMPOSER_COMPLETIONS_CONTEXT)
+                                                .on_action(cx.listener(
+                                                |this, _: &AcceptComposerCompletion, window, cx| {
+                                                    this.accept_selected_completion(window, cx);
+                                                    cx.stop_propagation();
+                                                },
+                                            ))
+                                        })
+                                        .child(
+                                            Input::new("chat-draft", &self.draft)
+                                                .accessibility_label("Message or local command"),
+                                        ),
                                 )
                                 .when(draft_len > 0, |row| {
                                     row.child(
@@ -1843,5 +1903,79 @@ mod tests {
         assert!(to_load.is_empty());
         assert!(cache.is_empty());
         assert_eq!(evicted.len(), 2);
+    }
+
+    #[test]
+    fn tab_accepts_completion_only_when_completions_context_is_active() {
+        use crate::app::tab_focus::{FocusNextControl, FocusPrevControl};
+        use gpui::{Action, KeyContext, Keymap, Keystroke};
+
+        actions!(chat_tab_test, [Indent, Outdent]);
+
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("tab", Indent, Some("Input")),
+            KeyBinding::new("shift-tab", Outdent, Some("Input")),
+        ]);
+        keymap.add_bindings(crate::app::tab_focus::bindings());
+        keymap.add_bindings(composer_bindings());
+
+        let first = |key: &'static str, stack: &[&str]| -> String {
+            let contexts: Vec<KeyContext> = stack
+                .iter()
+                .map(|ctx| KeyContext::parse(ctx).unwrap())
+                .collect();
+            let (found, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+            found
+                .first()
+                .expect("a matching binding")
+                .action()
+                .name()
+                .to_string()
+        };
+
+        // Completions open: Tab accepts the completion; Shift-Tab still leaves.
+        let open_stack = ["TabRoot", COMPOSER_COMPLETIONS_CONTEXT, "Input"];
+        assert_eq!(
+            first("tab", &open_stack),
+            AcceptComposerCompletion.name(),
+            "Tab must accept completion over tab_focus when completions are open"
+        );
+        assert_eq!(
+            first("shift-tab", &open_stack),
+            FocusPrevControl.name(),
+            "Shift-Tab must still move focus back"
+        );
+
+        // Completions closed: Tab and Shift-Tab both move focus via tab_focus.
+        let closed_stack = ["TabRoot", "Input"];
+        assert_eq!(first("tab", &closed_stack), FocusNextControl.name());
+        assert_eq!(first("shift-tab", &closed_stack), FocusPrevControl.name());
+    }
+
+    #[test]
+    fn enter_accepts_completion_only_until_draft_matches_and_completion_values_add_space_for_args()
+    {
+        let clip = ComposerCompletion {
+            value: "/clip",
+            hint: " · Save the last seconds as a clip",
+        };
+        assert!(should_accept_completion_on_enter("/cl", &clip));
+        assert!(!should_accept_completion_on_enter("/clip", &clip));
+        assert!(!should_accept_completion_on_enter("  /CLIP ", &clip));
+        assert_eq!(completion_draft_value(&clip).as_deref(), Some("/clip"));
+
+        let marker = ComposerCompletion {
+            value: "/marker",
+            hint: " [title] · Save a timeline point",
+        };
+        assert_eq!(completion_draft_value(&marker).as_deref(), Some("/marker "));
+
+        let edit = ComposerCompletion {
+            value: EDIT_CHAT_COMMANDS,
+            hint: "",
+        };
+        assert_eq!(completion_draft_value(&edit), None);
     }
 }
