@@ -314,6 +314,8 @@ test('clearLockIf removes only the lock it judged, and only under the clearer mu
     // Judged ownerless, owner written since: kept. Still ownerless: cleared.
     assert.equal(clearLockIf(s.lockPath, null), 'kept')
     rmSync(join(s.lockPath, 'owner'))
+    const old = (Date.now() - OWNERLESS_GRACE_MS - 5_000) / 1000
+    utimesSync(s.lockPath, old, old)
     assert.equal(clearLockIf(s.lockPath, null), 'cleared')
     // Nothing there.
     assert.equal(clearLockIf(s.lockPath, stale), 'gone')
@@ -431,6 +433,27 @@ test('two clearers recovering the same crashed mutex: the one that lost it never
       'clearer pid 2 1\n',
       "clearer 2's mutex stays"
     )
+  } finally {
+    s.done()
+  }
+})
+
+// The coordinator's delta read: W1 and W2 judge the same old ownerless lock;
+// W2 clears it; taker T mkdirs a fresh lock (owner not written yet); W1 then
+// takes the mutex. The fresh, ownerless lock must survive.
+test("a taker's fresh lock with no owner yet survives a clearer that judged the old one ownerless", () => {
+  const s = scratch()
+  try {
+    // T's fresh lock: just made, no owner file yet.
+    mkdirSync(s.lockPath)
+    assert.equal(clearLockIf(s.lockPath, null), 'kept')
+    assert.equal(existsSync(s.lockPath), true, "T's lock survived")
+    assert.equal(existsSync(`${s.lockPath}.clearing`), false)
+    // Once it really is past the grace with still no owner, it is cleared.
+    const past = (Date.now() - OWNERLESS_GRACE_MS - 5_000) / 1000
+    utimesSync(s.lockPath, past, past)
+    assert.equal(clearLockIf(s.lockPath, null), 'cleared')
+    assert.equal(existsSync(s.lockPath), false)
   } finally {
     s.done()
   }

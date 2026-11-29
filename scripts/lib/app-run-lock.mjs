@@ -177,13 +177,26 @@ const realFs = {
  * clearer checks the mutex is still its own (two clearers recovering the same
  * crashed mutex never both remove).
  *
- * Returns 'cleared'; 'kept' (the owner is no longer the one judged: left
- * alone); 'gone' (no lock); or 'busy' (another clearer is at it: try again).
+ * Returns 'cleared'; 'kept' (the owner is no longer the one judged, or an
+ * ownerless lock is no longer past its grace: left alone); 'gone' (no lock);
+ * or 'busy' (another clearer is at it: try again).
+ *
+ * Accepted residual: after a clearer CRASHES holding the mutex, two
+ * recoverers can interleave so that one removes a lock a taker made a moment
+ * earlier. It needs a clearer crash, two recoverers and a taker within
+ * microseconds, and the taker then fails its owner write (ENOENT) rather
+ * than two runs holding the lock.
  */
 export function clearLockIf(
   lockPath,
   expected,
-  { fs = realFs, now = Date.now, pid = process.pid, staleMs = CLEARING_STALE_MS } = {}
+  {
+    fs = realFs,
+    now = Date.now,
+    pid = process.pid,
+    staleMs = CLEARING_STALE_MS,
+    ownerlessGraceMs = OWNERLESS_GRACE_MS
+  } = {}
 ) {
   const mutex = `${lockPath}.clearing`
   const mine = `clearer pid ${pid} ${now()}\n`
@@ -206,6 +219,13 @@ export function clearLockIf(
   try {
     if (fs.ageMs(lockPath, now) === null) return 'gone'
     if (fs.read(join(lockPath, 'owner')) !== expected) return 'kept'
+    // Judged ownerless: it must still be old under the mutex. A lock a
+    // taker just made (owner not written yet) after another clearer cleared
+    // the old one reads ownerless too, but it is fresh: never remove it.
+    if (expected === null) {
+      const age = fs.ageMs(lockPath, now)
+      if (age === null || age <= ownerlessGraceMs) return 'kept'
+    }
     if (fs.read(join(mutex, 'owner')) !== mine) return 'busy'
     fs.remove(lockPath)
     return 'cleared'
