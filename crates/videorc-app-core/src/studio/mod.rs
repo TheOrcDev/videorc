@@ -76,6 +76,7 @@ pub mod audio_levels;
 pub mod audio_mixer;
 pub mod audio_section;
 pub mod backend;
+pub mod backgrounds;
 pub mod camera_background;
 pub mod camera_background_art;
 pub mod camera_background_frames;
@@ -578,6 +579,8 @@ pub struct StudioSnapshot {
     /// The Output page's performance check: its state, the rung it is on,
     /// and the hold a check this app started puts on the ring and preview.
     pub performance: performance_check::PerformanceView,
+    /// The persisted 10-slot background library (`videorc.backgroundAssets`).
+    pub background_registry: crate::assets::background_registry::BackgroundAssetRegistry,
 }
 
 /// What a start did.
@@ -742,6 +745,11 @@ struct Inner {
     capture: CaptureMemory,
     /// The other settings views, read again only when the cache changed.
     views: Option<(u64, StudioSettings, UiFamilies)>,
+    /// Reconciled `videorc.backgroundAssets`, cached per settings generation.
+    backgrounds: Option<(
+        u64,
+        crate::assets::background_registry::BackgroundAssetRegistry,
+    )>,
     finalization: Option<RecordingFinalizationEvent>,
     last_error: Option<String>,
     /// The destinations the last livestream start went to (the Go live
@@ -1099,6 +1107,7 @@ impl<B: StudioBackend> Studio<B> {
             settings_retry_due: None,
             capture: CaptureMemory::new(config.clock),
             views: None,
+            backgrounds: None,
             finalization: None,
             last_error: None,
             live_streaming: None,
@@ -3385,6 +3394,7 @@ impl<B: StudioBackend> Studio<B> {
             scene_edit_mode: inner.scene_edit_mode,
             banners_revision: inner.banners_revision,
             performance: inner.performance.clone(),
+            background_registry: inner.background_registry(),
         }
     }
 }
