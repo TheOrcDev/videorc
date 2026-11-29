@@ -643,7 +643,15 @@ impl<B: StudioBackend> Studio<B> {
             "recordStart" => match self.start_recording().await {
                 StartOutcome::Started => accepted(),
                 StartOutcome::Busy => refused(copy::ALREADY_RUNNING),
-                StartOutcome::Refused { .. } => refused(copy::RECORD_DID_NOT_START),
+                // `recordBlockedReason ?? recordDidNotStart`.
+                StartOutcome::Refused { .. } => refused(
+                    self.record_start_blocked_reason(
+                        SessionStartIntent::RECORD,
+                        super::StartRpc::SessionStart,
+                    )
+                    .as_deref()
+                    .unwrap_or(copy::RECORD_DID_NOT_START),
+                ),
             },
             "recordStop" | "streamStop" if !active => refused(copy::NOT_RUNNING),
             "recordStop" | "streamStop" => {

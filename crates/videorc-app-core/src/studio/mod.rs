@@ -541,6 +541,12 @@ pub struct StudioSnapshot {
     /// S1.6b part 5b: the caption service's status (`captions.status`), for
     /// the Captions row; `None` until it is read.
     pub captions_status: Option<Value>,
+    /// "Go live without captions this time" (`suppressCaptionsForSession`):
+    /// chosen in the Go Live dialog, or by an agent's `go_live` with
+    /// `withoutCaptions`, for the next start and the session it starts. The
+    /// captions runtime stays off for it; the saved switch never changes.
+    /// Off again once that session has ended.
+    pub captions_suppressed_for_session: bool,
     /// The plan as the backend last said it (`entitlements.get`, then
     /// `entitlements.updated`): the entitlement gates of Record and Go Live
     /// read it. `None` until read, which gates as Basic.
@@ -607,6 +613,14 @@ pub(crate) struct StartVia {
     /// waiting stop run (`platformLifecycleOwnerRef.current = { sessionId,
     /// streaming }` in `runStartSession`).
     pub(crate) owner: Option<Value>,
+}
+
+/// "Go live without captions this time": for the next start, then for the
+/// session that start began (by its id), so it ends with that session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptionsSkip {
+    NextStart,
+    Session(String),
 }
 
 /// S3.1a: a start on its way, and how a second caller hears its answer.
@@ -751,6 +765,8 @@ struct Inner {
     /// S1.6b part 5b: the caption service's status, and the camera's
     /// low-light compensation with its reads.
     captions_status: Option<Value>,
+    /// [`StudioSnapshot::captions_suppressed_for_session`]'s choice.
+    captions_skip: Option<CaptionsSkip>,
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
@@ -1095,6 +1111,7 @@ impl<B: StudioBackend> Studio<B> {
             source_reasons: [None, None, None],
             announced_returns: Vec::new(),
             captions_status: None,
+            captions_skip: None,
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
             system_audio_issue: None,
@@ -2170,6 +2187,69 @@ impl<B: StudioBackend> Studio<B> {
         self.start_via(intent, streaming, StartVia::default()).await
     }
 
+    /// Why a Record can't start now (`startBlockedReasonFor(RECORD_INTENT)`
+    /// over the gates the app holds), for [`Self::start_via`]. A start that
+    /// streams has Go Live's preflight for this (`go_live_preflight`); a
+    /// session that already holds the transport answers busy, as before; a
+    /// talk show's room records in the cloud, which the scene's own sources
+    /// never block.
+    pub(super) fn record_start_blocked_reason(
+        &self,
+        intent: SessionStartIntent,
+        rpc: StartRpc,
+    ) -> Option<String> {
+        if intent.stream || rpc != StartRpc::SessionStart || self.talk_show_room_open() {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        let gates = inspector::StartGates::of_snapshot(&snapshot);
+        inspector::start_blocked_reason_for(&snapshot, &gates, intent)
+            .filter(|reason| reason != start_blocked_copy::SESSION_RUNNING)
+    }
+
+    /// "Go live without captions this time" (`setSuppressCaptionsForSession`):
+    /// on for the next start and the session it begins; off clears it. The
+    /// Go Live dialog's "Continue without captions" and an agent's
+    /// `go_live` with `withoutCaptions` set it; a new Go Live check and a
+    /// cancelled dialog clear it.
+    pub fn set_captions_suppressed_for_session(&self, on: bool) {
+        let changed = {
+            let mut inner = self.lock();
+            let next = on.then_some(CaptionsSkip::NextStart);
+            let changed = inner.captions_skip != next;
+            inner.captions_skip = next;
+            changed
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    /// A start that skipped captions hands the skip to the session it began,
+    /// so it lasts that session and ends with it. A start that didn't begin
+    /// one keeps it for the retry (`retrySessionStart` sends the same start).
+    fn settle_captions_skip(&self, outcome: &StartOutcome) {
+        let settled = {
+            let mut inner = self.lock();
+            let session_id = inner
+                .session
+                .status()
+                .session_id
+                .clone()
+                .filter(|id| !id.is_empty());
+            match (&inner.captions_skip, outcome, session_id) {
+                (Some(CaptionsSkip::NextStart), StartOutcome::Started, Some(id)) => {
+                    inner.captions_skip = Some(CaptionsSkip::Session(id));
+                    true
+                }
+                _ => false,
+            }
+        };
+        if settled {
+            self.publish();
+        }
+    }
+
     /// [`Self::start`] as `via` sends it: `session.start`, with Go Live's
     /// prepared destinations for the session's platform owner, or the
     /// cloud's `cloud.show.resume` (`runStartSession`'s `rpc`).
@@ -2189,6 +2269,7 @@ impl<B: StudioBackend> Studio<B> {
         // asked for meanwhile waits and goes to the session it started.
         let (answer, joined, scene_hold) = loop {
             self.wait_for_layout_proof().await;
+            let blocked = self.record_start_blocked_reason(intent, via.rpc);
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             match in_flight.as_ref() {
                 Some(start)
@@ -2199,6 +2280,16 @@ impl<B: StudioBackend> Studio<B> {
                     break (None, Some(start.answer.clone()), None);
                 }
                 Some(_) => return StartOutcome::Busy,
+                // `startWithIntent`'s `startBlockedReasonFor(intent)`: a
+                // Record from any caller (the Studio, ⌘K, a hotkey, a phone
+                // remote, an agent) is refused with its one fix before
+                // anything starts, never sent to the backend with a scene
+                // source off.
+                None if blocked.is_some() => {
+                    return StartOutcome::Refused {
+                        message: blocked.expect("checked above"),
+                    };
+                }
                 None => {
                     // A switch minted since the wait: wait for it too.
                     let Some(hold) = self.hold_start_scene() else {
@@ -2225,6 +2316,7 @@ impl<B: StudioBackend> Studio<B> {
         // Cleared however this start ends, a dropped future included.
         let clear = ClearInFlight(&self.in_flight);
         let outcome = self.start_once(intent, streaming, via).await;
+        self.settle_captions_skip(&outcome);
         // Every other way out (refused, failed, dropped) answers the hold.
         drop(scene_hold);
         drop(clear);
@@ -3277,6 +3369,13 @@ impl<B: StudioBackend> Studio<B> {
             live_sources: inner.live_sources.view.clone(),
             source_reasons: inner.source_reasons.clone(),
             captions_status: inner.captions_status.clone(),
+            captions_suppressed_for_session: match &inner.captions_skip {
+                Some(CaptionsSkip::NextStart) => true,
+                Some(CaptionsSkip::Session(id)) => {
+                    session.is_active() && session.status().session_id.as_deref() == Some(id)
+                }
+                None => false,
+            },
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
             system_audio,

@@ -21,7 +21,9 @@ use videorc_app_core::protocol::{
 };
 use videorc_app_core::shortcuts as recorder;
 use videorc_app_core::studio::Connection;
-use videorc_app_core::studio::capture_config::{self, VIDEO_PRESETS};
+use videorc_app_core::studio::capture_config::{
+    self, VIDEO_PRESETS, pick_recording_resolution, same_size,
+};
 use videorc_app_core::studio::clips as clips_copy;
 use videorc_app_core::studio::cloud_clips::{
     self as cloud_clips, CloudClipJob, CloudClipsStatus, JobAction, Orientation,
@@ -162,41 +164,6 @@ fn preset_label(name: &str) -> String {
         }
         None => name.to_string(),
     }
-}
-
-fn same_size(a_w: u32, a_h: u32, b_w: u32, b_h: u32) -> bool {
-    a_w.max(a_h) == b_w.max(b_h) && a_w.min(a_h) == b_w.min(b_h)
-}
-
-fn pick_recording_resolution(
-    video: &videorc_app_core::protocol::VideoSettings,
-    width: u32,
-    height: u32,
-) -> Value {
-    let recording: Vec<_> = VIDEO_PRESETS
-        .iter()
-        .filter(|(preset, ..)| preset.starts_with("tutorial-") || preset.starts_with("record-"))
-        .copied()
-        .collect();
-    let standard_rate = recording.iter().any(|&(_, w, h, fps, bitrate)| {
-        same_size(w, h, video.width, video.height)
-            && fps == video.fps
-            && bitrate == video.bitrate_kbps
-    });
-    let next = recording
-        .iter()
-        .find(|&&(_, w, h, fps, _)| same_size(w, h, width, height) && fps == video.fps);
-    json!({
-        "preset": "custom",
-        "width": width,
-        "height": height,
-        "fps": video.fps,
-        "bitrateKbps": if standard_rate {
-            next.map(|(.., bitrate)| *bitrate).unwrap_or(video.bitrate_kbps)
-        } else {
-            video.bitrate_kbps
-        },
-    })
 }
 
 fn recording_preset_options(current: &str, vertical: bool) -> Vec<(String, String)> {

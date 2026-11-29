@@ -7,19 +7,15 @@ use std::sync::Arc;
 use gpui::{Context, Entity, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px};
 use gpui_base::actions::Confirm;
 use gpui_base::input::InputEvent;
-use videorc_app_core::desktop::permissions::PermissionPlatform;
 use videorc_app_core::livestream::accounts::{destination_label, platform_label};
-use videorc_app_core::livestream::captions_preflight::{self, go_live_readiness};
 use videorc_app_core::livestream::copy as dest_copy;
 use videorc_app_core::livestream::details::Privacy;
 use videorc_app_core::livestream::go_live_copy as copy;
 use videorc_app_core::livestream::go_live_privacy;
 use videorc_app_core::livestream::golive::{self, CaptionsStatus, DialogView};
-use videorc_app_core::livestream::plan;
 use videorc_app_core::livestream::targets::{self, Target};
 use videorc_app_core::shortcuts::shortcut_accelerator;
-use videorc_app_core::studio::captions_readiness::captions_platform_unavailable_reason;
-use videorc_app_core::studio::go_live::GoLiveState;
+use videorc_app_core::studio::go_live::{GoLiveState, go_live_captions_readiness};
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::StatusBadge;
 use videorc_kit::alert::{Alert, AlertVariant};
@@ -62,8 +58,6 @@ pub struct GoLiveDialog {
     description_issue: Option<String>,
     entitlement: Option<String>,
     captions: CaptionsStatus,
-    /// "Go live without captions this time".
-    suppress_captions: bool,
     /// Stream details' title and description, editing the Studio's draft.
     inputs: Option<(Entity<InputState>, Entity<TextareaState>)>,
     /// The fields took the draft's words for this opening.
@@ -119,7 +113,6 @@ impl GoLiveDialog {
             description_issue: None,
             entitlement: None,
             captions: CaptionsStatus::Hidden,
-            suppress_captions: false,
             inputs: None,
             seeded: false,
             instant_youtube: None,
@@ -168,37 +161,13 @@ impl GoLiveDialog {
             .and_then(|s| s.get("throughVideorcCloud"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let captions_enabled = capture
-            .get("captions")
-            .and_then(|c| c.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let platform = match PermissionPlatform::current() {
-            PermissionPlatform::Other => "linux",
-            _ => "darwin",
-        };
-        let platform_unavailable = captions_platform_unavailable_reason(platform);
-        let recording = plan::recording_video(capture);
-        let stream_plan = plan::go_live_plan(capture, &recording, false);
-        let output_rule = captions_preflight::session_output_readiness(
-            captions_preflight::BurnTarget::Stream,
-            capture
-                .get("recordEnabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            capture
-                .get("streamEnabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            &recording,
-            std::slice::from_ref(&stream_plan.stream_video),
-        );
-        let readiness = go_live_readiness(
-            captions_enabled,
-            self.suppress_captions,
-            None,
-            output_rule,
-            platform_unavailable,
+        // The captions as the agent's `go_live` judges them too: the
+        // preflight's capabilities and "Go live without captions", which the
+        // Studio keeps for the start and the session it begins.
+        let readiness = go_live_captions_readiness(
+            capture,
+            snapshot.captions_suppressed_for_session,
+            state.ai_capabilities.as_ref(),
         );
         let captions = golive::captions_status(&readiness);
         let gate = golive::confirm_gate(
@@ -288,7 +257,6 @@ impl GoLiveDialog {
         self.privacy_lines = privacy_lines;
         self.title_counter = title_counter;
         if !self.state.open {
-            self.suppress_captions = false;
             self.seeded = false;
         }
         if changed {
@@ -803,7 +771,7 @@ impl Render for GoLiveDialog {
                                 .variant(ButtonVariant::Outline)
                                 .on_click(move |_, _, cx| {
                                     entity.update(cx, |this, cx| {
-                                        this.suppress_captions = true;
+                                        this.studio.set_captions_suppressed_for_session(true);
                                         this.rebuild(cx);
                                     })
                                 }),

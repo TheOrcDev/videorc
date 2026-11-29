@@ -43,6 +43,51 @@ use crate::user_error::{Failure, START_THE_X_BROADCAST, user_error_message};
 /// backend sends after `x.publish` and again while it polls.
 pub const X_PLAYBACK_EVENT: &str = "streamTargets.x.playback";
 
+/// The captions' readiness read (`ai.capabilities.get`).
+pub const AI_CAPABILITIES_GET: &str = "ai.capabilities.get";
+
+/// Live captions can't run on this platform (Linux), as if "Go live without
+/// captions" were chosen for every session.
+pub fn captions_platform_unavailable() -> bool {
+    super::captions_readiness::captions_platform_unavailable_reason(
+        super::health_page::current_platform(),
+    )
+    .is_some()
+}
+
+/// A Go Live's captions as the dialog shows them and an agent's `go_live`
+/// decides on them (`decideGoLiveCaptionsReadiness`): the saved switch,
+/// "Go live without captions", this Go Live's output against the caption
+/// rules, the deployment's readiness ([`GoLiveState::ai_capabilities`]) and
+/// the platform.
+pub fn go_live_captions_readiness(
+    capture: &Value,
+    suppress_for_session: bool,
+    ai_capabilities: Option<&Value>,
+) -> crate::livestream::captions_preflight::Readiness {
+    use crate::livestream::captions_preflight::{self, BurnTarget};
+
+    let enabled = capture["captions"]["enabled"].as_bool().unwrap_or(false);
+    let recording = plan::recording_video(capture);
+    let stream_plan = plan::go_live_plan(capture, &recording, false);
+    let output_rule = captions_preflight::session_output_readiness(
+        BurnTarget::Stream,
+        capture["recordEnabled"].as_bool().unwrap_or(true),
+        capture["streamEnabled"].as_bool().unwrap_or(true),
+        &recording,
+        std::slice::from_ref(&stream_plan.stream_video),
+    );
+    captions_preflight::go_live_readiness(
+        enabled,
+        suppress_for_session,
+        ai_capabilities,
+        output_rule,
+        super::captions_readiness::captions_platform_unavailable_reason(
+            super::health_page::current_platform(),
+        ),
+    )
+}
+
 /// `streamTargets.youtube.prepare`'s quota refusal (plan 094, G5).
 pub const YOUTUBE_QUOTA_PAUSED_CODE: &str = "youtube-quota-paused";
 /// How long YouTube's ingest is waited for (`attempt < 8`, 2 s apart).
@@ -63,6 +108,10 @@ pub struct GoLiveState {
     pub excluded: Vec<String>,
     /// Destinations sent to sign in again: their row offers Check again.
     pub reconnected: Vec<String>,
+    /// `ai.capabilities.get`'s answer, asked beside the destinations' check
+    /// while Live captions are on (`runGoLivePreflight`'s `capabilities`):
+    /// the captions' readiness reads it. `None` while unknown or unread.
+    pub ai_capabilities: Option<Value>,
 }
 
 /// One prepared answer's fields (`Prepared*` in `shared/capture-state.ts`).
@@ -147,9 +196,16 @@ impl<B: StudioBackend> Studio<B> {
     /// The output check settled for what this Go Live sends; the reason it
     /// can't go live, if any (`streamOutputTopologyBlockReason`).
     pub(super) async fn settle_output_check(&self, sent: &Value) -> Option<String> {
-        let mut capture = self.snapshot().settings.capture_doc;
+        let snapshot = self.snapshot();
+        let mut capture = snapshot.settings.capture_doc;
         capture["streaming"] = sent.clone();
-        let params = plan::probe_params(&capture, false, false)?;
+        // `suppressCaptionsForSession`: captions skipped for this start (or
+        // a platform that can't caption) only pre-arm the separate leg.
+        let suppress_captions = crate::livestream::captions_preflight::suppress_for_session(
+            snapshot.captions_suppressed_for_session,
+            captions_platform_unavailable(),
+        );
+        let params = plan::probe_params(&capture, suppress_captions, false)?;
         // A check already running for this request is joined; one that
         // couldn't settle is no pass.
         match self.check_stream_output(params, false).await {
@@ -183,7 +239,9 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `runGoLivePreflight`: the output check, the details saved and
-    /// validated, every destination judged.
+    /// validated, every destination judged and, while Live captions are on,
+    /// the captions' readiness asked beside it (`ai.capabilities.get`, kept
+    /// on [`GoLiveState::ai_capabilities`]; a read that fails leaves none).
     pub(super) async fn go_live_preflight(&self, excluded: &[String]) -> Result<Preflight, String> {
         let sent = self.sent_streaming(excluded);
         if let Some(reason) = self.settle_output_check(&sent).await {
@@ -192,9 +250,19 @@ impl<B: StudioBackend> Studio<B> {
         self.save_draft_for_go_live()
             .await
             .map_err(|error| error.message)?;
-        self.validate_go_live(&sent)
-            .await
-            .map_err(|error| error.message)
+        let captions_on = self.snapshot().settings.capture.captions.enabled;
+        let (preflight, capabilities) = tokio::join!(self.validate_go_live(&sent), async {
+            if !captions_on {
+                return None;
+            }
+            self.backend
+                .captions_request(AI_CAPABILITIES_GET, json!({}))
+                .await
+                .ok()
+                .filter(Value::is_object)
+        });
+        self.edit_go_live(|state| state.ai_capabilities = capabilities);
+        preflight.map_err(|error| error.message)
     }
 
     /// `openGoLiveConfirmation`: "Checking…" from the first click; the
@@ -208,6 +276,8 @@ impl<B: StudioBackend> Studio<B> {
             self.refuse_go_live(reason);
             return;
         }
+        // "Go live without captions" belongs to one attempt.
+        self.set_captions_suppressed_for_session(false);
         self.edit_go_live(|state| {
             *state = GoLiveState {
                 pending: true,
@@ -243,11 +313,20 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    /// `startBlockedReasonFor(LIVE_INTENT)` until L7's inspector lands
-    /// (S1.6a part 5, `inspector::live_stream_blocked_reason`): the
-    /// connection's reason. A running session is refused by the start itself.
-    fn live_start_blocked_reason(&self) -> Option<String> {
-        super::connection_blocked_reason(&self.snapshot().connection).map(str::to_string)
+    /// `runGoLivePreflight`'s `startBlockedReasonFor(intent)`: the
+    /// connection, a scene source turned off, the plan's gates, a destination
+    /// not on or not ready, the recorder (`inspector::live_stream_blocked_reason`
+    /// over the gates the app holds). The dialog, an agent's `go_live` and the
+    /// cloud's Resume all ask it before anything is checked or prepared. With
+    /// a talk show's room open the room composes the stream, so the scene's
+    /// own sources never block it: only the connection does.
+    pub(super) fn live_start_blocked_reason(&self) -> Option<String> {
+        let snapshot = self.snapshot();
+        if self.talk_show_room_open() {
+            return super::connection_blocked_reason(&snapshot.connection).map(str::to_string);
+        }
+        let gates = super::inspector::StartGates::of_snapshot(&snapshot);
+        super::inspector::live_stream_blocked_reason(&snapshot, &gates)
     }
 
     /// `cancelGoLiveConfirmation`: closes it (ignored while a confirmed Go
@@ -258,6 +337,7 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         self.edit_go_live(|state| *state = GoLiveState::default());
+        self.set_captions_suppressed_for_session(false);
         if let Some(partial) = state.partial {
             self.settle_prepared_platforms(partial.streaming).await;
         }

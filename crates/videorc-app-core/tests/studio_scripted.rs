@@ -4102,8 +4102,11 @@ const ALPHA: &str = "Fixture Alpha - Alpha";
 /// old id.
 async fn window_studio() -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
     let backend = Scripted::new();
+    // A window and no camera, on a layout that shows no camera (a camera
+    // layout with Camera off can't start: `startBlockedReasonFor`).
     let config = json!({
         "recordEnabled": true,
+        "layout": {"layoutPreset": "screen-only"},
         "sources": {"windowId": ALPHA_OLD, "windowName": ALPHA, "cameraOff": true}
     });
     backend.with(|script| {
@@ -6669,4 +6672,35 @@ async fn images_background_while_disconnected_explains_reconnection() {
     assert!(layout_commits(&backend).is_empty());
     assert!(studio.snapshot().scenes.working_background.is_none());
     assert_eq!(said(&mut notices)[0].0, "Videorc is reconnecting");
+}
+
+/// I14 (review 2026-11-28): "Go live without captions" (the dialog's, or an
+/// agent's `withoutCaptions`) lasts the start it was chosen for and the
+/// session that start began, so the captions runtime stays off for it; it
+/// ends with that session (`suppressCaptionsForSession` clears once the
+/// attempted session is idle again), and a cancelled Go Live clears it.
+#[tokio::test]
+async fn a_captions_skip_lasts_the_session_it_started_and_ends_with_it() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    assert!(!studio.snapshot().captions_suppressed_for_session);
+
+    studio.set_captions_suppressed_for_session(true);
+    assert!(studio.snapshot().captions_suppressed_for_session);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert!(
+        studio.snapshot().captions_suppressed_for_session,
+        "the session the start began keeps it"
+    );
+    stop_to_idle(&studio).await;
+    assert!(
+        !studio.snapshot().captions_suppressed_for_session,
+        "it ended with that session"
+    );
+
+    studio.set_captions_suppressed_for_session(true);
+    studio.cancel_go_live().await;
+    assert!(!studio.snapshot().captions_suppressed_for_session);
 }

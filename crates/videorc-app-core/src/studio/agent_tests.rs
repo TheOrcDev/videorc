@@ -40,6 +40,7 @@ struct Recorded {
     agents_enabled: bool,
     settings: serde_json::Map<String, Value>,
     revision: u64,
+    session_starts: usize,
 }
 
 struct AgentFakeBackend {
@@ -199,6 +200,7 @@ impl StudioBackend for AgentFakeBackend {
         &self,
         _params: StartSessionParams,
     ) -> Result<RecordingStatus, RpcError> {
+        self.lock().session_starts += 1;
         self.recording_status().await
     }
 
@@ -781,4 +783,213 @@ async fn set_takeover_hide_releases_mute_before_subsequent_set_audio() {
             .iter()
             .any(|(m, p)| m == "screen.hide" && p == &json!({ "reason": "you" }))
     );
+}
+
+fn ready_event() -> BackendEvent {
+    BackendEvent::Ready(BackendConnection {
+        host: "127.0.0.1".into(),
+        port: 12345,
+        token: "tok".into(),
+        pid: 42,
+        parent_pid: None,
+    })
+}
+
+/// The fake's saved capture config with `edit` applied, before the Studio
+/// reads it.
+fn with_capture(backend: &AgentFakeBackend, edit: impl FnOnce(&mut Value)) {
+    let mut state = backend.lock();
+    let raw = state.settings[keys::CAPTURE_CONFIG]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut config: Value = serde_json::from_str(&raw).unwrap();
+    edit(&mut config);
+    state.settings.insert(
+        keys::CAPTURE_CONFIG.into(),
+        Value::String(config.to_string()),
+    );
+}
+
+fn stored_video(backend: &AgentFakeBackend) -> Value {
+    let state = backend.lock();
+    let raw = state.settings[keys::CAPTURE_CONFIG].as_str().unwrap();
+    serde_json::from_str::<Value>(raw).unwrap()["video"].clone()
+}
+
+async fn last_ack(
+    studio: &Arc<Studio<AgentFakeBackend>>,
+    backend: &AgentFakeBackend,
+    tool: &str,
+    args: Value,
+) -> AgentIntentAckParams {
+    studio
+        .run_agent_intent(intent(&format!("id-{tool}"), "agent-1", tool, args))
+        .await;
+    backend.lock().acks.last().cloned().expect("an ack")
+}
+
+/// I14 (review 2026-11-28): `update_settings` writes the size and rate as
+/// the Output page does (`pickRecordingResolution`): always `preset: custom`,
+/// so a Record after it is never refused for a preset that names another
+/// size, and a preset's own rate moves to the new size's preset rate.
+#[tokio::test]
+async fn update_settings_writes_a_custom_preset_and_the_output_pages_rate() {
+    let backend = AgentFakeBackend::new(true);
+    with_capture(&backend, |config| {
+        config["video"] = json!({ "preset": "record-4k30", "width": 3840, "height": 2160, "fps": 30, "bitrateKbps": 30000 });
+    });
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "update_settings",
+        json!({ "resolution": "1080p" }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        stored_video(&backend),
+        json!({ "preset": "custom", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000 }),
+        "record-4k30's rate was a preset's, so 1080p30's preset rate (Electron), never 10,000"
+    );
+
+    // A rate alone is a custom profile too, and the bitrate stays.
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "update_settings",
+        json!({ "frameRate": 60 }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        stored_video(&backend),
+        json!({ "preset": "custom", "width": 1920, "height": 1080, "fps": 60, "bitrateKbps": 6000 })
+    );
+
+    // A bitrate the streamer chose is kept at the new size.
+    with_capture(&backend, |config| {
+        config["video"] = json!({ "preset": "custom", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 12345 });
+    });
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "update_settings",
+        json!({ "resolution": "720p" }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        stored_video(&backend),
+        json!({ "preset": "custom", "width": 1280, "height": 720, "fps": 30, "bitrateKbps": 12345 })
+    );
+}
+
+/// I14: `start_recording` and `go_live` refuse with the start-block rule's
+/// one fix (here the scene shows a camera and Camera is off), as Electron's
+/// `recordStart` answers `recordBlockedReason`, and nothing is sent to the
+/// backend.
+#[tokio::test]
+async fn start_recording_and_go_live_answer_the_start_block_reason_and_start_nothing() {
+    use crate::studio::StartOutcome;
+    use crate::studio::inspector::{StartGates, live_stream_blocked_reason, record_blocked_reason};
+    use crate::studio::remote::copy as remote_copy;
+
+    let backend = AgentFakeBackend::new(true);
+    with_capture(&backend, |config| {
+        config["sources"]["cameraOff"] = json!(true)
+    });
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    let snapshot = studio.snapshot();
+    let gates = StartGates::of_snapshot(&snapshot);
+    let record_reason = record_blocked_reason(&snapshot, &gates).expect("Record is blocked");
+    assert!(record_reason.contains("Camera is off"), "{record_reason}");
+    let live_reason = live_stream_blocked_reason(&snapshot, &gates).expect("Go Live is blocked");
+
+    let ack = last_ack(&studio, &backend, "start_recording", json!({})).await;
+    assert!(!ack.ok);
+    assert_eq!(ack.message.as_deref(), Some(record_reason.as_str()));
+    assert_ne!(
+        ack.message.as_deref(),
+        Some(remote_copy::RECORD_DID_NOT_START)
+    );
+
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "go_live",
+        json!({ "withoutCaptions": true }),
+    )
+    .await;
+    assert!(!ack.ok);
+    assert_eq!(ack.message.as_deref(), Some(live_reason.as_str()));
+
+    // `start_via` itself refuses, so every caller (the remote lane too) gets it.
+    assert_eq!(
+        studio.start_recording().await,
+        StartOutcome::Refused {
+            message: record_reason.clone()
+        }
+    );
+    assert_eq!(
+        backend.lock().session_starts,
+        0,
+        "nothing reached session.start"
+    );
+    assert!(!studio.snapshot().session.phase.is_active());
+}
+
+/// I14: `go_live`'s captions read the preflight's capabilities (Electron's
+/// `run.capabilities`): ready captions never block, so `withoutCaptions` is
+/// never needed for them and they stay on; unknown or unavailable ones
+/// block, and `withoutCaptions` skips them for this Go Live only.
+#[test]
+fn go_live_captions_read_the_preflights_capabilities_and_skip_only_when_blocked() {
+    use crate::livestream::captions_preflight::ReadinessKind;
+    use crate::studio::agent_go_live::headless_captions;
+
+    let capture = json!({
+        "captions": { "enabled": true },
+        "recordEnabled": false,
+        "streamEnabled": true,
+        "video": { "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000 },
+    });
+    let ready = json!({ "captions": { "available": true, "preferredTransport": "realtime", "reasonCode": "ready-realtime" } });
+    let quota = json!({ "captions": { "available": false, "preferredTransport": null, "reasonCode": "captions-monthly-quota-exhausted" } });
+
+    let (shown, skip) = headless_captions(&capture, false, Some(&ready));
+    assert_eq!(
+        (shown.kind, shown.blocks_start, skip),
+        (ReadinessKind::Ready, false, false)
+    );
+    let (shown, skip) = headless_captions(&capture, true, Some(&ready));
+    assert_eq!(
+        (shown.kind, skip),
+        (ReadinessKind::Ready, false),
+        "captions that can start stay on"
+    );
+
+    let (shown, skip) = headless_captions(&capture, false, None);
+    assert!(
+        shown.blocks_start && !skip,
+        "unverified captions fail closed"
+    );
+    let (shown, skip) = headless_captions(&capture, false, Some(&quota));
+    assert!(shown.blocks_start && !skip);
+    assert!(shown.description.contains("allowance is exhausted"));
+    let (shown, skip) = headless_captions(&capture, true, Some(&quota));
+    assert_eq!(
+        (shown.kind, shown.blocks_start, skip),
+        (ReadinessKind::Skipped, false, true)
+    );
+
+    let off = json!({ "captions": { "enabled": false } });
+    let (shown, skip) = headless_captions(&off, true, None);
+    assert_eq!((shown.kind, skip), (ReadinessKind::Disabled, false));
 }
