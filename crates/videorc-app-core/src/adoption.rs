@@ -28,6 +28,8 @@ use crate::process::{BackendBootstrap, BackendProcess};
 pub const RENDEZVOUS_FILE: &str = "backend-rendezvous.json";
 /// The version the backend writes; any other is ignored.
 pub const RENDEZVOUS_VERSION: u32 = 1;
+/// The most a rendezvous file may hold (it is about 1 KiB).
+pub const RENDEZVOUS_MAX_BYTES: u64 = 64 * 1024;
 /// The adoption handshake's budget (connect, then the one request).
 const ADOPT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The backend's method (main-process credential only).
@@ -118,6 +120,77 @@ pub enum Answer {
     NoSession,
 }
 
+/// Why a rendezvous file is not read: it must be what the backend wrote,
+/// a regular file this user owns that no one else can read or write, and
+/// small. Mirrors how the backend creates it (`O_EXCL|O_NOFOLLOW`, 0600).
+/// Pure.
+pub fn untrusted_file(
+    is_file: bool,
+    owner: Option<(u32, u32)>,
+    mode: Option<u32>,
+    len: u64,
+) -> Option<String> {
+    if !is_file {
+        return Some("it is not a regular file".to_string());
+    }
+    if let Some((owner, me)) = owner
+        && owner != me
+    {
+        return Some(format!("it belongs to uid {owner}, not this user ({me})"));
+    }
+    if let Some(mode) = mode
+        && mode & 0o077 != 0
+    {
+        return Some(format!(
+            "its mode {:o} lets others read or write it",
+            mode & 0o777
+        ));
+    }
+    if len > RENDEZVOUS_MAX_BYTES {
+        return Some(format!("it is {len} bytes (limit {RENDEZVOUS_MAX_BYTES})"));
+    }
+    None
+}
+
+/// Reads the rendezvous without following a link, after checking it is the
+/// backend's own owner-only file. `Ok(None)`: there is none.
+pub fn read_rendezvous(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // The open handle's own metadata: no swap between the check and the read.
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    let (owner, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        (Some((metadata.uid(), me)), Some(metadata.mode()))
+    };
+    #[cfg(not(unix))]
+    let (owner, mode) = (None, None);
+    if let Some(reason) = untrusted_file(metadata.is_file(), owner, mode, metadata.len()) {
+        return Err(std::io::Error::other(format!("not trusted: {reason}")));
+    }
+    let mut text = String::new();
+    file.take(RENDEZVOUS_MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > RENDEZVOUS_MAX_BYTES {
+        return Err(std::io::Error::other("not trusted: it grew past its limit"));
+    }
+    Ok(Some(text))
+}
+
 /// Reads the backend's answer. Pure.
 pub fn read_answer(payload: &Value) -> Answer {
     if payload.get("adopted").and_then(Value::as_bool) == Some(true) {
@@ -135,18 +208,34 @@ pub async fn try_adopt(
     logger: &Logger,
 ) -> Option<BackendProcess> {
     let path = rendezvous_path(data_dir);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
+    // The file read and the identity probe (ps on macOS, PowerShell on
+    // Windows) block: off the async runtime.
+    let looked = {
+        let path = path.clone();
+        let records = records.to_vec();
+        tokio::task::spawn_blocking(move || {
+            read_rendezvous(&path).map(|text| {
+                text.map(|text| candidate(&text, &records, crate::ledger::probe_process))
+            })
+        })
+        .await
+    };
+    let found = match looked {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => return None,
+        Ok(Err(error)) => {
             logger.warn(format!(
                 "Could not read the backend rendezvous {}: {error}",
                 path.display()
             ));
             return None;
         }
+        Err(error) => {
+            logger.warn(format!("The rendezvous check did not finish: {error}"));
+            return None;
+        }
     };
-    let (bootstrap, identity) = match candidate(&text, records, crate::ledger::probe_process) {
+    let (bootstrap, identity) = match found {
         Ok(found) => found,
         Err(skip) => {
             logger.info(format!("No backend to adopt: {skip}."));
@@ -323,6 +412,52 @@ mod tests {
             Answer::NoSession
         );
         assert_eq!(read_answer(&json!({})), Answer::NoSession);
+    }
+
+    #[test]
+    fn only_a_small_owner_only_regular_file_of_this_user_is_trusted() {
+        assert_eq!(
+            untrusted_file(true, Some((501, 501)), Some(0o100600), 900),
+            None
+        );
+        assert!(untrusted_file(false, Some((501, 501)), Some(0o600), 900).is_some());
+        assert!(untrusted_file(true, Some((0, 501)), Some(0o600), 900).is_some());
+        assert!(untrusted_file(true, Some((501, 501)), Some(0o644), 900).is_some());
+        assert!(untrusted_file(true, Some((501, 501)), Some(0o620), 900).is_some());
+        assert!(untrusted_file(true, Some((501, 501)), Some(0o600), 70_000).is_some());
+        // Windows: no uid or mode bits (the backend's DACL protects it).
+        assert_eq!(untrusted_file(true, None, None, 900), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rendezvous_is_read_only_when_it_is_the_backends_own_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = rendezvous_path(dir.path());
+        assert_eq!(
+            read_rendezvous(&path).unwrap(),
+            None,
+            "no file is no rendezvous"
+        );
+        std::fs::write(&path, rendezvous(4242, 1)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_rendezvous(&path).unwrap().is_some());
+        // Readable by others: refused.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_rendezvous(&path).is_err());
+        // A link planted in its place: never followed.
+        std::fs::remove_file(&path).unwrap();
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, rendezvous(4242, 1)).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(read_rendezvous(&path).is_err(), "a symlink was followed");
+        // Oversized: refused.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, vec![b' '; 70_000]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_rendezvous(&path).is_err());
     }
 
     #[test]
