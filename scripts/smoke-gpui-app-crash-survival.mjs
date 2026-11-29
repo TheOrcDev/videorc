@@ -59,6 +59,15 @@ const warmupMs = number('VIDEORC_CRASH_SURVIVAL_WARMUP_MS', 6_000)
 const watchMs = number('VIDEORC_CRASH_SURVIVAL_WATCH_MS', 15_000)
 const settleMs = number('VIDEORC_CRASH_SURVIVAL_SETTLE_MS', 6_000)
 const gapBudgetMs = number('VIDEORC_CRASH_SURVIVAL_MAX_GAP_MS', 2_000)
+// How the app dies: `sigkill` (default), or `panic`, a Rust panic on the
+// app's UI thread through the debug-only `force-app-panic` smoke command; the
+// panic mode also judges S4.M2's crash record and its one bell notice.
+const crashMode = env.VIDEORC_CRASH_SURVIVAL_CRASH ?? 'sigkill'
+if (!['sigkill', 'panic'].includes(crashMode)) {
+  throw new Error(`VIDEORC_CRASH_SURVIVAL_CRASH must be sigkill or panic, not ${crashMode}`)
+}
+const APP_CRASH_TITLE = 'Videorc quit unexpectedly'
+const FORCED_PANIC = 'forced app crash via the smoke command force-app-panic'
 const maxLoad = number('VIDEORC_SMOKE_MAX_LOAD', 30)
 const ffmpegPath = env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobePath = env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
@@ -305,8 +314,27 @@ try {
   // children are left to do whatever they do.
   const backendPid = first.backend.pid
   const killedAtMs = Date.now()
-  process.kill(first.appPid, 'SIGKILL')
-  log(`SIGKILL app ${first.appPid}; watching backend ${backendPid} for ${watchMs} ms`)
+  observed.crash = { mode: crashMode }
+  if (crashMode === 'panic') {
+    try {
+      await requestSmokeCommand(first.smoke, 'force-app-panic', {}, { timeoutMs: 5_000 })
+    } catch (error) {
+      // The app may die before its answer is out.
+      observed.crash.answer = String(error?.message ?? error)
+    }
+    while (processExists(first.appPid) && Date.now() - killedAtMs < 10_000) await sleep(100)
+    observed.crash.appExitedMs = processExists(first.appPid) ? null : Date.now() - killedAtMs
+    if (observed.crash.appExitedMs == null) {
+      process.kill(first.appPid, 'SIGKILL')
+      throw new Error('the app did not die within 10 s of force-app-panic')
+    }
+    log(
+      `app ${first.appPid} panicked (gone ${observed.crash.appExitedMs} ms after the command); watching backend ${backendPid} for ${watchMs} ms`
+    )
+  } else {
+    process.kill(first.appPid, 'SIGKILL')
+    log(`SIGKILL app ${first.appPid}; watching backend ${backendPid} for ${watchMs} ms`)
+  }
   let exitedAtMs = null
   while (Date.now() - killedAtMs < watchMs) {
     if (!processExists(backendPid)) {
@@ -334,6 +362,32 @@ try {
     log(`relaunched app pid ${second.appPid}, backend pid ${second.backend.pid}`)
     observed.relaunch.backendReadyPid = second.backend.pid
     observed.relaunch.studioState = await waitForStudio(second.smoke, showsOurSession, 20_000)
+    if (crashMode === 'panic') {
+      const notices = await requestSmokeCommand(
+        second.smoke,
+        'notifications-state',
+        {},
+        { timeoutMs: 10_000 }
+      )
+      const runtime = await requestSmokeCommand(
+        second.smoke,
+        'runtime-info',
+        {},
+        { timeoutMs: 10_000 }
+      )
+      const titled = (list) =>
+        (Array.isArray(list) ? list : []).filter((entry) =>
+          JSON.stringify(entry).includes(APP_CRASH_TITLE)
+        )
+      observed.crashNotice = {
+        bellEntries: titled(notices?.entries ?? notices?.bell ?? []).length,
+        toasts: titled(notices?.toasts ?? []).length,
+        bellCount: notices?.bellCount ?? null,
+        appCrashes: (runtime?.appCrashes ?? []).length,
+        newestCrash: runtime?.appCrashes?.[0]?.message ?? null,
+        raw: notices
+      }
+    }
   } catch (error) {
     observed.relaunch.error = String(error?.message ?? error)
   }
@@ -428,6 +482,28 @@ try {
 
   observed.relaunch.connectedBackendPid = studioBackendPid(observed.relaunch.studioState)
   report.gaps = crashSurvivalGaps(observed)
+  if (crashMode === 'panic') {
+    const notice = observed.crashNotice
+    if (!notice)
+      report.gaps.push({
+        name: 'panic-notice-not-read',
+        detail: 'the relaunched app was not asked for its notices'
+      })
+    else {
+      if (notice.bellEntries !== 1)
+        report.gaps.push({
+          name: 'panic-notice-count',
+          detail: `"${APP_CRASH_TITLE}" is behind the bell ${notice.bellEntries} times, not once`
+        })
+      if (notice.toasts !== 0)
+        report.gaps.push({ name: 'panic-notice-toast', detail: 'the crash notice popped a toast' })
+      if (!String(notice.newestCrash ?? '').includes(FORCED_PANIC))
+        report.gaps.push({
+          name: 'panic-not-recorded',
+          detail: `the newest app crash record is ${JSON.stringify(notice.newestCrash)}`
+        })
+    }
+  }
   report.verdict = report.gaps.length === 0 ? 'PASS' : 'FAIL'
 } catch (error) {
   report.verdict = 'ERROR'
