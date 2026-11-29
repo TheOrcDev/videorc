@@ -36,7 +36,7 @@ use super::bridge::Mirror;
 use crate::preview::Preview;
 use crate::screens::captions::page::{CaptionsPanel, OpenPage as CaptionsOpenPage};
 use crate::screens::destinations::DestinationsPanel;
-use crate::screens::first_run::{FirstRunScreen, OpenPage as FirstRunOpenPage};
+use crate::screens::first_run::{FirstRunScreen, OpenPage as FirstRunOpenPage, ShellSurface};
 use crate::screens::go_live::GoLiveDialog;
 use crate::screens::guests::GuestsPanel;
 use crate::screens::images_sounds::{ImagesPanel, SoundsPanel};
@@ -241,6 +241,9 @@ pub struct Shell {
     /// `guestsVisible`: the Guests row shows with talk shows or a room
     /// that isn't closed (L2, plan 224 D16).
     guests_visible: Option<Entity<Mirror<bool>>>,
+    /// Witness for `first-run-state.workspaceBeforeSetup`: true if the
+    /// workspace sidebar/body was ever rendered before setup opened.
+    workspace_painted_before_setup: bool,
 }
 
 impl Shell {
@@ -481,6 +484,7 @@ impl Shell {
                 .update(cx, |setup, cx| setup.open_replay(return_to, cx));
         })
         .detach();
+        cx.observe(&first_run, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &first_run,
             window,
@@ -569,6 +573,7 @@ impl Shell {
             command_held,
             session,
             guests_visible,
+            workspace_painted_before_setup: false,
         }
     }
 
@@ -621,13 +626,21 @@ impl Shell {
         window.activate_window();
     }
 
-    /// `first-run-state` ([`FirstRunScreen::smoke_state`]).
+    /// `first-run-state` ([`FirstRunScreen::smoke_state`]), augmented with the
+    /// shell's pre-setup workspace paint witness.
     pub(crate) fn smoke_first_run_state(
         &self,
         window: &Window,
         cx: &gpui::App,
     ) -> serde_json::Value {
-        self.first_run.read(cx).smoke_state(window, cx)
+        let mut state = self.first_run.read(cx).smoke_state(window, cx);
+        if let Some(obj) = state.as_object_mut() {
+            obj.insert(
+                "workspaceBeforeSetup".to_string(),
+                serde_json::json!(self.workspace_painted_before_setup),
+            );
+        }
+        state
     }
 
     pub(crate) fn smoke_notifications(&self, cx: &gpui::App) -> serde_json::Value {
@@ -1292,7 +1305,11 @@ impl Render for Shell {
                 .text_color(hsla(t.foreground))
                 .child(self.errors.clone());
         }
-        div()
+        let first_run_surface = self.first_run.read(cx).shell_surface();
+        if first_run_surface == ShellSurface::Workspace && !self.first_run.read(cx).opened_ever() {
+            self.workspace_painted_before_setup = true;
+        }
+        let root = div()
             .size_full()
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -1333,8 +1350,93 @@ impl Render for Shell {
                     return;
                 }
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            })
-            .font_family(FONT)
+            });
+        let workspace = (first_run_surface == ShellSurface::Workspace).then(|| {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_row()
+                .child(self.sidebar(t, window, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(self.page_body(page_error, t))
+                        // State on the left, the shell's shortcuts on the right.
+                        .child(
+                            StatusBar::new()
+                                .leading(self.session_state(&status, connection, t, cx))
+                                .child(
+                                    StatusBarHint::new(
+                                        "search",
+                                        "Search",
+                                        ShortcutKeys::for_action(&super::menus::ToggleSearch),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.toggle_search(window, cx),
+                                    )),
+                                )
+                                .child({
+                                    let preview_open = !self.preview.read(cx).is_closed();
+                                    StatusBarHint::new(
+                                        "preview",
+                                        "Preview",
+                                        ShortcutKeys::for_action(&super::menus::TogglePreview),
+                                    )
+                                    .pressed(preview_open)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.preview
+                                                .update(cx, |preview, cx| preview.toggle_open(cx));
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    StatusBarHint::new(
+                                        "notes",
+                                        "Notes",
+                                        ShortcutKeys::for_action(&super::menus::ToggleNotes),
+                                    )
+                                    .pressed(crate::screens::notes::window::handle(cx).is_some())
+                                    .on_click(cx.listener(
+                                        |_, _, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(super::menus::ToggleNotes),
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    StatusBarHint::new(
+                                        "stream-manager",
+                                        "Stream Manager",
+                                        ShortcutKeys::for_action(
+                                            &super::menus::ToggleStreamManager,
+                                        ),
+                                    )
+                                    .pressed(
+                                        crate::screens::stream_manager::window::handle(cx)
+                                            .is_some(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |_, _, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(super::menus::ToggleStreamManager),
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                                )
+                                .child(self.notices.clone()),
+                        ),
+                )
+        });
+        root.font_family(FONT)
             .flex()
             .flex_col()
             .bg(hsla(t.glass_solid))
@@ -1342,100 +1444,16 @@ impl Render for Shell {
             // The window's text selection (`SelectableText`, P184): one
             // zero-sized layer, the root's first child (gpui_base's rule).
             .child(gpui_base::TextSelectionLayer)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_row()
-                    .child(self.sidebar(t, window, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .min_h(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(self.page_body(page_error, t))
-                            // State on the left, the shell's shortcuts on the right.
-                            .child(
-                                StatusBar::new()
-                                    .leading(self.session_state(&status, connection, t, cx))
-                                    .child(
-                                        StatusBarHint::new(
-                                            "search",
-                                            "Search",
-                                            ShortcutKeys::for_action(&super::menus::ToggleSearch),
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.toggle_search(window, cx)
-                                            }),
-                                        ),
-                                    )
-                                    .child({
-                                        let preview_open = !self.preview.read(cx).is_closed();
-                                        StatusBarHint::new(
-                                            "preview",
-                                            "Preview",
-                                            ShortcutKeys::for_action(&super::menus::TogglePreview),
-                                        )
-                                        .pressed(preview_open)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.preview.update(cx, |preview, cx| {
-                                                    preview.toggle_open(cx)
-                                                });
-                                            }),
-                                        )
-                                    })
-                                    .child(
-                                        StatusBarHint::new(
-                                            "notes",
-                                            "Notes",
-                                            ShortcutKeys::for_action(&super::menus::ToggleNotes),
-                                        )
-                                        .pressed(
-                                            crate::screens::notes::window::handle(cx).is_some(),
-                                        )
-                                        .on_click(
-                                            cx.listener(|_, _, window, cx| {
-                                                window.dispatch_action(
-                                                    Box::new(super::menus::ToggleNotes),
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        StatusBarHint::new(
-                                            "stream-manager",
-                                            "Stream Manager",
-                                            ShortcutKeys::for_action(
-                                                &super::menus::ToggleStreamManager,
-                                            ),
-                                        )
-                                        .pressed(
-                                            crate::screens::stream_manager::window::handle(cx)
-                                                .is_some(),
-                                        )
-                                        .on_click(
-                                            cx.listener(|_, _, window, cx| {
-                                                window.dispatch_action(
-                                                    Box::new(super::menus::ToggleStreamManager),
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                    )
-                                    .child(self.notices.clone()),
-                            ),
-                    ),
-            )
-            .child(self.palette.clone())
-            .child(self.go_live.clone())
-            .child(self.first_run.clone())
-            .child(self.dialogs.clone())
+            .children(workspace)
+            .when(first_run_surface == ShellSurface::Workspace, |shell| {
+                shell
+                    .child(self.palette.clone())
+                    .child(self.go_live.clone())
+                    .child(self.dialogs.clone())
+            })
+            .when(first_run_surface == ShellSurface::Setup, |shell| {
+                shell.child(self.first_run.clone())
+            })
             .child(self.notices.read(cx).toasts())
     }
 }
