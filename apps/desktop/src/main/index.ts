@@ -658,7 +658,12 @@ import {
   mainPumpFrameDeliveryStalled,
   mainPumpStatusCompatibilityMayPresent
 } from './native-preview-main-pump-health'
-import { initAutoUpdater, registerUpdaterIpc, updaterDiagnostics } from './updater'
+import {
+  initAutoUpdater,
+  registerUpdaterIpc,
+  setBridgeBanners,
+  updaterDiagnostics
+} from './updater'
 import {
   sanitizedChildProcessEnvironment,
   scrubReleaseAuthorityEnvironment
@@ -8826,6 +8831,9 @@ function acceptPreviewSurfaceBanners(read: () => Banner[], source: string): void
     return
   }
   previewSurfaceBanners = banners
+  // The bridge build hands an install to the GPUI app only without an HTML
+  // banner (plan 260 D17, R3).
+  setBridgeBanners(banners)
   void updateNativePreviewSurfaceBanners().catch((error) => {
     logBackend('warn', `Preview banners failed to update: ${errorMessageText(error)}`)
   })

@@ -12,8 +12,14 @@ import {
 } from './linux-update-notice'
 import { safeConsole } from './safe-console'
 import { secureIpcHandle, sendElectronEvent } from './secure-ipc'
-import { bridgeFeedSelection, UPDATE_FEED_URL_ENV, updaterFeed } from './updater-bridge'
-import type { BridgeFeedSelection } from './updater-bridge'
+import {
+  bridgeBannerHold,
+  bridgeFeedSelection,
+  UPDATE_FEED_URL_ENV,
+  updaterFeed
+} from './updater-bridge'
+import type { BridgeBannerHold, BridgeFeedSelection } from './updater-bridge'
+import { UPDATE_FEED_URLS } from './updater-mirror'
 import { createAppUpdateConfigGate } from './updater-config-file'
 import { installUpdateWithInterruptionLease } from './updater-install'
 import { createUpdaterLog } from './updater-log'
@@ -71,6 +77,21 @@ let pilotFeedActive = false
 // release's marker file makes a build the bridge; the environment does so only for
 // a rehearsal, and then reads only a feed on this computer (a loopback address).
 let bridgeFeed: BridgeFeedSelection | null = null
+// Plan 260 D17 (R3): the bridge hands an install over only once main has read its
+// banner list and it has no HTML banner. Until then the bridge build reads
+// Electron's feed like any other build (updater-bridge.ts, bridgeBannerHold).
+let bridgeHold: BridgeBannerHold = 'unknown'
+// Whether autoUpdater currently points at the GPUI app's feed.
+let bridgeFeedApplied = false
+// Whether the update on disk came from the GPUI app's feed: it never installs
+// while the install is held (an HTML banner added after the download).
+let checkingGpuiFeed = false
+let downloadedFromGpuiFeed = false
+// The background check, so the hand-over can start as soon as the hold lifts,
+// and whether that recheck waits for a check still running (the launch check,
+// held, may still be asking Electron's feed when the banner list arrives).
+let runBackgroundCheck: (() => void) | null = null
+let bridgeRecheckPending = false
 // Signed-in Windows installs: the current check moved to the pilot feed with a
 // short-lived account token. Every check starts on the public feed again.
 let accountPilotActive = false
@@ -114,8 +135,106 @@ const allowsUpdateCheck = createAppUpdateConfigGate({
 
 // The feed a check reads: the GPUI app's on the bridge build, Electron's on
 // every other build.
+// On the bridge build it follows the feed applied for the current check
+// (applyBridgeHold), so a mirror fallback in the middle of a check or a download
+// never crosses from one app's feed to the other's.
 function feedUrls(): Record<UpdateFeedRoute, string> {
-  return updaterFeed(bridgeFeed, pilotFeedActive).urls
+  return updaterFeed(bridgeFeed, pilotFeedActive, bridgeFeedApplied ? 'free' : 'held').urls
+}
+
+// A downloaded GPUI app never installs while the install is held.
+function gpuiInstallHeld(): boolean {
+  return downloadedFromGpuiFeed && bridgeHold !== 'free'
+}
+
+function syncInstallOnQuit(): void {
+  autoUpdater.autoInstallOnAppQuit = !gpuiInstallHeld()
+}
+
+// At the start of every check on the bridge build: point autoUpdater at the GPUI
+// app's feed when the install is free, back at Electron's when it is held.
+// `false` skips the check: a rehearsal (a feed on this computer) that is held
+// after it was free never falls back to videorc.com.
+function applyBridgeHold(): boolean {
+  checkingGpuiFeed = false
+  if (!bridgeFeed) {
+    return true
+  }
+  const free = bridgeHold === 'free'
+  if (free && !bridgeFeedApplied) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: bridgeFeed.urls.primary })
+    feedRoute = 'primary'
+    // The GPUI app's releases are not Electron's: a differential download would
+    // diff against the wrong blockmap.
+    autoUpdater.disableDifferentialDownload = true
+    bridgeFeedApplied = true
+    updaterLog.info(
+      `bridge build (${bridgeFeed.source}): no HTML banner, updates come from the GPUI app's feed ` +
+        `${bridgeFeed.urls.primary}${bridgeFeed.local ? ' (on this computer)' : ''}`
+    )
+  } else if (!free && bridgeFeedApplied) {
+    if (bridgeFeed.local) {
+      updaterLog.info('bridge rehearsal: held by an HTML banner; this check is skipped')
+      return false
+    }
+    autoUpdater.setFeedURL({ provider: 'generic', url: UPDATE_FEED_URLS.primary })
+    feedRoute = 'primary'
+    autoUpdater.disableDifferentialDownload = differentialDownloadDisabled
+    bridgeFeedApplied = false
+    updaterLog.info("bridge build: held by an HTML banner, back on Electron's feed")
+  }
+  checkingGpuiFeed = free
+  return true
+}
+
+/**
+ * Main's banner list (plan 260 D17, R3): the bridge build hands an install over
+ * to the GPUI app only when the list is read and has no HTML banner. `null`
+ * while it isn't known. A no-op on every build but the bridge.
+ */
+export function setBridgeBanners(banners: readonly { kind?: string }[] | null): void {
+  const next = bridgeBannerHold(banners)
+  if (next === bridgeHold) {
+    return
+  }
+  const was = bridgeHold
+  bridgeHold = next
+  syncInstallOnQuit()
+  if (!bridgeFeed) {
+    return
+  }
+  updaterLog.info(
+    next === 'free'
+      ? "bridge build: this install has no HTML banner, so it moves to the GPUI app's feed"
+      : next === 'held'
+        ? "bridge build: this install has an HTML banner, so it stays on Electron's feed"
+        : 'bridge build: the banner list is not known'
+  )
+  // The launch check ran held (the backend connects after it): check again now,
+  // or as soon as the check still running settles.
+  if (next === 'free' && was !== 'free' && runBackgroundCheck) {
+    if (shouldBackgroundRecheck(currentStatus)) {
+      runBackgroundCheck()
+    } else {
+      bridgeRecheckPending = true
+    }
+  }
+}
+
+// After a background check: the hand-over recheck that waited for it.
+function runPendingBridgeRecheck(): void {
+  if (!bridgeRecheckPending) {
+    return
+  }
+  bridgeRecheckPending = false
+  if (
+    runBackgroundCheck &&
+    bridgeHold === 'free' &&
+    !bridgeFeedApplied &&
+    shouldBackgroundRecheck(currentStatus)
+  ) {
+    runBackgroundCheck()
+  }
 }
 
 // A feed pinned in code needs no app-update.yml next to the app.
@@ -241,6 +360,10 @@ function publicFeedOutcome(error: unknown): PublicFeedOutcome {
 // then consults the pilot feed when public has nothing for it; a pilot failure
 // restores the public outcome instead of surfacing a pilot-only error.
 async function checkForUpdatesOnAllFeeds(): Promise<void> {
+  if (!applyBridgeHold()) {
+    setStatus(updateStatusFromEvent({ type: 'not-available', currentVersion: app.getVersion() }))
+    return
+  }
   leaveAccountPilotFeed()
   let publicError: unknown = null
   try {
@@ -375,6 +498,9 @@ function attachUpdaterListeners(): void {
   // A downloaded update still applies on the next natural quit even if the user
   // never clicks "Restart & install".
   autoUpdater.autoInstallOnAppQuit = true
+  // ...except a GPUI app downloaded by the bridge build while the install is now
+  // held by an HTML banner.
+  syncInstallOnQuit()
 
   autoUpdater.on('checking-for-update', () =>
     setStatus(updateStatusFromEvent({ type: 'checking' }))
@@ -389,6 +515,8 @@ function attachUpdaterListeners(): void {
     setStatus(updateStatusFromEvent({ type: 'progress', percent: progress.percent }))
   })
   autoUpdater.on('update-downloaded', (info: UpdateInfo) => {
+    downloadedFromGpuiFeed = checkingGpuiFeed
+    syncInstallOnQuit()
     setStatus(updateStatusFromEvent({ type: 'downloaded', version: info.version }))
     updaterLog.info(`${info.version} downloaded; ready to install.`)
     // Non-blocking heads-up for the background flow (the user may not be in
@@ -474,14 +602,13 @@ export function initAutoUpdater(
   }
 
   if (bridgeFeed) {
-    autoUpdater.setFeedURL({ provider: 'generic', url: bridgeFeed.urls.primary })
-    feedRoute = 'primary'
-    // The GPUI app's releases are not Electron's: a differential download would
-    // diff against the wrong blockmap.
-    autoUpdater.disableDifferentialDownload = true
+    // The feed is chosen at each check (applyBridgeHold): the GPUI app's once
+    // main has read the banner list and it has no HTML banner, Electron's until
+    // then.
     updaterLog.info(
-      `bridge build (${bridgeFeed.source}): updates come from the GPUI app's feed ` +
-        `${bridgeFeed.urls.primary}${bridgeFeed.local ? ' (on this computer)' : ''}`
+      `bridge build (${bridgeFeed.source}): hands over to the GPUI app's feed ` +
+        `${bridgeFeed.urls.primary}${bridgeFeed.local ? ' (on this computer)' : ''} ` +
+        'once this install has no HTML banner'
     )
     if (bridgeFeed.ignoredOverride) {
       updaterLog.warn(`${UPDATE_FEED_URL_ENV} is not a feed on this computer; ignored`)
@@ -522,13 +649,16 @@ export function initAutoUpdater(
   })
 
   const backgroundCheck = (): void => {
-    void checkForUpdatesOnAllFeeds().catch((error) => {
-      const message = errorMessage(error)
-      updaterLog.warn(`check failed: ${message}`)
-      setStatusFromUpdaterError(message)
-    })
+    void checkForUpdatesOnAllFeeds()
+      .catch((error) => {
+        const message = errorMessage(error)
+        updaterLog.warn(`check failed: ${message}`)
+        setStatusFromUpdaterError(message)
+      })
+      .finally(runPendingBridgeRecheck)
   }
 
+  runBackgroundCheck = backgroundCheck
   backgroundCheck()
 
   // The launch check alone misses every release shipped while the app stays
@@ -612,6 +742,12 @@ export function registerUpdaterIpc(
   // live — never interrupt a recording.
   secureIpcHandle('updates:install', async () => {
     if (!app.isPackaged || updaterConfigurationBlocked) {
+      return
+    }
+    if (gpuiInstallHeld()) {
+      updaterLog.warn(
+        'install refused: the downloaded update is the GPUI app and this install has an HTML banner'
+      )
       return
     }
     try {

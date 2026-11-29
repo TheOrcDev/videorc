@@ -28,7 +28,9 @@ export function bridgeConstants(source) {
 /**
  * Scenarios. `marker`: the release's marker file is in the app's resources.
  * `bridgeVar`: the rehearsal variable is set. `gpuiFeed`: the loopback feed
- * override points at the GPUI app's feed. `bridge`: what must happen.
+ * override points at the GPUI app's feed. `banners`: the banner list the app's
+ * main reports (plan 260 D17, R3: an HTML banner holds the hand-over; the
+ * rehearsal has no backend, so its main says it). `bridge`: what must happen.
  */
 export const SCENARIOS = {
   marker: {
@@ -58,7 +60,22 @@ export const SCENARIOS = {
     bridgeVar: true,
     gpuiFeed: false,
     bridge: false
+  },
+  'html-banner': {
+    title: 'a build with the marker and an HTML banner stays on Electron’s feed (D17, R3)',
+    marker: true,
+    bridgeVar: false,
+    gpuiFeed: true,
+    banners: [{ kind: 'html' }],
+    bridge: false
   }
+}
+
+/** The banner list a scenario's app reports: none unless it says otherwise. */
+export function scenarioBanners(name) {
+  const scenario = SCENARIOS[name]
+  if (!scenario) throw new Error(`unknown scenario ${name}`)
+  return scenario.banners ?? []
 }
 
 const feedAsks = (requests) => requests.filter((request) => /latest(-mac)?\.yml$/.test(request))

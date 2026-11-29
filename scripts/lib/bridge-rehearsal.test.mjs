@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { bridgeConstants, judge, SCENARIOS } from './bridge-rehearsal.mjs'
+import { bridgeConstants, judge, scenarioBanners, SCENARIOS } from './bridge-rehearsal.mjs'
 
 const ZIP = 'Videorc-9.9.9-mac-arm64.zip'
 const GPUI_ID = 'dev.example.gpui'
@@ -97,8 +97,15 @@ test('the scenarios cover the bridge and the three ways a build is not one', () 
       ['marker', true],
       ['rehearsal', true],
       ['plain', false],
-      ['variable-alone', false]
+      ['variable-alone', false],
+      ['html-banner', false]
     ]
   )
+  // Every scenario's app reports a banner list (the hold waits for one); only
+  // html-banner's has an HTML banner, and it is a marked build.
+  assert.deepEqual(scenarioBanners('marker'), [])
+  assert.deepEqual(scenarioBanners('html-banner'), [{ kind: 'html' }])
+  assert.equal(SCENARIOS['html-banner'].marker, true)
+  assert.throws(() => scenarioBanners('nope'), /unknown scenario/)
   assert.throws(() => judge('nope', plainRun), /unknown scenario/)
 })
