@@ -91,6 +91,8 @@ impl RenderOnce for BalancedText {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         div()
             .id(self.id)
+            .role(gpui::Role::Label)
+            .aria_label(self.text.clone())
             .w_full()
             .min_w(px(0.0))
             .when(self.centered, |outer| outer.flex().justify_center())
