@@ -11,11 +11,12 @@
 //! when the Preview notifies (its phase or mode changed), never per frame.
 
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, Pixels, Size, WeakEntity, Window, WindowControlArea,
-    canvas, div, point, prelude::*, px, size,
+    App, Bounds, Context, Entity, FontWeight, Pixels, Role, Size, WeakEntity, Window,
+    WindowControlArea, canvas, div, point, prelude::*, px, size,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
+use videorc_kit::label::static_text;
 use videorc_kit::theme::{FONT, TypeScale, hsla};
 use videorc_kit::tokens::{DARK, text};
 use videorc_preview::words;
@@ -35,6 +36,18 @@ pub const TITLE_BAR_HEIGHT: f32 = 28.;
 /// Traffic light origin centered on the 28pt bar (`window-glass.ts:182-189`).
 pub const TRAFFIC_LIGHT_X: f32 = 14.;
 pub const TRAFFIC_LIGHT_Y: f32 = 7.;
+/// Accessible title shown in the floating Preview drag strip.
+pub const TITLE_TEXT: &str = "Preview";
+/// Accessible element id and label for the floating Preview video surface
+/// (matching `preview/linux.rs` so the window always exposes named child nodes
+/// while presenting live video).
+pub const VIDEO_SLOT_ID: &str = "preview-window-video";
+pub const VIDEO_SLOT_LABEL: &str = "Preview";
+
+/// Accessible identity of the floating Preview video slot container.
+pub fn video_slot_accessibility() -> (&'static str, Role, &'static str) {
+    (VIDEO_SLOT_ID, Role::Group, VIDEO_SLOT_LABEL)
+}
 
 /// Video slot rect inside a floating Preview window of size `viewport`,
 /// sitting directly below the 28pt drag bar.
@@ -130,9 +143,13 @@ impl Render for FloatingPreview {
                     .type_scale(text::META)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla(DARK.muted_foreground))
-                    .child("Preview"),
+                    .child(static_text(TITLE_TEXT)),
             );
+        let (slot_id, slot_role, slot_label) = video_slot_accessibility();
         let slot = div()
+            .id(slot_id)
+            .role(slot_role)
+            .aria_label(slot_label)
             .flex_1()
             .w_full()
             .min_h(px(0.))
@@ -209,5 +226,15 @@ mod tests {
         let slot = video_slot_bounds(size(px(portrait.0 as f32), px(portrait.1 as f32)));
         assert_eq!(slot.origin, point(px(0.), px(28.)));
         assert_eq!(slot.size, size(px(479.), px(852.)));
+    }
+
+    #[test]
+    fn floating_preview_exposes_named_title_and_video_slot_nodes() {
+        assert_eq!(TITLE_TEXT, "Preview");
+        let _title = static_text(TITLE_TEXT);
+        assert_eq!(
+            video_slot_accessibility(),
+            ("preview-window-video", Role::Group, "Preview")
+        );
     }
 }
