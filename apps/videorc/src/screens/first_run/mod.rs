@@ -201,6 +201,16 @@ impl fr::FirstRunStore for BufStore {
     }
 }
 
+fn shell_surface_for(open: bool, auto_decided: bool, suppressed: bool) -> ShellSurface {
+    if open {
+        ShellSurface::Setup
+    } else if !auto_decided && !suppressed {
+        ShellSurface::Placeholder
+    } else {
+        ShellSurface::Workspace
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -211,6 +221,20 @@ fn now_ms() -> i64 {
 /// Shell opens Destinations or another page after setup.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenPage(pub PageId);
+
+/// What the main window shell mounts for first-run setup (matching Electron's
+/// `firstRunShellSurface` in `components/app-shell.tsx:663-684`):
+/// - `Placeholder`: solid ground while startup settings hydrate (no workspace
+///   flash before setup opens on a fresh profile).
+/// - `Setup`: full-window setup card and backdrop in place of the sidebar and
+///   page body.
+/// - `Workspace`: sidebar, active page, and status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellSurface {
+    Placeholder,
+    Setup,
+    Workspace,
+}
 
 pub struct FirstRunScreen {
     studio: Arc<AppStudio>,
@@ -375,6 +399,14 @@ impl FirstRunScreen {
     // the Windows scene follower (no captures while setup shows).
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn opened_ever(&self) -> bool {
+        self.opened_ever
+    }
+
+    pub fn shell_surface(&self) -> ShellSurface {
+        shell_surface_for(self.open, self.auto_decided, first_run_suppressed())
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) {
@@ -716,6 +748,7 @@ impl FirstRunScreen {
             "primary": primary,
             "locked": fr::replay_locked(&self.studio.snapshot().session.status),
             "backdrop": {
+                "look": self.open.then_some(backdrop_rules::LOOK),
                 "mode": mode,
                 "reason": reason,
                 "presentedFrames": presented,
@@ -2642,4 +2675,27 @@ fn destinations_body(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ShellSurface, shell_surface_for};
+
+    #[test]
+    fn shell_surface_holds_placeholder_before_hydration_and_hides_workspace_during_setup() {
+        assert_eq!(
+            shell_surface_for(false, false, false),
+            ShellSurface::Placeholder
+        );
+        assert_eq!(
+            shell_surface_for(false, false, true),
+            ShellSurface::Workspace
+        );
+        assert_eq!(shell_surface_for(true, true, false), ShellSurface::Setup);
+        assert_eq!(shell_surface_for(true, true, true), ShellSurface::Setup);
+        assert_eq!(
+            shell_surface_for(false, true, false),
+            ShellSurface::Workspace
+        );
+    }
 }

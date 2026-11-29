@@ -31,13 +31,21 @@ const rows = ['screen-recording', 'system-audio', 'microphone', 'camera'].map((i
 const cleanNotifications = () => ({ hook: true, bellCount: 0, toasts: [], entries: [] })
 const fr = (over = {}) => ({
   open: true,
+  openedEver: true,
+  workspaceBeforeSetup: false,
   mode: 'first-run',
   step: 'permissions',
   position: 1,
   count: 5,
   goal: null,
   primary: 'Continue',
-  backdrop: { mode: 'moving', reason: null, presentedFrames: 100, mountToMovingMs: 279 },
+  backdrop: {
+    look: 'polished',
+    mode: 'moving',
+    reason: null,
+    presentedFrames: 100,
+    mountToMovingMs: 279
+  },
   tone: dark,
   look: { layoutPreset: null, liveBackground: null },
   rowsReady: true,
@@ -51,21 +59,44 @@ test('the fresh permissions card passes the shared gate with real runtime readin
   const o = gpuiFirstRunObservation(
     fr(),
     { recordRaw: record },
-    { notifications: cleanNotifications(), ui: { primaryCount: 1 } }
+    { notifications: cleanNotifications(), ui: { sidebarVisible: false, primaryCount: 1 } }
   )
   const result = evaluateFirstRunSmokeStep('fresh', o)
   assert.deepEqual(result.failures, [])
   assert.equal(evaluateFirstRunSmokeStep('moving', o).pass, true)
 })
 
-test('missing primaryCount or workspace sidebar fails the gate instead of passing by constant', () => {
+test('missing or failing look, workspaceBeforeSetup, primaryCount, or sidebar fails the gate', () => {
   const openWithoutTree = gpuiFirstRunObservation(
     fr(),
     { recordRaw: record },
     { notifications: cleanNotifications() }
   )
   assert.equal(openWithoutTree.primaryCount, null)
+  assert.equal(openWithoutTree.sidebar, null)
   assert.equal(evaluateFirstRunSmokeStep('fresh', openWithoutTree).pass, false)
+
+  const sidebarLeakedWhileOpen = gpuiFirstRunObservation(
+    fr(),
+    { recordRaw: record },
+    { notifications: cleanNotifications(), ui: { sidebarVisible: true, primaryCount: 1 } }
+  )
+  assert.equal(evaluateFirstRunSmokeStep('fresh', sidebarLeakedWhileOpen).pass, false)
+
+  const workspaceFlashedBeforeSetup = gpuiFirstRunObservation(
+    fr({ workspaceBeforeSetup: true }),
+    { recordRaw: record },
+    { notifications: cleanNotifications(), ui: { sidebarVisible: false, primaryCount: 1 } }
+  )
+  assert.equal(evaluateFirstRunSmokeStep('fresh', workspaceFlashedBeforeSetup).pass, false)
+
+  const missingLookId = gpuiFirstRunObservation(
+    fr({ backdrop: { mode: 'moving', reason: null, presentedFrames: 100, mountToMovingMs: 200 } }),
+    { recordRaw: record },
+    { notifications: cleanNotifications(), ui: { sidebarVisible: false, primaryCount: 1 } }
+  )
+  assert.equal(missingLookId.look, null)
+  assert.equal(evaluateFirstRunSmokeStep('moving', missingLookId).pass, false)
 
   const closedWithoutSidebar = gpuiFirstRunObservation(
     fr({
@@ -288,26 +319,38 @@ test('passive launch-quiet catches active toasts and unknown errors behind the b
   )
 })
 
-test('GPUI observation skip catalog lists every non-observed shared-gate field', () => {
+test('GPUI observation skip catalog lists only remaining non-observed shared-gate fields', () => {
   const names = GPUI_FIRST_RUN_OBSERVATION_SKIPS.map((s) => s.name)
-  assert.deepEqual(names, [
-    'setup-hides-sidebar',
-    'workspace-before-setup',
-    'backdrop-look-id',
-    'css-backdrop-filters',
-    'webgl-context-loss',
-    'whats-new'
-  ])
+  assert.deepEqual(names, ['css-backdrop-filters', 'webgl-context-loss', 'whats-new'])
   const whatsNew = GPUI_FIRST_RUN_OBSERVATION_SKIPS.find((s) => s.name === 'whats-new')
   assert.match(whatsNew.reason, /KNOWN GAP P1433/)
 })
 
-test('frAndUiTreeAgree waits out unpainted transitions without hiding duplicate primaries', () => {
-  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 0 }), false)
-  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 1 }), true)
-  assert.equal(frAndUiTreeAgree({ open: true, primary: 'Continue' }, { primaryCount: 2 }), true)
-  assert.equal(frAndUiTreeAgree({ open: true, primary: null }, { primaryCount: 1 }), false)
-  assert.equal(frAndUiTreeAgree({ open: true, primary: null }, { primaryCount: 0 }), true)
+test('frAndUiTreeAgree waits out unpainted transitions without hiding duplicate primaries or leaked sidebar', () => {
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: 'Continue' }, { sidebarVisible: false, primaryCount: 0 }),
+    false
+  )
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: 'Continue' }, { sidebarVisible: true, primaryCount: 1 }),
+    false
+  )
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: 'Continue' }, { sidebarVisible: false, primaryCount: 1 }),
+    true
+  )
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: 'Continue' }, { sidebarVisible: false, primaryCount: 2 }),
+    true
+  )
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: null }, { sidebarVisible: false, primaryCount: 1 }),
+    false
+  )
+  assert.equal(
+    frAndUiTreeAgree({ open: true, primary: null }, { sidebarVisible: false, primaryCount: 0 }),
+    true
+  )
   assert.equal(frAndUiTreeAgree({ open: false, primary: null }, { sidebarVisible: false }), false)
   assert.equal(frAndUiTreeAgree({ open: false, primary: null }, { sidebarVisible: true }), true)
 })

@@ -15,6 +15,8 @@
 
 use std::time::Duration;
 
+/// `WELCOME_BACKDROP.look`: Liquid Chrome in its Polished look.
+pub const LOOK: &str = "polished";
 /// `WELCOME_BACKDROP.dimDark`.
 pub const DIM_DARK: f32 = 0.3;
 /// `WELCOME_BACKDROP.moreContrastDim`: what Increase Contrast adds under dark.

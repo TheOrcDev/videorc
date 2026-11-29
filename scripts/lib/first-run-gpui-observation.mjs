@@ -21,21 +21,6 @@ export const GPUI_LAUNCH_QUIET_PASSIVE_WATCH_MS = 6000
  */
 export const GPUI_FIRST_RUN_OBSERVATION_SKIPS = Object.freeze([
   {
-    name: 'setup-hides-sidebar',
-    reason:
-      'KNOWN GAP (observability): GPUI renders setup as a full-window overlay over the mounted workspace; ui-tree does not prove visual occlusion while setup is open (sidebar presence is verified from ui-tree once setup closes)'
-  },
-  {
-    name: 'workspace-before-setup',
-    reason:
-      'KNOWN GAP (observability): GPUI first-run-state exposes openedEver only, with no pre-setup paint witness for workspaceBeforeSetup'
-  },
-  {
-    name: 'backdrop-look-id',
-    reason:
-      'KNOWN GAP (observability): GPUI first-run-state does not report the backdrop look identifier (assumed polished)'
-  },
-  {
     name: 'css-backdrop-filters',
     reason:
       'Electron-only: GPUI draws backdrop tone from Rust shader uniforms (fr.tone) rather than CSS pictureFilter/posterFilter'
@@ -112,6 +97,7 @@ export function gpuiNotificationTexts(notifications, seen = []) {
 export function frAndUiTreeAgree(fr, ui) {
   if (!fr || !ui) return false
   if (fr.open === true) {
+    if (ui.sidebarVisible !== false) return false
     if (fr.primary) return typeof ui.primaryCount === 'number' && ui.primaryCount > 0
     return ui.primaryCount === 0
   }
@@ -134,11 +120,7 @@ export function gpuiFirstRunObservation(fr, stored = {}, runtime = {}) {
   const rows = (fr.rows ?? []).map((row) => row.state)
   const record = parse(stored.recordRaw ?? fr.record)
   const ui = runtime.ui ?? {}
-  const sidebar = open
-    ? false
-    : typeof ui.sidebarVisible === 'boolean'
-      ? ui.sidebarVisible
-      : null
+  const sidebar = typeof ui.sidebarVisible === 'boolean' ? ui.sidebarVisible : null
   const primaryCount = !open
     ? 0
     : typeof ui.primaryCount === 'number'
@@ -156,11 +138,12 @@ export function gpuiFirstRunObservation(fr, stored = {}, runtime = {}) {
     primary: fr.primary ?? null,
     whatsNew: false,
     whatsNewOverSetup: false,
-    workspaceBeforeSetup: false,
+    workspaceBeforeSetup:
+      typeof fr.workspaceBeforeSetup === 'boolean' ? fr.workspaceBeforeSetup : null,
     setupEver: fr.openedEver === true,
     backdrop: open ? (backdrop.mode ?? null) : null,
     reason: backdrop.reason ?? null,
-    look: open ? 'polished' : null,
+    look: open ? (backdrop.look ?? null) : null,
     mountToMovingMs: backdrop.mountToMovingMs ?? null,
     canvasCount: backdrop.presentedFrames === null || backdrop.presentedFrames === undefined ? 0 : 1,
     retainedContextsLost: !open && (backdrop.presentedFrames ?? null) === null,
