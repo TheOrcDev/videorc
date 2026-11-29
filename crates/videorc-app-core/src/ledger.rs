@@ -198,12 +198,25 @@ impl OwnedProcessLedger {
         kill_grace: Duration,
         confirm_timeout: Duration,
     ) -> Result<ReapReport> {
-        let stale: Vec<OwnedProcessRecord> = dedupe(
+        self.reap_stale_keeping(kill_grace, confirm_timeout, &[])
+    }
+
+    /// [`Self::reap_stale`], but the records of `keep` (a backend this app
+    /// adopted, S4.M1) are neither signalled nor dropped.
+    pub fn reap_stale_keeping(
+        &self,
+        kill_grace: Duration,
+        confirm_timeout: Duration,
+        keep: &[u32],
+    ) -> Result<ReapReport> {
+        let (kept, stale): (Vec<OwnedProcessRecord>, Vec<OwnedProcessRecord>) = dedupe(
             self.read()?
                 .into_iter()
                 .filter(|record| record.pid > 1 && record.pid != self.current_pid)
                 .collect(),
-        );
+        )
+        .into_iter()
+        .partition(|record| keep.contains(&record.pid));
         let mut report = ReapReport::default();
         if stale.is_empty() {
             return Ok(report);
@@ -244,8 +257,12 @@ impl OwnedProcessLedger {
         report.identity_mismatches = mismatched;
         report.unconfirmed = unprobeable.into_iter().chain(matching).collect();
         // Retain evidence unless the process is confirmed dead or the PID is
-        // confirmed to belong to someone else.
-        self.write(&report.unconfirmed)?;
+        // confirmed to belong to someone else; an adopted backend stays.
+        let retained: Vec<OwnedProcessRecord> = kept
+            .into_iter()
+            .chain(report.unconfirmed.iter().cloned())
+            .collect();
+        self.write(&retained)?;
         Ok(report)
     }
 
@@ -673,6 +690,35 @@ mod tests {
 
         // A dead PID is refused at record time, and a reused one is pruned.
         assert!(ledger.record(pid, "sleep").is_err());
+    }
+
+    #[test]
+    fn an_adopted_backend_is_kept_live_and_in_the_ledger_while_the_rest_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = OwnedProcessLedger::new(dir.path().join("rust-x.json"));
+        let mut adopted = stand_in_child();
+        let mut stale = stand_in_child();
+        ledger.record(adopted.id(), "backend").unwrap();
+        ledger.record(stale.id(), "backend").unwrap();
+        let report = ledger
+            .reap_stale_keeping(
+                Duration::from_millis(1500),
+                Duration::from_millis(1500),
+                &[adopted.id()],
+            )
+            .unwrap();
+        assert_eq!(report.attempted.len(), 1, "reap {report:?}");
+        assert_eq!(report.attempted[0].pid, stale.id());
+        assert!(
+            process_is_alive(adopted.id()),
+            "the adopted backend is never signalled"
+        );
+        let records = ledger.records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pid, adopted.id());
+        let _ = stale.wait();
+        let _ = adopted.kill();
+        let _ = adopted.wait();
     }
 
     #[test]

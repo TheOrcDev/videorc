@@ -49,6 +49,10 @@ pub const ROOM_HOST_ENV: &str = "VIDEORC_ROOM_HOST";
 /// This app holds no room itself: the backend does.
 pub const ROOM_HOST_BACKEND: &str = "backend";
 const STDERR_TAIL_LINES: usize = 60;
+/// S4.M1: where the backend writes its rendezvous (`crate::adoption`).
+pub const RENDEZVOUS_PATH_ENV: &str = "VIDEORC_BACKEND_RENDEZVOUS_PATH";
+/// How often an adopted backend's exact identity is probed for its exit.
+const ADOPTED_EXIT_POLL: Duration = Duration::from_millis(500);
 
 /// Variables T3 Code and release tooling leak into every child; Electron main
 /// strips the same set (`scripts/lib/smoke-env.mjs`, `release-authority-env.ts`).
@@ -514,8 +518,19 @@ impl OwnedPids {
         }
     }
 
+    /// S4.M1: a backend this app adopted. It is not our child: no wrapper,
+    /// and the backend is signalled only while it carries `identity`.
+    fn adopted(pid: u32, identity: ProcessIdentity) -> Self {
+        Self {
+            wrapper_pid: 0,
+            wrapper_exited: true,
+            others: BTreeMap::from([(pid, Some(identity))]),
+        }
+    }
+
     fn all(&self) -> Vec<u32> {
         std::iter::once(self.wrapper_pid)
+            .filter(|pid| *pid > 1)
             .chain(self.others.keys().copied())
             .collect()
     }
@@ -786,7 +801,8 @@ async fn cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
 
 /// One running backend generation and every PID it owns.
 pub struct BackendProcess {
-    child: Child,
+    /// `None` for a backend this app adopted (S4.M1): another app spawned it.
+    child: Option<Child>,
     owned: OwnedPids,
     ownership: BackendOwnership,
     bootstrap: BackendBootstrap,
@@ -865,6 +881,12 @@ fn backend_command(launch: &BackendLaunch, ownership_token: &str) -> Result<Comm
         // in dev and smokes) when System audio came on mid-take.
         .env("VIDEORC_SYSTEM_AUDIO_EXCLUDE_HOST_APP", "0")
         .env(OWNERSHIP_TOKEN_ENV, ownership_token)
+        // S4.M1: a backend that outlives this app with a session running is
+        // found here by the next app of this profile.
+        .env(
+            RENDEZVOUS_PATH_ENV,
+            crate::adoption::rendezvous_path(&launch.data_dir),
+        )
         // Plan 260 S1.8 (L1): this app has no renderer room, so the backend
         // holds the talk show's room (macOS today: the SDK's other builds
         // are owed; elsewhere the backend has no room and ignores it).
@@ -986,7 +1008,7 @@ impl BackendProcess {
         let child = startup.child.take().expect("a startup holds its child");
         let owned = std::mem::take(&mut startup.owned);
         Ok(Self {
-            child,
+            child: Some(child),
             owned,
             ownership,
             bootstrap,
@@ -1000,6 +1022,40 @@ impl BackendProcess {
         })
     }
 
+    /// S4.M1: a backend an earlier app of this profile spawned, which held
+    /// its session after that app died and answered `backend.supervisor.adopt`
+    /// (`crate::adoption`). `identity` is the one the ledger recorded and the
+    /// process still carries: every signal re-reads it.
+    pub fn adopted(
+        bootstrap: BackendBootstrap,
+        identity: ProcessIdentity,
+        data_dir: PathBuf,
+    ) -> Self {
+        let pid = bootstrap.pid;
+        Self {
+            child: None,
+            owned: OwnedPids::adopted(pid, identity),
+            ownership: BackendOwnership {
+                pid,
+                parent_pid: bootstrap.parent_pid,
+            },
+            bootstrap,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            // Its pipes went to the app that died; this app reads its log.
+            stderr_task: tokio::spawn(async {}),
+            stdout_task: None,
+            data_dir,
+            started_at: Instant::now(),
+            settled: false,
+            exit_status: None,
+        }
+    }
+
+    /// Whether another app spawned this backend and this one adopted it.
+    pub fn is_adopted(&self) -> bool {
+        self.child.is_none()
+    }
+
     pub fn bootstrap(&self) -> &BackendBootstrap {
         &self.bootstrap
     }
@@ -1010,7 +1066,11 @@ impl BackendProcess {
 
     /// The PID this process spawned (the backend, or the cargo wrapper).
     pub fn wrapper_pid(&self) -> u32 {
-        self.owned.wrapper_pid
+        if self.is_adopted() {
+            self.ownership.pid
+        } else {
+            self.owned.wrapper_pid
+        }
     }
 
     /// The real backend's PID from the `OWNERSHIP` line.
@@ -1066,7 +1126,17 @@ impl BackendProcess {
         if let Some(status) = self.exit_status {
             return Ok(status);
         }
-        let status = self.child.wait().await?;
+        let Some(child) = self.child.as_mut() else {
+            // Adopted: not our child, so no exit status; its exact identity
+            // going away is the exit.
+            while !self.owned.alive().is_empty() {
+                tokio::time::sleep(ADOPTED_EXIT_POLL).await;
+            }
+            return Err(std::io::Error::other(
+                "an adopted backend's exit status is not known to this app",
+            ));
+        };
+        let status = child.wait().await?;
         self.exit_status = Some(status);
         self.owned.wrapper_exited = true;
         Ok(status)
@@ -1145,19 +1215,27 @@ impl BackendProcess {
         // SIGTERM reaches the backend's shutdown_signal; the cargo wrapper
         // forwards nothing, so signal every owned PID exactly.
         self.owned.signal(&self.owned.all(), Signal::Terminate);
-        let status = match self.exit_status {
-            Some(status) => Some(status),
-            None => match tokio::time::timeout(grace, self.child.wait()).await {
+        let status = match (self.exit_status, self.child.as_mut()) {
+            (Some(status), _) => Some(status),
+            (None, Some(child)) => match tokio::time::timeout(grace, child.wait()).await {
                 Ok(result) => result.ok(),
                 Err(_) => {
                     report.forced = true;
                     self.owned.signal(&self.owned.all(), Signal::Kill);
-                    tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+                    tokio::time::timeout(Duration::from_secs(10), child.wait())
                         .await
                         .ok()
                         .and_then(Result::ok)
                 }
             },
+            // Adopted: no child to wait on; the exact liveness check below
+            // confirms (and forces) its exit.
+            (None, None) => {
+                if !self.wait_until_gone(grace).await.is_empty() {
+                    report.forced = true;
+                }
+                None
+            }
         };
         if status.is_some() {
             self.exit_status = status;
