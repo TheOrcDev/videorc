@@ -396,11 +396,11 @@ until the runtime, visual and accessibility checks above can run.
 | P249 | "Open Sources" cog | Opens Sources page | `renderer/components/studio/quick-settings.tsx:89` | [x] | [ ] | [ ] |
 | P250 | Camera switch status | Preparing/unavailable/check line | `renderer/components/studio/quick-settings.tsx:87` | [ ] | [ ] | [ ] |
 | P251 | Stand-in line | Another camera stands in for missing pick | `renderer/components/studio/quick-settings.tsx:239` | [ ] | [ ] | [ ] |
-| P252 | "Background" row (thumbnail · value) | Opens camera background popover *(all; effects disabled Win/Linux (apps/desktop/src/renderer/src/lib/camera-background-view.ts:108))* | `renderer/components/camera-background/camera-background-popover.tsx:81` | [ ] | [ ] | [ ] |
+| P252 | "Background" row (thumbnail · value) | Opens camera background popover *(all; effects disabled Win/Linux (apps/desktop/src/renderer/src/lib/camera-background-view.ts:108))* | `renderer/components/camera-background/camera-background-popover.tsx:81` | [x] | [ ] | [ ] |
 | P253 | Background stage warning line | Effect stage covering or can't run | `renderer/components/studio/quick-settings.tsx:284` | [ ] | [ ] | [ ] |
 | P254 | System effect info line | macOS Video Effects / Windows Studio Effects altering camera *(macOS + Windows)* | `renderer/components/studio/quick-settings.tsx:254` | [ ] | [ ] | n/a |
-| P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [ ] | [ ] | [ ] |
-| P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [ ] | [ ] | [ ] |
+| P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [x] | [ ] | [ ] |
+| P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [ ] | [ ] |
 
 ### Camera background popover (opened from Camera row)
 
@@ -483,7 +483,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P302 | Dialog "Add scene" | Multi-pick apps/displays/camera only; "Add n scenes" | `renderer/components/scene/scene-picker-dialog.tsx:208` | [x] | [ ] | [ ] |
 | P303 | Dialog "Change screen" | Single pick; "Change screen"; "No screen" option | `renderer/components/scene/scene-picker-dialog.tsx:208` | [ ] | [ ] | [ ] |
-| P304 | Search field | "Search apps and displays…" / incl. windows | `renderer/components/scene/scene-picker-dialog.tsx:215` | [ ] | [ ] | [ ] |
+| P304 | Search field | "Search apps and displays…" / incl. windows | `renderer/components/scene/scene-picker-dialog.tsx:215` | [x] | [ ] | [ ] |
 | P305 | "Apps" group | Open apps; "Finding your open apps…", "No app windows found" *(macOS only (scene-picker-dialog.tsx:120))* | `renderer/components/scene/scene-picker-dialog.tsx:236` | [ ] | n/a | n/a |
 | P306 | "Windows" group (change) | Pick a specific window *(macOS only (:123))* | `renderer/components/scene/scene-picker-dialog.tsx:564` | [ ] | n/a | n/a |
 | P307 | "Displays" group | Display stills; "No displays found" *(all; stills macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:280` | [ ] | [ ] | [ ] |
@@ -491,7 +491,7 @@ until the runtime, visual and accessibility checks above can run.
 | P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [ ] | n/a | n/a |
 | P310 | No-match empty | "Nothing matches “…”." | `renderer/components/scene/scene-picker-dialog.tsx:230` | [ ] | [ ] | [ ] |
 | P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [ ] | [ ] | [ ] |
-| P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [ ] | [ ] | [ ] |
+| P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [ ] | [ ] |
 | P313 | Dialog "Set key" | Records global scene key; "Done" *(all; Wayland warning (scene-dialogs.tsx:648))* | `renderer/components/scene/scene-dialogs.tsx:643` | [x] | [ ] | [ ] |
 | P314 | Dialog "Guests in the room" | Over/below/side placement; "Save"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:482` | [x] | [ ] | [ ] |
 | P315 | Dialog "Resolve scene sources" | Pick Camera and Screen / window; "Apply scene" | `renderer/components/scene/scene-dialogs.tsx:715` | [ ] | [ ] | [ ] |
@@ -727,7 +727,7 @@ until the runtime, visual and accessibility checks above can run.
 | P474 | "Duplicate" | Copies the scene to the end of the list | `renderer/components/scene/scene-dialogs.tsx:343-356` | [ ] | [ ] | [ ] |
 | P475 | "Delete" (destructive) | Opens Delete confirm; last scene and live scene are protected | `renderer/components/scene/scene-dialogs.tsx:357-366` | [ ] | [ ] | [ ] |
 | P476 | Dialog "Delete scene?" / "Delete scene" | Confirms the delete and names the next scene on stream | `renderer/components/scene/scene-dialogs.tsx:437-450, 260-269` | [x] | [ ] | [ ] |
-| P477 | Dialog "Rename scene": "Name" input, "Cancel", "Rename" | Unique name, 1–80 chars; Enter submits; shows an inline error | `renderer/components/scene/scene-dialogs.tsx:533-598` | [ ] | [ ] | [ ] |
+| P477 | Dialog "Rename scene": "Name" input, "Cancel", "Rename" | Unique name, 1–80 chars; Enter submits; shows an inline error | `renderer/components/scene/scene-dialogs.tsx:533-598` | [x] | [ ] | [ ] |
 | P478 | Dialog "Set key": "Key" recorder, "Done" | Records the scene's global shortcut, checks for conflicts | `renderer/components/scene/scene-dialogs.tsx:618-683` | [x] | [ ] | [ ] |
 | P479 | Set key Wayland warning alert | Says global keys don't work in this session *(Linux Wayland only)* | `renderer/components/scene/scene-dialogs.tsx:605-612, 648-652` | n/a | n/a | [ ] |
 | P480 | Dialog "Guests in the room": "Guests" segmented control ("Beside", "Below", "Over the scene"), "Cancel", "Save" | Sets where talk-show guests go | `renderer/components/scene/scene-dialogs.tsx:462-530; renderer/lib/scene-guest-roles.ts:26-30` | [x] | [ ] | [ ] |
@@ -742,7 +742,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [x] | [ ] | [ ] |
-| P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [ ] | n/a | n/a |
+| P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [x] | n/a | n/a |
 | P488 | Screen Recording permission alert | Shown when capture permission is missing | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [ ] | [ ] | [ ] |
 | P489 | Empty "Nothing matches “{q}”." | No search results | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [ ] | [ ] | [ ] |
 | P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [ ] | n/a | n/a |
@@ -831,23 +831,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P556 | "Reset camera settings" + confirm "Reset camera settings?" | Restores the camera placement, frame and lens defaults | `renderer/components/scene/camera-reset-button.tsx:34-60` | [ ] | [ ] | [ ] |
+| P556 | "Reset camera settings" + confirm "Reset camera settings?" | Restores the camera placement, frame and lens defaults | `renderer/components/scene/camera-reset-button.tsx:34-60` | [x] | [ ] | [ ] |
 | P557 | "Split" "50/50" / "60/40" / "70/30" | Side-by-side split ratio | `renderer/components/tabs/layout-tab.tsx:264-268, 1546-1556` | [ ] | [ ] | [ ] |
 | P558 | "Camera side" "Camera left" / "Camera right" | Which side the camera sits on (side by side) | `renderer/components/tabs/layout-tab.tsx:270-273, 1557-1565` | [ ] | [ ] | [ ] |
-| P559 | "Corner" "Top left" / "Top right" / "Bottom left" / "Bottom right" | Camera corner in inset layouts | `renderer/components/tabs/layout-tab.tsx:276-281, 1568-1580` | [ ] | [ ] | [ ] |
-| P560 | "Size" "Small" / "Medium" / "Large" | Camera bubble size (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:283-287, 1584-1594` | [ ] | [ ] | [ ] |
-| P561 | "Shape" "Rectangle" / "Rounded" / "Circle" | Camera mask shape (circle mask) | `renderer/components/tabs/layout-tab.tsx:289-293, 1595-1604` | [ ] | [ ] | [ ] |
-| P562 | "Corner radius" slider 0–50% | Rounded-mask radius | `renderer/components/tabs/layout-tab.tsx:1607-1619` | [ ] | [ ] | [ ] |
-| P563 | "Aspect" "Original" / "Square" / "Portrait" + crop note | Camera crop aspect (not with Circle) | `renderer/components/tabs/layout-tab.tsx:297-301, 1621-1637` | [ ] | [ ] | [ ] |
-| P564 | "Margin" slider 0–96 px | Inset margin from the edge (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:1639-1652` | [ ] | [ ] | [ ] |
-| P565 | Camera X / Y / W / H fields | Exact camera box | `renderer/components/tabs/layout-tab.tsx:1654-1670` | [ ] | [ ] | [ ] |
+| P559 | "Corner" "Top left" / "Top right" / "Bottom left" / "Bottom right" | Camera corner in inset layouts | `renderer/components/tabs/layout-tab.tsx:276-281, 1568-1580` | [x] | [ ] | [ ] |
+| P560 | "Size" "Small" / "Medium" / "Large" | Camera bubble size (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:283-287, 1584-1594` | [x] | [ ] | [ ] |
+| P561 | "Shape" "Rectangle" / "Rounded" / "Circle" | Camera mask shape (circle mask) | `renderer/components/tabs/layout-tab.tsx:289-293, 1595-1604` | [x] | [ ] | [ ] |
+| P562 | "Corner radius" slider 0–50% | Rounded-mask radius | `renderer/components/tabs/layout-tab.tsx:1607-1619` | [x] | [ ] | [ ] |
+| P563 | "Aspect" "Original" / "Square" / "Portrait" + crop note | Camera crop aspect (not with Circle) | `renderer/components/tabs/layout-tab.tsx:297-301, 1621-1637` | [x] | [ ] | [ ] |
+| P564 | "Margin" slider 0–96 px | Inset margin from the edge (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:1639-1652` | [x] | [ ] | [ ] |
+| P565 | Camera X / Y / W / H fields | Exact camera box | `renderer/components/tabs/layout-tab.tsx:1654-1670` | [x] | [ ] | [ ] |
 | P566 | Placement copy for Camera only, vertical camera, stacked layouts | Explains why corner, size and shape don't apply | `renderer/components/tabs/layout-tab.tsx:1524-1535` | [ ] | [ ] | [ ] |
-| P567 | Lens "Fit" "Fill crop" / "Fit frame" | Camera fit; hidden in vertical bands | `renderer/components/tabs/layout-tab.tsx:303-306, 1703-1716` | [ ] | [ ] | [ ] |
-| P568 | "Mirror camera" switch | Mirrors the camera | `renderer/components/tabs/layout-tab.tsx:1717-1729` | [ ] | [ ] | [ ] |
-| P569 | "Zoom" slider 100–200% | Camera zoom | `renderer/components/tabs/layout-tab.tsx:1730-1740` | [ ] | [ ] | [ ] |
-| P570 | "Pan X" / "Pan Y" sliders −100 to 100 | Pans the camera crop | `renderer/components/tabs/layout-tab.tsx:1741-1762` | [ ] | [ ] | [ ] |
+| P567 | Lens "Fit" "Fill crop" / "Fit frame" | Camera fit; hidden in vertical bands | `renderer/components/tabs/layout-tab.tsx:303-306, 1703-1716` | [x] | [ ] | [ ] |
+| P568 | "Mirror camera" switch | Mirrors the camera | `renderer/components/tabs/layout-tab.tsx:1717-1729` | [x] | [ ] | [ ] |
+| P569 | "Zoom" slider 100–200% | Camera zoom | `renderer/components/tabs/layout-tab.tsx:1730-1740` | [x] | [ ] | [ ] |
+| P570 | "Pan X" / "Pan Y" sliders −100 to 100 | Pans the camera crop | `renderer/components/tabs/layout-tab.tsx:1741-1762` | [x] | [ ] | [ ] |
 | P571 | "Camera look" "Reset" | Resets brightness, contrast and saturation | `renderer/components/scene/camera-look-controls.tsx:20-34` | [ ] | [ ] | [ ] |
-| P572 | "Brightness" / "Contrast" / "Saturation" sliders | Camera colour look, saved per camera | `renderer/components/scene/camera-look-controls.tsx:37-75` | [ ] | [ ] | [ ] |
+| P572 | "Brightness" / "Contrast" / "Saturation" sliders | Camera colour look, saved per camera | `renderer/components/scene/camera-look-controls.tsx:37-75` | [x] | [ ] | [ ] |
 | P573 | Camera look disabled reasons | "Videorc is reconnecting." / "Choose a camera in Sources." | `renderer/components/tabs/layout-tab.tsx:1226-1232` | [ ] | [ ] | [ ] |
 
 ### Scene ⌘3: Camera Background (components/camera-background/*)
@@ -861,9 +861,9 @@ until the runtime, visual and accessibility checks above can run.
 | P578 | "Choose image…" tile | Opens the Choose an image dialog | `renderer/components/camera-background/camera-background-tiles.tsx:107-130` | [ ] | [ ] | [ ] |
 | P579 | "Green screen" / "Blue screen" tiles | Chroma key | `renderer/lib/camera-background-view.ts:224-225` | [ ] | [ ] | [ ] |
 | P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [ ] | [ ] | [ ] |
-| P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [ ] | [ ] | [ ] |
-| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [ ] | [ ] | [ ] |
-| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [ ] | [ ] | [ ] |
+| P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [ ] | [ ] |
+| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [ ] | [ ] |
+| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [ ] | [ ] |
 | P584 | "Show all edges" | Clears the edge masks | `renderer/components/scene/camera-key-edges-fields.tsx:86-97` | [ ] | [ ] | [ ] |
 | P585 | Hint line (blur caveat, screen hint) | Lighting or privacy advice | `renderer/components/camera-background/camera-background-section.tsx:69-74, 149-153` | [ ] | [ ] | [ ] |
 | P586 | Dialog "Choose an image": tiles, "Open Images", "Done" | Pick a picture; empty "No images yet. Add one in Images." | `renderer/components/camera-background/camera-background-image-dialog.tsx:40-78` | [ ] | [ ] | [ ] |
@@ -886,7 +886,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P596 | "Banners" section list (thumbnail, name, timing chip, "Showing") | Lists every banner; click selects it on the stage | `renderer/components/scene/banner-inspector.tsx:148-229; banner-timing-chip.tsx` | [ ] | [ ] | [ ] |
+| P596 | "Banners" section list (thumbnail, name, timing chip, "Showing") | Lists every banner; click selects it on the stage | `renderer/components/scene/banner-inspector.tsx:148-229; banner-timing-chip.tsx` | [x] | [ ] | [ ] |
 | P597 | Row "Show" / "Hide" ("Show {name}") | Toggles the banner; the limit reason is "Four banners are showing…" | `renderer/components/scene/banner-inspector.tsx:213-225; renderer/lib/banners.ts:15` | [ ] | [ ] | [ ] |
 | P598 | Offline alert | Shown while reconnecting | `renderer/components/scene/banner-inspector.tsx:181` | [ ] | [ ] | [ ] |
 | P599 | "Loading banners…" | Shown before the list loads | `renderer/components/scene/banner-inspector.tsx:230-237` | [ ] | [ ] | [ ] |
@@ -895,7 +895,7 @@ until the runtime, visual and accessibility checks above can run.
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [ ] | [ ] |
 | P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [ ] | [ ] | [ ] |
 | P604 | HTML overlay status line | Page loading, failed or blocked network | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | [ ] |
-| P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [ ] | [ ] | [ ] |
+| P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [ ] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [ ] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [ ] | [ ] | [ ] |
 | P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [ ] | [ ] | [ ] |
