@@ -24,7 +24,17 @@ import {
   statSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+  win32
+} from 'node:path'
 
 import './smoke-env.mjs'
 import { requireAppRunLock } from './app-run-lock.mjs'
@@ -394,6 +404,62 @@ export function gpuiAppBinaryPath({ env = process.env, platform = process.platfo
   return join(repoRoot, 'target', profile, platform === 'win32' ? 'Videorc.exe' : 'Videorc')
 }
 
+// --- The GPUI app's files, by platform (plan 260 WC-4.1; gpui-windows-launch.mjs has
+// the Windows gate plan built on them).
+const pathApi = (platform) => (platform === 'win32' ? win32 : posix)
+
+/** The three executables, by platform (`.exe` on Windows: Node cannot run a bare name there). */
+export function gpuiBinaryNames(platform = process.platform) {
+  const ext = platform === 'win32' ? '.exe' : ''
+  return { app: `Videorc${ext}`, backend: `videorc-backend${ext}`, mcp: `videorc-mcp${ext}` }
+}
+
+/** Where the backend and the MCP bridge must be, given the app binary. */
+export function gpuiSiblingPaths({ binary, platform = process.platform }) {
+  const api = pathApi(platform)
+  const names = gpuiBinaryNames(platform)
+  const dir = api.dirname(binary)
+  return { app: binary, backend: api.join(dir, names.backend), mcp: api.join(dir, names.mcp) }
+}
+
+/**
+ * What stops the app from starting, as sentences for the smoke log: the binary
+ * missing, wrongly named for the platform, or without its backend beside it. The
+ * MCP bridge only serves agents, so its absence is a warning, not a stop.
+ *
+ * @returns {{problems: string[], warnings: string[]}}
+ */
+export function gpuiLaunchProblems({
+  binary,
+  platform = process.platform,
+  exists,
+  backendGiven = false
+}) {
+  const problems = []
+  const warnings = []
+  // Node starts a program on Windows only by a name ending in .exe (the spawn
+  // ENOENT trap): any other name would fail with a message that names nothing.
+  if (platform === 'win32' && !/\.exe$/i.test(binary)) {
+    problems.push(`the GPUI app binary ${binary} must end in .exe on Windows (Videorc.exe)`)
+  }
+  if (!exists(binary)) {
+    problems.push(
+      `${binary} does not exist: build it with \`cargo build -p videorc-app\` (the smoke launcher does, unless VIDEORC_GPUI_APP_BINARY names a prebuilt one)`
+    )
+    return { problems, warnings }
+  }
+  const siblings = gpuiSiblingPaths({ binary, platform })
+  if (!backendGiven && !exists(siblings.backend)) {
+    problems.push(
+      `${siblings.backend} is missing beside the app: build it with \`cargo build -p videorc-backend\` (the app looks for the sibling videorc-backend), or pass --backend`
+    )
+  }
+  if (!exists(siblings.mcp)) {
+    warnings.push(`${siblings.mcp} is missing: agent (MCP) smokes will not find the bridge`)
+  }
+  return { problems, warnings }
+}
+
 /**
  * Launch the dev app and resolve with the parsed handshake connections.
  *
@@ -518,6 +584,23 @@ export async function launchDevApp({
       : requestedSpawnSpec
         ? appSpawnSpec({ ...requestedSpawnSpec, env: childEnv })
         : devAppSpawnSpec({ env: childEnv })
+
+    // The GPUI app starts the backend beside it: say what is missing before the
+    // spawn, not as an ENOENT or an app that exits before its handshake.
+    // (The launcher's own GPUI spawn only: a caller's custom spawn spec is its own,
+    // and the Windows gate runner checks the binary it names with check-gpui-launch.)
+    if (smokeAppIsGpui(childEnv) && !launchViaMacosLaunchServices && !requestedSpawnSpec) {
+      const { problems, warnings } = gpuiLaunchProblems({
+        binary: spawnSpec.command,
+        exists: existsSync,
+        backendGiven: (spawnSpec.args ?? []).includes('--backend')
+      })
+      for (const warning of warnings) onLine?.(`[smoke:gpui] warning: ${warning}`)
+      if (problems.length > 0) {
+        rejectLaunch(new Error(`The GPUI app cannot start:\n- ${problems.join('\n- ')}`))
+        return
+      }
+    }
 
     for (const outputPath of spawnSpec.handshakeOutputPaths ?? []) {
       mkdirSync(dirname(outputPath), { recursive: true })
@@ -1521,15 +1604,20 @@ function isChildExited(child) {
   return child.exitCode != null || child.signalCode != null
 }
 
-function signalProcessGroup(pid, child, sig) {
-  if (process.platform === 'win32') {
+export function signalProcessGroup(
+  pid,
+  child,
+  sig,
+  { platform = process.platform, execFile = execFileSync } = {}
+) {
+  if (platform === 'win32') {
     // No POSIX process groups on Windows: taskkill /T walks the child tree
     // (shell -> pnpm -> electron -> cargo -> backend). Always force with /F —
     // without it taskkill only posts WM_CLOSE, which console processes ignore;
     // the shell root then exits on its own and a later forced pass has no tree
     // left to walk, orphaning electron/cargo/backend (observed 2026-07-08).
     try {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
       return { forced: true }
     } catch {
       try {
@@ -1577,12 +1665,15 @@ function waitForProcessGroupExit(pid, timeoutMs, processGroupExistsFn = processG
   })
 }
 
-function processGroupExists(pid) {
+export function processGroupExists(
+  pid,
+  { platform = process.platform, kill = process.kill.bind(process) } = {}
+) {
   // Windows has no process groups; the spawned shell pid stands in for the
   // tree (taskkill /T above removes it together with its descendants).
-  const target = process.platform === 'win32' ? pid : -pid
+  const target = platform === 'win32' ? pid : -pid
   try {
-    process.kill(target, 0)
+    kill(target, 0)
     return true
   } catch (error) {
     return error?.code === 'EPERM'

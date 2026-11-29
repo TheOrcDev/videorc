@@ -74,15 +74,57 @@ export function ancestorPids(start = process.pid, parentOf = defaultParentOf) {
   return chain
 }
 
-function defaultParentOf(pid) {
-  try {
-    return Number(
-      execFileSync('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' }).trim()
-    )
-  } catch {
-    return NaN
+/**
+ * The parent of each process, from `Get-CimInstance Win32_Process` as CSV
+ * (`"ProcessId","ParentProcessId"` rows). Windows has no `ps`; a PowerShell
+ * snapshot answers the whole chain in one call.
+ */
+export function parseWindowsProcessTable(csv) {
+  const parents = new Map()
+  for (const line of String(csv ?? '').split(/\r?\n/)) {
+    const match = /^"?(\d+)"?\s*,\s*"?(\d+)"?\s*$/.exec(line.trim())
+    if (match) parents.set(Number(match[1]), Number(match[2]))
+  }
+  return parents
+}
+
+/** A parent lookup for the platform: `ps` on POSIX, one PowerShell snapshot on Windows. */
+export function parentLookup({ platform = process.platform, execFile = execFileSync } = {}) {
+  if (platform === 'win32') {
+    let table = null
+    return (pid) => {
+      try {
+        table ??= parseWindowsProcessTable(
+          execFile(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Csv -NoTypeInformation'
+            ],
+            { encoding: 'utf8', timeout: 15_000, windowsHide: true }
+          )
+        )
+        return table.get(pid) ?? NaN
+      } catch {
+        return NaN
+      }
+    }
+  }
+  return (pid) => {
+    try {
+      return Number(execFile('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' }).trim())
+    } catch {
+      return NaN
+    }
   }
 }
+
+function defaultParentOf(pid) {
+  return (defaultLookup ??= parentLookup())(pid)
+}
+let defaultLookup = null
 
 function readOwner(lockPath) {
   try {
