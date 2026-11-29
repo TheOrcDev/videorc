@@ -36,6 +36,7 @@ pub mod nav;
 pub mod notes;
 pub mod notices;
 pub mod paths;
+pub mod peer_proof;
 pub mod process;
 pub mod resources;
 pub mod restart;

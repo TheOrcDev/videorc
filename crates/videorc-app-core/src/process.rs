@@ -37,6 +37,8 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use videorc_protocol::backend_proof::ProofKey;
+
 use crate::ledger::{
     ProbeResult, ProcessIdentity, probe_process_retrying, recorded_is_alive, signal_recorded,
 };
@@ -76,6 +78,10 @@ pub struct Credential {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// S4.M1 follow-up: the backend the port must prove it is before the
+    /// token goes there (`crate::peer_proof`). Every credential from a
+    /// bootstrap has one; `None` only for a test's own fake socket server.
+    pub verify: Option<crate::peer_proof::PeerCheck>,
 }
 
 impl Credential {
@@ -96,6 +102,9 @@ pub struct BackendBootstrap {
     /// Never print it.
     pub admin_token: String,
     pub pid: u32,
+    /// The backend's kernel start time, as it reports it (S4.M1 follow-up):
+    /// part of the identity its token-free proofs bind to.
+    pub start: Option<u64>,
     pub parent_pid: Option<u32>,
     /// S3.0i: the backend's Screens, Banners and Sounds folders, where the
     /// pictures and sounds it hands over by name live. Main-only, like the
@@ -170,15 +179,26 @@ impl BackendBootstrap {
             .get("parentPid")
             .and_then(Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok());
+        let start = object.get("start").and_then(Value::as_u64);
         Ok(Self {
             host: host.to_string(),
             port: port as u16,
             token: token.to_string(),
             admin_token: admin_token.to_string(),
             pid,
+            start,
             parent_pid,
             managed_asset_roots: ManagedAssetRoots::parse(object.get("managedAssetRoots")),
         })
+    }
+
+    /// What a token keyed by `key` must be proved to before it is sent.
+    pub fn peer_check(&self, key: ProofKey) -> crate::peer_proof::PeerCheck {
+        crate::peer_proof::PeerCheck {
+            key,
+            pid: self.pid,
+            start: self.start,
+        }
     }
 
     pub fn renderer(&self) -> Credential {
@@ -186,6 +206,7 @@ impl BackendBootstrap {
             host: self.host.clone(),
             port: self.port,
             token: self.token.clone(),
+            verify: Some(self.peer_check(ProofKey::Renderer)),
         }
     }
 
@@ -194,6 +215,7 @@ impl BackendBootstrap {
             host: self.host.clone(),
             port: self.port,
             token: self.admin_token.clone(),
+            verify: Some(self.peer_check(ProofKey::Admin)),
         }
     }
 }
@@ -1174,7 +1196,25 @@ impl BackendProcess {
             stray_pids: Vec::new(),
             stderr_tail: Vec::new(),
         };
-        if self.exit_status.is_none() {
+        // S4.M1 follow-up: the admin token goes to the port only once the
+        // port proves it is this backend; otherwise the signals below stop it.
+        let proved = if self.exit_status.is_none() {
+            crate::peer_proof::prove(
+                &self.bootstrap.host,
+                self.bootstrap.port,
+                &self.bootstrap.admin_token,
+                &self.bootstrap.peer_check(ProofKey::Admin),
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        if let Err(failure) = &proved {
+            report.preparation_error = Some(format!(
+                "shutdown preparation skipped, the admin token was not sent ({failure})"
+            ));
+        }
+        if self.exit_status.is_none() && proved.is_ok() {
             let request_id = uuid::Uuid::new_v4().to_string();
             let path = format!(
                 "/process/shutdown/prepare?token={}&requestId={}",

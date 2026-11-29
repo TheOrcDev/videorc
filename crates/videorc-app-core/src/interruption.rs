@@ -56,6 +56,9 @@ pub struct LeaseEndpoint {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// S4.M1 follow-up: the backend the port must prove it is before the
+    /// admin token goes there (`crate::peer_proof`).
+    pub verify: Option<crate::peer_proof::PeerCheck>,
 }
 
 impl LeaseEndpoint {
@@ -65,6 +68,7 @@ impl LeaseEndpoint {
             host: bootstrap.host.clone(),
             port: bootstrap.port,
             token: bootstrap.admin_token.clone(),
+            verify: Some(bootstrap.peer_check(videorc_protocol::backend_proof::ProofKey::Admin)),
         }
     }
 }
@@ -129,6 +133,11 @@ async fn http_request(
     method: HttpMethod,
     path: &str,
 ) -> anyhow::Result<HttpResponse> {
+    if let Some(check) = &endpoint.verify {
+        crate::peer_proof::prove(&endpoint.host, endpoint.port, &endpoint.token, check)
+            .await
+            .map_err(|failure| anyhow::anyhow!("{failure}; the admin token was not sent"))?;
+    }
     let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
         .await
         .with_context(|| format!("could not connect to {}:{}", endpoint.host, endpoint.port))?;
@@ -462,6 +471,7 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 43123,
             token: "secret-token".to_string(),
+            verify: None,
         }
     }
 

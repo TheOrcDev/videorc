@@ -346,6 +346,20 @@ pub(crate) fn linux_stat(stat: &str) -> UnixProcess {
     UnixProcess::Running(fields.get(19).and_then(|field| field.parse().ok()))
 }
 
+/// This backend's own kernel start time (the identity the token-free
+/// proofs bind to, `crate::supervisor_http`); `None` where it can't be read
+/// (Windows has the process handle instead).
+pub(crate) fn own_start() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        unix_look(std::process::id()).start()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(unix)]
 fn unix_look(pid: u32) -> UnixProcess {
     if pid <= 1 {

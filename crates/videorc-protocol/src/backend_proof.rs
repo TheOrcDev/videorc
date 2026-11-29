@@ -95,7 +95,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())
@@ -130,7 +130,9 @@ pub fn prove_answer(
     start: Option<u64>,
 ) -> String {
     let (pid, start) = (pid.to_string(), start_text(start));
-    hex(&mac(token, &prove_parts(key, challenge, &pid, &start)).finalize().into_bytes())
+    hex(&mac(token, &prove_parts(key, challenge, &pid, &start))
+        .finalize()
+        .into_bytes())
 }
 
 /// The client's check of a prove answer.
@@ -149,9 +151,11 @@ pub fn verify_prove_answer(
 /// The adopter's proof that it knows the admin token (sent instead of it).
 pub fn adopt_request_proof(admin_token: &str, challenge: &str, adopter_pid: u32) -> String {
     let adopter = adopter_pid.to_string();
-    hex(&mac(admin_token, &[ADOPT_REQUEST_CONTEXT, challenge, &adopter])
-        .finalize()
-        .into_bytes())
+    hex(
+        &mac(admin_token, &[ADOPT_REQUEST_CONTEXT, challenge, &adopter])
+            .finalize()
+            .into_bytes(),
+    )
 }
 
 /// The backend's check of an adoption request.
@@ -162,7 +166,11 @@ pub fn verify_adopt_request(
     proof_hex: &str,
 ) -> bool {
     let adopter = adopter_pid.to_string();
-    verify(admin_token, &[ADOPT_REQUEST_CONTEXT, challenge, &adopter], proof_hex)
+    verify(
+        admin_token,
+        &[ADOPT_REQUEST_CONTEXT, challenge, &adopter],
+        proof_hex,
+    )
 }
 
 fn answer_parts<'a>(
@@ -172,7 +180,14 @@ fn answer_parts<'a>(
     pid: &'a str,
     start: &'a str,
 ) -> [&'a str; 6] {
-    [ADOPT_ANSWER_CONTEXT, challenge, adopter, verdict, pid, start]
+    [
+        ADOPT_ANSWER_CONTEXT,
+        challenge,
+        adopter,
+        verdict,
+        pid,
+        start,
+    ]
 }
 
 fn verdict_text(adopted: bool) -> &'static str {
@@ -231,18 +246,45 @@ mod tests {
         assert!(valid_challenge(CHALLENGE));
         assert!(!valid_challenge("0123"), "too short");
         assert!(!valid_challenge(&"a".repeat(130)), "too long");
-        assert!(!valid_challenge("0123456789ABCDEF0123456789ABCDEF"), "uppercase");
-        assert!(!valid_challenge("0123456789abcdef0123456789abcdeg"), "not hex");
+        assert!(
+            !valid_challenge("0123456789ABCDEF0123456789ABCDEF"),
+            "uppercase"
+        );
+        assert!(
+            !valid_challenge("0123456789abcdef0123456789abcdeg"),
+            "not hex"
+        );
     }
 
     #[test]
     fn a_prove_answer_verifies_only_for_its_token_key_and_identity() {
         let proof = prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4242, Some(7));
-        assert!(verify_prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4242, Some(7), &proof));
+        assert!(verify_prove_answer(
+            TOKEN,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4242,
+            Some(7),
+            &proof
+        ));
         // A squatter without the token, another key kind, another
         // challenge, another backend identity: all refused.
-        assert!(!verify_prove_answer(OTHER, ProofKey::Renderer, CHALLENGE, 4242, Some(7), &proof));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Admin, CHALLENGE, 4242, Some(7), &proof));
+        assert!(!verify_prove_answer(
+            OTHER,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4242,
+            Some(7),
+            &proof
+        ));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Admin,
+            CHALLENGE,
+            4242,
+            Some(7),
+            &proof
+        ));
         let other_challenge = "f".repeat(32);
         assert!(!verify_prove_answer(
             TOKEN,
@@ -252,22 +294,90 @@ mod tests {
             Some(7),
             &proof
         ));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4243, Some(7), &proof));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4242, Some(8), &proof));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4242, None, &proof));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Renderer, CHALLENGE, 4242, Some(7), "zz"));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4243,
+            Some(7),
+            &proof
+        ));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4242,
+            Some(8),
+            &proof
+        ));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4242,
+            None,
+            &proof
+        ));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Renderer,
+            CHALLENGE,
+            4242,
+            Some(7),
+            "zz"
+        ));
     }
 
     #[test]
     fn a_forged_or_crossed_adoption_answer_is_refused() {
         let answer = adopt_answer(TOKEN, CHALLENGE, 900, true, 4242, Some(7));
-        assert!(verify_adopt_answer(TOKEN, CHALLENGE, 900, true, 4242, Some(7), &answer));
+        assert!(verify_adopt_answer(
+            TOKEN,
+            CHALLENGE,
+            900,
+            true,
+            4242,
+            Some(7),
+            &answer
+        ));
         // "adopted" flipped from a "not adopted" answer, or the other way.
-        assert!(!verify_adopt_answer(TOKEN, CHALLENGE, 900, false, 4242, Some(7), &answer));
+        assert!(!verify_adopt_answer(
+            TOKEN,
+            CHALLENGE,
+            900,
+            false,
+            4242,
+            Some(7),
+            &answer
+        ));
         // Another adopter, another backend identity, a squatter's key.
-        assert!(!verify_adopt_answer(TOKEN, CHALLENGE, 901, true, 4242, Some(7), &answer));
-        assert!(!verify_adopt_answer(TOKEN, CHALLENGE, 900, true, 4242, Some(9), &answer));
-        assert!(!verify_adopt_answer(OTHER, CHALLENGE, 900, true, 4242, Some(7), &answer));
+        assert!(!verify_adopt_answer(
+            TOKEN,
+            CHALLENGE,
+            901,
+            true,
+            4242,
+            Some(7),
+            &answer
+        ));
+        assert!(!verify_adopt_answer(
+            TOKEN,
+            CHALLENGE,
+            900,
+            true,
+            4242,
+            Some(9),
+            &answer
+        ));
+        assert!(!verify_adopt_answer(
+            OTHER,
+            CHALLENGE,
+            900,
+            true,
+            4242,
+            Some(7),
+            &answer
+        ));
     }
 
     #[test]
@@ -279,8 +389,17 @@ mod tests {
         assert!(!verify_adopt_request(TOKEN, CHALLENGE, pid, &prove));
         let request = adopt_request_proof(TOKEN, CHALLENGE, pid);
         assert!(verify_adopt_request(TOKEN, CHALLENGE, pid, &request));
-        assert!(!verify_prove_answer(TOKEN, ProofKey::Admin, CHALLENGE, pid, None, &request));
-        assert!(!verify_adopt_answer(TOKEN, CHALLENGE, pid, true, pid, None, &request));
+        assert!(!verify_prove_answer(
+            TOKEN,
+            ProofKey::Admin,
+            CHALLENGE,
+            pid,
+            None,
+            &request
+        ));
+        assert!(!verify_adopt_answer(
+            TOKEN, CHALLENGE, pid, true, pid, None, &request
+        ));
     }
 
     #[test]

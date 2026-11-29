@@ -314,6 +314,7 @@ mod tests {
             token: "renderer-token".to_string(),
             admin_token: "admin-token".to_string(),
             pid: 4242,
+            start: Some(7),
             parent_pid: Some(1),
             managed_asset_roots: crate::backend_authority::ManagedAssetRoots {
                 screens: String::new(),
