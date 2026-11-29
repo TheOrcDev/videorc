@@ -517,13 +517,13 @@ until the runtime, visual and accessibility checks above can run.
 | P307 | "Displays" group | Display stills; "No displays found" *(all; stills macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:280` | [x] | [ ] | [ ] |
 | P308 | "Camera" group | "Camera only" / "No screen" pick | `renderer/components/scene/scene-picker-dialog.tsx:301` | [x] | [ ] | [ ] |
 | P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [ ] | n/a | n/a |
-| P310 | No-match empty | "Nothing matches “…”." | `renderer/components/scene/scene-picker-dialog.tsx:230` | [ ] | [ ] | [ ] |
-| P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [ ] | [ ] | [ ] |
+| P310 | No-match empty | "Nothing matches “…”." | `renderer/components/scene/scene-picker-dialog.tsx:230` | [x] | [ ] | [ ] |
+| P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [x] | [ ] | [ ] |
 | P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [ ] | [ ] |
 | P313 | Dialog "Set key" | Records global scene key; "Done" *(all; Wayland warning (scene-dialogs.tsx:648))* | `renderer/components/scene/scene-dialogs.tsx:643` | [x] | [ ] | [ ] |
 | P314 | Dialog "Guests in the room" | Over/below/side placement; "Save"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:482` | [x] | [ ] | [ ] |
-| P315 | Dialog "Resolve scene sources" | Pick Camera and Screen / window; "Apply scene" | `renderer/components/scene/scene-dialogs.tsx:715` | [ ] | [ ] | [ ] |
-| P316 | "Apply without background"/"Background omitted" | Applies repaired scene without its background | `renderer/components/scene/scene-dialogs.tsx:758` | [ ] | [ ] | [ ] |
+| P315 | Dialog "Resolve scene sources" | Pick Camera and Screen / window; "Apply scene" | `renderer/components/scene/scene-dialogs.tsx:715` | [x] | [ ] | [ ] |
+| P316 | "Apply without background"/"Background omitted" | Applies repaired scene without its background | `renderer/components/scene/scene-dialogs.tsx:758` | [x] | [ ] | [ ] |
 | P317 | Confirm "Delete scene?" | "Delete scene"; says which scene goes on | `renderer/components/scene/scene-dialogs.tsx:437` | [x] | [ ] | [ ] |
 
 ### Scene on stream fields (scene-on-stream.tsx)
@@ -535,21 +535,21 @@ until the runtime, visual and accessibility checks above can run.
 | P320 | "Hide screen"/"Show screen" (with ⌃⌥H) | Privacy-hides screen in output | `renderer/components/studio/scene-on-stream.tsx:409` | [x] | [ ] | [ ] |
 | P321 | "Screen hidden" chip | Shows hidden state / room privacy status tooltip | `renderer/components/studio/scene-on-stream.tsx:261` | [x] | [ ] | [ ] |
 | P322 | "Change screen…" | Opens Change screen picker for on-air scene | `renderer/components/studio/scene-on-stream.tsx:134` | [x] | [ ] | [ ] |
-| P323 | Capture switch status / stand-in | Screen switch progress | `renderer/components/studio/scene-on-stream.tsx:271` | [ ] | [ ] | [ ] |
+| P323 | Capture switch status / stand-in | Screen switch progress | `renderer/components/studio/scene-on-stream.tsx:271` | [x] | [ ] | [ ] |
 | P324 | Screen Recording alert | Missing grant inline *(macOS)* | `renderer/components/studio/scene-on-stream.tsx:279` | [ ] | n/a | n/a |
 | P325 | "Layout" select (diagram + name, "Freeform") | Chooses scene layout; asks screen if needed | `renderer/components/studio/scene-on-stream.tsx:285` | [x] | [ ] | [ ] |
 | P326 | Camera line | Why camera layouts are off | `renderer/components/studio/scene-on-stream.tsx:334` | [x] | [ ] | [ ] |
 | P327 | "Framing" Fill / Fit | Screen framing (vertical or landscape) | `renderer/components/studio/scenes-gallery.tsx:68` | [x] | [ ] | [ ] |
-| P328 | "Vertical stream" subsection | 9:16 layout when simulcast armed | `renderer/components/studio/scene-on-stream.tsx:344` | [ ] | [ ] | [ ] |
+| P328 | "Vertical stream" subsection | 9:16 layout when simulcast armed | `renderer/components/studio/scene-on-stream.tsx:344` | [x] | [ ] | [ ] |
 
 ### Screen privacy control (screen-privacy-control.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P330 | Hide/Show toggle | One shared hide state; error toast on failure | `renderer/components/studio/screen-privacy-control.tsx:63` | [x] | [ ] | [ ] |
-| P331 | Default key | Control+Alt+H unless changed | `shared/global-shortcuts.ts:3` | [ ] | [ ] | [ ] |
-| P332 | Disabled reason | Refused hide or offline | `renderer/components/studio/screen-privacy-control.tsx:59` | [ ] | [ ] | [ ] |
-| P333 | Room privacy chip + tooltip | Room's own status and observations | `renderer/components/studio/screen-privacy-control.tsx:80` | [ ] | [ ] | [ ] |
+| P331 | Default key | Control+Alt+H unless changed | `shared/global-shortcuts.ts:3` | [x] | [ ] | [ ] |
+| P332 | Disabled reason | Refused hide or offline | `renderer/components/studio/screen-privacy-control.tsx:59` | [x] | [ ] | [ ] |
+| P333 | Room privacy chip + tooltip | Room's own status and observations | `renderer/components/studio/screen-privacy-control.tsx:80` | [x] | [ ] | [ ] |
 
 ### Vertical stream (vertical-leg-monitor.tsx, vertical-stream-layout-control.tsx)
 

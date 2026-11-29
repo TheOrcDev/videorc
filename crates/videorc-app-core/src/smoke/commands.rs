@@ -107,6 +107,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-scene-save",
     "studio-scenes-state",
     "studio-screen-privacy",
+    #[cfg(debug_assertions)]
+    "studio-screen-privacy-seed",
     "studio-shortcut",
     "studio-state",
     "studio-stop",
@@ -875,6 +877,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_notices_seed_command() {
         let name = "studio-notices-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_screen_privacy_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-screen-privacy-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_screen_privacy_seed_command() {
+        let name = "studio-screen-privacy-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

@@ -39,6 +39,7 @@ use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -1035,7 +1036,10 @@ impl SceneDialogs {
                             .id("scene-picker-layout-note")
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(copy::layout_note(name, label)),
+                            .child(static_text_with_id(
+                                "scene-picker-layout-note-text",
+                                copy::layout_note(name, label),
+                            )),
                     );
                 }
             }

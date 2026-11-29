@@ -324,6 +324,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // packaged apps.
     #[cfg(debug_assertions)]
     "studio-notices-seed",
+    // Debug-only parity/smoke seam: seeds fake Hide screen disabled-reason
+    // and Room screen-privacy chip/tooltip state (`P332`, `P333`). Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-screen-privacy-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

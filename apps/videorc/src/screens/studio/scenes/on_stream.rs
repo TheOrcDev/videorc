@@ -173,7 +173,10 @@ fn field(
                                     .type_scale(text::LABEL)
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(static_text(label)),
+                                    .child(static_text_with_id(
+                                        SharedString::from(format!("{id}-label")),
+                                        label,
+                                    )),
                             )
                             .children(status),
                     )
@@ -182,13 +185,19 @@ fn field(
                             .type_scale(text::META)
                             .text_color(muted)
                             .line_clamp(2)
-                            .child(static_text(description)),
+                            .child(static_text_with_id(
+                                SharedString::from(format!("{id}-description")),
+                                description,
+                            )),
                     )
                     .children(note.map(|note| {
                         div()
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(static_text(note))
+                            .child(static_text_with_id(
+                                SharedString::from(format!("{id}-note")),
+                                note,
+                            ))
                     })),
             )
             .child(
@@ -244,9 +253,20 @@ fn framing_row(
                         .type_scale(text::LABEL)
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground))
-                        .child(copy::FRAMING),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("{id}-label")),
+                            copy::FRAMING,
+                        )),
                 )
-                .child(quiet_line(view.line, t)),
+                .child(
+                    div()
+                        .type_scale(text::META)
+                        .text_color(hsla(t.muted_foreground))
+                        .child(static_text_with_id(
+                            SharedString::from(format!("{id}-line")),
+                            view.line,
+                        )),
+                ),
         )
         .child(div().flex_none().child(control))
         .into_any_element()
@@ -509,6 +529,10 @@ impl ScenesSection {
         // while the row has room and always in its tooltip, its reason on
         // hover while it can't run.
         let privacy = &view.privacy;
+        let display_keys = privacy
+            .accelerator
+            .as_deref()
+            .map(|accelerator| accelerator_display_keys(Some(accelerator), platform));
         let mut hide = Button::new("scene-hide-screen")
             .variant(ButtonVariant::Outline)
             .label(privacy.action_label)
@@ -517,20 +541,29 @@ impl ScenesSection {
                 let entity = entity.clone();
                 move |_, _, cx| entity.update(cx, |section, cx| section.toggle_privacy(cx))
             });
+        if let Some(reason) = privacy.disabled_reason.clone() {
+            hide = hide.accessibility_description(reason);
+        } else if let Some(keys) = &display_keys {
+            hide = hide.accessibility_description(format!("Shortcut: {}", keys.join("")));
+        }
         if self.width >= KEY_IN_BUTTON_PX
-            && let Some(accelerator) = &privacy.accelerator
+            && let Some(keys) = display_keys
         {
+            let keys_text = keys.join("");
             hide = hide.child(
-                div().ml(px(4.)).child(kbd_group(
-                    accelerator_display_keys(Some(accelerator.as_str()), platform)
-                        .into_iter()
-                        .map(Kbd::new),
-                )),
+                div()
+                    .id("scene-hide-screen-shortcut")
+                    .role(Role::Label)
+                    .aria_label(keys_text)
+                    .ml(px(4.))
+                    .child(kbd_group(keys.into_iter().map(Kbd::new))),
             );
         }
         let hide: AnyElement = match privacy.disabled_reason.clone() {
             Some(reason) => div()
                 .id("scene-hide-screen-reason")
+                .role(Role::Group)
+                .aria_label(reason.clone())
                 .child(hide)
                 .tooltip(tooltip(reason))
                 .into_any_element(),
@@ -577,8 +610,14 @@ impl ScenesSection {
         // StatusBadge whose HiddenIcon (EyeSlash, `size-3.5`) takes the dot's
         // place in the chip's tone.
         let chip = privacy.chip.clone().map(|chip| {
+            let accessible = match &privacy.chip_detail {
+                Some(detail) => format!("{chip}. {detail}"),
+                None => chip.clone(),
+            };
             div()
                 .id("scene-screen-hidden")
+                .role(Role::Status)
+                .aria_label(accessible)
                 .child(Badge::new(chip).variant(BadgeVariant::Warning).icon(icon(
                     IconName::EyeSlash,
                     14.,
@@ -777,7 +816,14 @@ impl ScenesSection {
                 .border_t_1()
                 .border_color(hsla(t.border))
                 .pt(px(16.))
-                .child(SectionLabel::new(copy::VERTICAL_STREAM))
+                .child(
+                    div()
+                        .id("scene-vertical-stream-heading")
+                        .role(Role::Heading)
+                        .aria_level(4)
+                        .aria_label(copy::VERTICAL_STREAM)
+                        .child(SectionLabel::new(copy::VERTICAL_STREAM)),
+                )
                 .child(
                     field(
                         "scene-vertical-stream-field",

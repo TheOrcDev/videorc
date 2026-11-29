@@ -102,6 +102,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-chat-seed",
     #[cfg(debug_assertions)]
     "studio-notices-seed",
+    #[cfg(debug_assertions)]
+    "studio-screen-privacy-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1213,6 +1215,87 @@ impl StudioSmoke {
             "emptyTakeovers": snapshot.smoke_empty_takeovers,
         }))
     }
+
+    #[cfg(debug_assertions)]
+    fn screen_privacy_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use crate::studio::SmokeScreenPrivacySeed;
+        use crate::studio::scene_on_stream::RoomScreenPrivacy;
+
+        let clear = params
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut seed = SmokeScreenPrivacySeed {
+            clear,
+            ..SmokeScreenPrivacySeed::default()
+        };
+
+        if let Some(value) = params.get("privacy") {
+            if value.is_null() {
+                seed.privacy = Some(None);
+            } else {
+                let privacy: videorc_protocol::ScreenPrivacy =
+                    serde_json::from_value(value.clone()).map_err(|error| {
+                        format!("studio-screen-privacy-seed privacy did not read: {error}")
+                    })?;
+                seed.privacy = Some(Some(privacy));
+            }
+        }
+
+        if let Some(value) = params.get("room") {
+            if value.is_null() {
+                seed.room = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let observations = obj
+                    .get("observations")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                seed.room = Some(Some(RoomScreenPrivacy {
+                    hidden: obj.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                    status: obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    source_blocked_at: obj
+                        .get("sourceBlockedAt")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    observations,
+                }));
+            } else {
+                return Err("studio-screen-privacy-seed room must be an object or null.".into());
+            }
+        }
+
+        if let Some(value) = params.get("fixtureDevices") {
+            if value.is_null() {
+                self.studio.seed_room_fixture_devices(Vec::new());
+            } else {
+                let fixtures: Vec<Device> = serde_json::from_value(value.clone()).map_err(|e| {
+                    format!("studio-screen-privacy-seed fixtureDevices did not read: {e}")
+                })?;
+                self.studio.seed_room_fixture_devices(fixtures);
+            }
+        } else if clear {
+            self.studio.seed_room_fixture_devices(Vec::new());
+        }
+
+        self.studio.seed_screen_privacy_for_smoke(seed);
+        let snapshot = self.studio.snapshot();
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasPrivacyOverride": snapshot.smoke_screen_privacy.is_some(),
+            "hasRoomOverride": snapshot.smoke_room_screen_privacy.is_some(),
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1442,6 +1525,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-chat-seed" => self.chat_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-notices-seed" => self.notices_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-screen-privacy-seed" => self.screen_privacy_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })
