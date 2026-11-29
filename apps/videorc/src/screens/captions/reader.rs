@@ -258,6 +258,7 @@ pub struct CaptionsReader {
     pinned: bool,
     scroll: ScrollHandle,
     last_line: Option<String>,
+    _tab_focus: Subscription,
     _bounds: Subscription,
     _feed: Subscription,
 }
@@ -280,6 +281,7 @@ impl CaptionsReader {
         // Part of the show: the stream may capture it.
         let _ = HideFromStream::apply(window, WindowRole::Captions, false, cx);
         Self {
+            _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             feed,
             pinned,
@@ -316,6 +318,8 @@ fn latest_size(text_size: &str) -> f32 {
         _ => 30.,
     }
 }
+
+use crate::app::tab_focus::TabRoot as _;
 
 impl Render for CaptionsReader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -447,6 +451,9 @@ impl Render for CaptionsReader {
                     .overflow_hidden()
                     .child(format!("Final caption: {text}"))
             }));
-        WindowFrame::new().child(root)
+        div()
+            .size_full()
+            .tab_root(cx)
+            .child(WindowFrame::new().child(root))
     }
 }
