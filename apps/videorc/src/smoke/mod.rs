@@ -458,7 +458,7 @@ fn set_preview_window_bounds(
         .floating_window()
         .ok_or("preview-window-set-bounds: the Preview window is not open.")?;
     handle
-        .update(cx, |_, window, _| {
+        .update(cx, |_, window, cx| {
             let bounds = window.bounds();
             let side = |key: &str, current: gpui::Pixels| {
                 params
@@ -466,17 +466,23 @@ fn set_preview_window_bounds(
                     .and_then(Value::as_f64)
                     .unwrap_or(f64::from(f32::from(current)))
             };
-            platform::current().set_window_frame(
-                window,
-                ScreenFrame {
-                    x: side("x", bounds.origin.x),
-                    y: side("y", bounds.origin.y),
-                    width: side("width", bounds.size.width),
-                    height: side("height", bounds.size.height),
-                },
-            )
+            let frame = ScreenFrame {
+                x: side("x", bounds.origin.x),
+                y: side("y", bounds.origin.y),
+                width: side("width", bounds.size.width),
+                height: side("height", bounds.size.height),
+            };
+            // setFrame runs inside GPUI's update, where AppKit's synchronous
+            // resize callback cannot re-enter this window. Synchronize GPUI's
+            // cached viewport_size and schedule a redraw immediately after
+            // applying the frame, matching smoke/windows.rs::place.
+            platform::current().set_window_frame(window, frame)?;
+            window.bounds_changed(cx);
+            Ok::<_, String>(())
         })
         .map_err(|_| "preview-window-set-bounds: the Preview window closed.".to_string())??;
+    #[cfg(target_os = "macos")]
+    preview.update(cx, |preview, cx| preview.sync_floating_bounds(cx));
     let mut state = preview.read(cx).smoke_state();
     let bounds = handle
         .update(cx, |_, window, _| window.bounds())
