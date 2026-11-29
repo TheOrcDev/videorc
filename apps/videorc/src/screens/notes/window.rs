@@ -2,10 +2,10 @@
 //! textarea, text size, Keep on top, and the capture-hidden footer.
 
 use gpui::{
-    App, AppContext, Context, FocusHandle, Global, Role, Subscription, Window, WindowHandle, div,
-    prelude::*, px,
+    App, AppContext, Context, FocusHandle, Focusable, Global, Role, Subscription, Window,
+    WindowHandle, div, prelude::*, px,
 };
-use gpui_base::input::InputEvent;
+use gpui_base::input::{Escape, InputEvent};
 use videorc_app_core::desktop::capture_protection::{ProtectionResult, WindowRole};
 use videorc_app_core::notes::{
     self, ARIA_LABEL, CAPTURE_EXPOSED_BODY, CAPTURE_EXPOSED_TITLE, FontScale, HIDDEN_FROM_CAPTURE,
@@ -218,6 +218,19 @@ impl Notes {
         self.queue_save(value, cx);
     }
 
+    /// Escape blurs the teleprompter textarea (Electron `notes-window.tsx`
+    /// `onKeyDown` on `Escape`, P1038 / issue #2729). Blurring emits
+    /// `InputEvent::Blur`, which flushes the save.
+    fn blur_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.text.read(cx);
+        let editor_focused =
+            state.focus_handle(cx).is_focused(window) || state.has_selection_focus(window, cx);
+        if should_blur_notes_editor(editor_focused) {
+            window.blur(cx);
+            cx.stop_propagation();
+        }
+    }
+
     fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match notes::load(&self.frame.prefs()) {
             Ok((text, scale)) => {
@@ -316,6 +329,13 @@ impl Notes {
         }
         cx.notify();
     }
+}
+
+/// Whether an `Escape` action bubbling out of the Notes editor should blur it.
+/// Only blurs while the textarea owns focus so unrelated controls or modals are
+/// unaffected.
+fn should_blur_notes_editor(editor_focused: bool) -> bool {
+    editor_focused
 }
 
 /// Electron's unavailable vs failed: platforms without Keep on top are
@@ -427,14 +447,22 @@ impl Render for Notes {
             .font_family(FONT)
             .child(WindowHeader::new(WINDOW_NAME).mac(mac))
             .child(
-                div().flex_1().min_h(px(0.)).px(px(22.)).py(px(20.)).child(
-                    Textarea::new("notes-body", &self.text)
-                        .plain(true)
-                        .disabled(self.load_failed)
-                        .text_size(px(text_size))
-                        .accessibility_label(ARIA_LABEL)
-                        .ground(t.glass_solid),
-                ),
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(22.))
+                    .py(px(20.))
+                    .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.blur_editor(window, cx);
+                    }))
+                    .child(
+                        Textarea::new("notes-body", &self.text)
+                            .plain(true)
+                            .disabled(self.load_failed)
+                            .text_size(px(text_size))
+                            .accessibility_label(ARIA_LABEL)
+                            .ground(t.glass_solid),
+                    ),
             );
 
         if !self.capture_protected {
@@ -516,5 +544,38 @@ impl Render for Notes {
             .size_full()
             .tab_root(cx)
             .child(WindowFrame::new().child(root.child(status)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Action, KeyBinding, KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn notes_editor_escape_blurs_only_when_focused() {
+        assert!(should_blur_notes_editor(true));
+        assert!(!should_blur_notes_editor(false));
+    }
+
+    #[test]
+    fn escape_action_is_dispatched_in_input_context_without_affecting_other_contexts() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([KeyBinding::new("escape", Escape, Some("Input"))]);
+
+        let (in_editor, _) = keymap.bindings_for_input(
+            &[Keystroke::parse("escape").unwrap()],
+            &[KeyContext::parse("TabRoot Input").unwrap()],
+        );
+        assert_eq!(in_editor[0].action().name(), Escape.name());
+
+        let (outside_editor, _) = keymap.bindings_for_input(
+            &[Keystroke::parse("escape").unwrap()],
+            &[KeyContext::parse("TabRoot").unwrap()],
+        );
+        assert!(
+            outside_editor.is_empty(),
+            "Escape outside Input must stay free for dialogs and modals"
+        );
     }
 }
