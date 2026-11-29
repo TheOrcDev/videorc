@@ -10,7 +10,7 @@
 //! `account.changed` forgets the old account's choices and reads afresh.
 //! RPC names match Electron.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -93,24 +93,12 @@ impl<B: StudioBackend> Studio<B> {
         else {
             return;
         };
-        let backend = Arc::clone(&self.backend);
-        let tx = self.stream_report_tx.clone();
-        tokio::spawn(async move {
-            let (mut request, mut wait) = (request, wait);
-            loop {
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-                let mut next = None;
-                tx.send_if_modified(|store| {
-                    next = store.section.retry_due(request);
-                    false
-                });
-                let Some(retry) = next else { return };
-                match read_stream_report_once(backend.as_ref(), &tx, retry).await {
-                    AfterReadFailure::RetryAfter(after) => (request, wait) = (retry, after),
-                    AfterReadFailure::Nothing => return,
-                }
-            }
-        });
+        spawn_stream_report_retries(
+            Arc::downgrade(&self.backend),
+            self.stream_report_tx.clone(),
+            request,
+            wait,
+        );
     }
 
     /// A save failed: the latest one toasts, shows the account's confirmed
@@ -272,6 +260,38 @@ impl<B: StudioBackend> Studio<B> {
 
 /// `streamReport.email.get` once, landed on the section under `request`:
 /// what the driver does next.
+/// A failed read's retries, on their own timer (2 s, 5 s, 15 s), until a
+/// newer read or save cancels them. They hold the backend only while a read
+/// runs (issue #2719): a strong hold across the sleeps kept the backend client
+/// alive for up to ~22 s after its Studio was gone, and sent one more request
+/// through it. Once the Studio's backend is gone, the next wake ends the task.
+fn spawn_stream_report_retries<B: StudioBackend>(
+    backend: Weak<B>,
+    tx: watch::Sender<StreamReportStore>,
+    request: u64,
+    wait: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut request, mut wait) = (request, wait);
+        loop {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let mut next = None;
+            tx.send_if_modified(|store| {
+                next = store.section.retry_due(request);
+                false
+            });
+            let Some(retry) = next else { return };
+            let Some(backend) = backend.upgrade() else {
+                return;
+            };
+            match read_stream_report_once(backend.as_ref(), &tx, retry).await {
+                AfterReadFailure::RetryAfter(after) => (request, wait) = (retry, after),
+                AfterReadFailure::Nothing => return,
+            }
+        }
+    })
+}
+
 async fn read_stream_report_once<B: StudioBackend>(
     backend: &B,
     tx: &watch::Sender<StreamReportStore>,
@@ -297,5 +317,48 @@ async fn read_stream_report_once<B: StudioBackend>(
             });
             after
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use crate::studio::test_support::Silent;
+
+    fn store_waiting_for_a_retry() -> (watch::Sender<StreamReportStore>, u64) {
+        let mut store = StreamReportStore {
+            section: Default::default(),
+        };
+        let request = store.section.read_started();
+        (watch::channel(store).0, request)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_never_outlives_its_studio_backend() {
+        // The Studio (and with it the backend) is gone before the retry is
+        // due; paused time runs ahead to the retry's wake on its own.
+        let backend = Arc::new(Silent);
+        let (tx, request) = store_waiting_for_a_retry();
+        let task = spawn_stream_report_retries(Arc::downgrade(&backend), tx, request, 2_000);
+        drop(backend);
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the retry task ended once its backend was gone")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sleeping_retry_holds_no_strong_reference() {
+        let backend = Arc::new(Silent);
+        let (tx, request) = store_waiting_for_a_retry();
+        let task = spawn_stream_report_retries(Arc::downgrade(&backend), tx, request, 15_000);
+        tokio::task::yield_now().await;
+        // Only this test holds it while the retry sleeps.
+        assert_eq!(Arc::strong_count(&backend), 1);
+        assert!(
+            Arc::try_unwrap(backend).is_ok(),
+            "a sleeping retry kept the client alive"
+        );
+        task.abort();
     }
 }
