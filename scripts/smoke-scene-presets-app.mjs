@@ -470,7 +470,7 @@ try {
   )
   if (gpuiApp)
     knownGap(
-      'P588/P1294',
+      'P588/P1294 (#2681)',
       "GPUI has no background slot library (the ten bundled pictures are a fixed set), so removeBackground('bg-03') and backgroundSlots can't be checked"
     )
   else {
