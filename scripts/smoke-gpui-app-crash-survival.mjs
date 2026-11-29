@@ -17,8 +17,13 @@
 //    the relaunched app is connected to that backend and shows the session,
 //    Stop through the app works, and the take it finalizes is playable.
 //
-// Until S4.M1 lands it FAILS by design, with the named gaps (today first
-// `backend-exited-with-the-app`). Evidence: <state dir>/crash-survival-report.json.
+// With S4.M1 in (#2655, the backend holds the session; #2675, the relaunched
+// app adopts it) it passes in both crash modes; a regression names its gaps
+// (e.g. `backend-exited-with-the-app`). VIDEORC_CRASH_SURVIVAL_CRASH=panic
+// crashes the app with a Rust panic on its UI thread (the debug-only
+// `force-app-panic` smoke command) instead of SIGKILL, and also judges
+// S4.M2's crash record and its one bell notice.
+// Evidence: <state dir>/crash-survival-report.json.
 // macOS and Linux only (POSIX signals). App runs wait for a 1-minute load
 // under VIDEORC_SMOKE_MAX_LOAD (default 30).
 
