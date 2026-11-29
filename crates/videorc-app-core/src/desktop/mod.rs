@@ -24,3 +24,4 @@ pub mod single_instance;
 pub mod sleep_guard;
 pub mod system_access;
 pub mod window_frames;
+pub mod windows_floor;

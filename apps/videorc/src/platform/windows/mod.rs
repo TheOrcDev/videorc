@@ -37,6 +37,72 @@ pub fn set_app_user_model_id(app_id: &str) {
     }
 }
 
+/// Windows' version as `major.minor.build` (Electron's `os.release()`), from
+/// `RtlGetVersion`, which reports the real build (`GetVersionEx` is shimmed
+/// for an app without a compatibility manifest). `None` when it fails.
+pub fn os_release() -> Option<String> {
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    // SAFETY: a zeroed plain struct with its size set, as the API requires.
+    let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // SAFETY: `info` is a valid, sized OSVERSIONINFOW.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status != 0 {
+        return None;
+    }
+    Some(format!(
+        "{}.{}.{}",
+        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+    ))
+}
+
+/// P1522, Electron's `enforceWindowsVersionFloor`: below Windows 11 the app
+/// shows an error dialog and quits. Returns `true` when the launch must stop.
+/// `VIDEORC_ALLOW_UNSUPPORTED_WINDOWS=1` lets a dev or lab box through.
+///
+/// The dialog is the native message box (Electron's `showMessageBoxSync`), with
+/// Electron's title, message and detail. Its one button reads "OK" rather
+/// than Electron's "Quit": a labelled button needs `TaskDialogIndirect`, which
+/// needs a common-controls v6 manifest the app does not embed (and a missing
+/// import would stop the app from starting at all).
+pub fn enforce_windows_floor() -> bool {
+    use videorc_app_core::desktop::windows_floor::{
+        ALLOW_UNSUPPORTED_ENV, DIALOG_MESSAGE, DIALOG_TITLE, WindowsFloor, dialog_detail, verdict,
+    };
+    let release = os_release();
+    let allow = std::env::var(ALLOW_UNSUPPORTED_ENV).ok();
+    match verdict(release.as_deref(), allow.as_deref()) {
+        WindowsFloor::Supported => false,
+        WindowsFloor::Bypassed { release } => {
+            eprintln!(
+                "[videorc-app] Windows version floor bypassed (build {release}); unsupported setup."
+            );
+            false
+        }
+        WindowsFloor::Unsupported { release } => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+            };
+            let wide = |text: &str| -> Vec<u16> {
+                text.encode_utf16().chain(std::iter::once(0)).collect()
+            };
+            let text = wide(&format!("{DIALOG_MESSAGE}\n\n{}", dialog_detail(&release)));
+            let title = wide(DIALOG_TITLE);
+            // SAFETY: both strings are NUL-terminated UTF-16; no owner window.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                )
+            };
+            true
+        }
+    }
+}
+
 /// The user's way of writing a day and a time (`format::day_label`): the
 /// user locale's region ("en-GB") and its time format's hour cycle ("HH:mm"
 /// is 24-hour, "h:mm tt" 12-hour), as Settings → Time & language sets them.
@@ -382,5 +448,20 @@ mod tests {
             let status = WindowsOs.media_access(permission).expect("read");
             assert_ne!(status, MediaAccessStatus::Unknown, "{permission:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_floor_tests {
+    /// The real build reads back (the runner's own Windows): the floor never
+    /// sees "unknown" on a working machine. No number is asserted: runner
+    /// images differ, and the decision itself is tested in app-core.
+    #[test]
+    fn this_windows_reports_a_readable_build() {
+        let release = super::os_release().expect("RtlGetVersion answers");
+        assert!(
+            videorc_app_core::desktop::windows_floor::build_number(&release).is_some(),
+            "{release}"
+        );
     }
 }

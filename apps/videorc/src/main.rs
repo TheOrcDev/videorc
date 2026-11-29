@@ -119,6 +119,11 @@ fn main() -> Result<()> {
     // bearer from the process env before spawning the backend or any helper.
     #[cfg(target_os = "windows")]
     {
+        // P1522: below Windows 11, Electron's error dialog, then quit, before
+        // any thread, window or backend.
+        if platform::windows::enforce_windows_floor() {
+            return Ok(());
+        }
         platform::windows::set_app_user_model_id(APP_ID);
         app::update_feed::capture_startup_env();
     }
