@@ -61,8 +61,9 @@ const FLAG_MARKER = '#2'
 const outputDirectory =
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? mkdtempSync(join(tmpdir(), 'videorc-gpui-sm-cards-'))
 const stateRoot = join(outputDirectory, 'state')
-const appDataDir = join(stateRoot, 'app-data')
+// The GPUI app keeps its data in the user-data folder (as the talk-show smoke).
 const userDataDir = join(stateRoot, 'user-data')
+const appDataDir = userDataDir
 const smokeSessionToken = `sm-cards-session-${randomUUID()}`
 // No colons: message ids are `<session>:<platform>:<target>:<provider id>`.
 const sessionId = `sm-cards-${Date.now()}`
@@ -142,6 +143,9 @@ try {
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',
     VIDEORC_DISABLE_BACKEND_REAP: '1',
     VIDEORC_SMOKE_COMMAND_SERVER: '1',
+    // The app publishes the renderer-scoped backend credential only on ask
+    // (never the admin one: debug RPCs go through `backend-debug-rpc`).
+    VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_STATE_DIR: stateRoot,
     VIDEORC_APP_DATA_DIR: appDataDir,
@@ -169,14 +173,14 @@ try {
   })
   const ready = launched.connections['backend-ready']
   const smoke = launched.connections['preview-motion-ready']
-  const ws = await connectBackend({ ...ready, adminToken: undefined }, timeoutMs)
-  const admin = await connectBackend(
-    { ...ready, token: ready.adminToken, adminToken: undefined },
-    timeoutMs
-  )
+  const ws = await connectBackend(ready, timeoutMs)
   const events = collectEvents(ws)
   const command = (name, params = {}, opts = {}) =>
     requestSmokeCommand(smoke, name, params, { timeoutMs: opts.timeoutMs ?? 20_000 })
+  // The caption audio seam is on the debug allowlist: the app sends it with
+  // its own admin credential, so no admin socket leaves the app.
+  const debugRpc = (_socket, ms, method, params) =>
+    command('backend-debug-rpc', { method, params, timeoutMs: ms })
 
   // The Stream Manager, wide enough for Chat and the Sidekick pane side by
   // side, with Sidekick up (⌘J shows it).
@@ -289,7 +293,7 @@ try {
     'the tick flagging the marker comment',
     45_000
   )
-  const pump = startCaptionAudioPump({ ws: admin, request, captionFake })
+  const pump = startCaptionAudioPump({ ws, request: debugRpc, captionFake })
   try {
     await waitUntil(() => captionFake.state.audioAppends > 0, 20_000, 'caption audio')
 
