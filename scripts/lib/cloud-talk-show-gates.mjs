@@ -188,6 +188,54 @@ export function packetGapStats(times) {
 }
 
 /**
+ * Review I17d: how often a stand-in guest may publish its stalled fake
+ * camera again in one run (#2550: headless Chrome's fake camera can stop
+ * after about 15 frames on a loaded Mac, and the guest page turns it off and
+ * on like a person would). Once or twice is the known flake; more means the
+ * guests' pictures kept stalling, and the layouts it passed were judged on
+ * a picture that was mostly coming back.
+ */
+export const GUEST_CAMERA_REPUBLISH_LIMIT = 2
+
+/** The guests the smoke lets in, by key. */
+export const TALK_SHOW_GUEST_KEYS = ['ada', 'bo']
+
+/**
+ * Each guest's republish count (`window.__guest.cameraRestarts`), named
+ * when it is over the limit or was never read: an unread count is a
+ * problem, never a pass. Pure.
+ */
+export function guestCameraRepublishProblems(
+  counts,
+  { guests = TALK_SHOW_GUEST_KEYS, limit = GUEST_CAMERA_REPUBLISH_LIMIT } = {}
+) {
+  const problems = []
+  for (const key of guests) {
+    const count = counts?.[key]
+    if (!Number.isInteger(count) || count < 0) {
+      problems.push(`${key}'s camera republish count was not read`)
+    } else if (count > limit) {
+      problems.push(
+        `${key}'s stalled fake camera was published again ${count} times (limit ${limit}): its picture kept stopping`
+      )
+    }
+  }
+  return problems
+}
+
+/** The log's line: `ada 0, bo 1 (limit 2 each)`. */
+export function describeGuestCameraRepublishes(
+  counts,
+  { guests = TALK_SHOW_GUEST_KEYS, limit = GUEST_CAMERA_REPUBLISH_LIMIT } = {}
+) {
+  const each = guests.map((key) => {
+    const count = counts?.[key]
+    return `${key} ${Number.isInteger(count) ? count : 'not read'}`
+  })
+  return `${each.join(', ')} (limit ${limit} each)`
+}
+
+/**
  * The whole run's verdict from the report the smoke writes: every scenario
  * that must hold, named when it does not. Pure, so the rules are tests.
  */
@@ -256,6 +304,7 @@ export function evaluateCloudTalkShowReport(report) {
   need(report.invite?.oldSlugInvalid === true, 'the old invite slug still answers')
   need(report.close?.showEnded === true, 'the show did not end on the web')
   need((report.leaks ?? []).length === 0, `secrets leaked: ${(report.leaks ?? []).join(', ')}`)
+  problems.push(...guestCameraRepublishProblems(report.guestCameraRepublishes))
   for (const receiver of report.receivers ?? []) {
     need(
       receiver.maxGapSeconds === null || receiver.maxGapSeconds <= 2,

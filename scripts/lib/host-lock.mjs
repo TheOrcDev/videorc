@@ -1,7 +1,7 @@
 // Host-wide smoke admission. TCP ownership is authoritative; JSON is diagnostics only.
 import net from 'node:net'
 import os from 'node:os'
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -352,7 +352,90 @@ export async function waitWhileVideorcLive({
     await delay(pollMs)
   }
 }
+/** Where the plan 260 sentinel keeps its backend-test requests (override: VIDEORC_SENTINEL_REQUESTS_DIR). */
+export const DEFAULT_SENTINEL_REQUESTS_DIR = join(
+  os.homedir(),
+  'cloud-test/reports/2026-11-23-plan-260/sentinel/backend-requests'
+)
+/**
+ * Live pids of backend-test requests that wait for the exclusive admission, which starts only
+ * when no cargo or rustc runs anywhere. A request whose pid is dead (a stale file) is ignored,
+ * as is a missing folder (CI, another machine).
+ */
+export function readSentinelWaiters({
+  dir = DEFAULT_SENTINEL_REQUESTS_DIR,
+  isLive = live,
+  readDir = readdirSync,
+  readFile = (path) => readFileSync(path, 'utf8')
+} = {}) {
+  let names
+  try {
+    names = readDir(dir)
+  } catch {
+    return []
+  }
+  const waiters = []
+  for (const name of names) {
+    if (!name.endsWith('-result.json')) continue
+    try {
+      const request = JSON.parse(readFile(join(dir, name)))
+      const pid = Number(request?.pid)
+      if (
+        request?.status === 'waiting-for-exclusive-admission' &&
+        Number.isInteger(pid) &&
+        pid > 0 &&
+        isLive(pid)
+      ) {
+        waiters.push({ id: String(request.id ?? name), pid })
+      }
+    } catch {
+      // An unreadable or half-written file never holds work back.
+    }
+  }
+  return waiters
+}
+/**
+ * Before a build slot is granted, yield while a sentinel backend request waits for the exclusive
+ * admission (it needs a Mac with no compiler running, and slots that never yield starve it).
+ * Capped (VIDEORC_SENTINEL_YIELD_MAX_MS, default 30 min); VIDEORC_SENTINEL_YIELD=0 skips it.
+ */
+export async function waitForSentinelAdmission({
+  log = console.error,
+  env = process.env,
+  platform = process.platform,
+  read = () =>
+    readSentinelWaiters({
+      dir: env.VIDEORC_SENTINEL_REQUESTS_DIR || DEFAULT_SENTINEL_REQUESTS_DIR
+    }),
+  pollMs = 15000,
+  maxMs = number(env, 'VIDEORC_SENTINEL_YIELD_MAX_MS', 30 * 60 * 1000)
+} = {}) {
+  if (platform === 'win32' || env.CI === 'true' || env.VIDEORC_SENTINEL_YIELD === '0') return
+  const startedAt = Date.now()
+  let noticed = false
+  for (;;) {
+    let waiters
+    try {
+      waiters = await read()
+    } catch {
+      return
+    }
+    if (waiters.length === 0) return
+    if (Date.now() - startedAt >= maxMs) {
+      log(`[host:sentinel] waited ${Math.round(maxMs / 1000)}s for the sentinel; starting anyway.`)
+      return
+    }
+    if (!noticed) {
+      log(
+        `[host:sentinel] build slot waits: sentinel backend request ${waiters.map((w) => w.id).join(', ')} waits for a Mac with no compiler running (VIDEORC_SENTINEL_YIELD=0 skips the wait).`
+      )
+      noticed = true
+    }
+    await delay(pollMs)
+  }
+}
 export async function withLiveAwareBuildSlot(fn, options = {}) {
+  await waitForSentinelAdmission(options)
   await waitWhileVideorcLive(options)
   return withBuildSlot(fn, options)
 }
