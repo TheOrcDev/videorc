@@ -35,6 +35,20 @@ export async function runCommandStep(step, run) {
   }
 }
 
+// Saves the system clipboard before a scenario that presses Copy (`c`), and restores it in `finally`
+// even if the scenario throws. When `read` returns null (unavailable or unsupported OS), leaves the
+// clipboard untouched.
+export async function withPreservedClipboard({ enabled, read, write, body }) {
+  const saved = enabled ? read() : null
+  try {
+    return await body()
+  } finally {
+    if (enabled && saved !== null) {
+      write(saved)
+    }
+  }
+}
+
 export function lookParams(look) {
   if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
   if (look === 'dark' || look === 'light') {

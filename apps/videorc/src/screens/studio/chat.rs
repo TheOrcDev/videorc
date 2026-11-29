@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, FollowMode, FontStyle, FontWeight,
-    HighlightStyle, KeyDownEvent, ListAlignment, ListState, StrikethroughStyle, StyledText,
-    WeakEntity, Window, div, list, prelude::*, px,
+    HighlightStyle, KeyDownEvent, ListAlignment, ListState, Role, StrikethroughStyle, StyledText,
+    Toggled, WeakEntity, Window, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -39,6 +39,7 @@ use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::{BackendEvent, StudioSnapshot};
 use videorc_kit::chrome::focus_ring;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::toast::{ToastData, ToastKind};
 use videorc_kit::tokens::{Theme, radius, text};
@@ -195,6 +196,22 @@ impl ChatSection {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        {
+            let mut smoke_highlight = studio.smoke_chat_highlight();
+            cx.spawn(async move |this, cx| {
+                while smoke_highlight.changed().await.is_ok() {
+                    let seed = smoke_highlight.borrow_and_update().clone();
+                    if this
+                        .update(cx, |section, cx| section.apply_smoke_highlight(seed, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let mut events = studio.backend().subscribe();
         cx.spawn(async move |this, cx| {
             loop {
@@ -240,7 +257,7 @@ impl ChatSection {
             incomplete: false,
             at_end: true,
             recheck: false,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             active: None,
             avatars: Rc::new(HashMap::new()),
         };
@@ -380,6 +397,28 @@ impl ChatSection {
             self.rebuild(cx);
         }
         cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_smoke_highlight(
+        &mut self,
+        seed: Option<videorc_app_core::studio::live_chat::SmokeChatHighlightSeed>,
+        cx: &mut Context<Self>,
+    ) {
+        match seed {
+            None => self.highlight = ChatHighlight::default(),
+            Some(seed) => {
+                self.highlight.state = seed.state.unwrap_or_default();
+                self.highlight.applying_id = None;
+                self.highlight.failure =
+                    seed.failure
+                        .map(|failure| videorc_app_core::chat::HighlightFailure {
+                            message_id: failure.message_id,
+                            reason: failure.reason,
+                        });
+            }
+        }
+        self.refresh_rows(cx);
     }
 
     /// The rows from the chat and the highlight. The list keeps every row
@@ -701,6 +740,7 @@ impl ChatSection {
             .child(
                 div()
                     .id("studio-chat-messages")
+                    .role(Role::List)
                     .h(px(LIST_HEIGHT_PX))
                     .w_full()
                     .track_focus(&self.focus)
@@ -765,15 +805,17 @@ impl Render for ChatSection {
             .on_click(cx.listener(|section, _, _, cx| section.hide(cx)));
         // No "Chat" title (plan 235 D3): the rows are plainly chat, and the
         // list names itself.
-        let notice = self
-            .notice
-            .clone()
-            .map(|notice| div().type_scale(text::META).text_color(muted).child(notice));
+        let notice = self.notice.clone().map(|notice| {
+            div()
+                .type_scale(text::META)
+                .text_color(muted)
+                .child(static_text_with_id("studio-chat-notice", notice))
+        });
         let body = match self.body.clone() {
             StudioChatBody::NoChat(words) => div()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(words)
+                .child(static_text_with_id("studio-chat-no-chat", words))
                 .into_any_element(),
             StudioChatBody::List { empty_text } => self.messages(empty_text, window, cx),
         };
@@ -861,7 +903,10 @@ fn chat_row(
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(problem)
+                    .child(static_text_with_id(
+                        ("studio-chat-row-problem", index),
+                        problem,
+                    ))
             }))
     } else {
         div()
@@ -882,7 +927,10 @@ fn chat_row(
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(problem)
+                    .child(static_text_with_id(
+                        ("studio-chat-row-problem", index),
+                        problem,
+                    ))
             }))
     };
     let words = body;
@@ -933,6 +981,11 @@ fn chat_row(
     let section = section.clone();
     let mut plate = div()
         .id(("studio-chat-row", index))
+        .role(if pressable {
+            Role::Button
+        } else {
+            Role::ListItem
+        })
         .w_full()
         .min_w_0()
         .flex()
@@ -945,7 +998,9 @@ fn chat_row(
         .border_color(gpui::transparent_black())
         .aria_label(row.name.clone())
         .when(pressable, |plate| {
-            plate.aria_description(row.description.clone())
+            plate
+                .aria_description(row.description.clone())
+                .aria_toggled(if live { Toggled::True } else { Toggled::False })
         })
         .child(avatar)
         .child(words)
