@@ -25,6 +25,16 @@ export async function runWithCleanup(body, cleanup) {
   return outcome
 }
 
+// One `cmd` step. `optional` (a restore step in a scenario's `finally`) skips a failure: finding
+// nothing to restore, such as a window already closed, is not a failure. Any other step still throws.
+export async function runCommandStep(step, run) {
+  try {
+    await run(step.cmd[0], step.cmd[1] ?? {})
+  } catch (error) {
+    if (!step.optional) throw error
+  }
+}
+
 export function lookParams(look) {
   if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
   if (look === 'dark' || look === 'light') {

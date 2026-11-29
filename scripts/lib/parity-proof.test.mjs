@@ -12,6 +12,7 @@ import {
   focusedStop,
   isInside,
   lookParams,
+  runCommandStep,
   runWithCleanup,
   nodeName,
   menuItemTab,
@@ -615,5 +616,33 @@ test('a row can require a description and a disabled node: the reason a disabled
   assert.equal(
     verdict({ enabled: true }, { description: undefined, disabled: undefined }).pass,
     true
+  )
+})
+
+test('an optional command step that throws is skipped, a plain one still fails, and a failing finally reports cleanupError', async () => {
+  const boom = async () => {
+    throw new Error('Notes window is not open.')
+  }
+  const calls = []
+  const ok = async (name, params) => calls.push([name, params])
+
+  await runCommandStep({ cmd: ['x'], optional: true }, boom)
+  await assert.rejects(runCommandStep({ cmd: ['x'] }, boom), /not open/)
+  await runCommandStep({ cmd: ['set', { enabled: true }], optional: true }, ok)
+  assert.deepEqual(calls, [['set', { enabled: true }]])
+
+  // The scenario shape: a non-optional step in finally that throws is a cleanupError;
+  // an optional one is not.
+  const failing = await runWithCleanup(
+    async () => {},
+    () => runCommandStep({ cmd: ['restore'] }, boom)
+  )
+  assert.match(failing.cleanupError.message, /not open/)
+  assert.deepEqual(
+    await runWithCleanup(
+      async () => {},
+      () => runCommandStep({ cmd: ['restore'], optional: true }, boom)
+    ),
+    {}
   )
 })

@@ -52,6 +52,7 @@ import {
   lookParams,
   parseHidIdleTime,
   renderSummary,
+  runCommandStep,
   runWithCleanup,
   shiftTabExpectation,
   stopName,
@@ -578,7 +579,7 @@ try {
           await command('ui-key', { key: step.key, modifiers: step.mods ?? [], window: windowName })
         else await ui.press(step.key, step.mods ? { modifiers: step.mods } : {})
       } else if (step.type) await ui.type(step.type.selector, step.type.text)
-      else if (step.cmd) await command(step.cmd[0], step.cmd[1] ?? {})
+      else if (step.cmd) await runCommandStep(step, command)
       else if (step.scroll)
         await command('ui-scroll', {
           ...step.scroll,
