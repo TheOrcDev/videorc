@@ -456,11 +456,25 @@ async fn run(
         )),
     }
 
+    // S4.M1: a backend the last app of this profile left holding a session
+    // (that app crashed) becomes this app's backend, session and all; the
+    // reap below leaves it alone.
+    let mut adopted = match ledger.records() {
+        Ok(records) => crate::adoption::try_adopt(&config.launch.data_dir, &records, &logger).await,
+        Err(error) => {
+            logger.warn(format!(
+                "Could not read the owned process ledger to look for a backend to adopt: {error:#}"
+            ));
+            None
+        }
+    };
+
     // Owned processes a dead supervisor left behind (reapStaleBackendProcesses).
     {
         let ledger = ledger.clone();
+        let keep: Vec<u32> = adopted.iter().map(BackendProcess::backend_pid).collect();
         let reaped = tokio::task::spawn_blocking(move || {
-            ledger.reap_stale(STARTUP_REAP_GRACE, STARTUP_REAP_GRACE)
+            ledger.reap_stale_keeping(STARTUP_REAP_GRACE, STARTUP_REAP_GRACE, &keep)
         })
         .await;
         match reaped {
@@ -490,7 +504,18 @@ async fn run(
                             .join(", ")
                     ));
                 }
-                if !report.unconfirmed.is_empty() {
+                if !report.unconfirmed.is_empty() && adopted.is_some() {
+                    // Nothing new is spawned: the adopted backend runs on.
+                    logger.error(format!(
+                        "Owned pid(s) {} remain live or unprobeable beside the adopted backend.",
+                        report
+                            .unconfirmed
+                            .iter()
+                            .map(|record| record.pid.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                } else if !report.unconfirmed.is_empty() {
                     let pids = report
                         .unconfirmed
                         .iter()
@@ -566,7 +591,11 @@ async fn run(
             // ready timeout (Electron's stopPreBootstrapBackendProcess).
             cancel: Some(stop_rx.clone()),
         };
-        let process = match BackendProcess::spawn_with(config.launch.clone(), options).await {
+        let spawned = match adopted.take() {
+            Some(process) => Ok(process),
+            None => BackendProcess::spawn_with(config.launch.clone(), options).await,
+        };
+        let process = match spawned {
             Ok(process) => process,
             Err(startup) => {
                 for pid in &startup.reaped_pids {
@@ -638,11 +667,18 @@ async fn run(
             }
         };
 
-        logger.info(format!(
-            "Backend generation {generation} spawned as pid {}.",
-            process.wrapper_pid()
-        ));
-        refresh_wrapper_identity(&ledger, &logger, &process);
+        if process.is_adopted() {
+            logger.info(format!(
+                "Backend generation {generation} is the adopted pid {}.",
+                process.backend_pid()
+            ));
+        } else {
+            logger.info(format!(
+                "Backend generation {generation} spawned as pid {}.",
+                process.wrapper_pid()
+            ));
+            refresh_wrapper_identity(&ledger, &logger, &process);
+        }
         let bootstrap = process.bootstrap().clone();
         logger.info(format!(
             "Backend generation {generation} ready: pid {} on {}:{} after {:.2}s.",

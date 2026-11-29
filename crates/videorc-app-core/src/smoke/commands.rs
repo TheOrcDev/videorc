@@ -157,6 +157,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "exercise-native-preview-scene-after-surface-loss",
     "exercise-preview-click-focus",
     "first-run-state",
+    "force-app-panic",
     "global-shortcuts-fire",
     "global-shortcuts-recorder",
     "global-shortcuts-state",

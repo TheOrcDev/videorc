@@ -34,6 +34,23 @@ pub const APP_CRASH_BACKTRACE_LINE_CHARS: usize = 400;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static IN_PANIC_HOOK: AtomicBool = AtomicBool::new(false);
+/// Set when a panic hits the app's main thread (GPUI's UI thread): the app is
+/// going down (it aborts at an `extern "C"` boundary or unwinds out of
+/// `main`). Plan 260 S4.M1 leaves a dropped backend generation to its own
+/// watch then; a panic in a tokio task or another thread never sets it.
+static APP_CRASHING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app is going down from a fatal panic ([`APP_CRASHING`]).
+pub fn app_crashing() -> bool {
+    APP_CRASHING.load(Ordering::SeqCst)
+}
+
+/// Whether a panic on the thread named `thread_name` takes the app down:
+/// only the main (UI) thread's. A tokio worker's task panic is caught by the
+/// runtime and the app lives on. Pure.
+pub fn panic_is_fatal(thread_name: Option<&str>) -> bool {
+    thread_name == Some("main")
+}
 
 /// One GPUI app panic record in `userData/app-crashes.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +256,9 @@ impl Drop for PanicHookGuard {
 pub fn install_panic_hook(path: PathBuf, app_version: String) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if panic_is_fatal(std::thread::current().name()) {
+            APP_CRASHING.store(true, Ordering::SeqCst);
+        }
         if IN_PANIC_HOOK
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()

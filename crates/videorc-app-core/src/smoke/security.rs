@@ -171,6 +171,11 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
 /// surface) instead.
 pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notifications-state",
+    // S4.M1/S4.M2: a panic on the app's UI thread, for
+    // `smoke:gpui-app-crash-survival`'s panic mode. The app handles it in
+    // debug builds only (a release build answers no handler), and never in
+    // a packaged app's harness (not in PACKAGED_SMOKE_COMMAND_NAMES).
+    "force-app-panic",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).
