@@ -228,6 +228,8 @@ mod http {
         /// When set (Windows), every downloaded package is written to this
         /// fixed filename we control rather than trusting the feed URL's name.
         fixed_download_name: Option<&'static str>,
+        /// How long a download may send nothing, before or after its headers.
+        stall_timeout: Duration,
     }
 
     impl HttpTransport {
@@ -265,6 +267,7 @@ mod http {
                 bases,
                 downloads,
                 fixed_download_name,
+                stall_timeout: STALL_TIMEOUT,
             })
         }
 
@@ -335,13 +338,19 @@ mod http {
             size: u64,
             progress: &mut dyn FnMut(f64),
         ) -> Result<(), UpdateFailure> {
-            let mut response = self.runtime.block_on(Self::send_get(
-                client,
-                &self.client,
-                url,
-                authorization,
-                None,
-            ))?;
+            // A server that accepts the connection and never answers has stalled
+            // too: bounded like the body, with the timeout built inside the runtime
+            // (see below).
+            let mut response = self
+                .runtime
+                .block_on(async {
+                    tokio::time::timeout(
+                        self.stall_timeout,
+                        Self::send_get(client, &self.client, url, authorization, None),
+                    )
+                    .await
+                })
+                .map_err(|_| UpdateFailure::Transport)??;
             let status = response.status();
             if !status.is_success() {
                 return Err(UpdateFailure::Status(status.as_u16()));
@@ -354,7 +363,9 @@ mod http {
                 // entered and panics on this thread ("no reactor running").
                 let next = self
                     .runtime
-                    .block_on(async { tokio::time::timeout(STALL_TIMEOUT, response.chunk()).await })
+                    .block_on(async {
+                        tokio::time::timeout(self.stall_timeout, response.chunk()).await
+                    })
                     .map_err(|_| UpdateFailure::Transport)?
                     .map_err(|_| UpdateFailure::Transport)?;
                 let Some(chunk) = next else {
@@ -435,6 +446,17 @@ mod http {
                 return Err(failure);
             }
             File::open(&path).map_err(|_| UpdateFailure::Disk)
+        }
+
+        /// Bytes that are not the published ones are not kept.
+        fn discard(&mut self, file: &FeedFile) {
+            let path = match self.fixed_download_name {
+                Some(name) => Some(self.downloads.join(name)),
+                None => download_path(&self.downloads, file),
+            };
+            if let Some(path) = path {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 
@@ -531,6 +553,113 @@ mod http {
             assert_eq!(std::fs::read(&path).expect("the saved file"), body);
             assert_eq!(percents.last().copied(), Some(100.0));
             server.join().expect("the server");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A server that takes the request and never answers: the download gives
+        /// up (a transport failure) instead of hanging the updater's thread for
+        /// good, and does not panic on a non-runtime thread.
+        #[test]
+        fn a_server_that_never_answers_is_a_stall_not_a_hang() {
+            use std::io::Read;
+            use std::net::TcpListener;
+            use std::sync::mpsc;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+            let port = listener.local_addr().expect("its address").port();
+            let (release, held) = mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("the download's request");
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                // Say nothing until the test is done.
+                let _ = held.recv();
+            });
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let folder = std::env::temp_dir().join(format!(
+                "videorc-update-stall-test-{}-{port}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&folder).expect("a download folder");
+            let bases = FeedBases::local(&format!("http://127.0.0.1:{port}/")).expect("loopback");
+            let mut transport =
+                HttpTransport::new(runtime.handle().clone(), bases, folder.clone(), None)
+                    .expect("the update client");
+            transport.stall_timeout = Duration::from_millis(300);
+            let path = folder.join("Videorc-9.9.9-mac-arm64.zip");
+            let url = format!("http://127.0.0.1:{port}/Videorc-9.9.9-mac-arm64.zip");
+
+            // On a thread of its own, as the updater's, with a way to say it hung.
+            let (done, finished) = mpsc::channel();
+            let saver = std::thread::spawn(move || {
+                let outcome = transport.save(&transport.client, &url, None, &path, 10, &mut |_| {});
+                let _ = done.send(outcome.is_err());
+            });
+            let gave_up = finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the download must give up, not hang");
+            assert!(gave_up, "a stalled download is a failure");
+            saver.join().expect("the updater's thread must not panic");
+            let _ = release.send(());
+            server.join().expect("the server");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A download whose bytes were refused is removed, and only that file.
+        #[test]
+        fn a_refused_download_is_removed_and_nothing_else() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let folder = std::env::temp_dir().join(format!(
+                "videorc-update-discard-test-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&folder).expect("a download folder");
+            let bases = FeedBases::local("http://127.0.0.1:1/").expect("loopback");
+            let mut transport =
+                HttpTransport::new(runtime.handle().clone(), bases, folder.clone(), None)
+                    .expect("the update client");
+            let refused = file("Videorc-9.9.9-mac-arm64.zip");
+            std::fs::write(folder.join("Videorc-9.9.9-mac-arm64.zip"), b"refused").expect("a zip");
+            std::fs::write(folder.join("Other.zip"), b"another").expect("another file");
+
+            transport.discard(&refused);
+            assert!(!folder.join("Videorc-9.9.9-mac-arm64.zip").exists());
+            assert!(folder.join("Other.zip").exists());
+            // A name that climbs out of the folder keeps only its own name (as the
+            // download does), so a file outside the folder is never reached.
+            let outside_name = format!("videorc-update-discard-outside-{}", std::process::id());
+            let outside = std::env::temp_dir().join(&outside_name);
+            std::fs::write(&outside, b"not ours").expect("a file outside");
+            transport.discard(&file(&format!("../{outside_name}")));
+            assert!(outside.exists());
+            let _ = std::fs::remove_file(&outside);
+            let _ = std::fs::remove_dir_all(&folder);
+
+            // A Windows install writes under one fixed name: that file is the one dropped.
+            let folder = std::env::temp_dir().join(format!(
+                "videorc-update-discard-fixed-test-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&folder).expect("a download folder");
+            let bases = FeedBases::local("http://127.0.0.1:1/").expect("loopback");
+            let mut fixed = HttpTransport::new(
+                runtime.handle().clone(),
+                bases,
+                folder.clone(),
+                Some("Videorc-update.exe"),
+            )
+            .expect("the update client");
+            std::fs::write(folder.join("Videorc-update.exe"), b"refused").expect("the installer");
+            fixed.discard(&file("Videorc-9.9.9-win-x64.exe"));
+            assert!(!folder.join("Videorc-update.exe").exists());
             let _ = std::fs::remove_dir_all(&folder);
         }
 
