@@ -700,8 +700,9 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `reloadSceneFromCaptureConfig` where no preview element commits the
-    /// scene (Windows until plan 260 S2.3b). On macOS and Linux the preview
-    /// feed commits the Studio's scene; without it the backend held no
+    /// scene (a Windows preview that failed to start; plan 260 S2.3b gave
+    /// Windows its element). Wherever the preview runs, its feed commits
+    /// the Studio's scene; without it the backend held no
     /// scene at all, so the Scene page listed no sources and the Clips ring
     /// waited for a camera that never started. The app's follower calls
     /// this on the triggers the feed uses.

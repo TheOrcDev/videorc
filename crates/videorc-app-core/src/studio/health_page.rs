@@ -709,9 +709,12 @@ fn preview_state<'a>(live: Option<&'a str>, surface: Option<&'a str>) -> &'a str
     }
 }
 
-/// On Windows GPUI, until S2.3b lands the Windows preview presenter (D12), no
-/// preview element starts and `native_preview_surface_enabled` is false. That
-/// expected absence is shown neutrally and never counted as a Health problem.
+/// A Windows run whose preview reports no surface and no transport at all.
+/// Since plan 260 S2.3b (route (d)) the GPUI app's Windows preview starts and
+/// reports `cpu-shared-memory` (read below as "CPU preview"), so this rule
+/// keys off the surface state alone and no longer matches a running preview:
+/// it only keeps an absent one (a build without the element) neutral, never
+/// counted as a Health problem.
 fn windows_preview_not_available_yet(input: &PreviewInputs) -> bool {
     input.platform == "win32"
         && !input.native_preview_surface_enabled

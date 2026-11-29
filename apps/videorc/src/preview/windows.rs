@@ -1,0 +1,728 @@
+//! The Studio preview on Windows (plan 260 S2.3b, route (d), B1):
+//! `videorc-preview`'s element with its GPUI image presenter. The backend's
+//! CPU-composed frames, whole BGRA pixels in its shared-memory ring, are
+//! copied by the ring's reader into a one-frame mailbox
+//! (`videorc_preview::gpui_image`), and this module paints the mailbox's
+//! newest frame as a GPUI `RenderImage`. No native surface and no GPUI
+//! patch: GPUI draws the video itself, in the slot's place in its tree.
+//!
+//! Drawn by GPUI, the video is under everything GPUI draws over it: a
+//! dialog, the ⌘K palette and first run cover it with no hiding, and a
+//! scroll view clips it. So unlike Linux's child (`linux.rs`) there is no
+//! cover probe, no scrolled-away hiding and no stacking.
+//!
+//! Per frame only the image's own small entity ([`PreviewImage`]) notifies,
+//! never the Preview, so the Preview's observers don't redraw per frame.
+//! The reader wakes the UI through an "at most one wake in flight" gate
+//! ([`WakeGate`]); a frame the UI didn't take yet is replaced in the
+//! mailbox (latest wins), never queued.
+//!
+//! Docked or floating: one presenter serves both. Pop out opens a GPUI
+//! window of its own that paints the same image; docking back, or closing
+//! that window, paints it in the Studio slot again. Closing the window
+//! closes the Preview (P131), as on macOS and Linux.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::{
+    App, AppContext, AsyncApp, Bounds, Context, Entity, ObjectFit, Pixels, RenderImage,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    canvas, div, img, prelude::*, px, size,
+};
+use videorc_app_core::{Level, Logger};
+use videorc_kit::theme::hsla;
+use videorc_kit::tokens::DARK;
+use videorc_preview::LayerRect;
+use videorc_preview::bounds::WindowGeometry;
+use videorc_preview::element::{ElementConfig, Phase, PreviewElement, UiRequest};
+use videorc_preview::feed::{FeedConfig, FrameSource};
+use videorc_preview::gpui_image::ImageFrame;
+use videorc_preview::lifecycle::WindowMode;
+use videorc_protocol::PreviewSurfaceSource;
+
+use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, words_card};
+
+type AppStudio = videorc_app_core::Studio<videorc_app_core::BackendClient>;
+
+/// Where the image is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Host {
+    Docked,
+    Floating,
+}
+
+impl Host {
+    /// The host that paints the image in `mode`.
+    fn of(mode: WindowMode) -> Self {
+        match mode {
+            WindowMode::Docked => Self::Docked,
+            WindowMode::Floating => Self::Floating,
+        }
+    }
+}
+
+/// The Windows half: the element, the image it paints, and the floating
+/// window.
+pub(super) struct Native {
+    pub(super) element: PreviewElement,
+    /// The newest frame as a GPUI image, in its own entity.
+    pub(super) image: Entity<PreviewImage>,
+    /// The rect and geometry last handed to the element: the slot's canvas
+    /// runs on every draw (each video frame redraws the window), and the
+    /// element hears only a change.
+    placed: Option<(LayerRect, WindowGeometry)>,
+    pub(super) floating: Option<WindowHandle<FloatingPreview>>,
+    /// Pop out was pressed and the window is opening.
+    pub(super) opening: bool,
+    /// A frame that didn't make an image was logged (once: the mailbox
+    /// already refuses bad sizes by name, so this is not expected).
+    undrawable_logged: bool,
+}
+
+/// At most one UI wake in flight: the reader thread arms it per frame, and
+/// only the arm that finds it clear sends a wake. The UI clears it before it
+/// takes the mailbox's frame, so a frame handed over after the take wakes
+/// it again.
+#[derive(Debug, Default)]
+pub(super) struct WakeGate {
+    pending: AtomicBool,
+}
+
+impl WakeGate {
+    /// True when this arm should send the wake.
+    fn arm(&self) -> bool {
+        !self.pending.swap(true, Ordering::AcqRel)
+    }
+
+    fn clear(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+/// Whether the image shows: a closed Preview never does; in its own window
+/// it always does; docked, while the Studio page shows the slot. Dialogs
+/// and scroll views need no rule: GPUI draws them over the image and clips
+/// it.
+fn image_visible(closed: bool, floating: bool, docked_shown: bool) -> bool {
+    !closed && (floating || docked_shown)
+}
+
+/// The newest frame as a GPUI image. The mailbox's bytes are tight BGRA,
+/// which is what `RenderImage` holds (`talk_show_host.rs` builds its frames
+/// the same way); `RgbaImage` is only the container.
+fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+        .map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+
+fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
+    Preview {
+        phase: Phase::Fallback,
+        mode: WindowMode::Docked,
+        docked_shown: true,
+        logger,
+        native: None,
+        closed: false,
+        closed_from: WindowMode::Docked,
+        studio: Some(studio),
+        smoke_slots: [None, None],
+    }
+}
+
+/// Starts the element on the CPU ring with its image presenter attached.
+/// A refused start leaves the slot saying the preview failed, with the
+/// reason in the log, never a silent downgrade; the Studio's scene is still
+/// committed then (`scene_follower`), as the feed would have.
+pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
+    let PreviewSetup {
+        runtime,
+        backend,
+        logger,
+        studio,
+    } = setup;
+    let choice = scene::choose(|name| std::env::var(name).ok(), Some((&studio, &runtime)));
+    logger.log(
+        Level::Info,
+        &format!("[preview] the preview shows {}", choice.described),
+    );
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<UiRequest>();
+    let notify: Arc<dyn Fn(UiRequest) + Send + Sync> = Arc::new(move |request| {
+        let _ = requests_tx.send(request);
+    });
+    let config = ElementConfig {
+        feed: FeedConfig {
+            frame_source: FrameSource::CpuRing,
+            scene: choice.feed,
+            source: PreviewSurfaceSource::Synthetic,
+            target_fps: choice.fps,
+            record_stats: false,
+            logger: logger.clone(),
+        },
+        canvas: choice.canvas,
+        corner_radius: SLOT_RADIUS,
+        notify,
+        texture: None,
+        logger: logger.clone(),
+    };
+    let mut element = match PreviewElement::start(&runtime, backend, config) {
+        Ok(element) => element,
+        Err(error) => {
+            logger.log(
+                Level::Error,
+                &format!("[preview] the Windows preview is unavailable: {error}"),
+            );
+            // Without the feed nothing commits the Studio's scene: the app
+            // runs its scene follower when it sees no element started
+            // (`Preview::element_started`, `follow_scene_without_preview`).
+            return cx.new(|_| failed(logger, studio));
+        }
+    };
+    // The waker first, so the first frame finds it.
+    let gate = Arc::new(WakeGate::default());
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let arming = gate.clone();
+    element.image_presenter().set_waker(Some(Arc::new(move || {
+        if arming.arm() {
+            let _ = wake_tx.send(());
+        }
+    })));
+    if let Err(error) = element.attach() {
+        // The element names the fallback in its status; the slot says the
+        // preview failed until a reset attaches the presenter.
+        logger.log(
+            Level::Error,
+            &format!("[preview] the Windows presenter could not attach: {error}"),
+        );
+    }
+    let mut status = element.status_watch();
+    let phase = status.borrow().phase;
+    let mut snapshots = studio.watch();
+    cx.new(|cx: &mut Context<Preview>| {
+        let image = cx.new(|_| PreviewImage::default());
+        // A performance check holds the picture: the watchdog stands down.
+        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+            while snapshots.changed().await.is_ok() {
+                let held = super::check_holds_preview(&snapshots.borrow_and_update());
+                if this
+                    .update(cx, |preview, _| preview.set_check_hold(held))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The slot's words follow the element's phase; nothing else of the
+        // status redraws.
+        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+            while status.changed().await.is_ok() {
+                let next = status.borrow_and_update().phase;
+                let alive = this.update(cx, |preview, cx| {
+                    if preview.phase != next {
+                        preview.phase = next;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The watchdog's requests for the UI thread.
+        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+            while let Some(request) = requests_rx.recv().await {
+                if this
+                    .update(cx, |preview, cx| preview.on_windows_request(request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // The reader's wakes: paint the mailbox's newest frame. The channel
+        // closes when the presenter goes (stop), and the loop with it.
+        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+            while wake_rx.recv().await.is_some() {
+                gate.clear();
+                if this
+                    .update(cx, |preview, cx| preview.paint_latest(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Preview {
+            phase,
+            mode: WindowMode::Docked,
+            docked_shown: true,
+            logger,
+            native: Some(Native {
+                element,
+                image,
+                placed: None,
+                floating: None,
+                opening: false,
+                undrawable_logged: false,
+            }),
+            closed: false,
+            closed_from: WindowMode::Docked,
+            studio: Some(studio),
+            smoke_slots: [None, None],
+        }
+    })
+}
+
+/// The slot's place for the surface's record: its window's content origin
+/// on the screen plus the slot's. A native title bar above the content (the
+/// Preview window's) is the frame's height the viewport doesn't have.
+pub(super) fn geometry_of(window: &Window, slot: Bounds<Pixels>, cx: &App) -> WindowGeometry {
+    let bounds = window.bounds();
+    let viewport = window.viewport_size();
+    let screen_height = window
+        .display(cx)
+        .map(|display| f64::from(display.bounds().size.height))
+        .unwrap_or(0.0);
+    let title_bar = (f64::from(bounds.size.height) - f64::from(viewport.height)).max(0.0);
+    WindowGeometry {
+        screen_x: f64::from(bounds.origin.x) + f64::from(slot.origin.x),
+        screen_y: f64::from(bounds.origin.y) + title_bar + f64::from(slot.origin.y),
+        content_width: f64::from(viewport.width),
+        content_height: f64::from(viewport.height),
+        screen_height,
+        scale_factor: f64::from(window.scale_factor()),
+    }
+}
+
+/// The image's rect: the slot in its window's logical points.
+fn slot_rect(slot: Bounds<Pixels>) -> LayerRect {
+    LayerRect {
+        x: f64::from(slot.origin.x),
+        y: f64::from(slot.origin.y),
+        width: f64::from(slot.size.width),
+        height: f64::from(slot.size.height),
+    }
+}
+
+impl Preview {
+    /// A host's slot laid out (the Studio's, or the floating window's): the
+    /// element follows the slot that paints the image now. Another host's
+    /// layout places nothing.
+    pub(super) fn place_windows(
+        &mut self,
+        host: Host,
+        slot: Bounds<Pixels>,
+        geometry: WindowGeometry,
+    ) {
+        self.smoke_slots[match host {
+            Host::Docked => 0,
+            Host::Floating => 1,
+        }] = Some(slot);
+        if Host::of(self.mode) != host {
+            return;
+        }
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        let rect = slot_rect(slot);
+        if native.placed == Some((rect, geometry)) {
+            return;
+        }
+        native.placed = Some((rect, geometry));
+        native.element.place(rect, geometry);
+    }
+
+    /// The image moves to the host that paints it now (`self.mode`): the
+    /// presenter is handed over again (harmless when it already presents),
+    /// and that host's next layout places it.
+    fn attach_windows(&mut self) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        native.placed = None;
+        if let Err(error) = native.element.attach() {
+            self.logger.log(
+                Level::Error,
+                &format!("[preview] the Windows presenter could not move: {error}"),
+            );
+        }
+    }
+
+    /// The reader handed a frame over (or a kick asked for a repaint): the
+    /// mailbox's newest frame becomes the image. Only the image's entity
+    /// notifies.
+    fn paint_latest(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        let image = native.image.clone();
+        let Some(frame) = native.element.image_presenter().take_latest() else {
+            // A kick with no new frame: draw the image held again.
+            image.update(cx, |_, cx| cx.notify());
+            return;
+        };
+        let (frame_id, width, height, bytes) = (
+            frame.frame_id,
+            frame.width,
+            frame.height,
+            frame.pixels.len(),
+        );
+        match render_image(frame) {
+            Some(next) => image.update(cx, |image, cx| image.show(Some(next), cx)),
+            None => {
+                if !std::mem::replace(&mut native.undrawable_logged, true) {
+                    self.logger.log(
+                        Level::Warn,
+                        &format!(
+                            "[preview] frame {frame_id} doesn't make an image: {width}x{height} \
+                             with {bytes} bytes"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_windows_visibility(&mut self) {
+        let visible = image_visible(
+            self.closed,
+            self.mode == WindowMode::Floating,
+            self.docked_shown,
+        );
+        if let Some(native) = self.native.as_mut() {
+            native.element.set_visible(visible);
+            // A closed Preview presents nothing and the backend renders no
+            // preview frames (Electron destroys its host on close).
+            native.element.park(self.closed);
+        }
+    }
+
+    /// Pop out: the window opens once this update has ended (its first draw
+    /// places through this entity).
+    pub(super) fn float_windows(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        if native.floating.is_some() || native.opening {
+            return;
+        }
+        native.opening = true;
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| open_floating(weak, cx));
+    }
+
+    /// The floating window opened (or did not): it paints the image now.
+    fn floated_windows(
+        &mut self,
+        opened: anyhow::Result<WindowHandle<FloatingPreview>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(native) = self.native.as_mut() else {
+            // Stopped while the window opened (quit): nothing to show in it.
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        };
+        native.opening = false;
+        match opened {
+            Ok(handle) => {
+                native.floating = Some(handle);
+                self.mode = WindowMode::Floating;
+                self.attach_windows();
+                self.apply_windows_visibility();
+                self.logger
+                    .log(Level::Info, "[preview] the Preview is in its own window");
+                // Its first draw happened while the image was docked: draw
+                // again to place and paint it.
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            }
+            Err(error) => self.logger.log(
+                Level::Error,
+                &format!("[preview] the Preview window did not open: {error:#}"),
+            ),
+        }
+        cx.notify();
+    }
+
+    /// Docks the preview back and closes its window (the Studio's button).
+    pub(super) fn dock_windows(&mut self, cx: &mut Context<Self>) {
+        self.return_to_dock_windows();
+        if let Some(handle) = self
+            .native
+            .as_mut()
+            .and_then(|native| native.floating.take())
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
+    }
+
+    /// The user closed the floating window: the image comes home and the
+    /// Preview is closed (P131), as on macOS and Linux; it opens in its own
+    /// window again.
+    pub(super) fn floating_closed_windows(&mut self, cx: &mut Context<Self>) {
+        if let Some(native) = self.native.as_mut() {
+            native.floating = None;
+        }
+        self.return_to_dock_windows();
+        self.closed_from = WindowMode::Floating;
+        self.closed = true;
+        self.apply_windows_visibility();
+        self.logger
+            .log(Level::Info, "[preview] the Preview is closed");
+        cx.notify();
+    }
+
+    /// The Studio slot paints the image from its next layout.
+    fn return_to_dock_windows(&mut self) {
+        if self.mode == WindowMode::Docked {
+            return;
+        }
+        self.mode = WindowMode::Docked;
+        self.attach_windows();
+        self.apply_windows_visibility();
+        self.logger
+            .log(Level::Info, "[preview] the Preview is docked in the Studio");
+    }
+
+    /// `reset-native-path` (the watchdog's, or Retry preview's): the feed
+    /// gets a fresh surface and the presenter is handed over again, now (no
+    /// window to wait for). The held image goes, so the slot says what the
+    /// phase says until the new surface's first frame.
+    pub(super) fn reset_windows(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        native.placed = None;
+        if let Err(error) = native.element.reset_native_path() {
+            self.logger.log(
+                Level::Error,
+                &format!("[preview] reset-native-path failed: {error}"),
+            );
+        }
+        native
+            .image
+            .clone()
+            .update(cx, |image, cx| image.show(None, cx));
+        cx.notify();
+    }
+
+    /// The watchdog's UI half: paint again (`present-kick`), or rebuild the
+    /// path (`reset-native-path`).
+    fn on_windows_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        match request {
+            UiRequest::Status(status) => {
+                self.logger
+                    .log(Level::Info, &format!("[preview] {}", status.describe()));
+            }
+            UiRequest::Kick => native.element.kick(),
+            UiRequest::ResetNativePath => self.reset_windows(cx),
+        }
+    }
+
+    /// Stops the feed, the watchdog and the presenter, lets the image go,
+    /// and closes the floating window, before the backend stops.
+    pub(super) fn stop_windows(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut native) = self.native.take() {
+            if let Some(handle) = native.floating.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            native.image.update(cx, |image, cx| image.show(None, cx));
+            native.element.stop();
+            self.logger.log(Level::Info, "[preview] stopped");
+        }
+    }
+}
+
+/// The newest frame as a GPUI image: the one thing that redraws per video
+/// frame. Drawn over the slot's words, on the video ground, so the words
+/// show only while no frame does (as Linux's child above them).
+#[derive(Default)]
+pub(super) struct PreviewImage {
+    image: Option<Arc<RenderImage>>,
+}
+
+impl PreviewImage {
+    /// Swaps the image in; the one it replaces leaves every window's atlas.
+    fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(before) = std::mem::replace(&mut self.image, next) {
+            cx.drop_image(before, None);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for PreviewImage {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let layer = div().absolute().top_0().left_0().size_full();
+        match &self.image {
+            Some(image) => layer.bg(hsla(DARK.video_ground)).child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+            None => layer,
+        }
+    }
+}
+
+/// Opens the floating Preview window, outside any update of the Preview
+/// entity (see [`Preview::float_windows`]), and hands it to the Preview.
+fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
+    let builder = preview.clone();
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Preview".into()),
+                ..Default::default()
+            }),
+            // A normal window, as macOS's and Electron's.
+            kind: WindowKind::Normal,
+            app_id: Some(crate::APP_ID.into()),
+            ..Default::default()
+        },
+        move |window, cx| FloatingPreview::build(builder, window, cx),
+    );
+    let window = opened.as_ref().ok().copied();
+    if preview
+        .update(cx, |preview, cx| preview.floated_windows(opened, cx))
+        .is_err()
+        && let Some(window) = window
+    {
+        // The Preview went while the window opened (the app is quitting).
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// The floating Preview window on Windows: black, square-cornered, the
+/// image contain-fit on its whole content; under it the words the Studio
+/// slot would say while no frame shows. The window itself redraws when the
+/// Preview notifies; the image redraws per frame.
+pub(super) struct FloatingPreview {
+    preview: WeakEntity<Preview>,
+}
+
+impl FloatingPreview {
+    fn build(preview: WeakEntity<Preview>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        let closing = preview.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = closing.update(cx, |preview, cx| preview.floating_closed_windows(cx));
+            true
+        });
+        cx.new(|cx: &mut Context<Self>| {
+            if let Some(entity) = preview.upgrade() {
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            Self { preview }
+        })
+    }
+}
+
+impl Render for FloatingPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (words, image) = self
+            .preview
+            .upgrade()
+            .map(|preview| {
+                let preview = preview.read(cx);
+                let image = preview
+                    .native
+                    .as_ref()
+                    .filter(|_| preview.mode == WindowMode::Floating)
+                    .map(|native| native.image.clone());
+                (preview.floating_words(), image)
+            })
+            .unwrap_or((None, None));
+        let preview = self.preview.clone();
+        let mut slot = div()
+            .size_full()
+            .relative()
+            .bg(hsla(DARK.video_ground))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let geometry = geometry_of(window, bounds, cx);
+                        let _ = preview.update(cx, |preview, _| {
+                            preview.place_windows(Host::Floating, bounds, geometry)
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        if let Some(words) = words {
+            slot = slot.child(words_card(words));
+        }
+        if let Some(image) = image {
+            slot = slot.child(image);
+        }
+        slot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, px, size};
+
+    use super::*;
+
+    #[test]
+    fn the_image_follows_the_slot_in_window_points() {
+        let slot = Bounds {
+            origin: point(px(240.0), px(56.0)),
+            size: size(px(800.0), px(450.0)),
+        };
+        let rect = slot_rect(slot);
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (240.0, 56.0, 800.0, 450.0)
+        );
+    }
+
+    #[test]
+    fn the_image_shows_unless_closed_or_off_the_studio_page() {
+        // closed, floating, docked_shown
+        assert!(image_visible(false, false, true));
+        assert!(image_visible(false, true, false));
+        assert!(!image_visible(false, false, false));
+        assert!(!image_visible(true, true, true));
+        assert!(!image_visible(true, false, true));
+    }
+
+    #[test]
+    fn at_most_one_wake_is_in_flight() {
+        let gate = WakeGate::default();
+        assert!(gate.arm());
+        // Frames handed over before the UI ran send no more wakes.
+        assert!(!gate.arm());
+        assert!(!gate.arm());
+        // The UI clears before it takes: the next frame wakes it again.
+        gate.clear();
+        assert!(gate.arm());
+    }
+
+    #[test]
+    fn a_tight_bgra_frame_makes_an_image_and_a_short_one_does_not() {
+        let frame = |pixels: usize| ImageFrame {
+            frame_id: 7,
+            width: 4,
+            height: 2,
+            pixels: vec![0x80; pixels],
+        };
+        assert!(render_image(frame(4 * 2 * 4)).is_some());
+        assert!(render_image(frame(4 * 2 * 4 - 1)).is_none());
+    }
+}
