@@ -154,7 +154,9 @@ const RECORD_SHOTS = Object.freeze(['dark', 'light', 'contrast'])
  */
 export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
   if (!Array.isArray(walk)) return 'not run'
-  if (!walk.some((stop) => stop !== '(none)')) return 'UNPROVEN'
+  // No item was ever the focused node (nothing focused, or only the menu container): the tree carries no per-item
+  // highlight, so the walk proves nothing about the items. Left to a proof that can see the highlight.
+  if (!walk.some((stop) => stop.startsWith('menu-item'))) return 'UNPROVEN'
   if (!walk.some((stop) => stop.includes(label))) return 'not reached'
   if (Array.isArray(triggerWalk) && !triggerWalk.some((stop) => stop.includes(triggerLabel))) {
     return 'trigger not reached'
