@@ -100,6 +100,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-camera-state-seed",
     #[cfg(debug_assertions)]
     "studio-chat-seed",
+    #[cfg(debug_assertions)]
+    "studio-notices-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1068,6 +1070,149 @@ impl StudioSmoke {
             "messageCount": self.studio.live_chat_now().messages.len(),
         }))
     }
+
+    #[cfg(debug_assertions)]
+    fn notices_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use std::time::Instant;
+
+        use crate::livestream::cloud_status::{
+            CloudHold, CloudOnAirDevice, CloudShow, CloudStatus,
+        };
+        use crate::notices::{AudioIssue, MicrophoneNotice, MicrophonePhase};
+        use crate::studio::SmokeNoticesSeed;
+        use crate::studio::session::{RecordingFailedNotice, SessionActivity};
+
+        let clear = params
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut seed = SmokeNoticesSeed {
+            clear,
+            ..SmokeNoticesSeed::default()
+        };
+
+        if let Some(kind) = text_param(&params, "runtimeNotice") {
+            let custom_message = text_param(&params, "message").map(str::to_string);
+            match kind {
+                "failed" => {
+                    let message = custom_message.unwrap_or_else(|| {
+                        "Recording stopped because the encoder hit a disk error.".to_string()
+                    });
+                    let output_path = text_param(&params, "outputPath")
+                        .unwrap_or("/tmp/videorc-smoke-recording.mp4")
+                        .to_string();
+                    seed.runtime_notice = Some(Some(RecordingFailedNotice {
+                        activity: SessionActivity::Recording,
+                        message,
+                        session_id: Some("smoke-rec-1".to_string()),
+                        output_path: Some(output_path),
+                        at: Instant::now(),
+                    }));
+                    seed.microphone_notice = Some(None);
+                }
+                "microphone" => {
+                    let message = custom_message.unwrap_or_else(|| {
+                        "Your microphone stopped sending audio during the recording.".to_string()
+                    });
+                    seed.runtime_notice = Some(None);
+                    seed.microphone_notice = Some(Some(MicrophoneNotice {
+                        audio_issues: vec![AudioIssue {
+                            code: "microphone-disconnected".to_string(),
+                            message: message.clone(),
+                        }],
+                        activity: crate::notices::RuntimeActivity::Recording,
+                        phase: MicrophonePhase::Active,
+                        message,
+                        session_id: Some("smoke-rec-1".to_string()),
+                    }));
+                }
+                "clear" => {
+                    seed.runtime_notice = Some(None);
+                    seed.microphone_notice = Some(None);
+                }
+                other => {
+                    return Err(format!(
+                        "studio-notices-seed runtimeNotice must be failed, microphone or clear (got {other})."
+                    ));
+                }
+            }
+        }
+
+        if let Some(mode) = text_param(&params, "cloudResume") {
+            let talk_show = CloudShow {
+                id: "smoke-cloud-show-1".to_string(),
+                node_id: "livekit".to_string(),
+                created_at: None,
+                expires_at: None,
+                resumable: true,
+                kind: Some("talk".to_string()),
+                output_profile: None,
+            };
+            match mode {
+                "live" => {
+                    seed.cloud_status = Some(Some(CloudStatus {
+                        phase: "live".to_string(),
+                        entitled: true,
+                        show: Some(talk_show),
+                        connected: true,
+                        hold: Some(CloudHold {
+                            active: true,
+                            since: None,
+                            reason: Some("disconnected".to_string()),
+                            remaining_seconds: Some(180),
+                        }),
+                        ..CloudStatus::default()
+                    }));
+                }
+                "waiting" => {
+                    seed.cloud_status = Some(Some(CloudStatus {
+                        phase: "live".to_string(),
+                        entitled: true,
+                        show: Some(talk_show),
+                        connected: true,
+                        hold: Some(CloudHold {
+                            active: true,
+                            since: None,
+                            reason: Some("hand-off".to_string()),
+                            remaining_seconds: Some(180),
+                        }),
+                        on_air: Some(CloudOnAirDevice {
+                            name: None,
+                            kind: "computer".to_string(),
+                            source: "feed".to_string(),
+                            waiting: true,
+                            this_device: true,
+                            since: "2026-11-29T20:00:00Z".to_string(),
+                        }),
+                        ..CloudStatus::default()
+                    }));
+                }
+                "clear" => {
+                    seed.cloud_status = Some(None);
+                }
+                other => {
+                    return Err(format!(
+                        "studio-notices-seed cloudResume must be live, waiting or clear (got {other})."
+                    ));
+                }
+            }
+        }
+
+        if let Some(empty) = params.get("emptyTakeovers").and_then(Value::as_bool) {
+            seed.empty_takeovers = Some(empty);
+        }
+
+        self.studio.seed_notices_for_smoke(seed);
+        let snapshot = self.studio.snapshot();
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasRuntimeNotice": snapshot.session.notice.is_some(),
+            "hasMicrophoneNotice": snapshot.session.microphone_notice.is_some(),
+            "hasCloudStatus": self.studio.cloud_now().status.is_some(),
+            "emptyTakeovers": snapshot.smoke_empty_takeovers,
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1295,6 +1440,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-camera-state-seed" => self.camera_state_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-chat-seed" => self.chat_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-notices-seed" => self.notices_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

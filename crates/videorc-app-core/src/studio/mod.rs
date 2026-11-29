@@ -581,6 +581,8 @@ pub struct StudioSnapshot {
     pub performance: performance_check::PerformanceView,
     /// The persisted 10-slot background library (`videorc.backgroundAssets`).
     pub background_registry: crate::assets::background_registry::BackgroundAssetRegistry,
+    #[cfg(debug_assertions)]
+    pub smoke_empty_takeovers: bool,
 }
 
 /// What a start did.
@@ -771,6 +773,12 @@ struct Inner {
     smoke_live_sources_override: Option<live_sources::LiveSourcesView>,
     #[cfg(debug_assertions)]
     smoke_on_air_override: bool,
+    #[cfg(debug_assertions)]
+    smoke_runtime_notice_override: Option<RecordingFailedNotice>,
+    #[cfg(debug_assertions)]
+    smoke_microphone_notice_override: Option<MicrophoneNotice>,
+    #[cfg(debug_assertions)]
+    smoke_empty_takeovers_override: bool,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
@@ -1128,6 +1136,12 @@ impl<B: StudioBackend> Studio<B> {
             smoke_live_sources_override: None,
             #[cfg(debug_assertions)]
             smoke_on_air_override: false,
+            #[cfg(debug_assertions)]
+            smoke_runtime_notice_override: None,
+            #[cfg(debug_assertions)]
+            smoke_microphone_notice_override: None,
+            #[cfg(debug_assertions)]
+            smoke_empty_takeovers_override: false,
             live_due: None,
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
@@ -2954,6 +2968,11 @@ impl<B: StudioBackend> Studio<B> {
     pub fn dismiss_notice(&self) {
         let commands = {
             let mut inner = self.lock();
+            #[cfg(debug_assertions)]
+            {
+                inner.smoke_runtime_notice_override = None;
+                inner.smoke_microphone_notice_override = None;
+            }
             inner.session.dismiss_runtime_notice();
             inner.notices.dismiss_runtime_notice()
         };
@@ -3234,6 +3253,45 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Debug-only smoke/parity seam (`studio-notices-seed`): seeds or clears
+    /// synthetic Session runtime notices, Cloud resume status, and empty
+    /// Takeover state (`P171`, `P172`, `P174`, `P183`-`P187`, `P269`).
+    #[cfg(debug_assertions)]
+    pub fn seed_notices_for_smoke(&self, seed: SmokeNoticesSeed) {
+        let mut cloud_update: Option<Option<crate::livestream::cloud_status::CloudStatus>> = None;
+        {
+            let mut inner = self.lock();
+            if seed.clear {
+                inner.smoke_runtime_notice_override = None;
+                inner.smoke_microphone_notice_override = None;
+                inner.smoke_empty_takeovers_override = false;
+                cloud_update = Some(None);
+            }
+            if let Some(notice) = seed.runtime_notice {
+                inner.smoke_runtime_notice_override = notice;
+            }
+            if let Some(notice) = seed.microphone_notice {
+                inner.smoke_microphone_notice_override = notice;
+            }
+            if let Some(empty) = seed.empty_takeovers {
+                inner.smoke_empty_takeovers_override = empty;
+            }
+            if let Some(status) = seed.cloud_status {
+                cloud_update = Some(status);
+            }
+        }
+        if let Some(status) = cloud_update {
+            self.cloud_tx.send_if_modified(|state| {
+                if state.status == status {
+                    return false;
+                }
+                state.status = status;
+                true
+            });
+        }
+        self.publish();
+    }
+
     fn publish(&self) {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
@@ -3403,6 +3461,22 @@ impl<B: StudioBackend> Studio<B> {
             session.status().clone(),
             session.activity(),
         );
+        #[cfg(debug_assertions)]
+        let (notice, microphone_notice) = (
+            inner
+                .smoke_runtime_notice_override
+                .clone()
+                .or_else(|| session.runtime_notice().cloned()),
+            inner
+                .smoke_microphone_notice_override
+                .clone()
+                .or_else(|| inner.notices.microphone_notice().cloned()),
+        );
+        #[cfg(not(debug_assertions))]
+        let (notice, microphone_notice) = (
+            session.runtime_notice().cloned(),
+            inner.notices.microphone_notice().cloned(),
+        );
         StudioSnapshot {
             connection: inner.connection.clone(),
             connection_generation: inner.bootstrap_generation,
@@ -3417,8 +3491,8 @@ impl<B: StudioBackend> Studio<B> {
                 stop_overrun: session.stop_overrun(),
                 stop_confirmation: session.stop_confirmation().cloned(),
                 start_failure: session.start_failure().cloned(),
-                notice: session.runtime_notice().cloned(),
-                microphone_notice: inner.notices.microphone_notice().cloned(),
+                notice,
+                microphone_notice,
                 finalization: inner.finalization.clone(),
                 live_streaming: inner.live_streaming.clone(),
             },
@@ -3452,8 +3526,22 @@ impl<B: StudioBackend> Studio<B> {
             banners_revision: inner.banners_revision,
             performance: inner.performance.clone(),
             background_registry: inner.background_registry(),
+            #[cfg(debug_assertions)]
+            smoke_empty_takeovers: inner.smoke_empty_takeovers_override,
         }
     }
+}
+
+/// Debug-only smoke seed payload for Studio runtime notices, Cloud resume
+/// notice, and empty Takeover state (`studio-notices-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeNoticesSeed {
+    pub clear: bool,
+    pub runtime_notice: Option<Option<RecordingFailedNotice>>,
+    pub microphone_notice: Option<Option<MicrophoneNotice>>,
+    pub cloud_status: Option<Option<crate::livestream::cloud_status::CloudStatus>>,
+    pub empty_takeovers: Option<bool>,
 }
 
 /// What the toasts read about the session (S3.0f).
@@ -3764,5 +3852,80 @@ mod tests {
                 "My Twitch".to_string()
             ]
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_notices_for_smoke_sets_dismisses_and_clears_overrides() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::livestream::cloud_status::{CloudShow, CloudStatus};
+        use crate::notices::{AudioIssue, MicrophoneNotice, MicrophonePhase};
+        use crate::studio::session::{RecordingFailedNotice, SessionActivity};
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        studio.seed_notices_for_smoke(SmokeNoticesSeed {
+            clear: false,
+            runtime_notice: Some(Some(RecordingFailedNotice {
+                activity: SessionActivity::Recording,
+                message: "Disk full".to_string(),
+                session_id: Some("rec-1".to_string()),
+                output_path: Some("/tmp/rec.mp4".to_string()),
+                at: Instant::now(),
+            })),
+            microphone_notice: Some(Some(MicrophoneNotice {
+                audio_issues: vec![AudioIssue {
+                    code: "microphone-disconnected".to_string(),
+                    message: "Mic lost".to_string(),
+                }],
+                activity: crate::notices::RuntimeActivity::Recording,
+                phase: MicrophonePhase::Active,
+                message: "Mic lost".to_string(),
+                session_id: Some("rec-1".to_string()),
+            })),
+            cloud_status: Some(Some(CloudStatus {
+                phase: "live".to_string(),
+                entitled: true,
+                show: Some(CloudShow {
+                    id: "show-1".to_string(),
+                    resumable: true,
+                    kind: Some("talk".to_string()),
+                    ..CloudShow::default()
+                }),
+                ..CloudStatus::default()
+            })),
+            empty_takeovers: Some(true),
+        });
+
+        let snap = studio.snapshot();
+        assert_eq!(
+            snap.session.notice.as_ref().map(|n| n.message.as_str()),
+            Some("Disk full")
+        );
+        assert_eq!(
+            snap.session
+                .microphone_notice
+                .as_ref()
+                .map(|n| n.message.as_str()),
+            Some("Mic lost")
+        );
+        assert!(studio.cloud_now().status.is_some());
+        assert!(snap.smoke_empty_takeovers);
+
+        studio.dismiss_notice();
+        let after_dismiss = studio.snapshot();
+        assert!(after_dismiss.session.notice.is_none());
+        assert!(after_dismiss.session.microphone_notice.is_none());
+        assert!(studio.cloud_now().status.is_some());
+        assert!(after_dismiss.smoke_empty_takeovers);
+
+        studio.seed_notices_for_smoke(SmokeNoticesSeed {
+            clear: true,
+            ..SmokeNoticesSeed::default()
+        });
+        assert!(studio.cloud_now().status.is_none());
+        assert!(!studio.snapshot().smoke_empty_takeovers);
     }
 }

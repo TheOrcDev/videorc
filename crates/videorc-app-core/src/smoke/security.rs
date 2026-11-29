@@ -318,6 +318,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-chat-seed",
+    // Debug-only parity/smoke seam: seeds fake Studio runtime notices, Cloud
+    // resume status, and empty Takeover state (`P171`, `P172`, `P174`,
+    // `P183`-`P187`, `P269`). Compiled out of release builds and never in
+    // packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-notices-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,
