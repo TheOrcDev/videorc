@@ -378,18 +378,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P188 | Section visibility | Shows only on air with Chat in Studio setting on | `renderer/components/tabs/studio-tab.tsx:248` | [ ] | [ ] | [ ] |
-| P189 | "Open Stream Manager" (⌘⇧J tooltip) | Opens Stream Manager window | `renderer/components/studio/studio-chat.tsx:113` | [ ] | [ ] | [ ] |
-| P190 | "Hide chat in Studio" (X) | Turns setting off; toast "Chat hidden in Studio" with "Undo" | `renderer/components/studio/studio-chat.tsx:124` | [ ] | [ ] | [ ] |
-| P191 | Destination notice line | Which destination's chat needs attention | `renderer/components/studio/studio-chat.tsx:142` | [ ] | [ ] | [ ] |
-| P192 | No-chat / empty text | No chat destinations or no messages yet | `renderer/components/studio/studio-chat.tsx:146` | [ ] | [ ] | [ ] |
-| P193 | "Chat messages" list | Virtualized, auto-follow newest; fixed height | `renderer/components/studio/studio-chat.tsx:252` | [ ] | [ ] | [ ] |
-| P194 | Jump chip | Resume following; unread count | `renderer/components/studio/studio-chat.tsx:289` | [ ] | [ ] | [ ] |
-| P195 | Row click | Puts message on stream / takes it off | `renderer/components/studio/studio-chat.tsx:349` | [ ] | [ ] | [ ] |
-| P196 | Keys ↑ ↓ Home End | Move between rows | `renderer/components/studio/studio-chat.tsx:223` | [ ] | [ ] | [ ] |
-| P197 | Key C | Copies "Name: message" | `renderer/components/studio/studio-chat.tsx:230` | [ ] | [ ] | [ ] |
-| P198 | Row parts | Avatar, name, text, amount badge, arrival chip, highlight status, platform icon | `renderer/components/studio/studio-chat.tsx:404` | [ ] | [ ] | [ ] |
-| P199 | Highlight failure reason | Why highlight failed under row | `renderer/components/studio/studio-chat.tsx:425` | [ ] | [ ] | [ ] |
+| P188 | Section visibility | Shows only on air with Chat in Studio setting on | `renderer/components/tabs/studio-tab.tsx:248` | [x] | [ ] | [ ] |
+| P189 | "Open Stream Manager" (⌘⇧J tooltip) | Opens Stream Manager window | `renderer/components/studio/studio-chat.tsx:113` | [x] | [ ] | [ ] |
+| P190 | "Hide chat in Studio" (X) | Turns setting off; toast "Chat hidden in Studio" with "Undo" | `renderer/components/studio/studio-chat.tsx:124` | [x] | [ ] | [ ] |
+| P191 | Destination notice line | Which destination's chat needs attention | `renderer/components/studio/studio-chat.tsx:142` | [x] | [ ] | [ ] |
+| P192 | No-chat / empty text | No chat destinations or no messages yet | `renderer/components/studio/studio-chat.tsx:146` | [x] | [ ] | [ ] |
+| P193 | "Chat messages" list | Virtualized, auto-follow newest; fixed height | `renderer/components/studio/studio-chat.tsx:252` | [x] | [ ] | [ ] |
+| P194 | Jump chip | Resume following; unread count | `renderer/components/studio/studio-chat.tsx:289` | [x] | [ ] | [ ] |
+| P195 | Row click | Puts message on stream / takes it off | `renderer/components/studio/studio-chat.tsx:349` | [x] | [ ] | [ ] |
+| P196 | Keys ↑ ↓ Home End | Move between rows | `renderer/components/studio/studio-chat.tsx:223` | [x] | [ ] | [ ] |
+| P197 | Key C | Copies "Name: message" | `renderer/components/studio/studio-chat.tsx:230` | [x] | [ ] | [ ] |
+| P198 | Row parts | Avatar, name, text, amount badge, arrival chip, highlight status, platform icon | `renderer/components/studio/studio-chat.tsx:404` | [x] | [ ] | [ ] |
+| P199 | Highlight failure reason | Why highlight failed under row | `renderer/components/studio/studio-chat.tsx:425` | [x] | [ ] | [ ] |
 
 ### Audio section, default look (audio-section.tsx)
 

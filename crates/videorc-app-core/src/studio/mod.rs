@@ -769,6 +769,8 @@ struct Inner {
     live_sources: live_sources::LiveSources,
     #[cfg(debug_assertions)]
     smoke_live_sources_override: Option<live_sources::LiveSourcesView>,
+    #[cfg(debug_assertions)]
+    smoke_on_air_override: bool,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
@@ -1063,6 +1065,8 @@ pub struct Studio<B: StudioBackend> {
     dashboard: Arc<Mutex<dashboard::DashboardInner>>,
     /// Live chat for the Stream Manager (and Studio's Chat section later).
     live_chat_tx: watch::Sender<crate::chat::LiveChat>,
+    #[cfg(debug_assertions)]
+    smoke_chat_highlight_tx: watch::Sender<Option<live_chat::SmokeChatHighlightSeed>>,
     /// Chat removals (`liveChat.moderationOperation` ledger).
     moderation_tx: watch::Sender<Vec<crate::stream_manager::removal::ModerationOperation>>,
     /// The remote-control surface's publisher and the intents waiting
@@ -1122,6 +1126,8 @@ impl<B: StudioBackend> Studio<B> {
             live_sources: live_sources::LiveSources::default(),
             #[cfg(debug_assertions)]
             smoke_live_sources_override: None,
+            #[cfg(debug_assertions)]
+            smoke_on_air_override: false,
             live_due: None,
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
@@ -1175,6 +1181,8 @@ impl<B: StudioBackend> Studio<B> {
             watch::channel(crate::stream_manager::dashboard::LiveDashboard::default());
         let dashboard = Arc::new(Mutex::new(dashboard::DashboardInner::new(&now_iso())));
         let (live_chat_tx, _) = watch::channel(crate::chat::LiveChat::default());
+        #[cfg(debug_assertions)]
+        let (smoke_chat_highlight_tx, _) = watch::channel(None);
         let (moderation_tx, _) = watch::channel(Vec::new());
         Self {
             backend,
@@ -1213,6 +1221,8 @@ impl<B: StudioBackend> Studio<B> {
             dashboard_tx,
             dashboard,
             live_chat_tx,
+            #[cfg(debug_assertions)]
+            smoke_chat_highlight_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
             remote_publish_kick: Notify::new(),
@@ -3371,14 +3381,36 @@ impl<B: StudioBackend> Studio<B> {
         #[cfg(not(debug_assertions))]
         let source_reasons = inner.source_reasons.clone();
         let session = &inner.session;
+        #[cfg(debug_assertions)]
+        let (phase, status, activity) = if inner.smoke_on_air_override {
+            let mut status = session.status().clone();
+            status.state = videorc_protocol::RecordingState::Streaming;
+            (
+                SessionPhase::Live,
+                status,
+                session::SessionActivity::LiveStream,
+            )
+        } else {
+            (
+                session.phase(),
+                session.status().clone(),
+                session.activity(),
+            )
+        };
+        #[cfg(not(debug_assertions))]
+        let (phase, status, activity) = (
+            session.phase(),
+            session.status().clone(),
+            session.activity(),
+        );
         StudioSnapshot {
             connection: inner.connection.clone(),
             connection_generation: inner.bootstrap_generation,
             bootstrapped: inner.bootstrapped,
             session: SessionView {
-                phase: session.phase(),
-                status: session.status().clone(),
-                activity: session.activity(),
+                phase,
+                status,
+                activity,
                 intent: session.active_intent(),
                 start_pending: session.start_pending(),
                 stop_pending: session.stop_pending(),

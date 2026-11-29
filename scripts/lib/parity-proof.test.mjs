@@ -21,7 +21,8 @@ import {
   radioGroupLabels,
   renderSummary,
   shiftTabExpectation,
-  waitForQuiet
+  waitForQuiet,
+  withPreservedClipboard
 } from './parity-proof.mjs'
 import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
 
@@ -675,4 +676,46 @@ test('a row spec with id pins the exact node when another control shares its lab
   })
   assert.equal(verdict.verdict, 'PASS')
   assert.equal(verdict.tab, 'reached')
+})
+
+test('withPreservedClipboard saves before and restores in finally even after an error', async () => {
+  let clipboard = 'owner-secret'
+  await withPreservedClipboard({
+    enabled: true,
+    read: () => clipboard,
+    write: (value) => {
+      clipboard = value
+    },
+    body: async () => {
+      clipboard = 'Grace: Second row for arrow navigation.'
+    }
+  })
+  assert.equal(clipboard, 'owner-secret')
+
+  await assert.rejects(
+    withPreservedClipboard({
+      enabled: true,
+      read: () => clipboard,
+      write: (value) => {
+        clipboard = value
+      },
+      body: async () => {
+        clipboard = 'clobbered'
+        throw new Error('boom')
+      }
+    }),
+    /boom/
+  )
+  assert.equal(clipboard, 'owner-secret')
+
+  let wrote = false
+  await withPreservedClipboard({
+    enabled: true,
+    read: () => null,
+    write: () => {
+      wrote = true
+    },
+    body: async () => {}
+  })
+  assert.equal(wrote, false)
 })

@@ -313,6 +313,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-camera-state-seed",
+    // Debug-only parity/smoke seam: seeds fake on-air Studio Chat state,
+    // providers, messages, and highlight state (`P188`-`P199`). Compiled out
+    // of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-chat-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

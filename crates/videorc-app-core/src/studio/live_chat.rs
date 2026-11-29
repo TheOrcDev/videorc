@@ -2,11 +2,15 @@
 //! events into [`crate::chat::LiveChat`], exposes a watch for the Stream
 //! Manager, and sends through `liveChat.send`.
 
+#[cfg(debug_assertions)]
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::Studio;
 use super::backend::StudioBackend;
+#[cfg(debug_assertions)]
+use crate::chat::model::CommentHighlightState;
 use crate::chat::model::{LiveChatMessage, LiveChatProviderState, LiveChatSnapshotWire};
 use crate::chat::store::LiveChat;
 use crate::chat::view::studio_chat_counts;
@@ -28,6 +32,37 @@ pub const STATUS_METHOD: &str = "liveChat.status";
 /// Send to every writable destination: `liveChat.send`.
 pub const SEND_METHOD: &str = "liveChat.send";
 
+/// Debug-only smoke seed for a highlight failure under a Studio Chat row.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightFailureSeed {
+    pub message_id: String,
+    pub reason: String,
+}
+
+/// Debug-only smoke seed for the Studio Chat highlight state (`On stream` / `Failed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeChatHighlightSeed {
+    pub state: Option<CommentHighlightState>,
+    pub failure: Option<HighlightFailureSeed>,
+}
+
+/// Debug-only smoke seed (`studio-chat-seed`): fake on-air state, chat snapshot,
+/// delta message, and highlight state for Studio Chat parity proofs (`P188`-`P199`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeChatSeed {
+    pub on_air: Option<bool>,
+    pub snapshot: Option<LiveChatSnapshotWire>,
+    pub message: Option<LiveChatMessage>,
+    pub highlight: Option<SmokeChatHighlightSeed>,
+    pub clear: bool,
+}
+
 impl<B: StudioBackend> Studio<B> {
     /// The live chat as it changes (Stream Manager's chat pane).
     pub fn live_chat(&self) -> watch::Receiver<LiveChat> {
@@ -36,6 +71,42 @@ impl<B: StudioBackend> Studio<B> {
 
     pub fn live_chat_now(&self) -> LiveChat {
         self.live_chat_tx.borrow().clone()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_chat_highlight(&self) -> watch::Receiver<Option<SmokeChatHighlightSeed>> {
+        self.smoke_chat_highlight_tx.subscribe()
+    }
+
+    /// Debug-only smoke seam (`studio-chat-seed`): seed or clear fake on-air
+    /// Studio Chat state, providers, messages, and highlight state.
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_for_smoke(&self, seed: SmokeChatSeed) {
+        if seed.clear {
+            self.lock().smoke_on_air_override = false;
+            self.publish();
+            self.publish_live_chat(LiveChat::default());
+            self.smoke_chat_highlight_tx.send_replace(None);
+            return;
+        }
+        if let Some(on_air) = seed.on_air {
+            self.lock().smoke_on_air_override = on_air;
+            self.publish();
+        }
+        if let Some(snapshot) = seed.snapshot {
+            let mut chat = LiveChat::default();
+            chat.apply_snapshot(snapshot, true);
+            self.publish_live_chat(chat);
+        }
+        if let Some(message) = seed.message {
+            let mut chat = self.live_chat_tx.borrow().clone();
+            let counts = studio_chat_counts(&message);
+            chat.apply_message(message, counts);
+            self.publish_live_chat(chat);
+        }
+        if let Some(highlight) = seed.highlight {
+            self.smoke_chat_highlight_tx.send_replace(Some(highlight));
+        }
     }
 
     fn publish_live_chat(&self, chat: LiveChat) {
@@ -179,5 +250,84 @@ impl<B: StudioBackend> Studio<B> {
                 format!("The {SEND_METHOD} answer did not read: {error}"),
             )),
         }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod smoke_seed_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::studio::StudioConfig;
+    use crate::studio::session::session_is_live;
+    use crate::studio::test_support::Silent;
+
+    #[test]
+    fn smoke_seed_sets_on_air_snapshot_delta_highlight_and_clears() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        assert!(!session_is_live(&studio.snapshot().session.status));
+        assert!(studio.live_chat_now().messages.is_empty());
+
+        let seed: SmokeChatSeed = serde_json::from_value(json!({
+            "onAir": true,
+            "snapshot": {
+                "sessionId": "smoke-live-1",
+                "providers": [{
+                    "id": "yt-1",
+                    "platform": "youtube",
+                    "targetId": "yt-1",
+                    "state": "connected",
+                    "read": "ready",
+                    "write": "ready",
+                    "message": ""
+                }],
+                "messages": [{
+                    "id": "m1",
+                    "platform": "youtube",
+                    "sessionId": "smoke-live-1",
+                    "authorName": "Ada",
+                    "messageText": "Ship it!",
+                    "eventType": "message",
+                    "publishedAt": "2026-11-29T12:00:00Z",
+                    "receivedAt": "2026-11-29T12:00:00Z"
+                }]
+            },
+            "highlight": {
+                "failure": {
+                    "messageId": "m1",
+                    "reason": "The comment didn't reach the stream."
+                }
+            }
+        }))
+        .expect("smoke chat seed");
+        studio.seed_chat_for_smoke(seed);
+
+        assert!(session_is_live(&studio.snapshot().session.status));
+        assert_eq!(studio.live_chat_now().messages.len(), 1);
+        assert!(studio.smoke_chat_highlight().borrow().is_some());
+
+        let delta: SmokeChatSeed = serde_json::from_value(json!({
+            "message": {
+                "id": "m2",
+                "platform": "twitch",
+                "sessionId": "smoke-live-1",
+                "authorName": "Grace",
+                "messageText": "Hello chat!",
+                "eventType": "message",
+                "publishedAt": "2026-11-29T12:00:05Z",
+                "receivedAt": "2026-11-29T12:00:05Z"
+            }
+        }))
+        .expect("delta seed");
+        studio.seed_chat_for_smoke(delta);
+        assert_eq!(studio.live_chat_now().messages.len(), 2);
+
+        studio.seed_chat_for_smoke(SmokeChatSeed {
+            clear: true,
+            ..SmokeChatSeed::default()
+        });
+        assert!(!session_is_live(&studio.snapshot().session.status));
+        assert!(studio.live_chat_now().messages.is_empty());
+        assert!(studio.smoke_chat_highlight().borrow().is_none());
     }
 }
