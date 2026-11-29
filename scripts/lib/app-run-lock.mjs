@@ -126,11 +126,111 @@ function defaultParentOf(pid) {
 }
 let defaultLookup = null
 
-function readOwner(lockPath) {
+function readOwnerRaw(lockPath) {
   try {
-    return parseOwner(readFileSync(join(lockPath, 'owner'), 'utf8'))
+    return readFileSync(join(lockPath, 'owner'), 'utf8')
   } catch {
     return null
+  }
+}
+
+/** A clearer's mutex older than this is a crashed clearer's: removable. */
+export const CLEARING_STALE_MS = 10_000
+
+/** The filesystem calls `clearLockIf` makes (injected by its tests). */
+const realFs = {
+  mkdir: (path) => mkdirSync(path),
+  remove: (path) => rmSync(path, { recursive: true, force: true }),
+  read: (path) => {
+    try {
+      return readFileSync(path, 'utf8')
+    } catch {
+      return null
+    }
+  },
+  write: (path, text) => writeFileSync(path, text),
+  ageMs: (path, now) => {
+    try {
+      return now() - statSync(path).mtimeMs
+    } catch {
+      return null
+    }
+  }
+}
+
+/**
+ * Clears a lock judged stale, but only the lock that was judged: `expected`
+ * is the owner text that was read (null for "no owner file").
+ *
+ * Reading and then removing is a race (2026-11-29 08:50: the sentinel's live
+ * lock removed under it): between the two, another waiter may clear the same
+ * stale lock and take it. So clearers serialize on `<lock>.clearing` (an
+ * exclusive mkdir) and, under it, read the owner again and remove the lock
+ * only if it is still the owner that was judged. This is sound because while
+ * the lock directory exists no taker can take it (mkdir fails) and its dead
+ * owner never releases it: a stale lock can change hands only through a
+ * clearer, and clearers are one at a time. A live lock is never moved or
+ * removed.
+ *
+ * A clearer's mutex names its pid; one older than CLEARING_STALE_MS is a
+ * crashed clearer's and is removed, and right before removing the lock the
+ * clearer checks the mutex is still its own (two clearers recovering the same
+ * crashed mutex never both remove).
+ *
+ * Returns 'cleared'; 'kept' (the owner is no longer the one judged, or an
+ * ownerless lock is no longer past its grace: left alone); 'gone' (no lock);
+ * or 'busy' (another clearer is at it: try again).
+ *
+ * Accepted residual: after a clearer CRASHES holding the mutex, two
+ * recoverers can interleave so that one removes a lock a taker made a moment
+ * earlier. It needs a clearer crash, two recoverers and a taker within
+ * microseconds, and the taker then fails its owner write (ENOENT) rather
+ * than two runs holding the lock.
+ */
+export function clearLockIf(
+  lockPath,
+  expected,
+  {
+    fs = realFs,
+    now = Date.now,
+    pid = process.pid,
+    staleMs = CLEARING_STALE_MS,
+    ownerlessGraceMs = OWNERLESS_GRACE_MS
+  } = {}
+) {
+  const mutex = `${lockPath}.clearing`
+  const mine = `clearer pid ${pid} ${now()}\n`
+  const take = () => {
+    try {
+      fs.mkdir(mutex)
+      fs.write(join(mutex, 'owner'), mine)
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (!take()) {
+    const age = fs.ageMs(mutex, now)
+    if (age === null || age <= staleMs) return 'busy'
+    // A crashed clearer's mutex.
+    fs.remove(mutex)
+    if (!take()) return 'busy'
+  }
+  try {
+    if (fs.ageMs(lockPath, now) === null) return 'gone'
+    if (fs.read(join(lockPath, 'owner')) !== expected) return 'kept'
+    // Judged ownerless: it must still be old under the mutex. A lock a
+    // taker just made (owner not written yet) after another clearer cleared
+    // the old one reads ownerless too, but it is fresh: never remove it.
+    if (expected === null) {
+      const age = fs.ageMs(lockPath, now)
+      if (age === null || age <= ownerlessGraceMs) return 'kept'
+    }
+    if (fs.read(join(mutex, 'owner')) !== mine) return 'busy'
+    fs.remove(lockPath)
+    return 'cleared'
+  } finally {
+    if (fs.read(join(mutex, 'owner')) === mine) fs.remove(mutex)
   }
 }
 
@@ -211,19 +311,26 @@ export async function acquireAppRunLock({
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
     }
-    const owner = readOwner(lockPath)
+    const ownerText = readOwnerRaw(lockPath)
+    const owner = ownerText === null ? null : parseOwner(ownerText)
     if (owner) {
       if (owner.pid === pid) return { lockPath, held: 'self', release() {} }
       if (alive(owner.pid) && ancestors().includes(owner.pid)) {
         return { lockPath, held: 'ancestor', release() {} }
       }
       if (!alive(owner.pid)) {
-        // Stale: its owner died without releasing.
-        rmSync(lockPath, { recursive: true, force: true })
+        // Stale: its owner died without releasing. Clear that lock only,
+        // never one another waiter took meanwhile.
+        if (clearLockIf(lockPath, ownerText) === 'cleared') continue
+        if (now() >= deadline)
+          throw new Error(`${lockPath} could not be cleared (stale, pid ${owner.pid} is gone).`)
+        await sleep(pollMs)
         continue
       }
     } else if (lockAgeMs(lockPath, now) > OWNERLESS_GRACE_MS) {
-      rmSync(lockPath, { recursive: true, force: true })
+      if (clearLockIf(lockPath, ownerText) === 'cleared') continue
+      if (now() >= deadline) throw new Error(`${lockPath} could not be cleared (no owner).`)
+      await sleep(pollMs)
       continue
     }
     if (now() >= deadline) {

@@ -161,8 +161,19 @@ function takeRunLock() {
   } catch {
     throw new Error(`${RUN_LOCK} is held by another app run; try again when it is gone.`)
   }
-  writeFileSync(join(RUN_LOCK, 'owner'), `gpui-gallery pid ${process.pid}\n`)
-  return () => rmSync(RUN_LOCK, { recursive: true, force: true })
+  const mine = `gpui-gallery pid ${process.pid}\n`
+  writeFileSync(join(RUN_LOCK, 'owner'), mine)
+  // Release only the lock this run wrote: never one another run took after a
+  // stale clear.
+  return () => {
+    try {
+      if (readFileSync(join(RUN_LOCK, 'owner'), 'utf8') === mine) {
+        rmSync(RUN_LOCK, { recursive: true, force: true })
+      }
+    } catch {
+      // Already gone.
+    }
+  }
 }
 
 // CGWindowListCopyWindowInfo through JXA: the on-screen windows a pid owns.

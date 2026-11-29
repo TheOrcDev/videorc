@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -17,6 +18,7 @@ import {
   acquireAppRunLock,
   ancestorPids,
   appRunLockPath,
+  clearLockIf,
   formatOwner,
   parseOwner,
   requireAppRunLock
@@ -289,4 +291,170 @@ test('the ancestor chain stops at init, a loop, or an unreadable parent', () => 
     ancestorPids(10, () => NaN),
     []
   )
+})
+
+test('clearLockIf removes only the lock it judged, and only under the clearer mutex', () => {
+  const s = scratch()
+  try {
+    const stale = formatOwner({ lane: 'old', pid: 999_999 })
+    const mutex = `${s.lockPath}.clearing`
+    // Still the stale owner: cleared, and the mutex is gone afterwards.
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), stale)
+    assert.equal(clearLockIf(s.lockPath, stale), 'cleared')
+    assert.equal(existsSync(s.lockPath), false)
+    assert.equal(existsSync(mutex), false)
+    // Another owner now: left alone, never moved.
+    const live = formatOwner({ lane: 'sentinel', pid: 1 })
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), live)
+    assert.equal(clearLockIf(s.lockPath, stale), 'kept')
+    assert.equal(readFileSync(join(s.lockPath, 'owner'), 'utf8'), live)
+    assert.equal(existsSync(mutex), false)
+    // Judged ownerless, owner written since: kept. Still ownerless: cleared.
+    assert.equal(clearLockIf(s.lockPath, null), 'kept')
+    rmSync(join(s.lockPath, 'owner'))
+    const old = (Date.now() - OWNERLESS_GRACE_MS - 5_000) / 1000
+    utimesSync(s.lockPath, old, old)
+    assert.equal(clearLockIf(s.lockPath, null), 'cleared')
+    // Nothing there.
+    assert.equal(clearLockIf(s.lockPath, stale), 'gone')
+    assert.equal(existsSync(mutex), false)
+  } finally {
+    s.done()
+  }
+})
+
+// The coordinator's 3-party case: while a waiter clears, a third waiter that
+// polls at that moment must find the lock still there (mkdir EEXIST), so
+// there is never a gap in which it could take a second, concurrent lock.
+test('a third waiter polling during a clear never finds the lock gone: one holder only', () => {
+  const s = scratch()
+  try {
+    const stale = formatOwner({ lane: 'old', pid: 999_999 })
+    const sentinel = formatOwner({ lane: 'sentinel', pid: 424_242 })
+    mkdirSync(s.lockPath)
+    // The sentinel re-took the lock after W judged it stale.
+    writeFileSync(join(s.lockPath, 'owner'), sentinel)
+    const third = []
+    const read = (path) => {
+      // Every step of W's clear: the third waiter tries to take the lock now.
+      try {
+        mkdirSync(s.lockPath)
+        third.push('TOOK')
+      } catch (error) {
+        third.push(error.code)
+      }
+      try {
+        return readFileSync(path, 'utf8')
+      } catch {
+        return null
+      }
+    }
+    const fs = {
+      mkdir: (path) => mkdirSync(path),
+      remove: (path) => rmSync(path, { recursive: true, force: true }),
+      read,
+      write: (path, text) => writeFileSync(path, text),
+      ageMs: (path) => (existsSync(path) ? 0 : null)
+    }
+    assert.equal(clearLockIf(s.lockPath, stale, { fs }), 'kept')
+    assert.ok(third.length >= 1)
+    assert.ok(
+      third.every((code) => code === 'EEXIST'),
+      `the third waiter saw ${third.join(', ')}`
+    )
+    assert.equal(readFileSync(join(s.lockPath, 'owner'), 'utf8'), sentinel)
+    assert.deepEqual(
+      readdirSync(join(s.lockPath, '..')).filter((name) => name.startsWith('videorc-app-run.lock')),
+      ['videorc-app-run.lock'],
+      'no tombstone and no mutex left'
+    )
+  } finally {
+    s.done()
+  }
+})
+
+test("a crashed clearer's mutex is recovered after its staleness; a live one makes the clear wait", () => {
+  const s = scratch()
+  try {
+    const stale = formatOwner({ lane: 'old', pid: 999_999 })
+    const mutex = `${s.lockPath}.clearing`
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), stale)
+    // A clearer is at it right now: busy, and nothing is touched.
+    mkdirSync(mutex)
+    writeFileSync(join(mutex, 'owner'), 'clearer pid 77 1\n')
+    assert.equal(clearLockIf(s.lockPath, stale), 'busy')
+    assert.equal(readFileSync(join(s.lockPath, 'owner'), 'utf8'), stale)
+    assert.equal(readFileSync(join(mutex, 'owner'), 'utf8'), 'clearer pid 77 1\n')
+    // That clearer crashed 20 s ago: its mutex is removed, the stale lock cleared.
+    const past = (Date.now() - 20_000) / 1000
+    utimesSync(mutex, past, past)
+    assert.equal(clearLockIf(s.lockPath, stale), 'cleared')
+    assert.equal(existsSync(s.lockPath), false)
+    assert.equal(existsSync(mutex), false)
+  } finally {
+    s.done()
+  }
+})
+
+test('two clearers recovering the same crashed mutex: the one that lost it never removes the lock', () => {
+  const s = scratch()
+  try {
+    const stale = formatOwner({ lane: 'old', pid: 999_999 })
+    const mutex = `${s.lockPath}.clearing`
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), stale)
+    // Clearer 1 holds the mutex, then (inside its re-read) clearer 2 replaces
+    // it after judging it crashed: clearer 1 must not remove the lock.
+    let swapped = false
+    const fs = {
+      mkdir: (path) => mkdirSync(path),
+      remove: (path) => rmSync(path, { recursive: true, force: true }),
+      read: (path) => {
+        if (!swapped && path === join(s.lockPath, 'owner')) {
+          swapped = true
+          writeFileSync(join(mutex, 'owner'), 'clearer pid 2 1\n')
+        }
+        try {
+          return readFileSync(path, 'utf8')
+        } catch {
+          return null
+        }
+      },
+      write: (path, text) => writeFileSync(path, text),
+      ageMs: (path) => (existsSync(path) ? 0 : null)
+    }
+    assert.equal(clearLockIf(s.lockPath, stale, { fs, pid: 1 }), 'busy')
+    assert.equal(readFileSync(join(s.lockPath, 'owner'), 'utf8'), stale, 'the lock is untouched')
+    assert.equal(
+      readFileSync(join(mutex, 'owner'), 'utf8'),
+      'clearer pid 2 1\n',
+      "clearer 2's mutex stays"
+    )
+  } finally {
+    s.done()
+  }
+})
+
+// The coordinator's delta read: W1 and W2 judge the same old ownerless lock;
+// W2 clears it; taker T mkdirs a fresh lock (owner not written yet); W1 then
+// takes the mutex. The fresh, ownerless lock must survive.
+test("a taker's fresh lock with no owner yet survives a clearer that judged the old one ownerless", () => {
+  const s = scratch()
+  try {
+    // T's fresh lock: just made, no owner file yet.
+    mkdirSync(s.lockPath)
+    assert.equal(clearLockIf(s.lockPath, null), 'kept')
+    assert.equal(existsSync(s.lockPath), true, "T's lock survived")
+    assert.equal(existsSync(`${s.lockPath}.clearing`), false)
+    // Once it really is past the grace with still no owner, it is cleared.
+    const past = (Date.now() - OWNERLESS_GRACE_MS - 5_000) / 1000
+    utimesSync(s.lockPath, past, past)
+    assert.equal(clearLockIf(s.lockPath, null), 'cleared')
+    assert.equal(existsSync(s.lockPath), false)
+  } finally {
+    s.done()
+  }
 })
