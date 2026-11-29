@@ -17,12 +17,16 @@ use videorc_app_core::smoke::{CommandFuture, SmokeCommandHandler};
 pub const RUNTIME_INFO: &str = "runtime-info";
 
 pub struct RuntimeInfoCommand {
-    crash_log_path: PathBuf,
+    backend_crash_log_path: PathBuf,
+    app_crash_log_path: PathBuf,
 }
 
 impl RuntimeInfoCommand {
-    pub fn new(crash_log_path: PathBuf) -> Self {
-        Self { crash_log_path }
+    pub fn new(backend_crash_log_path: PathBuf, app_crash_log_path: PathBuf) -> Self {
+        Self {
+            backend_crash_log_path,
+            app_crash_log_path,
+        }
     }
 }
 
@@ -36,11 +40,13 @@ impl SmokeCommandHandler for RuntimeInfoCommand {
             if !params.is_empty() {
                 return Err(format!("{RUNTIME_INFO} takes no parameters."));
             }
-            let path = self.crash_log_path.clone();
-            let mut info =
-                tokio::task::spawn_blocking(move || crate::app::runtime_info::runtime_info(&path))
-                    .await
-                    .map_err(|error| format!("{RUNTIME_INFO}: {error}"))?;
+            let backend_path = self.backend_crash_log_path.clone();
+            let app_path = self.app_crash_log_path.clone();
+            let mut info = tokio::task::spawn_blocking(move || {
+                crate::app::runtime_info::runtime_info(&backend_path, &app_path)
+            })
+            .await
+            .map_err(|error| format!("{RUNTIME_INFO}: {error}"))?;
             info["captionsPlatformUnavailableReason"] = Value::from(
                 videorc_app_core::studio::captions_readiness::captions_platform_unavailable_reason(
                     crate::app::hotkeys::node_platform(),

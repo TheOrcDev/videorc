@@ -46,9 +46,14 @@ impl HealthScreen {
         let studio = self.studio.clone();
         let logger = self.logger.clone();
         let crash_path = self.paths.backend_crash_log_file();
+        let app_crash_path = self.paths.app_crash_log_file();
         let telemetry = self.studio.telemetry_now();
         let job = self.runtime.spawn(async move {
-            let runtime_info = tokio::task::spawn_blocking(move || crate::app::runtime_info::runtime_info(&crash_path)).await.unwrap_or_default();
+            let runtime_info = tokio::task::spawn_blocking(move || {
+                crate::app::runtime_info::runtime_info(&crash_path, &app_crash_path)
+            })
+            .await
+            .unwrap_or_default();
             let logs: Vec<_> = logger.recent().iter().map(|line| json!({"level":line.level.as_str(),"message":line.message,"timestamp":line.timestamp})).collect();
             // The backend owns both the managed destination and recursive
             // redaction. Never export directly from the app or choose an

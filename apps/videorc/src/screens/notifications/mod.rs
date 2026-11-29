@@ -72,6 +72,7 @@ impl Hub {
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,
         mut backend: tokio::sync::watch::Receiver<BackendState>,
+        previous_app_crash: Option<videorc_app_core::app_crash_log::AppCrashRecord>,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_backend = backend.borrow().clone();
@@ -137,6 +138,10 @@ impl Hub {
         if let Some(failure) = this.studio.snapshot().session.notice {
             this.store
                 .publish(sources::health::recording_failure(&failure), now());
+        }
+        if let Some(crash) = previous_app_crash {
+            this.store
+                .publish(sources::app::app_crashed_previously(&crash), now());
         }
         this.store.take_effects(); // Launch state is bell-only.
         this.shown = this.store.snapshot().to_vec();
