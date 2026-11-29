@@ -78,6 +78,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "select-screen-device",
     "studio-ai-consent",
     "studio-background-remove",
+    #[cfg(debug_assertions)]
+    "studio-camera-state-seed",
     "studio-capture-configure",
     "studio-go-live",
     "studio-live-audio-hold",
@@ -817,6 +819,24 @@ mod tests {
         let name = "notes-window-set-capture-protection";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_camera_state_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-camera-state-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_camera_state_seed_command() {
+        let name = "studio-camera-state-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 

@@ -209,6 +209,14 @@ impl QuickSettingsSection {
                         section.door_cursor,
                     );
                     if section.view != next {
+                        if next.camera.background.is_none() && section.popover_open {
+                            section.popover_open = false;
+                            if let Some(feed) = section.viewer.take()
+                                && let Some((_, frame)) = feed.frame
+                            {
+                                cx.drop_image(frame, None);
+                            }
+                        }
                         section.view = next;
                         cx.notify();
                     }
@@ -423,7 +431,13 @@ impl QuickSettingsSection {
             .into_any_element()
     }
 
-    fn footer_line(&self, mark: Option<(IconName, bool)>, words: String, t: &Theme) -> AnyElement {
+    fn footer_line(
+        &self,
+        id: &'static str,
+        mark: Option<(IconName, bool)>,
+        words: String,
+        t: &Theme,
+    ) -> AnyElement {
         let muted = hsla(t.muted_foreground);
         let mut row = div()
             .px(px(12.))
@@ -438,7 +452,8 @@ impl QuickSettingsSection {
             let color = if warning { hsla(t.warning) } else { muted };
             row = row.child(icon(name, 14., color));
         }
-        row.child(div().min_w_0().child(words)).into_any_element()
+        row.child(div().min_w_0().child(static_text_with_id(id, words)))
+            .into_any_element()
     }
 
     fn camera_block(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -496,17 +511,27 @@ impl QuickSettingsSection {
             column = column.child(self.camera_status_line(status, t, cx));
         }
         if let Some(stand_in) = &camera.row.stand_in {
-            column = column.child(self.footer_line(None, stand_in.clone(), t));
+            column = column.child(self.footer_line(
+                "quick-settings-camera-stand-in",
+                None,
+                stand_in.clone(),
+                t,
+            ));
         }
         if camera.background.is_some() {
             column = column.child(self.background_line(t, cx));
         }
         if let Some(stage) = &camera.background_stage {
-            column =
-                column.child(self.footer_line(Some((IconName::Warning, true)), stage.clone(), t));
+            column = column.child(self.footer_line(
+                "quick-settings-camera-background-stage",
+                Some((IconName::Warning, true)),
+                stage.clone(),
+                t,
+            ));
         }
         if let Some(effect) = camera.system_effect {
             column = column.child(self.footer_line(
+                "quick-settings-camera-system-effect",
                 Some((IconName::Info, false)),
                 effect.to_string(),
                 t,

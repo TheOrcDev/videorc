@@ -104,6 +104,7 @@ export function collectNodes(tree) {
   const walk = (node, depth) => {
     if (!node || typeof node !== 'object') return
     out.push({
+      id: typeof node.id === 'string' ? node.id : '',
       role: node.role ?? '?',
       label: nodeName(node),
       focus: (node.actions ?? []).includes('focus'),
@@ -210,7 +211,10 @@ export function buildVerdicts({ rows, readState }) {
     for (const id of spec.states) {
       const state = readState(id)
       const at = state?.nodes?.findIndex(
-        (candidate) => rx.test(candidate.label) && (!spec.role || candidate.role === spec.role)
+        (candidate) =>
+          rx.test(candidate.label) &&
+          (!spec.role || candidate.role === spec.role) &&
+          (!spec.id || candidate.id === spec.id)
       )
       if (at >= 0) {
         found = { id, node: state.nodes[at], index: at, state }
