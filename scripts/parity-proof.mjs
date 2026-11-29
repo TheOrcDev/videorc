@@ -59,7 +59,7 @@ import {
 import { PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
 import * as seedLib from './lib/rust-ui-baseline-profile.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
-import { createUiDriver } from './lib/ui-driver.mjs'
+import { createUiDriver, gpuiSelector } from './lib/ui-driver.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({
@@ -411,10 +411,11 @@ try {
     requestSmokeCommand(smoke, name, params, { timeoutMs })
   const ui = createUiDriver(smoke, { app: 'gpui' })
   await command('resize-window', WINDOW)
-  let windowId = null
+  let mainWindowId = null
+  const windowId = {}
   try {
     const raised = await command('raise-window', { role: 'main', level: 'floating', focus: false })
-    windowId = raised?.windowId == null ? null : String(raised.windowId)
+    mainWindowId = raised?.windowId == null ? null : String(raised.windowId)
   } catch (error) {
     log(`raise-window: ${error.message}`)
   }
@@ -433,14 +434,53 @@ try {
 
   // One window picture. macOS: `screencapture -l <window id>` (twice, so a late repaint is in the second);
   // elsewhere: the ui-driver's capture-page (untested there).
+  // Shots that could not be taken (a capture-protected window such as Notes cannot be captured from outside, and the app's
+  // own capture-page goes through the same screencapture): recorded on the state's result, never silently skipped.
+  const shotFailures = []
+  const shootRaw = async (file, name) => {
+    if (isMac) {
+      let id = windowId.main
+      if (currentWindow) {
+        const raised = await command('raise-window', {
+          role: currentWindow,
+          level: 'floating',
+          focus: false
+        })
+        id = raised?.windowId == null ? null : String(raised.windowId)
+      }
+      if (id) {
+        try {
+          execFileSync('screencapture', ['-x', '-o', '-l', id, file], { stdio: 'ignore' })
+          await sleep(600)
+          execFileSync('screencapture', ['-x', '-o', '-l', id, file], { stdio: 'ignore' })
+          return
+        } catch {
+          // A capture-protected window (the Notes window is hidden from recordings and streams by design) cannot be
+          // captured from outside: take the app's own picture of it instead.
+          log(
+            `${name}: screencapture could not capture the window; using the app's own capture-page`
+          )
+        }
+      }
+    }
+    const shot = await ui.capture(name, currentWindow ? { window: currentWindow } : {})
+    copyFileSync(shot.file, file)
+  }
+  windowId.main = mainWindowId
   const shoot = async (file, name) => {
-    if (isMac && windowId) {
-      execFileSync('screencapture', ['-x', '-o', '-l', windowId, file])
-      await sleep(600)
-      execFileSync('screencapture', ['-x', '-o', '-l', windowId, file])
-    } else {
-      const shot = await ui.capture(name)
-      copyFileSync(shot.file, file)
+    try {
+      await shootRaw(file, name)
+    } catch (error) {
+      shotFailures.push(
+        `${name}: ${String(error?.message ?? error)
+          .split('\n')[0]
+          .slice(0, 140)}`
+      )
+      log(
+        `${name}: no picture (${String(error?.message ?? error)
+          .split('\n')[0]
+          .slice(0, 100)})`
+      )
     }
   }
   const closeDock = async () => {
@@ -459,14 +499,26 @@ try {
   await sleep(1500)
   await closeDock()
 
+  // A scenario may read a secondary window (`window: 'notes'`): its tree, its shots and its Tab walk come from that window
+  // (every ui request takes a `window` field), and `windowSteps` act inside it. Raw smoke commands, since the driver's
+  // click and key helpers act on the main window.
+  let currentWindow = null
+  const inWindow = () => (currentWindow ? { window: currentWindow } : {})
+  const pressKey = (key, modifiers = []) =>
+    currentWindow
+      ? command('ui-key', { key, modifiers, window: currentWindow }).catch(() => {})
+      : ui.press(key, modifiers.length > 0 ? { modifiers } : {}).catch(() => {})
+
   const readTree = async () => {
     let tree
     let lastError
     for (let attempt = 0; attempt < 10 && !tree; attempt++) {
-      tree = await command('ui-tree', { depth: Number(values.depth) }, 25_000).catch((error) => {
-        lastError = error.message
-        return null
-      })
+      tree = await command('ui-tree', { depth: Number(values.depth), ...inWindow() }, 25_000).catch(
+        (error) => {
+          lastError = error.message
+          return null
+        }
+      )
       if (!tree) await sleep(800)
     }
     if (!tree) throw new Error(`no tree: ${lastError}`)
@@ -480,18 +532,18 @@ try {
     )
 
   let currentId = ''
-  const runSteps = async (steps) => {
+  const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
       if (step.group) {
         let failure
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            await runSteps(step.group)
+            await runSteps(step.group, { window: windowName })
             failure = null
             break
           } catch (error) {
             failure = error
-            await ui.press('Escape').catch(() => {})
+            await pressKey('Escape')
             await sleep(600)
           }
         }
@@ -500,7 +552,13 @@ try {
       }
       if (step.click) {
         try {
-          await ui.click(step.click, { timeoutMs: step.opt ? 1500 : 4000 })
+          if (windowName) {
+            await command('ui-click', {
+              ...gpuiSelector(step.click),
+              timeoutMs: step.opt ? 1500 : 4000,
+              window: windowName
+            })
+          } else await ui.click(step.click, { timeoutMs: step.opt ? 1500 : 4000 })
         } catch (error) {
           if (!step.opt) throw error
         }
@@ -509,11 +567,22 @@ try {
           recordPath(currentId, `${currentId}-${step.shot}.png`),
           `${currentId}-${step.shot}`
         )
-      else if (step.at) await ui.clickAt(step.at[0], step.at[1], { timeoutMs: 4000 })
-      else if (step.key) await ui.press(step.key, step.mods ? { modifiers: step.mods } : {})
-      else if (step.type) await ui.type(step.type.selector, step.type.text)
+      else if (step.at)
+        await ui.clickAt(step.at[0], step.at[1], {
+          timeoutMs: 4000,
+          ...(windowName ? { window: windowName } : {})
+        })
+      else if (step.key) {
+        if (windowName)
+          await command('ui-key', { key: step.key, modifiers: step.mods ?? [], window: windowName })
+        else await ui.press(step.key, step.mods ? { modifiers: step.mods } : {})
+      } else if (step.type) await ui.type(step.type.selector, step.type.text)
       else if (step.cmd) await command(step.cmd[0], step.cmd[1] ?? {})
-      else if (step.scroll) await command('ui-scroll', step.scroll)
+      else if (step.scroll)
+        await command('ui-scroll', {
+          ...step.scroll,
+          ...(windowName ? { window: windowName } : {})
+        })
       await sleep(step.wait ?? 700)
     }
   }
@@ -523,9 +592,11 @@ try {
     const focusable = collectNodes(tree).filter((node) => node.focus && node.role !== 'window')
     const walk = []
     for (let i = 0; i < maxTabs; i++) {
-      await ui.press('Tab').catch(() => {})
+      await pressKey('Tab')
       await sleep(200)
-      const here = focusedStop(await command('ui-tree', { depth: 40 }).catch(() => null))
+      const here = focusedStop(
+        await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null)
+      )
       if (walk.length > 0 && here === walk[0]) break
       walk.push(here)
     }
@@ -535,9 +606,11 @@ try {
       const back = []
       const steps = Math.min(walk.length - 1, 12)
       for (let i = 0; i < steps; i++) {
-        await ui.press('Tab', { modifiers: ['Shift'] }).catch(() => {})
+        await pressKey('Tab', ['Shift'])
         await sleep(200)
-        back.push(focusedStop(await command('ui-tree', { depth: 40 }).catch(() => null)))
+        back.push(
+          focusedStop(await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null))
+        )
       }
       result.shiftTabWalk = back
       result.shiftTabIsReverse =
@@ -555,9 +628,11 @@ try {
   const walkMenu = async (scenarioId, count, result) => {
     const walk = []
     for (let i = 0; i < count; i++) {
-      await ui.press('ArrowDown').catch(() => {})
+      await pressKey('ArrowDown')
       await sleep(250)
-      walk.push(focusedStop(await command('ui-tree', { depth: 40 }).catch(() => null)))
+      walk.push(
+        focusedStop(await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null))
+      )
     }
     result.menuWalk = walk
     log(
@@ -578,6 +653,11 @@ try {
         await command('ui-scroll', { dy: -100000 }).catch(() => {})
         await sleep(300)
         await runSteps(scenario.steps)
+        currentWindow = scenario.window ?? null
+        if (currentWindow) {
+          await sleep(1200)
+          await runSteps(scenario.windowSteps, { window: currentWindow })
+        }
         await sleep(900)
         await shoot(recordPath(scenario.id, `${scenario.id}-${look}.png`), `${scenario.id}-${look}`)
         if (look === 'dark') {
@@ -609,10 +689,12 @@ try {
             }
           }
         }
+        currentWindow = null
         await runSteps(scenario.close ?? [{ key: 'Escape' }])
         await ui.press('Escape').catch(() => {})
         await sleep(400)
       }
+      if (shotFailures.length > 0) result.shotsUnavailable = shotFailures.splice(0)
       result.ok = result.missing.length === 0
     } catch (error) {
       result.error = error.message

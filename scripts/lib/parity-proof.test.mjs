@@ -458,3 +458,70 @@ test('a menu item passes on the WAI-ARIA menu pattern: named, its trigger is a T
   })[0]
   assert.equal(unproven.verdict, 'PASS (arrows UNPROVEN)')
 })
+
+test('a state whose window could not be captured says so instead of a bare missing shot', () => {
+  const spec = {
+    row: 'P1',
+    title: 'Pin',
+    kind: 'control',
+    states: ['notes'],
+    label: '^Keep on top$',
+    role: 'button'
+  }
+  const node = { role: 'button', label: 'Keep on top', focus: true, focused: false, depth: 1 }
+  const verdict = buildVerdicts({
+    rows: [spec],
+    readState: () => ({
+      nodes: [node],
+      result: { shotsUnavailable: ['notes-dark: could not create image from window'] },
+      shots: { dark: false, light: false, contrast: false },
+      private: false
+    })
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.match(
+    verdict.why,
+    /missing shot: dark, light, contrast \(the window could not be captured\)/
+  )
+})
+
+test('a control that is disabled in the swept state reads DISABLED, not a regression, and never passes', () => {
+  const spec = {
+    row: 'P555',
+    title: 'Nudge up',
+    kind: 'control',
+    states: ['s'],
+    label: '^Nudge source up$',
+    role: 'button'
+  }
+  const nudge = (enabled) => ({
+    role: 'button',
+    label: 'Nudge source up',
+    focus: enabled,
+    focused: false,
+    enabled,
+    depth: 1
+  })
+  const verdict = (node, walk) =>
+    buildVerdicts({
+      rows: [spec],
+      readState: () => ({
+        nodes: [node],
+        result: { tabWalk: walk },
+        shots: allShots,
+        private: false
+      })
+    })[0]
+  // Enabled and Tab-reached: passes as before.
+  assert.equal(verdict(nudge(true), ['button Search', 'button Nudge source up']).verdict, 'PASS')
+  // Disabled (no focus action, not a Tab stop): DISABLED with the way out, not 'no focus action' or 'never reached'.
+  const disabled = verdict(nudge(false), ['button Search', 'button Sign in'])
+  assert.equal(disabled.verdict, 'DISABLED')
+  assert.equal(disabled.pass, false)
+  assert.equal(disabled.tab, 'disabled')
+  assert.match(disabled.why, /disabled in this state: sweep a state where it is enabled/)
+  assert.doesNotMatch(disabled.why, /focus action|never reached/)
+  // A dump from before the disabled readings has no `enabled: false`: nothing changes for it.
+  assert.equal(collectNodes({ role: 'button', label: 'x' })[0].enabled, true)
+  assert.match(flatTree({ role: 'button', label: 'x', enabled: false }).join('\n'), /\[disabled\]/)
+})

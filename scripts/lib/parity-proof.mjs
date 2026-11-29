@@ -81,6 +81,8 @@ export function collectNodes(tree) {
       label: nodeName(node),
       focus: (node.actions ?? []).includes('focus'),
       focused: node.focused === true,
+      // The tree reports `enabled: false` for a disabled control (a dump from before 2026-11-29 said enabled for all).
+      enabled: node.enabled !== false,
       depth
     })
     for (const child of node.children ?? []) walk(child, depth + 1)
@@ -94,7 +96,7 @@ export function flatTree(tree) {
   return collectNodes(tree).map(
     (node) =>
       `${'  '.repeat(node.depth)}${node.role}${node.label ? ` "${node.label}"` : ''}` +
-      `${node.focused ? ' [FOCUSED]' : ''}${node.focus ? ' [focus]' : ''}`
+      `${node.focused ? ' [FOCUSED]' : ''}${node.focus ? ' [focus]' : ''}${node.enabled === false ? ' [disabled]' : ''}`
   )
 }
 
@@ -191,7 +193,11 @@ export function buildVerdicts({ rows, readState }) {
     const result = state.result ?? {}
     const reasons = []
     const missingShots = RECORD_SHOTS.filter((look) => !state.shots?.[look])
-    if (missingShots.length > 0) reasons.push(`missing shot: ${missingShots.join(', ')}`)
+    if (missingShots.length > 0) {
+      reasons.push(
+        `missing shot: ${missingShots.join(', ')}${result.shotsUnavailable ? ' (the window could not be captured)' : ''}`
+      )
+    }
     if (result.error) {
       reasons.push(
         `state not reached${state.private ? '' : `: ${String(result.error).slice(0, 80)}`}`
@@ -231,6 +237,18 @@ export function buildVerdicts({ rows, readState }) {
       else tab = 'not reached'
       if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
     }
+    // A control that is disabled in the swept state proves nothing about the enabled control (it is not a Tab stop and may
+    // have no focus action), and it is not a regression either: its own verdict, 'DISABLED', so a person looks. Sweep a
+    // state where it is enabled before ticking the line.
+    const disabled = Boolean(found && found.node.enabled === false && spec.kind !== 'text')
+    if (disabled) {
+      const keep = reasons.filter(
+        (reason) => !/focus action|never reached it|never highlighted/.test(reason)
+      )
+      reasons.length = 0
+      reasons.push(...keep, 'disabled in this state: sweep a state where it is enabled')
+      tab = 'disabled'
+    }
     const pass = reasons.length === 0
     const tabNote =
       tab === 'reached' || tab === 'n/a'
@@ -248,7 +266,7 @@ export function buildVerdicts({ rows, readState }) {
           : `${found.node.role} "${found.node.label}"`
         : '(none)',
       shots: missingShots.length === 0,
-      verdict: pass ? `PASS${tabNote}` : 'FAIL',
+      verdict: pass ? `PASS${tabNote}` : disabled && reasons.length === 1 ? 'DISABLED' : 'FAIL',
       pass,
       why: reasons.join('; ') || 'ok'
     }
