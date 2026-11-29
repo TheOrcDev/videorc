@@ -65,6 +65,12 @@ import {
   performanceSamplingEvidenceFailures,
   performanceSamplingInvariants
 } from './lib/performance-sampling-schedule.mjs'
+import {
+  GPUI_PERF_IDLE_PROBE_SKIPS,
+  evaluateCadenceFailures,
+  gpuiPresentRateParityGap,
+  resolveCadencePolicy
+} from './lib/perf-idle-probe-gate.mjs'
 
 const execFileAsync = promisify(execFile)
 const mode = performanceMode()
@@ -78,12 +84,8 @@ const samplingInvariants = performanceSamplingInvariants(measurementMs, sampleIn
 const previewMode = process.env.VIDEORC_PERF_PREVIEW_MODE ?? 'detached'
 const expectedTransport = process.env.VIDEORC_PERF_EXPECT_TRANSPORT ?? 'native-surface'
 const expectedBacking = process.env.VIDEORC_PERF_EXPECT_BACKING ?? 'cametal-layer'
+const configuredOutputFps = optionalNumber('VIDEORC_PERF_OUTPUT_FPS')
 let minPresentFps = numberFromEnv('VIDEORC_PERF_MIN_PRESENT_FPS', 30)
-// A preview presenting every frame of a 30 fps compositor measures just
-// under 30 (the GPUI app, 2026-11-28: the compositor clocked 29.999/s and
-// presented 29.9994/s with 900 frames in 30 s). A floor at the exact rate
-// needs this much clock tolerance; 0.5% is 0.15 fps at 30.
-const PRESENT_RATE_CLOCK_TOLERANCE = 0.005
 let maxIntervalP95Ms = numberFromEnv('VIDEORC_PERF_MAX_INTERVAL_P95_MS', 120)
 let maxStatusFetchesPerSecond = numberFromEnv('VIDEORC_PERF_MAX_STATUS_FETCHES_SEC', 5)
 // The compact frame-ready lane plus 4 Hz bounded diagnostics measures about
@@ -267,6 +269,30 @@ try {
   if (requireStudioMicVisuals) {
     studioMicVisualStatus = await ensureStudioMicVisuals(smoke)
   }
+  if (Number.isFinite(configuredOutputFps) && configuredOutputFps > 0) {
+    const outputVideo = {
+      preset: 'custom',
+      width: 1920,
+      height: 1080,
+      fps: configuredOutputFps,
+      bitrateKbps: configuredOutputFps >= 60 ? 9000 : 6000
+    }
+    if (gpuiApp) {
+      await smokeCommandRetry(smoke, 'studio-capture-configure', { config: { video: outputVideo } })
+    } else {
+      await smokeCommandRetry(smoke, 'eval-js', {
+        code: `
+          const raw = window.__videorcUiSettings?.getItem('videorc.captureConfig');
+          const parsed = raw ? JSON.parse(raw) : {};
+          parsed.video = { ...(parsed.video ?? {}), ...${JSON.stringify(outputVideo)} };
+          window.__videorcUiSettings?.setItem('videorc.captureConfig', JSON.stringify(parsed));
+          window.dispatchEvent(new StorageEvent('storage', { key: 'videorc.captureConfig', newValue: JSON.stringify(parsed) }));
+          return parsed.video;
+        `
+      })
+    }
+    console.log(`configured output video fps=${configuredOutputFps} (${gpuiApp ? 'gpui' : 'electron'})`)
+  }
   await smokeCommandRetry(smoke, 'preview-window-open')
   let budgetSurfaceStatus = null
   if (previewMode === 'detached') {
@@ -423,6 +449,10 @@ try {
   if (!gpuiApp) {
     proofWindowState = await smokeCommand(smoke, 'proof-window-state')
     proofFallbackState = await smokeCommand(smoke, 'exercise-native-preview-proof-fallback')
+  } else {
+    for (const entry of GPUI_PERF_IDLE_PROBE_SKIPS) {
+      console.log(`SKIP ${entry.name}: ${entry.reason}`)
+    }
   }
   memorySummary = summarizeProcessMemory(samples, {
     tailWindowMs: Math.min(120000, Math.max(sampleIntervalMs, (sampleSeconds * 1000) / 3))
@@ -440,6 +470,13 @@ try {
   const fetchesAfter = statusAfter?.nativePreviewMainStatusFetchSuccesses ?? 0
   const fetchDelta = fetchesAfter - fetchesBefore
   const measuredSeconds = Math.max(0.001, (measurementEndedAt - measurementStartedAt) / 1000)
+  const cadencePolicy = resolveCadencePolicy({
+    gpuiApp,
+    minPresentFps,
+    maxIntervalP95Ms,
+    maxStatusFetchesPerSecond
+  })
+  thresholds.cadence = cadencePolicy
   pipeline = {
     frames,
     framesPerSecond: frames / measuredSeconds,
@@ -449,6 +486,9 @@ try {
     wireEventCounts: measuredWireEventCounts,
     wireEventBytes: measuredWireEventBytes,
     presentFps: statusAfter?.presentFps,
+    surfaceTargetFps: statusAfter?.targetFps ?? null,
+    compositorTargetFps: compositorStatusAfter?.targetFps ?? null,
+    configuredOutputFps: Number.isFinite(configuredOutputFps) ? configuredOutputFps : null,
     intervalP95Ms: statusAfter?.intervalP95Ms,
     intervalP99Ms: statusAfter?.intervalP99Ms,
     queueWaitP95Ms: statusAfter?.nativePreviewMainQueueWaitP95Ms,
@@ -461,27 +501,36 @@ try {
     imageCache: compositorStatusAfter?.imageCache ?? null,
     runtimeDiagnostics: diagnosticStatusAfter,
     mainPumpDiagnostics,
-    proofAnimationSuspended: proofWindowState?.animationSuspended,
-    proofWindowVisible: proofWindowState?.visible,
-    explicitFallback: {
-      exists: proofFallbackState?.exists,
-      visible: proofFallbackState?.visible,
-      animationSuspended: proofFallbackState?.animationSuspended,
-      bounds: proofFallbackState?.bounds,
-      placement: proofFallbackState?.placement,
-      transport: proofFallbackState?.status?.transport,
-      backing: proofFallbackState?.status?.backing
-    }
+    proofAnimationSuspended: gpuiApp
+      ? { skipped: 'Electron-only: GPUI has no dev proof window' }
+      : proofWindowState?.animationSuspended,
+    proofWindowVisible: gpuiApp
+      ? { skipped: 'Electron-only: GPUI has no dev proof window' }
+      : proofWindowState?.visible,
+    explicitFallback: gpuiApp
+      ? { skipped: 'Electron-only: GPUI has no Electron proof-surface fallback window' }
+      : {
+          exists: proofFallbackState?.exists,
+          visible: proofFallbackState?.visible,
+          animationSuspended: proofFallbackState?.animationSuspended,
+          bounds: proofFallbackState?.bounds,
+          placement: proofFallbackState?.placement,
+          transport: proofFallbackState?.status?.transport,
+          backing: proofFallbackState?.status?.backing
+        }
   }
 
   if (!activeBudget) {
     budgetFailures.push(
-      ...cadenceFailures({
-        presentFps: pipeline.presentFps,
-        framesPerSecond: pipeline.framesPerSecond,
-        intervalP95Ms: pipeline.intervalP95Ms,
-        statusFetchesPerSecond: pipeline.statusHttpFetchesPerSecond
-      })
+      ...evaluateCadenceFailures(
+        {
+          presentFps: pipeline.presentFps,
+          framesPerSecond: pipeline.framesPerSecond,
+          intervalP95Ms: pipeline.intervalP95Ms,
+          statusFetchesPerSecond: pipeline.statusHttpFetchesPerSecond
+        },
+        cadencePolicy
+      )
     )
     if (pipeline.wireKibPerSecond > maxWireKibPerSecond) {
       budgetFailures.push(
@@ -675,6 +724,33 @@ const metadataWithDisplayScale = performanceMetadataWithObservedDisplayScale(
   reportMetadata,
   pipeline?.bounds?.scaleFactor
 )
+const cadencePolicyForReport =
+  thresholds.cadence ??
+  resolveCadencePolicy({
+    gpuiApp,
+    minPresentFps,
+    maxIntervalP95Ms,
+    maxStatusFetchesPerSecond
+  })
+thresholds.cadence = cadencePolicyForReport
+const reportSkips = gpuiApp
+  ? [
+      ...GPUI_PERF_IDLE_PROBE_SKIPS,
+      gpuiPresentRateParityGap({
+        presentFps: pipeline?.presentFps,
+        framesPerSecond: pipeline?.framesPerSecond,
+        compositorTargetFps: pipeline?.compositorTargetFps,
+        configuredOutputFps: pipeline?.configuredOutputFps,
+        minPresentFps: cadencePolicyForReport.minPresentFps,
+        effectiveRateFloorFps: cadencePolicyForReport.effectiveRateFloorFps,
+        clockTolerance: cadencePolicyForReport.presentRateClockTolerance
+      })
+    ]
+  : []
+if (gpuiApp) {
+  const parityGap = reportSkips.find((entry) => entry.name === 'gpui-preview-present-rate-parity')
+  if (parityGap) console.log(`SKIP ${parityGap.name}: ${parityGap.reason}`)
+}
 const report = createPerformanceReport({
   scenario: reportScenario,
   mode,
@@ -696,6 +772,7 @@ const report = createPerformanceReport({
     teardownClean,
     teardownEvidence,
     pipeline,
+    skips: reportSkips,
     cpuAveragePercentByRole: cpuSummary.averagePercentByRole,
     cpuP95PercentByRole: cpuSummary.p95PercentByRole,
     studioMicVisualStatus,
@@ -721,6 +798,7 @@ const report = createPerformanceReport({
     ...(!truthFailures.length
       ? [passingCheck('native frames, transport, backing, and teardown were truthful')]
       : []),
+    ...reportSkips.map((entry) => observationCheck(`SKIP ${entry.name}: ${entry.reason}`)),
     ...failingChecks(truthFailures),
     ...failingChecks(enforcedBudgetFailures),
     ...(mode === 'report-only'
@@ -744,30 +822,6 @@ if (failed) {
   )
 }
 console.log(`Native performance ${mode} PASSED`)
-
-function cadenceFailures({ presentFps, framesPerSecond, intervalP95Ms, statusFetchesPerSecond }) {
-  const failures = []
-  const rateFloor = minPresentFps * (1 - PRESENT_RATE_CLOCK_TOLERANCE)
-  if (!Number.isFinite(presentFps) || presentFps < rateFloor) {
-    failures.push(`present FPS ${presentFps ?? 'missing'} was below ${minPresentFps}`)
-  }
-  if (!Number.isFinite(framesPerSecond) || framesPerSecond < rateFloor) {
-    failures.push(
-      `measured frame delta rate ${framesPerSecond ?? 'missing'}fps was below ${minPresentFps}`
-    )
-  }
-  if (!Number.isFinite(intervalP95Ms) || intervalP95Ms > maxIntervalP95Ms) {
-    failures.push(
-      `present interval p95 ${intervalP95Ms ?? 'missing'}ms exceeded ${maxIntervalP95Ms}ms`
-    )
-  }
-  if (statusFetchesPerSecond > maxStatusFetchesPerSecond) {
-    failures.push(
-      `status fetch rate ${statusFetchesPerSecond.toFixed(2)}/s exceeded ${maxStatusFetchesPerSecond}/s`
-    )
-  }
-  return failures
-}
 
 async function sampleProcessGroupCpu(pgid) {
   const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,pgid=,pcpu=,rss=,comm=,args='])
