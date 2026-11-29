@@ -13,10 +13,12 @@
 //   inherit plist's keys on every helper;
 // - an embedded Videorc Camera extension has the P0a shape (Electron's own
 //   check, `camera-extension-bundle-check.mjs`);
-// - with --release: no GPUI runtime_shaders development build.
+// - with --release: no GPUI runtime_shaders development build, no
+//   --allow-unsigned, no ad hoc signatures, Developer ID Application authority
+//   matching the expected team id, and Gatekeeper + notarisation staple checks.
 //
 //   pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z]
-//                                  [--allow-unsigned] [--release]
+//                                  [--team-id <TEAM_ID>] [--allow-unsigned] [--release]
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -46,6 +48,7 @@ import {
   gpuiCodeTargets,
   gpuiLayoutProblems,
   infoPlistProblems,
+  notarizationProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
   signatureProblems
@@ -59,9 +62,10 @@ function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--') continue
-    if (arg === '--app' || arg === '--version') {
+    if (arg === '--app' || arg === '--version' || arg === '--team-id') {
       if (index + 1 >= argv.length) throw new Error(`${arg} needs a value`)
-      options[arg.slice(2)] = argv[++index]
+      const key = arg === '--team-id' ? 'teamId' : arg.slice(2)
+      options[key] = argv[++index]
     } else if (arg === '--allow-unsigned') options.allowUnsigned = true
     else if (arg === '--release') options.release = true
     else if (arg === '-h' || arg === '--help') options.help = true
@@ -81,9 +85,12 @@ function read(command, args) {
 
 const plistKeys = (file) => entitlementKeysFromPlistXml(readFileSync(file, 'utf8'))
 
-function check(appPath, options) {
+function check(appPath, options, { dmgPath = null } = {}) {
   const problems = [...gpuiLayoutProblems(appPath, { exists: existsSync })]
   if (problems.length > 0) return { problems, report: { app: appPath } }
+
+  const identifiers = loadCameraExtensionIdentifiers(root)
+  const expectedTeamId = options.teamId ?? identifiers.teamId
 
   const info = JSON.parse(
     read('/usr/bin/plutil', [
@@ -128,11 +135,32 @@ function check(appPath, options) {
     ...signatureProblems({
       signatures,
       verifyOk: verify.status === 0,
-      allowUnsigned: options.allowUnsigned
+      allowUnsigned: options.allowUnsigned,
+      release: options.release,
+      expectedTeamId
     })
   )
 
-  const identifiers = loadCameraExtensionIdentifiers(root)
+  let spctlOk = true
+  let staplerOk = true
+  if (options.release) {
+    spctlOk =
+      read('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose', appPath]).status === 0
+    const appStapled = read('/usr/bin/xcrun', ['stapler', 'validate', appPath]).status === 0
+    const dmgStapled = dmgPath
+      ? read('/usr/bin/xcrun', ['stapler', 'validate', dmgPath]).status === 0
+      : true
+    staplerOk = appStapled && dmgStapled
+    problems.push(
+      ...notarizationProblems({
+        release: true,
+        spctlOk,
+        staplerOk,
+        targetLabel: dmgPath ? `${path.basename(dmgPath)} / ${APP_NAME}.app` : `${APP_NAME}.app`
+      })
+    )
+  }
+
   const restrictedKeys = restrictedCameraEntitlementKeys(identifiers)
   const entitlementKeys = (file) =>
     entitlementKeysFromPlistXml(
@@ -212,7 +240,9 @@ function check(appPath, options) {
           : signed[0].signature.adhoc
             ? 'ad hoc'
             : signed[0].signature.authority,
+      teamId: signed.length === 0 ? null : signed[0].signature.teamId,
       hardenedRuntime: signed.length > 0 && signed.every((entry) => entry.signature.runtime),
+      ...(options.release ? { notarization: { gatekeeper: spctlOk, stapled: staplerOk } } : {}),
       codeObjects: targets.map((target) => target.label),
       cameraExtension: describeCameraExtensionLayout(layout, appSignature, identifiers),
       build: carriesShaderSource ? 'development (runtime_shaders)' : 'precompiled shaders'
@@ -224,7 +254,7 @@ function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--allow-unsigned] [--release]'
+      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--team-id <TEAM_ID>] [--allow-unsigned] [--release]'
     )
     return
   }
@@ -248,7 +278,9 @@ function main() {
     appPath = path.join(mount, `${APP_NAME}.app`)
   }
   try {
-    const { problems, report } = check(appPath, options)
+    const { problems, report } = check(appPath, options, {
+      dmgPath: given.endsWith('.dmg') ? given : null
+    })
     console.log(JSON.stringify({ ...report, checked: given }, null, 2))
     if (problems.length > 0) {
       for (const problem of problems) console.error(`check:gpui-packaged-app: ${problem}`)

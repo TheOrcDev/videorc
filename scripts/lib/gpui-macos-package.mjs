@@ -165,22 +165,62 @@ export function signatureFromDisplay(output, { exitCode = 0 } = {}) {
  * The signature problems of every code object. An unsigned bundle (the
  * local `package:gpui:macos` output) is one problem unless allowed; a
  * signed one must have the hardened runtime everywhere and verify strictly.
+ * With `release: true`, `--allow-unsigned` is refused, ad hoc and non-Developer
+ * ID Application authorities are refused, and every signed code object must
+ * match `expectedTeamId`. Pure.
  */
-export function signatureProblems({ signatures, verifyOk, allowUnsigned = false }) {
+export function signatureProblems({
+  signatures,
+  verifyOk,
+  allowUnsigned = false,
+  release = false,
+  expectedTeamId = null
+}) {
   const problems = []
+  if (release && allowUnsigned) {
+    problems.push(
+      '--allow-unsigned cannot be combined with --release: a release build must be signed with Developer ID Application.'
+    )
+  }
+  const normalizedTeamId =
+    typeof expectedTeamId === 'string' && expectedTeamId.trim().length > 0
+      ? expectedTeamId.trim()
+      : null
+  if (release && !normalizedTeamId) {
+    problems.push('A release signature check requires an expected Apple team id.')
+  }
   const unsigned = signatures.filter((entry) => !entry.signature.signed)
   if (unsigned.length === signatures.length) {
-    if (!allowUnsigned)
+    if (!allowUnsigned || release)
       problems.push(
-        'The app is unsigned: sign it (pnpm sign:gpui:macos:local) or pass --allow-unsigned.'
+        release
+          ? 'The app is unsigned: a release build must be signed with Developer ID Application.'
+          : 'The app is unsigned: sign it (pnpm sign:gpui:macos:local) or pass --allow-unsigned.'
       )
     return problems
   }
   for (const { label } of unsigned)
     problems.push(`${label} is not signed: the signed app would not launch it.`)
   for (const { label, signature } of signatures) {
-    if (signature.signed && !signature.runtime)
+    if (!signature.signed) continue
+    if (!signature.runtime)
       problems.push(`${label} is signed without the hardened runtime (notarisation refuses it).`)
+    if (release) {
+      if (signature.adhoc) {
+        problems.push(
+          `${label} is ad hoc signed: a release build must be signed with Developer ID Application.`
+        )
+      } else if (!String(signature.authority ?? '').startsWith('Developer ID Application:')) {
+        problems.push(
+          `${label} is signed by ${JSON.stringify(signature.authority)}: a release build requires a Developer ID Application authority.`
+        )
+      }
+      if (normalizedTeamId && signature.teamId !== normalizedTeamId) {
+        problems.push(
+          `${label} has team ${JSON.stringify(signature.teamId)}, expected ${JSON.stringify(normalizedTeamId)}.`
+        )
+      }
+    }
   }
   const authorities = new Set(
     signatures
@@ -192,6 +232,26 @@ export function signatureProblems({ signatures, verifyOk, allowUnsigned = false 
       `The code objects are signed by different identities: ${[...authorities].join(', ')}.`
     )
   if (!verifyOk) problems.push('codesign --verify --deep --strict fails on the app.')
+  return problems
+}
+
+/**
+ * Release notarisation and Gatekeeper checks. No-op when `release` is false.
+ * Pure.
+ */
+export function notarizationProblems({
+  release = false,
+  spctlOk = true,
+  staplerOk = true,
+  targetLabel = 'the app'
+}) {
+  if (!release) return []
+  const problems = []
+  if (!spctlOk) problems.push(`Gatekeeper assessment (spctl --assess) failed on ${targetLabel}.`)
+  if (!staplerOk)
+    problems.push(
+      `Notarisation staple validation (xcrun stapler validate) failed on ${targetLabel}.`
+    )
   return problems
 }
 

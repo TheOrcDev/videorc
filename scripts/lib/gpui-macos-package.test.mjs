@@ -19,6 +19,7 @@ import {
   gpuiLayoutProblems,
   gpuiNestedCodePaths,
   infoPlistProblems,
+  notarizationProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
   signatureProblems,
@@ -165,6 +166,109 @@ describe('the GPUI macOS package', () => {
       verifyOk: false
     })
     assert.equal(problems.length, 4, problems.join('\n'))
+  })
+
+  it('refuses --allow-unsigned, ad hoc, non-Developer-ID authorities, and wrong team under --release (I8)', () => {
+    const entry = (label, signature) => ({ label, signature })
+    const unsigned = { signed: false, adhoc: false, runtime: false, authority: null, teamId: null }
+    const adhoc = { signed: true, adhoc: true, runtime: true, authority: null, teamId: null }
+    const appleDev = {
+      signed: true,
+      adhoc: false,
+      runtime: true,
+      authority: 'Apple Development: Uros Miric (C2PA37RB58)',
+      teamId: 'C2PA37RB58'
+    }
+    const wrongTeam = {
+      signed: true,
+      adhoc: false,
+      runtime: true,
+      authority: 'Developer ID Application: Someone Else (WRONGTEAM1)',
+      teamId: 'WRONGTEAM1'
+    }
+    const releaseSigned = {
+      signed: true,
+      adhoc: false,
+      runtime: true,
+      authority: 'Developer ID Application: Uros Miric (C2PA37RB58)',
+      teamId: 'C2PA37RB58'
+    }
+
+    const unsignedRelease = signatureProblems({
+      signatures: [entry('app', unsigned)],
+      verifyOk: false,
+      allowUnsigned: true,
+      release: true,
+      expectedTeamId: 'C2PA37RB58'
+    })
+    assert.ok(unsignedRelease.some((line) => line.includes('--allow-unsigned')))
+    assert.ok(unsignedRelease.some((line) => line.includes('unsigned')))
+
+    const signedWithAllowUnsigned = signatureProblems({
+      signatures: [entry('app', releaseSigned)],
+      verifyOk: true,
+      allowUnsigned: true,
+      release: true,
+      expectedTeamId: 'C2PA37RB58'
+    })
+    assert.ok(signedWithAllowUnsigned.some((line) => line.includes('--allow-unsigned')))
+
+    const adhocRelease = signatureProblems({
+      signatures: [entry('app', adhoc)],
+      verifyOk: true,
+      release: true,
+      expectedTeamId: 'C2PA37RB58'
+    })
+    assert.ok(adhocRelease.some((line) => line.includes('ad hoc')))
+    assert.ok(adhocRelease.some((line) => line.includes('C2PA37RB58')))
+
+    const nonDevId = signatureProblems({
+      signatures: [entry('app', appleDev)],
+      verifyOk: true,
+      release: true,
+      expectedTeamId: 'C2PA37RB58'
+    })
+    assert.ok(nonDevId.some((line) => line.includes('Developer ID Application')))
+
+    const badTeam = signatureProblems({
+      signatures: [entry('app', wrongTeam)],
+      verifyOk: true,
+      release: true,
+      expectedTeamId: 'C2PA37RB58'
+    })
+    assert.ok(badTeam.some((line) => line.includes('WRONGTEAM1') && line.includes('C2PA37RB58')))
+
+    const missingExpectedTeam = signatureProblems({
+      signatures: [entry('app', releaseSigned)],
+      verifyOk: true,
+      release: true,
+      expectedTeamId: ''
+    })
+    assert.ok(missingExpectedTeam.some((line) => line.includes('expected Apple team id')))
+
+    assert.deepEqual(
+      signatureProblems({
+        signatures: [entry('app', releaseSigned), entry('backend', releaseSigned)],
+        verifyOk: true,
+        release: true,
+        expectedTeamId: 'C2PA37RB58'
+      }),
+      []
+    )
+  })
+
+  it('requires Gatekeeper and notarisation staple validation under --release (I8)', () => {
+    assert.deepEqual(notarizationProblems({ release: false, spctlOk: false, staplerOk: false }), [])
+    assert.deepEqual(notarizationProblems({ release: true, spctlOk: true, staplerOk: true }), [])
+    const failed = notarizationProblems({
+      release: true,
+      spctlOk: false,
+      staplerOk: false,
+      targetLabel: 'Videorc.app'
+    })
+    assert.equal(failed.length, 2)
+    assert.ok(failed.some((line) => line.includes('spctl --assess')))
+    assert.ok(failed.some((line) => line.includes('stapler validate')))
   })
 
   it('keeps the restricted camera keys on the main executable, and only with the profile', () => {
