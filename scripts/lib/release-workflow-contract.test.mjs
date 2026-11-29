@@ -70,3 +70,49 @@ test('Windows Plan 260 gates run in sentinel dispatches without billing each PR'
   assert.ok(!gates.jobs.rust.steps.some((step) => step.name === stepName))
   assert.equal(gates.jobs.rust['timeout-minutes'], 80)
 })
+
+test('Windows GPUI compile dispatch uploads downloadable debug app, backend and MCP binaries (B3)', async () => {
+  const gpui = load(
+    await readFile(new URL('../../.github/workflows/gpui-compile.yml', import.meta.url), 'utf8')
+  )
+  const windows = gpui.jobs['compile-windows']
+  const artifactCondition = "github.event_name == 'workflow_dispatch' && inputs.artifacts"
+
+  const buildStep = windows.steps.find(
+    (step) => step.name === 'Build Windows debug app, backend and MCP bridge'
+  )
+  assert.ok(buildStep, 'missing Windows debug artifact build step')
+  assert.equal(buildStep.if, artifactCondition)
+  assert.equal(buildStep.shell, 'pwsh')
+  assert.match(buildStep.run, /cargo build --locked -p videorc-app --bin Videorc/)
+  assert.match(
+    buildStep.run,
+    /cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp/
+  )
+  assert.match(buildStep.run, /\$LASTEXITCODE -ne 0/)
+
+  const bundleStep = windows.steps.find(
+    (step) => step.name === 'Bundle executable Windows debug binaries'
+  )
+  assert.ok(bundleStep, 'missing Windows debug artifact bundle step')
+  assert.equal(bundleStep.if, artifactCondition)
+  assert.equal(bundleStep.shell, 'pwsh')
+  for (const expected of [
+    'Videorc.exe',
+    'videorc-backend.exe',
+    'videorc-mcp.exe',
+    'Cargo.lock',
+    'SOURCE_SHA'
+  ]) {
+    assert.ok(bundleStep.run.includes(expected), `bundle step must include ${expected}`)
+  }
+
+  const uploadStep = windows.steps.find((step) => step.name === 'Upload Windows debug binaries')
+  assert.ok(uploadStep, 'missing Windows debug artifact upload step')
+  assert.equal(uploadStep.if, artifactCondition)
+  assert.equal(uploadStep.uses, 'actions/upload-artifact@v4')
+  assert.equal(uploadStep.with.name, 'gpui-windows-x64-${{ github.sha }}')
+  assert.equal(uploadStep.with.path, '${{ runner.temp }}/gpui-windows-x64')
+  assert.equal(uploadStep.with['if-no-files-found'], 'error')
+  assert.equal(uploadStep.with['retention-days'], 3)
+})
