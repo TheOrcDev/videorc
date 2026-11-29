@@ -807,7 +807,7 @@ mod tests {
             .build()
             .expect("runtime");
         let mut writer = RingWriter::create(7, 64, 36, 3).expect("ring");
-        let (info, handle) = (writer.info().clone(), writer.handle().clone());
+        let (info, handle) = (*writer.info(), writer.handle().clone());
         let ring = PreviewCpuRing {
             handle_kind: handle.kind.to_string(),
             handle: handle.name.clone(),
