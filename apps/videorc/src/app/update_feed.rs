@@ -849,6 +849,9 @@ mod mac {
         ready: Mutex<Option<Ready>>,
         /// Restart & install was admitted: the app opens again afterwards.
         relaunch: AtomicBool,
+        /// The data folder when it isn't the default one: the relaunch
+        /// opens on it, never on the owner's real data.
+        profile: Option<PathBuf>,
         quit: watch::Sender<bool>,
     }
 
@@ -1017,11 +1020,14 @@ mod mac {
         let plan = launch_plan(&facts);
 
         let (quit, _) = watch::channel(false);
+        let profile = (user_data_dir != videorc_app_core::paths::default_user_data_dir())
+            .then(|| user_data_dir.to_path_buf());
         let updates = Arc::new(MacUpdates {
             installed,
             folders,
             ready: Mutex::new(None),
             relaunch: AtomicBool::new(false),
+            profile,
             quit,
         });
         let _ = UPDATES.set(updates.clone());
@@ -1058,8 +1064,10 @@ mod mac {
     /// At the quit, after the backend stopped: a ready update is handed to
     /// the helper, which installs it once this process is gone (Electron's
     /// `autoInstallOnAppQuit`), and opens the app again after Restart &
-    /// install. Once only.
-    pub fn apply_at_quit() {
+    /// install. Once only. `backend_stopped` is whether the backend
+    /// confirmed its stop: when it didn't, nothing is swapped under it, and
+    /// the update is offered again on the next launch.
+    pub fn apply_at_quit(backend_stopped: bool) {
         let Some(updates) = UPDATES.get() else {
             return;
         };
@@ -1071,12 +1079,20 @@ mod mac {
         else {
             return;
         };
+        if !backend_stopped {
+            eprintln!(
+                "[videorc-app] [updater] not installing {}: the backend didn't confirm its stop",
+                ready.version
+            );
+            return;
+        }
         let plan = ApplyPlan {
             app_pid: std::process::id(),
             installed: updates.installed.clone(),
             staged: ready.bundle,
             version: ready.version,
             relaunch: updates.relaunch.load(Ordering::SeqCst),
+            profile: updates.profile.clone(),
         };
         let helper = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -1590,8 +1606,10 @@ mod win {
     /// At the quit, after the backend stopped and locks are released: re-checks
     /// the deny-write locked installer's SHA-512, then spawns it detached with
     /// `/S /UPDATED` (plus `/LAUNCH` when the streamer clicked Restart & install).
-    /// Once only.
-    pub fn apply_at_quit() {
+    /// Once only. `backend_stopped` is whether the backend confirmed its
+    /// stop: when it didn't, the installer never runs over it, and the update
+    /// is offered again on the next launch.
+    pub fn apply_at_quit(backend_stopped: bool) {
         let Some(updates) = UPDATES.get() else {
             return;
         };
@@ -1603,6 +1621,14 @@ mod win {
         else {
             return;
         };
+        if !backend_stopped {
+            eprintln!(
+                "[videorc-app] [updater] not installing {}: the backend didn't confirm its stop",
+                ready.version
+            );
+            drop(ready.lock_file);
+            return;
+        }
         // Re-verify the locked file's exact size + SHA-512 right before spawn.
         let intact = ready.lock_file.seek(SeekFrom::Start(0)).is_ok()
             && matches!(

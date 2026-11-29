@@ -8,10 +8,12 @@
 //! 1. waits until the app is gone, and gives up if it never goes;
 //! 2. asks again whether the app can be replaced where it is;
 //! 3. checks the unpacked app once more, signature and version, since time
-//!    has passed since the download;
+//!    has passed since the download, and that it is newer than the app in
+//!    place (which may have been replaced since);
 //! 4. swaps it in ([`crate::macos_install::swap_bundle`]);
 //! 5. opens the app again when the streamer asked for a restart: the new
-//!    one, or the old one when the update could not be installed.
+//!    one, or the old one when the update could not be installed, on the
+//!    data folder the app ran on.
 //!
 //! Which executable the helper is, and how the app starts it, are the
 //! app's (S5.2a). So is the rule that none of this starts while a session
@@ -50,6 +52,10 @@ pub struct ApplyPlan {
     pub version: String,
     /// Whether the app opens again afterwards.
     pub relaunch: bool,
+    /// The data folder the app ran on, when it was not the default one
+    /// (`--profile`, `VIDEORC_USER_DATA_DIR`): the relaunch opens on it, so
+    /// a test or rehearsal never comes back on the owner's real data.
+    pub profile: Option<PathBuf>,
 }
 
 /// Why the arguments are not a plan. The helper does nothing then.
@@ -77,10 +83,7 @@ impl fmt::Display for PlanError {
             }
             Self::Pid => formatter.write_str("the update helper was given no usable process id"),
             Self::Path(name) => {
-                write!(
-                    formatter,
-                    "the update helper needs a whole path to an app for {name}"
-                )
+                write!(formatter, "the update helper needs a whole path for {name}")
             }
             Self::Version => formatter.write_str("the update helper was given no version"),
         }
@@ -110,6 +113,10 @@ impl ApplyPlan {
         if self.relaunch {
             arguments.push("--relaunch".into());
         }
+        if let Some(profile) = &self.profile {
+            arguments.push("--relaunch-profile".into());
+            arguments.push(profile.clone().into());
+        }
         arguments
     }
 
@@ -128,6 +135,7 @@ impl ApplyPlan {
             return Ok(None);
         }
         let (mut pid, mut installed, mut staged, mut version) = (None, None, None, None);
+        let mut profile = None;
         let mut relaunch = false;
         while let Some(argument) = arguments.next() {
             let name: &'static str = match argument.to_str() {
@@ -135,6 +143,7 @@ impl ApplyPlan {
                 Some("--installed") => "--installed",
                 Some("--staged") => "--staged",
                 Some("--version") => "--version",
+                Some("--relaunch-profile") => "--relaunch-profile",
                 Some("--relaunch") if !relaunch => {
                     relaunch = true;
                     continue;
@@ -147,6 +156,7 @@ impl ApplyPlan {
                 "--pid" => &mut pid,
                 "--installed" => &mut installed,
                 "--staged" => &mut staged,
+                "--relaunch-profile" => &mut profile,
                 _ => &mut version,
             };
             if slot.replace(value).is_some() {
@@ -175,12 +185,19 @@ impl ApplyPlan {
             .ok()
             .filter(|version| !version.trim().is_empty())
             .ok_or(PlanError::Version)?;
+        let profile = match profile.map(PathBuf::from) {
+            Some(profile) if !profile.is_absolute() => {
+                return Err(PlanError::Path("--relaunch-profile"));
+            }
+            profile => profile,
+        };
         Ok(Some(Self {
             app_pid,
             installed,
             staged,
             version,
             relaunch,
+            profile,
         }))
     }
 }
@@ -225,8 +242,9 @@ pub trait ApplySystem {
     fn swap(&mut self, installed: &Path, staged: &Path) -> Result<Swapped, SwapFailure> {
         swap_bundle(installed, staged)
     }
-    /// Opens the app. `false` when it could not be opened.
-    fn open(&mut self, bundle: &Path) -> bool;
+    /// Opens the app, on `profile` when there is one. `false` when it could
+    /// not be opened.
+    fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool;
 }
 
 /// The real thing.
@@ -255,14 +273,15 @@ impl ApplySystem for MacSystem {
         verify_videorc_bundle(bundle, &self.identity)
     }
 
-    fn open(&mut self, bundle: &Path) -> bool {
+    fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool {
         // `-n`: a new instance, even while the system still lists the one
         // that just quit.
-        Command::new("/usr/bin/open")
-            .arg("-n")
-            .arg(bundle)
-            .status()
-            .is_ok_and(|status| status.success())
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-n").arg(bundle);
+        if let Some(profile) = profile {
+            open.arg("--args").arg("--profile").arg(profile);
+        }
+        open.status().is_ok_and(|status| status.success())
     }
 }
 
@@ -277,6 +296,11 @@ pub enum ApplyFailure {
     /// The unpacked app is not the release the feed promised.
     Version {
         found: Option<String>,
+    },
+    /// The app in place is already this version or a later one (replaced
+    /// since the download): installing would go back.
+    NotNewer {
+        installed: String,
     },
     /// The copy beside the app, for an update on another volume, could not
     /// be made.
@@ -303,6 +327,10 @@ impl fmt::Display for ApplyFailure {
             Self::Version { found: None } => {
                 formatter.write_str("the update was not installed: it does not say its version")
             }
+            Self::NotNewer { installed } => write!(
+                formatter,
+                "the update was not installed: version {installed} is already in place"
+            ),
             Self::Staging(failure) => write!(formatter, "the update was not installed: {failure}"),
             Self::Swap(failure) => write!(formatter, "{failure}"),
         }
@@ -336,11 +364,29 @@ fn check_bundle(
     }
 }
 
+/// The installed app's version when it is already the update's version or a
+/// later one. An installed version that can't be read doesn't stop the
+/// install: the staged app is still checked against the feed.
+fn installed_is_not_older(plan: &ApplyPlan) -> Option<String> {
+    let installed = bundle_version(&plan.installed)?;
+    let (Ok(found), Ok(update)) = (
+        semver::Version::parse(installed.trim()),
+        semver::Version::parse(plan.version.trim()),
+    ) else {
+        return None;
+    };
+    ((found.major, found.minor, found.patch) >= (update.major, update.minor, update.patch))
+        .then_some(installed)
+}
+
 /// Checks the unpacked app and swaps it in. The copy that is swapped in is
 /// the copy that was checked.
 fn check_and_swap(plan: &ApplyPlan, system: &mut dyn ApplySystem) -> Result<Swapped, ApplyFailure> {
     if let Some(refusal) = install_location_refusal(&plan.installed) {
         return Err(ApplyFailure::Location(refusal));
+    }
+    if let Some(installed) = installed_is_not_older(plan) {
+        return Err(ApplyFailure::NotNewer { installed });
     }
     check_bundle(plan, &plan.staged, system)?;
     match system.swap(&plan.installed, &plan.staged) {
@@ -392,7 +438,8 @@ pub fn apply_update(plan: &ApplyPlan, system: &mut dyn ApplySystem) -> ApplyOutc
             ..
         }))
     );
-    let opened = plan.relaunch && app_in_place && system.open(&plan.installed);
+    let opened =
+        plan.relaunch && app_in_place && system.open(&plan.installed, plan.profile.as_deref());
     match result {
         Ok(swapped) => ApplyOutcome {
             failure: None,
@@ -469,6 +516,7 @@ mod tests {
             staged,
             version: "2.0.0".to_string(),
             relaunch: true,
+            profile: None,
         }
     }
 
@@ -522,9 +570,14 @@ mod tests {
             swap_bundle(installed, staged)
         }
 
-        fn open(&mut self, bundle: &Path) -> bool {
-            self.calls
-                .push(format!("open {}", said(bundle).trim().replace('\n', " ")));
+        fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool {
+            let on = profile
+                .map(|profile| format!(" on {}", name_of(profile)))
+                .unwrap_or_default();
+            self.calls.push(format!(
+                "open {}{on}",
+                said(bundle).trim().replace('\n', " ")
+            ));
             self.open_works
         }
     }
@@ -539,6 +592,7 @@ mod tests {
             staged: PathBuf::from("/Users/a b/Library/Caches/update/Videorc.app"),
             version: "0.27.0".to_string(),
             relaunch: true,
+            profile: Some(PathBuf::from("/Users/a b/videorc profile")),
         };
         let arguments = plan.to_arguments();
         assert_eq!(arguments[0], APPLY_UPDATE_FLAG);
@@ -587,6 +641,7 @@ mod tests {
                 staged: PathBuf::from("/tmp/u/Videorc.app"),
                 version: "2.0.0".to_string(),
                 relaunch: false,
+                profile: None,
             }))
         );
     }
@@ -927,7 +982,7 @@ mod tests {
                     old_app_restored: false,
                 })
             }
-            fn open(&mut self, _: &Path) -> bool {
+            fn open(&mut self, _: &Path, _: Option<&Path>) -> bool {
                 self.0.push("open".to_string());
                 true
             }
@@ -973,5 +1028,124 @@ mod tests {
             PlanError::Missing("--pid").to_string(),
             "the update helper was not told --pid"
         );
+    }
+
+    // the app in place (review G8) and the data folder (G13)
+
+    #[test]
+    fn never_goes_back_to_the_same_or_an_older_version() {
+        for in_place in ["2.0.0", "3.1.0"] {
+            let scratch = Scratch::new();
+            let plan = fixture(&scratch);
+            // Replaced by hand (or by another update) since the download.
+            fs::remove_dir_all(&plan.installed).unwrap();
+            make_bundle(&plan.installed, in_place);
+            let mut system = FakeSystem::default();
+            let outcome = apply_update(&plan, &mut system);
+            assert_eq!(
+                outcome.failure,
+                Some(ApplyFailure::NotNewer {
+                    installed: in_place.to_string()
+                }),
+                "{in_place}"
+            );
+            // Nothing is checked or moved; the app in place opens again.
+            assert_eq!(
+                system.calls,
+                [
+                    "wait 4242".to_string(),
+                    format!("open #!/bin/sh echo {in_place}")
+                ]
+            );
+            assert_eq!(
+                said(&plan.installed),
+                format!("#!/bin/sh\necho {in_place}\n")
+            );
+            assert_eq!(
+                ApplyFailure::NotNewer {
+                    installed: in_place.to_string()
+                }
+                .to_string(),
+                format!("the update was not installed: version {in_place} is already in place")
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_app_that_does_not_say_its_version_is_still_updated() {
+        let scratch = Scratch::new();
+        let plan = fixture(&scratch);
+        fs::remove_file(plan.installed.join("Contents").join("Info.plist")).unwrap();
+        let outcome = apply_update(&plan, &mut FakeSystem::default());
+        assert_eq!(outcome.failure, None);
+        assert_eq!(said(&plan.installed), "#!/bin/sh\necho 2.0.0\n");
+    }
+
+    #[test]
+    fn opens_again_on_the_data_folder_the_app_ran_on() {
+        let scratch = Scratch::new();
+        let plan = ApplyPlan {
+            profile: Some(scratch.0.join("work profile")),
+            ..fixture(&scratch)
+        };
+        let mut system = FakeSystem::default();
+        assert_eq!(apply_update(&plan, &mut system).failure, None);
+        assert_eq!(
+            system.calls.last().map(String::as_str),
+            Some("open #!/bin/sh echo 2.0.0 on work profile")
+        );
+
+        // A refused update opens the old app on it too.
+        let scratch = Scratch::new();
+        let plan = ApplyPlan {
+            profile: Some(scratch.0.join("work profile")),
+            ..fixture(&scratch)
+        };
+        let mut system = FakeSystem {
+            refuse_signature: true,
+            ..FakeSystem::default()
+        };
+        assert!(apply_update(&plan, &mut system).failure.is_some());
+        assert_eq!(
+            system.calls.last().map(String::as_str),
+            Some("open #!/bin/sh echo 1.0.0 on work profile")
+        );
+
+        // The default data folder: no profile is passed.
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::default();
+        apply_update(&fixture(&scratch), &mut system);
+        assert_eq!(
+            system.calls.last().map(String::as_str),
+            Some("open #!/bin/sh echo 2.0.0")
+        );
+    }
+
+    #[test]
+    fn takes_only_a_whole_path_for_the_relaunch_profile() {
+        let base = [
+            APPLY_UPDATE_FLAG,
+            "--pid",
+            "77",
+            "--installed",
+            "/Applications/Videorc.app",
+            "--staged",
+            "/tmp/u/Videorc.app",
+            "--version",
+            "2.0.0",
+        ];
+        let with = |profile: &str| {
+            let mut arguments = base.to_vec();
+            arguments.extend(["--relaunch-profile", profile]);
+            parse(&arguments)
+        };
+        assert_eq!(with("work"), Err(PlanError::Path("--relaunch-profile")));
+        assert_eq!(
+            with("/Users/me/work").map(|plan| plan.and_then(|plan| plan.profile)),
+            Ok(Some(PathBuf::from("/Users/me/work")))
+        );
+        let mut twice = base.to_vec();
+        twice.extend(["--relaunch-profile", "/a", "--relaunch-profile", "/b"]);
+        assert_eq!(parse(&twice), Err(PlanError::Twice("--relaunch-profile")));
     }
 }

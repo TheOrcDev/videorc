@@ -677,12 +677,15 @@ fn main() -> Result<()> {
             });
             quit_keys.release_all();
             sleep::release(&quit_guard);
-            stop_backend(&quit_supervisor, &runtime_handle);
+            let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
             quit_instance.borrow_mut().take();
             quit_permissions.relaunch_if_requested();
-            // A ready update installs once the app is gone.
+            // A ready update installs once the app is gone, and never over a
+            // backend that didn't confirm its stop.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            app::update_feed::apply_at_quit();
+            app::update_feed::apply_at_quit(backend_stopped);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let _ = backend_stopped;
             async {}
         })
         .detach();
@@ -1390,19 +1393,27 @@ fn main() -> Result<()> {
     // Where the platform's run loop returns (not on macOS, which exits from
     // `terminate:`), stop the backend if the quit hook didn't.
     sleep::release(&sleep_guard);
-    stop_backend(&supervisor, runtime.handle());
+    let backend_stopped = stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    app::update_feed::apply_at_quit();
+    app::update_feed::apply_at_quit(backend_stopped);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = backend_stopped;
     Ok(())
 }
 
 /// The shutdown handshake, once: waits up to the stop grace (and a margin)
 /// for the backend to confirm, and says if an owned process outlived it.
-fn stop_backend(supervisor: &Rc<RefCell<Option<Supervisor>>>, runtime: &tokio::runtime::Handle) {
+/// `true` when nothing of the backend is left running: it confirmed its stop
+/// with no stray process, or there was nothing to stop (a ready update may
+/// install then).
+fn stop_backend(
+    supervisor: &Rc<RefCell<Option<Supervisor>>>,
+    runtime: &tokio::runtime::Handle,
+) -> bool {
     let Some(supervisor) = supervisor.borrow_mut().take() else {
-        return;
+        return true;
     };
     let (done_tx, done_rx) = mpsc::channel();
     runtime.spawn(async move {
@@ -1411,14 +1422,19 @@ fn stop_backend(supervisor: &Rc<RefCell<Option<Supervisor>>>, runtime: &tokio::r
     match done_rx.recv_timeout(STOP_GRACE + Duration::from_secs(5)) {
         Ok(outcome) if outcome.stray_pids.is_empty() => {
             eprintln!("[videorc-app] backend stopped");
+            true
         }
         Ok(outcome) => {
             eprintln!(
                 "[videorc-app] backend stopped, but owned pid(s) {:?} are still running",
                 outcome.stray_pids
             );
+            false
         }
-        Err(_) => eprintln!("[videorc-app] the backend did not confirm its stop in time"),
+        Err(_) => {
+            eprintln!("[videorc-app] the backend did not confirm its stop in time");
+            false
+        }
     }
 }
 
