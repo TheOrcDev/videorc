@@ -195,6 +195,77 @@ export function signatureProblems({ signatures, verifyOk, allowUnsigned = false 
   return problems
 }
 
+/** The authority every release code object is signed by (`codesign -dv`'s first `Authority=`). */
+export const DEVELOPER_ID_AUTHORITY_PREFIX = 'Developer ID Application:'
+
+/**
+ * Review I8: what `--release` adds to [`signatureProblems`]. A release is
+ * signed by the Developer ID of the expected team on every code object:
+ * never unsigned (`--allow-unsigned` is refused), never ad hoc, never
+ * another identity or team. Pure: `expectedTeamId` is the camera
+ * extension's `teamId` (`apps/desktop/camera-extension/identifiers.json`),
+ * the team the app group and the profile are bound to.
+ */
+export function releaseSignatureProblems({ signatures, allowUnsigned = false, expectedTeamId }) {
+  const problems = []
+  if (allowUnsigned)
+    problems.push('--allow-unsigned is refused with --release: a release is always signed.')
+  if (!expectedTeamId) {
+    problems.push('No expected signing team to check the release against.')
+    return problems
+  }
+  for (const { label, signature } of signatures) {
+    if (!signature.signed) continue
+    if (signature.adhoc) {
+      problems.push(
+        `${label} is signed ad hoc: a release is signed with the Developer ID (team ${expectedTeamId}).`
+      )
+      continue
+    }
+    if (!String(signature.authority ?? '').startsWith(DEVELOPER_ID_AUTHORITY_PREFIX))
+      problems.push(
+        `${label} is signed by ${JSON.stringify(signature.authority)}, not a ${DEVELOPER_ID_AUTHORITY_PREFIX} identity.`
+      )
+    if (signature.teamId !== expectedTeamId)
+      problems.push(
+        `${label} is signed by team ${JSON.stringify(signature.teamId)}, expected ${expectedTeamId}.`
+      )
+  }
+  return problems
+}
+
+/**
+ * `spctl --assess --verbose` read back: accepted or not, and its `source=`
+ * (`Notarized Developer ID` once notarised; `Unnotarized Developer ID`
+ * before; `no usable signature` for ad hoc). Pure.
+ */
+export function gatekeeperFromSpctl(output, { exitCode = 0 } = {}) {
+  const text = String(output ?? '')
+  return {
+    accepted: exitCode === 0 && /:\s*accepted\b/.test(text),
+    source: /^source=(.+)$/m.exec(text)?.[1]?.trim() ?? null
+  }
+}
+
+/**
+ * `--notarized`: Gatekeeper accepts every assessed path as notarised
+ * Developer ID code, and each staple validates (`xcrun stapler validate`).
+ * `assessments` and `staples` are `{ label, ... }` readings. Pure.
+ */
+export function notarizationProblems({ assessments, staples }) {
+  const problems = []
+  for (const { label, gatekeeper } of assessments) {
+    if (!gatekeeper.accepted || gatekeeper.source !== 'Notarized Developer ID')
+      problems.push(
+        `Gatekeeper does not accept ${label} as notarised (${gatekeeper.accepted ? 'accepted' : 'rejected'}, source ${JSON.stringify(gatekeeper.source)}).`
+      )
+  }
+  for (const { label, ok } of staples) {
+    if (!ok) problems.push(`${label} has no valid stapled ticket (xcrun stapler validate fails).`)
+  }
+  return problems
+}
+
 /**
  * Entitlements: the main executable carries the app plist's keys (plus the
  * restricted camera keys only with the embedded profile); every helper
