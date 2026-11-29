@@ -140,6 +140,23 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo test -p videorc-backend
 
+      - name: PipeWire wrap post-link check
+        # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay
+        # unwrapped in the linked backend (it would take the backend's own
+        # PipeWire calls and jump through a null pointer), and every name in
+        # build.rs's PIPEWIRE_STUBBED needs its __wrap_ forwarder. Reads the
+        # test binary the step above linked (build.rs gives every target the
+        # same --wrap arguments); the same env so --no-run rebuilds nothing.
+        env:
+          CARGO_BUILD_JOBS: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
+            | tail -1)
+          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
+          node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
+
   gates-skip:
     name: Linux gates (FFmpeg policy + Rust compile/test)
     needs: scope
