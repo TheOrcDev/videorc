@@ -1,7 +1,15 @@
 // Host-wide smoke admission. TCP ownership is authoritative; JSON is diagnostics only.
 import net from 'node:net'
 import os from 'node:os'
-import { mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+  unlinkSync
+} from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -92,10 +100,13 @@ export function joinSlotQueue(dir, { pid = process.pid, now = Date.now(), nonce 
   mkdirSync(dir, { recursive: true })
   const tag = nonce ?? Math.random().toString(36).slice(2, 8)
   const file = join(dir, `${String(now).padStart(15, '0')}-${pid}-${tag}.json`)
+  // Written whole: a reader never sees half a ticket (the temp name does not end in .json).
+  const temporary = `${file}.${process.pid}.tmp`
   writeFileSync(
-    file,
+    temporary,
     JSON.stringify({ pid, at: now, nonce: tag, time: new Date(now).toISOString() })
   )
+  renameSync(temporary, file)
   return { file, pid, at: now, nonce: tag }
 }
 export function leaveSlotQueue(ticket) {
@@ -112,7 +123,8 @@ export function liveSlotTickets(
     isAlive = (pid, ticket) => sentinelPidAlive(pid, ticket),
     readDir = readdirSync,
     readFile = (path) => readFileSync(path, 'utf8'),
-    remove = unlinkSync
+    remove = unlinkSync,
+    statMtime = (path) => statSync(path).mtimeMs
   } = {}
 ) {
   let names
@@ -136,13 +148,22 @@ export function liveSlotTickets(
     try {
       ticket = JSON.parse(readFile(file))
     } catch {
-      continue // half-written: the next poll sees it whole
+      // joinSlotQueue renames a whole file, so an unreadable file that stays that way is residue: drop it
+      // once it is ten seconds old.
+      try {
+        if (Date.now() - statMtime(file) > 10000) drop(file)
+      } catch {
+        /* Gone already. */
+      }
+      continue
     }
     if (!Number.isInteger(ticket?.pid) || ticket.pid < 1 || !Number.isFinite(ticket?.at)) {
       drop(file)
       continue
     }
-    if (!isAlive(ticket.pid, ticket)) {
+    if (
+      !isAlive(ticket.pid, { ...ticket, time: ticket.time ?? new Date(ticket.at).toISOString() })
+    ) {
       drop(file)
       continue
     }
@@ -175,7 +196,8 @@ async function acquirePorts({
   log = console.error,
   label,
   waitKnob,
-  queue = false
+  queue = false,
+  env = process.env
 }) {
   if (process.platform === 'win32') return noop()
   if (ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535)) {
@@ -183,7 +205,7 @@ async function acquirePorts({
   }
   const start = Date.now()
   let nextLog = 0
-  const dir = slotQueueDir(process.env, ports[0])
+  const dir = slotQueueDir(env, ports[0])
   let ticket = null
   if (queue) {
     try {
@@ -195,7 +217,9 @@ async function acquirePorts({
   const onExit = () => ticket && leaveSlotQueue(ticket)
   const onSignal = (signal) => {
     onExit()
-    process.kill(process.pid, signal) // the handler was `once`: this takes the default action
+    // The handler was `once`, so this takes the default action, unless the caller has handlers of its own for
+    // the signal: those run for the original signal and must not be signalled a second time.
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
   }
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
   const handlers = signals.map((signal) => [signal, () => onSignal(signal)])
@@ -293,7 +317,8 @@ export async function withBuildSlot(fn, { log, env = process.env, pollMs } = {})
     log,
     label: 'smoke:build-slot',
     waitKnob: 'VIDEORC_SMOKE_BUILD_SLOT_WAIT_MS',
-    queue: true
+    queue: true,
+    env
   })
   if (activeBuilds++ === 0) previousBuildHolder = process.env.VIDEORC_SMOKE_BUILD_SLOT_HOLDER
   process.env.VIDEORC_SMOKE_BUILD_SLOT_HOLDER = String(process.pid)

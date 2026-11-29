@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   acquirePortLock,
@@ -664,7 +664,7 @@ test('a dead or recycled ticket does not block the queue and is removed', () => 
     )
     assert.equal(mayTryNow(tickets, waiter, 1), true, 'the live waiter is at the head now')
     // Dropped for good: the dead, recycled and malformed tickets are gone from the folder.
-    assert.deepEqual(readdirSync(dir), [waiter.file.split('/').pop()])
+    assert.deepEqual(readdirSync(dir), [basename(waiter.file)])
     assert.equal(existsSync(dead.file) || existsSync(recycled.file), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -723,4 +723,42 @@ portTest('build slots go to waiters in arrival order, not to whoever polls first
   }
   await Promise.all(waiters.map((proc) => once(proc, 'exit')))
   assert.deepEqual(got, ['b', 'c', 'd'])
+})
+
+test('the slot queue never leaves a half ticket, drops old unreadable residue and checks a ticket without a time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    const ticket = joinSlotQueue(dir, {
+      pid: 10,
+      now: Date.parse('2026-11-29T10:00:00Z'),
+      nonce: 'a'
+    })
+    // joinSlotQueue renames a whole file: no temp file is left in the folder.
+    assert.deepEqual(readdirSync(dir), [basename(ticket.file)])
+    // A fresh unreadable file waits (it may be mid-write elsewhere); an old one is residue and goes.
+    writeFileSync(join(dir, 'torn.json'), '{"pid": 1,')
+    const kept = liveSlotTickets(dir, { isAlive: () => true, statMtime: () => Date.now() })
+    assert.equal(existsSync(join(dir, 'torn.json')), true)
+    assert.deepEqual(
+      kept.map((entry) => entry.pid),
+      [10]
+    )
+    liveSlotTickets(dir, { isAlive: () => true, statMtime: () => Date.now() - 60000 })
+    assert.equal(existsSync(join(dir, 'torn.json')), false)
+    // A ticket file with no time still reaches the liveness check with one (so the recycled-pid rule runs).
+    writeFileSync(join(dir, 'notime.json'), JSON.stringify({ pid: 12, at: 5000, nonce: 'n' }))
+    const seen = []
+    liveSlotTickets(dir, {
+      isAlive: (pid, entry) => {
+        seen.push([pid, entry.time])
+        return true
+      }
+    })
+    assert.deepEqual(
+      seen.find(([pid]) => pid === 12),
+      [12, new Date(5000).toISOString()]
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
