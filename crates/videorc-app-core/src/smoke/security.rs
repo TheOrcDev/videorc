@@ -299,6 +299,7 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,
     // `configure`).
+    "studio-background-remove",
     "studio-capture-configure",
     "studio-go-live",
     "studio-scene-apply",

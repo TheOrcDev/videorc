@@ -5,12 +5,10 @@
 // On the GPUI app (VIDEORC_APP=gpui, C8) every step runs without eval-js, as
 // smoke:smart-scenes' port does: the scene state from studio-scenes-state and
 // studio-state, the actions through the Studio smoke commands (save, apply,
-// apply with an explicit visual, edit, configure, layout, background, Camera
-// Off), the Sources page's real Refresh button and the inspector's real
-// "Visible in scene" switch through the UI driver, and a real app relaunch on
-// the same profile where Electron reloads its renderer. A step GPUI can't do
-// is a KNOWN GAP with its parity line: the run goes on to prove the rest and
-// then FAILS naming every gap, never a PASS.
+// apply with an explicit visual, edit, configure, layout, background,
+// background removal, Camera Off), the Sources page's real Refresh button and
+// the inspector's real "Visible in scene" switch through the UI driver, and a
+// real app relaunch on the same profile where Electron reloads its renderer.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -49,12 +47,6 @@ const launch = () =>
 let launched = await launch()
 let smoke = launched.connections['preview-motion-ready']
 let ws
-/** Steps the GPUI app can't run, each with its parity line: the run FAILS on them. */
-const knownGaps = []
-const knownGap = (line, what) => {
-  knownGaps.push(`${line}: ${what}`)
-  console.warn(`[scene-presets] KNOWN GAP ${line}: ${what}`)
-}
 const evaluate = async (code) => {
   const response = await requestSmokeCommand(smoke, 'eval-js', { code }, { timeoutMs })
   return response?.result ?? response
@@ -93,8 +85,7 @@ const gpuiState = async () => {
     modified: scenes.modified,
     visual: scenes.workingVisual,
     recording: studio.status?.state ?? null,
-    // No background slot library on GPUI (KNOWN GAP P588/P1294).
-    backgroundSlots: null,
+    backgroundSlots: scenes.backgroundSlots ?? null,
     diagnostics: { wsStatus: studio.connection?.state, phase: studio.phase }
   }
 }
@@ -468,19 +459,16 @@ try {
       current.scenes.find((scene) => scene.id === first.id)?.visual.layout.cameraZoom === 145,
     'auto-saved working checkpoint'
   )
-  if (gpuiApp)
-    knownGap(
-      'P588/P1294 (#2681)',
-      "GPUI has no background slot library (the ten bundled pictures are a fixed set), so removeBackground('bg-03') and backgroundSlots can't be checked"
-    )
-  else {
+  if (gpuiApp) {
+    await command('studio-background-remove', { slotId: 'bg-03' })
+  } else {
     await evaluate(`window.__videorcSmokeScenePresets.removeBackground('bg-03'); return true`)
-    await waitFor(
-      (current) =>
-        current.backgroundSlots.some((slot) => slot.id === 'bg-03' && slot.assetId === null),
-      'background removal'
-    )
   }
+  await waitFor(
+    (current) =>
+      current.backgroundSlots.some((slot) => slot.id === 'bg-03' && slot.assetId === null),
+    'background removal'
+  )
   await restartRenderer()
   await waitFor(
     (current) =>
@@ -493,8 +481,7 @@ try {
     JSON.stringify(beforeRecording, null, 2)
   )
   assertCameraOff(beforeRecording, 'working checkpoint after renderer restart')
-  if (!gpuiApp)
-    assert.equal(beforeRecording.backgroundSlots.find((slot) => slot.id === 'bg-03').assetId, null)
+  assert.equal(beforeRecording.backgroundSlots.find((slot) => slot.id === 'bg-03').assetId, null)
   const directory = await requestSmokeCommand(
     smoke,
     'authorize-smoke-resource',
@@ -839,12 +826,6 @@ try {
     )
   )
   assert.equal(visibility.pass, true, visibility.failures.join('; '))
-  if (knownGaps.length) {
-    // Every other step passed; the GPUI app still lacks these.
-    throw new Error(
-      `Scene presets smoke FAIL on the KNOWN GAPS (every other step passed): ${knownGaps.join('; ')}`
-    )
-  }
   console.log(
     `Scene presets smoke PASS: atomic apply, Camera Off/On round trips, exact source refusal, working restart, live switching, encoded background pixels and every-frame hidden-camera artifacts. ${reports.mdPath}`
   )
