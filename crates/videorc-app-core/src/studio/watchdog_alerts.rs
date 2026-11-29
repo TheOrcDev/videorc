@@ -78,6 +78,13 @@ impl<B: StudioBackend> Studio<B> {
         self.watchdog_tx.borrow().clone()
     }
 
+    /// Debug-only smoke seam (`studio-watchdog-seed`): replace the Studio's
+    /// active watchdog alerts with fake data for parity proofs and tests.
+    #[cfg(debug_assertions)]
+    pub fn seed_watchdog_alerts_for_smoke(&self, view: WatchdogAlertsView) {
+        self.commit_watchdog(view);
+    }
+
     /// `reportSystemIdle`: the system's idle time for still-there, while
     /// live. Telemetry only: a failure is never a toast.
     pub async fn report_system_idle(&self, idle_seconds: u64) {
@@ -190,5 +197,46 @@ mod idle_tests {
             Some(start),
             start + IDLE_REPORT_EVERY
         ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn smoke_seed_replaces_and_clears_watchdog_alerts() {
+        use std::sync::Arc;
+
+        use crate::studio::StudioConfig;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        assert!(studio.watchdog_now().alerts.is_empty());
+
+        let seeded: WatchdogAlertsView = serde_json::from_value(json!({
+            "alerts": [{
+                "id": "smoke-watchdog-cloud",
+                "check": "destination-down",
+                "severity": "critical",
+                "state": "open",
+                "since": "2026-11-29T12:00:00Z",
+                "title": "YouTube stream stopped",
+                "detail": "No video reached YouTube for 20s.",
+                "source": "cloud",
+                "platform": "youtube",
+                "targetId": "target-yt-1",
+                "fixes": [{ "kind": "reconnect-destination", "label": "Reconnect" }]
+            }],
+            "withdrawn": []
+        }))
+        .expect("seeded watchdog view");
+        studio.seed_watchdog_alerts_for_smoke(seeded);
+
+        let after_seed = studio.watchdog_now();
+        assert_eq!(after_seed.alerts.len(), 1);
+        assert_eq!(after_seed.alerts[0].id, "smoke-watchdog-cloud");
+        assert_eq!(after_seed.revision, 1);
+
+        studio.seed_watchdog_alerts_for_smoke(WatchdogAlertsView::default());
+        let after_clear = studio.watchdog_now();
+        assert!(after_clear.alerts.is_empty());
+        assert_eq!(after_clear.revision, 2);
     }
 }

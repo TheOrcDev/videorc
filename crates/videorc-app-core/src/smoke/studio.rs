@@ -92,6 +92,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-shortcut",
     "studio-state",
     "studio-stop",
+    #[cfg(debug_assertions)]
+    "studio-watchdog-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1006,6 +1008,16 @@ impl StudioSmoke {
             "state": scenes_json(&self.studio.snapshot()),
         }))
     }
+
+    #[cfg(debug_assertions)]
+    fn watchdog_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let view: crate::livestream::watchdog::WatchdogAlertsView =
+            serde_json::from_value(Value::Object(params))
+                .map_err(|error| format!("studio-watchdog-seed payload did not read: {error}"))?;
+        let count = view.alerts.len();
+        self.studio.seed_watchdog_alerts_for_smoke(view);
+        Ok(json!({ "seeded": true, "count": count }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1225,6 +1237,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-privacy-state" => Ok(privacy_json(&self.studio.snapshot())),
                 "studio-privacy-add-app" => self.privacy_add_app(params).await,
                 "studio-screen-privacy" => self.screen_privacy(params).await,
+                #[cfg(debug_assertions)]
+                "studio-watchdog-seed" => self.watchdog_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

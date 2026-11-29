@@ -358,13 +358,13 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P176 | Card (critical/warning/notice tone) | Backend title and live detail | `renderer/components/studio/watchdog-alert-card.tsx:56` | [ ] | [ ] | [ ] |
-| P177 | Kebab "Snooze 10 min" | Snoozes alert ten minutes | `renderer/components/studio/watchdog-alert-card.tsx:66` | [ ] | [ ] | [ ] |
-| P178 | "Source: Videorc Cloud" | Marks cloud-sourced reading | `renderer/components/studio/watchdog-alert-card.tsx:81` | [ ] | [ ] | [ ] |
-| P179 | Primary fix button | Runs first backend fix | `renderer/components/studio/watchdog-alert-card.tsx:88` | [ ] | [ ] | [ ] |
-| P180 | Extra fix buttons | Run other fixes | `renderer/components/studio/watchdog-alert-card.tsx:98` | [ ] | [ ] | [ ] |
-| P181 | "Got it" / "Seen" | Acknowledges alert | `renderer/components/studio/watchdog-alert-card.tsx:121` | [ ] | [ ] | [ ] |
-| P182 | "I meant to" | Mic-muted check: snoozes for this stream | `renderer/components/studio/watchdog-alert-card.tsx:111` | [ ] | [ ] | [ ] |
+| P176 | Card (critical/warning/notice tone) | Backend title and live detail | `renderer/components/studio/watchdog-alert-card.tsx:56` | [x] | [ ] | [ ] |
+| P177 | Kebab "Snooze 10 min" | Snoozes alert ten minutes | `renderer/components/studio/watchdog-alert-card.tsx:66` | [x] | [ ] | [ ] |
+| P178 | "Source: Videorc Cloud" | Marks cloud-sourced reading | `renderer/components/studio/watchdog-alert-card.tsx:81` | [x] | [ ] | [ ] |
+| P179 | Primary fix button | Runs first backend fix | `renderer/components/studio/watchdog-alert-card.tsx:88` | [x] | [ ] | [ ] |
+| P180 | Extra fix buttons | Run other fixes | `renderer/components/studio/watchdog-alert-card.tsx:98` | [x] | [ ] | [ ] |
+| P181 | "Got it" / "Seen" | Acknowledges alert | `renderer/components/studio/watchdog-alert-card.tsx:121` | [x] | [ ] | [ ] |
+| P182 | "I meant to" | Mic-muted check: snoozes for this stream | `renderer/components/studio/watchdog-alert-card.tsx:111` | [x] | [ ] | [ ] |
 
 ### Cloud resume notice (cloud-resume-notice.tsx + CloudResumeSlot)
 

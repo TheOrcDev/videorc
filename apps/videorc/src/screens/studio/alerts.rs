@@ -42,6 +42,7 @@ use videorc_app_core::studio::screen_views::{
 use videorc_app_core::studio::transport::transport_active;
 use videorc_app_core::studio::watchdog_alerts::{SnoozeScope, WatchdogState};
 use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 use videorc_kit::{Alert, AlertVariant, Button, ButtonSize, ButtonVariant, SelectableText};
@@ -293,7 +294,10 @@ impl WatchdogCards {
         }
         let body = div()
             .min_w_0()
-            .child(div().child(card.detail.clone()))
+            .child(div().child(static_text_with_id(
+                SharedString::from(format!("watchdog-alert-detail-{}", card.id)),
+                card.detail.clone(),
+            )))
             .when_some(card.source_line, |body, line| {
                 // `text-[11px] text-muted-foreground`: the label size in
                 // regular weight.
@@ -302,7 +306,10 @@ impl WatchdogCards {
                         .type_scale(text::LABEL)
                         .font_weight(FontWeight::NORMAL)
                         .text_color(muted)
-                        .child(line),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("watchdog-alert-source-{}", card.id)),
+                            line,
+                        )),
                 )
             })
             .child(row);
