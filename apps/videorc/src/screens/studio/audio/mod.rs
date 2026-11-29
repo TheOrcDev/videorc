@@ -586,6 +586,9 @@ impl AudioSection {
         let entity = cx.entity();
         let mut body = source_body("studio-microphone").child(
             fill_select("studio-mic-picker", &mic.picker, disabled)
+                // P204: the picker's own name is the field's (`DevicePicker label="Microphone"`); its words are the
+                // selected device, which is not a name.
+                .accessibility_label("Microphone")
                 // `DevicePicker`'s field trigger is `w-full`.
                 .full_width(true)
                 .on_change(move |value, _, cx| {
