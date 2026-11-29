@@ -57,6 +57,7 @@
     "package:gpui:macos": "node scripts/package-gpui-macos.mjs",
     "sign:gpui:macos:local": "node scripts/sign-gpui-macos.mjs",
     "dmg:gpui:macos": "node scripts/dmg-gpui-macos.mjs",
+    "feed:gpui": "node scripts/make-gpui-update-feed.mjs",
     "check:gpui-packaged-app": "node scripts/check-gpui-packaged-app.mjs",
     "check:linux-pipewire-wrap": "node scripts/check-linux-pipewire-wrap.mjs",
     "package:gpui:linux": "node scripts/package-gpui-linux.mjs",

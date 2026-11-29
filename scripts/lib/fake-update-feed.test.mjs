@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { mkdtempSync, readFileSync as readFile, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { sha512Base64, startFakeUpdateFeed, updateInfoYaml } from './fake-update-feed.mjs'
+import { buildWindowsUpdate } from './gpui-update-feed.mjs'
 
 const BYTES = Buffer.from('a pretend app archive')
 
@@ -114,5 +119,44 @@ test('tampered downloads keep the length and change the digest', async () => {
     assert.equal(sha512Base64(clean), sha512Base64(BYTES))
   } finally {
     await feed.close()
+  }
+})
+
+test('a folder the release generator wrote is served as it is, feed file verbatim', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'videorc-fake-feed-dir-'))
+  const feed = await startFakeUpdateFeed()
+  try {
+    const head = Buffer.alloc(0x44)
+    head.write('MZ', 0)
+    head.writeUInt32LE(0x40, 0x3c)
+    head.write('PE\0\0', 0x40, 'latin1')
+    const installer = join(dir, 'Videorc-0.42.0-win-x64.exe')
+    writeFileSync(installer, Buffer.concat([head, Buffer.from('served')]))
+    const out = join(dir, 'out')
+    const made = await buildWindowsUpdate({
+      installer,
+      out,
+      releaseDate: '2026-11-29T12:00:00.000Z'
+    })
+    assert.deepEqual(feed.publishDir(out), { version: '0.42.0', feedName: 'latest.yml' })
+    const yml = await fetch(`${feed.url}latest.yml`)
+    assert.equal(await yml.text(), readFile(made.feed, 'utf8'))
+    const file = Buffer.from(
+      await (await fetch(`${feed.url}Videorc-0.42.0-win-x64.exe`)).arrayBuffer()
+    )
+    assert.equal(sha512Base64(file), made.files[0].sha512)
+    assert.equal(file.length, made.files[0].size)
+    // Tampering still works on a published folder: same length, other digest.
+    feed.tamperDownloads()
+    const tampered = Buffer.from(
+      await (await fetch(`${feed.url}Videorc-0.42.0-win-x64.exe`)).arrayBuffer()
+    )
+    assert.equal(tampered.length, file.length)
+    assert.notEqual(sha512Base64(tampered), made.files[0].sha512)
+    assert.throws(() => feed.publishDir(join(dir, 'in-nothing')), /ENOENT|no such file/)
+    assert.throws(() => feed.publishDir(dir), /holds no latest-mac\.yml or latest\.yml/)
+  } finally {
+    await feed.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

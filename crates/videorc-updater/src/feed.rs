@@ -369,6 +369,48 @@ releaseDate: '2026-11-13T22:09:54.560Z'
         assert_eq!(info.files[1].size, 214_151_632);
     }
 
+    /// What `scripts/make-gpui-update-feed.mjs` writes for a macOS and a Windows
+    /// release (`scripts/lib/gpui-update-feed.mjs`), as checked-in goldens. The
+    /// generator's own test holds its output against these same files, and this
+    /// parses them with the updater's reader: the feed the release script makes
+    /// is a feed the app reads, and its digest and size check the bytes.
+    #[test]
+    fn reads_what_the_release_generator_writes() {
+        const MACOS: &str =
+            include_str!("../../../protocol-fixtures/gpui-update-feed/latest-mac.yml");
+        const WINDOWS: &str =
+            include_str!("../../../protocol-fixtures/gpui-update-feed/latest.yml");
+        for (feed, name, bytes) in [
+            (
+                MACOS,
+                "Videorc-9.9.9-mac-arm64.zip",
+                &b"gpui golden zip"[..],
+            ),
+            (
+                WINDOWS,
+                "Videorc-9.9.9-win-x64.exe",
+                &b"gpui golden installer"[..],
+            ),
+        ] {
+            let info = parse_update_info(feed).expect("the generator's feed parses");
+            assert_eq!(info.version, version("9.9.9"));
+            assert_eq!(info.path, name);
+            assert_eq!(info.files.len(), 1);
+            let package = info.package();
+            assert_eq!(package.url, name);
+            assert_eq!(package.size, bytes.len() as u64);
+            assert_eq!(package.sha512, sha512_base64(bytes));
+            assert_eq!(verify_download(bytes, package).unwrap(), Ok(()));
+            // One changed byte (the same length) is refused by the digest alone.
+            let mut changed = bytes.to_vec();
+            changed[0] ^= 0xff;
+            assert_eq!(
+                verify_download(&changed[..], package).unwrap(),
+                Err(IntegrityFailure::Sha512)
+            );
+        }
+    }
+
     #[test]
     fn reads_the_windows_feed() {
         let info = parse_update_info(WINDOWS_FEED).unwrap();
