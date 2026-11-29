@@ -7878,6 +7878,48 @@ mod tests {
         );
     }
 
+    /// Only silence makes a microphone loss terminal. A source whose buffers keep
+    /// arriving but cannot be placed stays open (plan 076): however fresh the
+    /// arrivals, the loss is `TimelineRejected`, never `CaptureStopped`, and the
+    /// bus keeps the receiver. `brief_native_audio_gap_recovers_but_confirmed_stall_
+    /// is_source_loss` (audio.rs) depends on exactly this: it sends nothing while it
+    /// waits for the input to be given up (Linux CI run 46223001492, #2601: probe
+    /// frames kept a `TimelineRejected` input open for good).
+    #[test]
+    fn only_silence_makes_a_microphone_loss_terminal() {
+        let timeout = Duration::from_secs(1);
+        let placement_stale = Duration::from_secs(5);
+        for arrival_age in [
+            Duration::ZERO,
+            Duration::from_millis(5),
+            Duration::from_millis(250),
+            Duration::from_millis(999),
+        ] {
+            assert_eq!(
+                microphone_loss_reason(false, arrival_age, placement_stale, timeout),
+                Some(SourceLossReason::TimelineRejected),
+                "an arrival {arrival_age:?} ago keeps the input open"
+            );
+        }
+        // Nothing arrived for the whole timeout: the capture stopped, for good.
+        for arrival_age in [
+            timeout,
+            timeout + Duration::from_millis(1),
+            Duration::from_secs(9),
+        ] {
+            assert_eq!(
+                microphone_loss_reason(false, arrival_age, placement_stale, timeout),
+                Some(SourceLossReason::CaptureStopped),
+                "silence for {arrival_age:?} is terminal"
+            );
+        }
+        // And a disconnected producer is terminal at once, whatever arrived last.
+        assert_eq!(
+            microphone_loss_reason(true, Duration::ZERO, Duration::ZERO, timeout),
+            Some(SourceLossReason::CaptureStopped)
+        );
+    }
+
     #[test]
     fn incident_worker_failure_requires_debug_build_and_both_opt_ins() {
         assert!(!super::incident_worker_open_failure_enabled(
