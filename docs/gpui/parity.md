@@ -800,7 +800,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [x] | [ ] | [ ] |
-| P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [ ] | [ ] | [ ] |
+| P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [x] | [ ] | [ ] |
 | P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [x] | [ ] | [ ] |
 | P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [x] | [ ] | [ ] |
 | P516 | Click a source on the canvas | Selects it and turns on edit mode | `renderer/components/scene/scene-stage.tsx:1205-1213; renderer/components/tabs/layout-tab.tsx:1104-1111` | [ ] | [ ] | [ ] |

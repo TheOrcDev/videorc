@@ -625,6 +625,23 @@ export const ROWS = [
     label: '^Top left$',
     role: 'button'
   },
+  // P513: the "Overlays on" segmented control, seen with a vertical stream armed (the same state as P595).
+  ...['Horizontal', 'Vertical'].map((word) => ({
+    row: 'P513',
+    title: `"Overlays on" segmented control: ${word}`,
+    kind: 'control',
+    states: ['sc-vertical-snap'],
+    label: `^${word}$`,
+    role: 'radio-button'
+  })),
+  {
+    row: 'P513',
+    title: '"Overlays on" segmented control: the group',
+    kind: 'text',
+    states: ['sc-vertical-snap'],
+    label: '^Overlays on$',
+    role: 'radio-group'
+  },
   {
     row: 'P607',
     title: 'Banner order: "Send to back" (the banner is at the front)',

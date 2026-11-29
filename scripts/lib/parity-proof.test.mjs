@@ -272,10 +272,10 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
 })
 
 test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
-  // 62 lines. Five Scene lines (P515, P540, P595, P607, P608) show their parts in several states, so they have
+  // 63 lines. Six Scene lines (P513, P515, P540, P595, P607, P608) show their parts in several states, so they have
   // several rows each: a line passes only when every one of its rows does.
-  assert.equal(ROWS.length, 75)
-  assert.equal(new Set(ROWS.map((row) => row.row)).size, 62)
+  assert.equal(ROWS.length, 78)
+  assert.equal(new Set(ROWS.map((row) => row.row)).size, 63)
   const perLine = Object.groupBy(ROWS, (row) => row.row)
   assert.deepEqual(
     Object.fromEntries(
@@ -283,7 +283,7 @@ test('the default row set is the 45 I18 lines plus the C5 lines, each in a scena
         .filter(([, rows]) => rows.length > 1)
         .map(([line, rows]) => [line, rows.length])
     ),
-    { P515: 4, P540: 2, P595: 2, P607: 4, P608: 6 }
+    { P513: 3, P515: 4, P540: 2, P595: 2, P607: 4, P608: 6 }
   )
   const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
   for (const row of ROWS) {
@@ -339,7 +339,7 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 75)
+    assert.equal(rows.length, 78)
 
     const refused = spawnSync(
       process.execPath,
