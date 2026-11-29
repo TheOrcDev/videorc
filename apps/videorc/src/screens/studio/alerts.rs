@@ -525,7 +525,7 @@ impl Render for CloudResumeSlot {
         let body = div()
             .min_w_0()
             .when_some(card.notice.detail.clone(), |body, detail| {
-                body.child(div().child(detail))
+                body.child(static_text_with_id("cloud-resume-detail", detail))
             })
             // P184: where a phone or device continues, selectable so the
             // streamer can copy it (`cloud-resume-notice.tsx:54`,

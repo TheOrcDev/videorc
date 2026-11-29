@@ -38,6 +38,7 @@ use videorc_app_core::studio::watchdog_alerts::WatchdogState;
 use videorc_app_core::studio::{HealthTelemetry, StudioBackend};
 use videorc_app_core::user_error::{UserErrorContext, backend_error_toast};
 use videorc_app_core::{BackendEvent, StudioSnapshot};
+use videorc_kit::label::static_text_with_id;
 
 /// `agents.status`: the answer and the event (`useAgents`).
 const AGENTS_STATUS: &str = "agents.status";
@@ -372,7 +373,10 @@ impl SessionSection {
         Alert::new("session-start-failure")
             .variant(AlertVariant::Destructive)
             .title(failure.title)
-            .description(notice_body(&failure.message).child(actions().child(retry).child(dismiss)))
+            .description(
+                notice_body("session-start-failure-message", &failure.message)
+                    .child(actions().child(retry).child(dismiss)),
+            )
     }
 
     /// `SessionRuntimeAlert`: a mid-session notice, in the destructive tone
@@ -419,22 +423,28 @@ impl SessionSection {
                 .size(ButtonSize::Xs)
                 .on_click(cx.listener(|this, _, _, _| this.studio.dismiss_notice())),
         );
+        // Assertive in both tones (`session-runtime-alert.tsx:35-40`): it
+        // reports a problem with the recording or stream that is running right
+        // now, so assistive technology hears it at once.
         Alert::new("session-runtime-notice")
             .variant(if alert.failed {
                 AlertVariant::Destructive
             } else {
                 AlertVariant::Warning
             })
+            .role(gpui::Role::Alert)
             .title(alert.title.clone())
-            .description(notice_body(&alert.message).child(row))
+            .description(notice_body("session-runtime-message", &alert.message).child(row))
     }
 }
 
 /// A notice's message, at most three lines (`line-clamp-3`).
-fn notice_body(message: &str) -> gpui::Div {
-    div()
-        .min_w_0()
-        .child(div().line_clamp(3).child(message.to_string()))
+fn notice_body(id: &'static str, message: &str) -> gpui::Div {
+    div().min_w_0().child(
+        div()
+            .line_clamp(3)
+            .child(static_text_with_id(id, message.to_string())),
+    )
 }
 
 /// The notice's buttons (`flex flex-wrap gap-1 pt-2`).

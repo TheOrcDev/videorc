@@ -10,6 +10,7 @@ use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::{StudioBackend, connection_blocked_reason};
 use videorc_app_core::{BackendClient, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 use videorc_kit::{Button, ButtonSize, ButtonVariant, PanelSection};
@@ -83,6 +84,8 @@ impl TakeoverView {
 pub struct TakeoverLink {
     pub disconnected: Option<&'static str>,
     pub generation: u64,
+    #[cfg(debug_assertions)]
+    pub empty_for_smoke: bool,
 }
 
 impl TakeoverLink {
@@ -90,6 +93,8 @@ impl TakeoverLink {
         Self {
             disconnected: connection_blocked_reason(&snapshot.connection),
             generation: snapshot.connection_generation,
+            #[cfg(debug_assertions)]
+            empty_for_smoke: snapshot.smoke_empty_takeovers,
         }
     }
 }
@@ -217,7 +222,7 @@ impl TakeoverSection {
                         .type_scale(text::META)
                         .text_color(muted)
                         .child(icon(IconName::ImageSquare, 14., muted))
-                        .child(div().min_w_0().child(EMPTY))
+                        .child(div().min_w_0().child(static_text(EMPTY)))
                         .child(
                             Button::new("takeover-add-in-images")
                                 .variant(ButtonVariant::Outline)
@@ -273,6 +278,13 @@ impl Render for TakeoverSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::resolve(None, window, cx);
         let link = self.link.read(cx).value().clone();
+        #[cfg(debug_assertions)]
+        let view = if link.empty_for_smoke {
+            TakeoverView::of(&[], None, link.disconnected)
+        } else {
+            TakeoverView::of(&self.screens, self.active.as_ref(), link.disconnected)
+        };
+        #[cfg(not(debug_assertions))]
         let view = TakeoverView::of(&self.screens, self.active.as_ref(), link.disconnected);
         self.render_default(theme, view, cx)
     }

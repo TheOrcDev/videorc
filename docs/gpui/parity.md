@@ -346,10 +346,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P171 | Runtime alert (destructive/warning, role=alert) | Recording failed or degraded, backend message | `renderer/components/studio/session-runtime-alert.tsx:35` | [ ] | [ ] | [ ] |
-| P172 | "Open Audio" | Focuses Studio microphone row (lost/silent mic) | `renderer/components/studio/session-runtime-alert.tsx:50` | [ ] | [ ] | [ ] |
+| P171 | Runtime alert (destructive/warning, role=alert) | Recording failed or degraded, backend message | `renderer/components/studio/session-runtime-alert.tsx:35` | [x] | [ ] | [ ] |
+| P172 | "Open Audio" | Focuses Studio microphone row (lost/silent mic) | `renderer/components/studio/session-runtime-alert.tsx:50` | [x] | [ ] | [ ] |
 | P173 | "Open Library" | Opens Library for the saved file | `renderer/components/studio/session-runtime-alert.tsx:60` | [x] | [ ] | [ ] |
-| P174 | Reveal ("Show in Finder"/"Show in Explorer"/"Show in folder") | Reveals saved recording *(label per OS (apps/desktop/src/renderer/src/lib/platform.ts))* | `renderer/components/studio/session-runtime-alert.tsx:65` | [ ] | [ ] | [ ] |
+| P174 | Reveal ("Show in Finder"/"Show in Explorer"/"Show in folder") | Reveals saved recording *(label per OS (apps/desktop/src/renderer/src/lib/platform.ts))* | `renderer/components/studio/session-runtime-alert.tsx:65` | [x] | [ ] | [ ] |
 | P175 | "Dismiss" | Clears notice | `renderer/components/studio/session-runtime-alert.tsx:70` | [x] | [ ] | [ ] |
 
 ### Watchdog alert card (watchdog-alert-card.tsx)
@@ -368,11 +368,11 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P183 | Notice "You're still live through Videorc Cloud." | Show still live, computer not feeding it | `renderer/components/studio/cloud-resume-notice.tsx:49` | [ ] | [ ] | [ ] |
-| P184 | Continue pointer text | Where a phone/device continues (selectable) | `renderer/components/studio/cloud-resume-notice.tsx:53` | [ ] | [ ] | [ ] |
-| P185 | "Resume"/"Resuming…"/"Continue here"/"Continuing…"/"Reconnecting…" | Resumes cloud show or rejoins talk-show room | `renderer/components/studio/cloud-resume-notice.tsx:60` | [ ] | [ ] | [ ] |
-| P186 | "End livestream" | Opens end confirmation | `renderer/components/studio/cloud-resume-notice.tsx:78` | [ ] | [ ] | [ ] |
-| P187 | Dialog "End livestream?" ("Keep streaming"/"End livestream"/"Ending…") | Ends cloud show on every platform | `renderer/components/studio/cloud-resume-notice.tsx:91` | [ ] | [ ] | [ ] |
+| P183 | Notice "You're still live through Videorc Cloud." | Show still live, computer not feeding it | `renderer/components/studio/cloud-resume-notice.tsx:49` | [x] | [ ] | [ ] |
+| P184 | Continue pointer text | Where a phone/device continues (selectable) | `renderer/components/studio/cloud-resume-notice.tsx:53` | [x] | [ ] | [ ] |
+| P185 | "Resume"/"Resuming…"/"Continue here"/"Continuing…"/"Reconnecting…" | Resumes cloud show or rejoins talk-show room | `renderer/components/studio/cloud-resume-notice.tsx:60` | [x] | [ ] | [ ] |
+| P186 | "End livestream" | Opens end confirmation | `renderer/components/studio/cloud-resume-notice.tsx:78` | [x] | [ ] | [ ] |
+| P187 | Dialog "End livestream?" ("Keep streaming"/"End livestream"/"Ending…") | Ends cloud show on every platform | `renderer/components/studio/cloud-resume-notice.tsx:91` | [x] | [ ] | [ ] |
 
 ### Chat in Studio (studio-chat.tsx)
 
@@ -456,7 +456,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P268 | "Takeover" header + "Open Images" cog | Opens Images page | `renderer/components/studio/session-panel.tsx:680` | [x] | [ ] | [ ] |
-| P269 | Empty "No takeovers yet." + "Add in Images" | Opens Images | `renderer/components/studio/session-panel.tsx:684` | [ ] | [ ] | [ ] |
+| P269 | Empty "No takeovers yet." + "Add in Images" | Opens Images | `renderer/components/studio/session-panel.tsx:684` | [x] | [ ] | [ ] |
 | P270 | Takeover buttons (by name) | Cover output / click again to return | `renderer/components/studio/session-panel.tsx:703` | [x] | [ ] | [ ] |
 | P271 | Hint line | What a click does, or disconnected reason | `renderer/components/studio/session-panel.tsx:740` | [x] | [ ] | [ ] |
 
