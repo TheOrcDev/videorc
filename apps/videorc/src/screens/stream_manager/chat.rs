@@ -573,6 +573,11 @@ impl ChatPane {
             "highlightPhases": phases,
             "highlightReasons": reasons,
             "highlightAnchor": self.anchor.id(),
+            // Electron's `composerCount` (the composer element mounted): the
+            // composer as this pane shows it. GPUI shows it only while live
+            // (parity P973: Electron also shows it with a marker context,
+            // idle or recording, for local commands such as /sidekick).
+            "composerCount": u8::from(self.composer),
         })
     }
 

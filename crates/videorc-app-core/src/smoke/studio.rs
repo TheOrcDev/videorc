@@ -47,7 +47,7 @@ use crate::scenes::section::scene_slot_accelerator;
 use crate::scenes::store::normalize_scene;
 use crate::scenes::v2::Scene;
 use crate::scenes::view::scene_from_saved;
-use crate::studio::families::add_password_manager;
+use crate::studio::families::{add_password_manager, write_ai_consent};
 use crate::studio::source_selection::SourceKind;
 use crate::studio::{Connection, StudioSnapshot};
 use crate::{BackendClient, SessionPhase, StartOutcome, Studio};
@@ -56,6 +56,7 @@ use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 /// The commands this handler takes.
 pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "enable-synthetic-source",
+    "studio-ai-consent",
     "gallery-seed-show-stage",
     "gallery-seed-vertical-stream",
     "scheduled-state",
@@ -462,6 +463,23 @@ impl StudioSmoke {
             .await
             .map_err(|error| format!("The setting was not saved: {}", error.message))?;
         Ok(json!({ "key": key, "value": value }))
+    }
+
+    /// `studio-ai-consent {consent}`: Cloud AI consent through the Studio's
+    /// own write (`setAiConsent`, `videorc.aiConsent`), what Electron's smokes
+    /// seed with `eval-js` (`settings.setItem('videorc.aiConsent', '1')`)
+    /// before a reload. The GPUI Studio reads it live.
+    async fn ai_consent(&self, params: Map<String, Value>) -> Result<Value, String> {
+        self.settings_ready().await?;
+        let consent = params
+            .get("consent")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "studio-ai-consent needs consent: true or false.".to_string())?;
+        self.studio
+            .write_settings(vec![write_ai_consent(consent)])
+            .await
+            .map_err(|error| format!("The consent was not saved: {}", error.message))?;
+        Ok(json!({ "consent": consent }))
     }
 
     /// `__videorcSmokeScenePresets.roomFixtureDevices()` with
@@ -1138,6 +1156,7 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-replay-buffer" => self.replay_buffer(params),
                 "studio-room-fixture-devices" => Ok(self.room_fixture_devices(&params)),
                 "studio-put-setting" => self.put_setting(params).await,
+                "studio-ai-consent" => self.ai_consent(params).await,
                 "studio-performance-check" => self.performance_check(params),
                 "select-screen-device" => self.select_screen(params).await,
                 "select-camera-device" => self.select_camera(params).await,
