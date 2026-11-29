@@ -80,13 +80,102 @@ async function tryPort(port) {
     }
   }
 }
+// A FIFO ticket queue for the build slots. Binding a port is a race: whoever polls at the right moment wins, so
+// a waiter could starve for an hour while later arrivals got slots. Each waiter now writes a ticket (pid, the time
+// it joined, a nonce) in a queue folder, and only the oldest N live tickets (N = free slots) may try to bind.
+// A ticket whose process is dead (or whose pid was recycled) is dropped; the ticket goes when its waiter does.
+// One queue per slot pool, keyed by its first port: pools on other ports (the tests', a second checkout's) never
+// queue behind this one's waiters.
+export const slotQueueDir = (env = process.env, port = 47871) =>
+  env.VIDEORC_SLOT_QUEUE_DIR || join(os.tmpdir(), 'videorc-host-locks', `build-slot-queue-${port}`)
+export function joinSlotQueue(dir, { pid = process.pid, now = Date.now(), nonce } = {}) {
+  mkdirSync(dir, { recursive: true })
+  const tag = nonce ?? Math.random().toString(36).slice(2, 8)
+  const file = join(dir, `${String(now).padStart(15, '0')}-${pid}-${tag}.json`)
+  writeFileSync(
+    file,
+    JSON.stringify({ pid, at: now, nonce: tag, time: new Date(now).toISOString() })
+  )
+  return { file, pid, at: now, nonce: tag }
+}
+export function leaveSlotQueue(ticket) {
+  try {
+    unlinkSync(ticket.file)
+  } catch {
+    /* Already gone. */
+  }
+}
+/** The queue's live tickets, oldest first; dead, recycled and unreadable ones are removed on the way. */
+export function liveSlotTickets(
+  dir,
+  {
+    isAlive = (pid, ticket) => sentinelPidAlive(pid, ticket),
+    readDir = readdirSync,
+    readFile = (path) => readFileSync(path, 'utf8'),
+    remove = unlinkSync
+  } = {}
+) {
+  let names
+  try {
+    names = readDir(dir)
+  } catch {
+    return []
+  }
+  const drop = (file) => {
+    try {
+      remove(file)
+    } catch {
+      /* Someone else dropped it. */
+    }
+  }
+  const tickets = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const file = join(dir, name)
+    let ticket
+    try {
+      ticket = JSON.parse(readFile(file))
+    } catch {
+      continue // half-written: the next poll sees it whole
+    }
+    if (!Number.isInteger(ticket?.pid) || ticket.pid < 1 || !Number.isFinite(ticket?.at)) {
+      drop(file)
+      continue
+    }
+    if (!isAlive(ticket.pid, ticket)) {
+      drop(file)
+      continue
+    }
+    tickets.push({ file, pid: ticket.pid, at: ticket.at, nonce: String(ticket.nonce ?? '') })
+  }
+  return tickets.toSorted(
+    (a, b) => a.at - b.at || a.pid - b.pid || (a.nonce < b.nonce ? -1 : a.nonce > b.nonce ? 1 : 0)
+  )
+}
+/** May this ticket try to bind a port now: is it among the oldest `free` live tickets (at least one)? */
+export function mayTryNow(tickets, mine, free) {
+  const position = tickets.findIndex((ticket) => ticket.file === mine.file)
+  return position < 0 || position < Math.max(1, free) // a ticket that vanished never starves its waiter
+}
+function heldPorts(ports) {
+  let held = 0
+  for (const port of ports) {
+    try {
+      if (live(JSON.parse(readFileSync(infoPath(port), 'utf8')).pid)) held++
+    } catch {
+      /* No side file: free as far as anyone knows. */
+    }
+  }
+  return held
+}
 async function acquirePorts({
   ports,
   waitMs,
   pollMs = 2000,
   log = console.error,
   label,
-  waitKnob
+  waitKnob,
+  queue = false
 }) {
   if (process.platform === 'win32') return noop()
   if (ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535)) {
@@ -94,19 +183,61 @@ async function acquirePorts({
   }
   const start = Date.now()
   let nextLog = 0
-  for (;;) {
-    for (const port of ports) {
-      const lock = await tryPort(port)
-      if (lock) return lock
+  const dir = slotQueueDir(process.env, ports[0])
+  let ticket = null
+  if (queue) {
+    try {
+      ticket = joinSlotQueue(dir)
+    } catch {
+      ticket = null // no queue folder: fall back to the plain race
     }
-    const owners = ports.map(holder).join('; ')
-    if (Date.now() - start >= waitMs)
-      throw new Error(`${label}: timed out waiting for ${owners}; adjust ${waitKnob}`)
-    if (Date.now() >= nextLog) {
-      log(`[${label}] waiting for ${owners}`)
-      nextLog = Date.now() + 30000
+  }
+  const onExit = () => ticket && leaveSlotQueue(ticket)
+  const onSignal = (signal) => {
+    onExit()
+    process.kill(process.pid, signal) // the handler was `once`: this takes the default action
+  }
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  const handlers = signals.map((signal) => [signal, () => onSignal(signal)])
+  if (ticket) {
+    process.once('exit', onExit)
+    for (const [signal, handler] of handlers) process.once(signal, handler)
+  }
+  try {
+    for (;;) {
+      let position = ''
+      let myTurn = true
+      if (ticket) {
+        try {
+          const tickets = liveSlotTickets(dir)
+          myTurn = mayTryNow(tickets, ticket, ports.length - heldPorts(ports))
+          const at = tickets.findIndex((t) => t.file === ticket.file)
+          if (at >= 0) position = ` (queue position ${at + 1} of ${tickets.length})`
+        } catch {
+          myTurn = true
+        }
+      }
+      if (myTurn) {
+        for (const port of ports) {
+          const lock = await tryPort(port)
+          if (lock) return lock
+        }
+      }
+      const owners = ports.map(holder).join('; ')
+      if (Date.now() - start >= waitMs)
+        throw new Error(`${label}: timed out waiting for ${owners}; adjust ${waitKnob}`)
+      if (Date.now() >= nextLog) {
+        log(`[${label}] waiting for ${owners}${position}`)
+        nextLog = Date.now() + 30000
+      }
+      await delay(Math.min(pollMs, Math.max(1, waitMs - (Date.now() - start))))
     }
-    await delay(Math.min(pollMs, Math.max(1, waitMs - (Date.now() - start))))
+  } finally {
+    if (ticket) {
+      process.off('exit', onExit)
+      for (const [signal, handler] of handlers) process.off(signal, handler)
+      leaveSlotQueue(ticket)
+    }
   }
 }
 export function acquirePortLock({
@@ -161,7 +292,8 @@ export async function withBuildSlot(fn, { log, env = process.env, pollMs } = {})
     pollMs,
     log,
     label: 'smoke:build-slot',
-    waitKnob: 'VIDEORC_SMOKE_BUILD_SLOT_WAIT_MS'
+    waitKnob: 'VIDEORC_SMOKE_BUILD_SLOT_WAIT_MS',
+    queue: true
   })
   if (activeBuilds++ === 0) previousBuildHolder = process.env.VIDEORC_SMOKE_BUILD_SLOT_HOLDER
   process.env.VIDEORC_SMOKE_BUILD_SLOT_HOLDER = String(process.pid)

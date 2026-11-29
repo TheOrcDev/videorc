@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -18,6 +18,10 @@ import {
   liveStreamPids,
   waitWhileVideorcLive,
   readSentinelWaiters,
+  joinSlotQueue,
+  liveSlotTickets,
+  mayTryNow,
+  leaveSlotQueue,
   sentinelPidAlive,
   waitForSentinelAdmission,
   installedAppOnAirMarkerPath,
@@ -594,4 +598,129 @@ test('without ps (Windows, a stripped PATH) a live pid stays a live sentinel wai
   } finally {
     process.env.PATH = path
   }
+})
+
+test('the slot queue keeps arrival order and lets only the oldest N live tickets try', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    // Written out of order on purpose: the order is by arrival time, then pid.
+    const third = joinSlotQueue(dir, { pid: 30, now: 3000, nonce: 'c' })
+    const first = joinSlotQueue(dir, { pid: 10, now: 1000, nonce: 'a' })
+    const second = joinSlotQueue(dir, { pid: 20, now: 2000, nonce: 'b' })
+    const tickets = liveSlotTickets(dir, { isAlive: () => true })
+    assert.deepEqual(
+      tickets.map((ticket) => ticket.pid),
+      [10, 20, 30]
+    )
+    // One free slot: only the head may try. Two free: the oldest two. None known free still lets the head try.
+    assert.deepEqual(
+      [first, second, third].map((mine) => mayTryNow(tickets, mine, 1)),
+      [true, false, false]
+    )
+    assert.deepEqual(
+      [first, second, third].map((mine) => mayTryNow(tickets, mine, 2)),
+      [true, true, false]
+    )
+    assert.equal(mayTryNow(tickets, first, 0), true)
+    assert.equal(mayTryNow(tickets, second, 0), false)
+    // A ticket that vanished never starves its waiter; leaving removes it and the next moves up.
+    assert.equal(mayTryNow(tickets, { file: join(dir, 'gone.json') }, 1), true)
+    leaveSlotQueue(first)
+    const after = liveSlotTickets(dir, { isAlive: () => true })
+    assert.deepEqual(
+      after.map((ticket) => ticket.pid),
+      [20, 30]
+    )
+    assert.equal(mayTryNow(after, second, 1), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a dead or recycled ticket does not block the queue and is removed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    const base = Date.parse('2026-11-29T10:00:00Z')
+    const dead = joinSlotQueue(dir, { pid: 111, now: base + 1000, nonce: 'd' })
+    const recycled = joinSlotQueue(dir, { pid: 222, now: base + 2000, nonce: 'r' })
+    const waiter = joinSlotQueue(dir, { pid: 333, now: base + 3000, nonce: 'w' })
+    writeFileSync(join(dir, 'garbage.json'), '{"pid": "nope"}')
+    const posixAlive = (pid, ticket) =>
+      sentinelPidAlive(pid, ticket, {
+        platform: 'linux',
+        isLive: (p) => p !== 111,
+        // pid 222 is alive but started after its ticket was written: another process got the pid.
+        run: (p, field) =>
+          field === 'stat'
+            ? 'S'
+            : p === 222
+              ? 'Sun Nov 29 23:59:00 2099'
+              : 'Sun Nov 29 00:00:00 2026'
+      })
+    const tickets = liveSlotTickets(dir, { isAlive: posixAlive })
+    assert.deepEqual(
+      tickets.map((ticket) => ticket.pid),
+      [333]
+    )
+    assert.equal(mayTryNow(tickets, waiter, 1), true, 'the live waiter is at the head now')
+    // Dropped for good: the dead, recycled and malformed tickets are gone from the folder.
+    assert.deepEqual(readdirSync(dir), [waiter.file.split('/').pop()])
+    assert.equal(existsSync(dead.file) || existsSync(recycled.file), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('on Windows the queue falls back to kill(pid, 0) and keeps live tickets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    joinSlotQueue(dir, { pid: 10, now: 1000, nonce: 'a' })
+    joinSlotQueue(dir, { pid: 20, now: 2000, nonce: 'b' })
+    const winAlive = (pid, ticket) =>
+      sentinelPidAlive(pid, ticket, {
+        platform: 'win32',
+        isLive: (p) => p === 10,
+        run: () => assert.fail('ps must not run on Windows')
+      })
+    assert.deepEqual(
+      liveSlotTickets(dir, { isAlive: winAlive }).map((ticket) => ticket.pid),
+      [10]
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+portTest('build slots go to waiters in arrival order, not to whoever polls first', async (t) => {
+  const base = await freePort()
+  const queueDir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  t.after(() => rmSync(queueDir, { recursive: true, force: true }))
+  const env = {
+    VIDEORC_SMOKE_BUILD_SLOTS: '1',
+    VIDEORC_SMOKE_LOCK_PORT: String(base),
+    VIDEORC_SLOT_QUEUE_DIR: queueDir,
+    VIDEORC_SENTINEL_YIELD: '0',
+    VIDEORC_BUILD_WHILE_LIVE: '1'
+  }
+  const code = (name) =>
+    `await withBuildSlot(async () => { process.send({ got: ${JSON.stringify(name)}, at: Date.now() }); await new Promise((r) => setTimeout(r, 400)) }, { pollMs: ${name === 'c' ? 30 : 400}, log: () => {} }); process.exit(0)`
+  // A holds the slot; B, C and D arrive 250 ms apart. C polls far more often than B and D: without a queue it
+  // would win the slot the moment A lets go.
+  const holder = child(
+    `await withBuildSlot(async () => { process.send('held'); await new Promise((r) => setTimeout(r, 1500)) }, { log: () => {} }); process.exit(0)`,
+    env
+  )
+  t.after(() => stop(holder))
+  assert.equal(await message(holder), 'held')
+  const got = []
+  const waiters = []
+  for (const name of ['b', 'c', 'd']) {
+    const proc = child(code(name), env)
+    waiters.push(proc)
+    t.after(() => stop(proc))
+    proc.on('message', (m) => m.got && got.push(m.got))
+    await delay(250)
+  }
+  await Promise.all(waiters.map((proc) => once(proc, 'exit')))
+  assert.deepEqual(got, ['b', 'c', 'd'])
 })
