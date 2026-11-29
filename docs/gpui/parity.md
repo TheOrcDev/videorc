@@ -82,7 +82,7 @@ listening test), the `focus` action and a real Tab walk with injected keys. 12 S
 P549, P550, P555, P589, P592, P593, P594, P597 and P625. Each has its words and name in the tree and is a Tab stop; Shift-Tab
 retraced every walk. Behavior (for example Enter or Escape in the position inputs) is not part of this proof.
 
-Four of the five lines the first sweep left unticked are now ticked on macOS (P515, P540, P595, P608), and P607 follows, each by a second
+Four of the five lines the first sweep left unticked are now ticked on macOS (P515, P540, P595, P608), and P607 and P513 follow, each by a second
 sweep that shows the part the first one did not: P515's other three chip words ("Select Highlight, stream only",
 "Select Highlight, recording only", and a selected banner that is hidden, "Select banner-lower-third, hidden"); P540's
 "Pop out" once the preview is docked; P595's "Snap on the vertical stream" row, with a vertical stream armed and the overlays
@@ -93,6 +93,12 @@ vertical stream is armed with the existing `gallery-seed-vertical-stream` seam. 
 `--keywalk`, dark, light and Increase Contrast; the five lines' 17 rows all passed.
 
 **P607 is ticked on macOS (slice P607).** The sweep now shows both "Order" buttons in both states: "Bring to front" enabled and a Tab stop with the banner at the back, "Send to back" enabled with it at the front, and each one disabled in the other state with its reason as its accessible description ("This banner is already at the back." / "This banner is already in front."), read from the accessibility tree. The reason used to be a hover tooltip only; the buttons now also carry it as their description (`Button::accessibility_description`, the Studio transport's pattern), so a screen reader or a keyboard user reaches it without hovering.
+
+The Soundboard lines P341 and P342 wait for
+[#2679](https://github.com/TheOrcDev/videorc/issues/2679). The scene actions menu items (P468 to P475) follow the menu
+pattern: the arrow walk moves a menu container but the tree shows no highlighted item, so this sweep cannot confirm them;
+#2674's arrow-walk proof stands for those it ticked. Re-swept and still passing with a real Tab walk: every I18 line
+(the picker cards P303 P305 P307 P308 P490 P494 P496 and the eight text lines).
 
 ## Counts
 
