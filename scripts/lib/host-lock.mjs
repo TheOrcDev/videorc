@@ -362,14 +362,17 @@ export const DEFAULT_SENTINEL_REQUESTS_DIR = join(
  * when no cargo or rustc runs anywhere. A request whose pid is dead (a stale file) is ignored,
  * as is a missing folder (CI, another machine).
  */
+// `ps -o <field>=` for a pid: the trimmed output (empty when ps ran and knows no such process), or null when ps
+// itself is unavailable (Windows has none; a stripped PATH has none): then there is no extra information.
 const psField = (pid, field) => {
   try {
     return execFileSync('ps', ['-o', `${field}=`, '-p', String(pid)], {
       encoding: 'utf8',
-      timeout: 5000
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore']
     }).trim()
-  } catch {
-    return ''
+  } catch (error) {
+    return error?.code === 'ENOENT' || error?.code === 'EACCES' ? null : ''
   }
 }
 /**
@@ -378,11 +381,18 @@ const psField = (pid, field) => {
  * minutes) and for a pid the system has since given to an unrelated process. Both make a stale file
  * look like a live waiter and hold every build slot until the cap. EPERM still counts as alive.
  */
-export function sentinelPidAlive(pid, request = {}, { run = psField, isLive = live } = {}) {
+export function sentinelPidAlive(
+  pid,
+  request = {},
+  { run = psField, isLive = live, platform = process.platform } = {}
+) {
   if (!isLive(pid)) return false
+  // The zombie and recycled-pid checks are POSIX only: Windows has no ps, and there kill(pid, 0) is all there is.
+  if (platform === 'win32') return true
   const stat = run(pid, 'stat')
+  if (stat === null) return true // ps is unavailable: keep what kill(pid, 0) said
   if (stat === '' || stat.startsWith('Z')) return false // gone between the calls, or killed and not reaped
-  const started = Date.parse(run(pid, 'lstart'))
+  const started = Date.parse(run(pid, 'lstart') ?? '')
   const savedAt = Date.parse(request?.time)
   // The request file is saved after the process starts: a process that started later than the file's last
   // save (with a little slack) is another process that got the pid.

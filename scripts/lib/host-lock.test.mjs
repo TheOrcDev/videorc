@@ -570,3 +570,30 @@ test('lane builds do not yield to a waiting nightly request, only to lane reques
     rmSync(only, { recursive: true, force: true })
   }
 })
+
+test('without ps (Windows, a stripped PATH) a live pid stays a live sentinel waiter', () => {
+  const live = () => true
+  const request = { time: '2026-11-29T03:25:35+00:00' }
+  // ps unavailable: the runner reports null, which keeps what kill(pid, 0) said.
+  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: () => null }), true)
+  assert.equal(sentinelPidAlive(10, request, { isLive: () => false, run: () => null }), false)
+  // win32 never asks ps at all.
+  assert.equal(
+    sentinelPidAlive(10, request, {
+      isLive: live,
+      platform: 'win32',
+      run: () => assert.fail('ps must not run on Windows')
+    }),
+    true
+  )
+  // The real runner on this very process: with ps (POSIX) or without it (Windows, or an empty PATH here), a live
+  // pid is never called dead.
+  assert.equal(sentinelPidAlive(process.pid, {}, { isLive: live }), true)
+  const path = process.env.PATH
+  process.env.PATH = ''
+  try {
+    assert.equal(sentinelPidAlive(process.pid, {}, { isLive: live, platform: 'linux' }), true)
+  } finally {
+    process.env.PATH = path
+  }
+})
