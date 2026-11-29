@@ -530,8 +530,14 @@ impl ScenesSection {
                 .tooltip(tooltip(reason))
                 .into_any_element(),
             None => match privacy.accelerator.clone() {
+                // Keyed by the label: a tooltip already showing under the
+                // pointer is not rebuilt, so after the press it kept saying
+                // "Hide screen" while the button read "Show screen".
                 Some(accelerator) => div()
-                    .id("scene-hide-screen-tip")
+                    .id(SharedString::from(format!(
+                        "scene-hide-screen-tip-{}",
+                        privacy.action_label
+                    )))
                     .child(hide)
                     .tooltip(tooltip_with_accelerator(privacy.action_label, accelerator))
                     .into_any_element(),
