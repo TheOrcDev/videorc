@@ -1,0 +1,216 @@
+// The pure parts of the parity proof sweep (`pnpm proof:parity`, scripts/parity-proof.mjs): the quiet-Mac guard,
+// the accessibility-tree helpers, the verdict per parity line and the summary a PR can cite. Nothing here launches
+// an app or touches the disk beyond path checks, so it is all unit-tested (parity-proof.test.mjs).
+
+import { relative, resolve, isAbsolute } from 'node:path'
+
+/** The looks every state is shot in: the gallery's two plus dark with Increase Contrast forced in the app. */
+export const PROOF_LOOKS = Object.freeze(['dark', 'light', 'contrast'])
+
+/** `ui-appearance` params for a look. 'contrast' is dark with Increase Contrast forced, never the OS setting. */
+export function lookParams(look) {
+  if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
+  if (look === 'dark' || look === 'light') {
+    return { theme: look, increaseContrast: false, reduceMotion: null }
+  }
+  throw new Error(`Unknown look: ${look}`)
+}
+
+/** Records belong outside the repo: they hold shots of a real window and may hold personal window titles. */
+export function isInside(child, parent) {
+  const path = relative(resolve(parent), resolve(child))
+  return path === '' || (!path.startsWith('..') && !isAbsolute(path))
+}
+
+// -- The quiet-Mac guard ---------------------------------------------------------------------------------------
+
+/** Seconds since the last keyboard or mouse event from `ioreg -c IOHIDSystem` output, or null when unreadable. */
+export function parseHidIdleTime(text) {
+  const match = /"HIDIdleTime"\s*=\s*(\d+)/.exec(String(text ?? ''))
+  return match ? Number(match[1]) / 1e9 : null
+}
+
+/** An unreadable idle time counts as a person being there. */
+export function personIsPresent(idleSeconds, minIdleSeconds = 120) {
+  return !(Number.isFinite(idleSeconds) && idleSeconds >= minIdleSeconds)
+}
+
+/**
+ * Waits until nobody is at the machine (idle at least `minIdleSeconds`), polling `read`. Resolves true when it is
+ * quiet, false when `maxMs` of waiting ran out. It never takes focus itself: the caller acts only on true.
+ */
+export async function waitForQuiet({
+  read,
+  sleep,
+  log = () => {},
+  label = 'walk',
+  minIdleSeconds = 120,
+  maxMs = 30 * 60 * 1000,
+  pollMs = 15_000
+}) {
+  for (let waited = 0; waited <= maxMs; waited += pollMs) {
+    const idle = read()
+    if (!personIsPresent(idle, minIdleSeconds)) return true
+    if (waited % 60_000 === 0) {
+      const shown = Number.isFinite(idle) ? `${idle.toFixed(0)} s` : 'unknown'
+      log(
+        `${label}: a person may be at the machine (idle ${shown} < ${minIdleSeconds} s); not taking focus, waiting`
+      )
+    }
+    await sleep(pollMs)
+  }
+  return false
+}
+
+// -- Accessibility tree helpers ----------------------------------------------------------------------------------
+
+/** A node's accessible name: its label, or for static text (role `label`) its words in `value`. */
+export function nodeName(node) {
+  return String(
+    node?.label || (node?.role === 'label' ? node.value : '') || node?.name || node?.text || ''
+  )
+}
+
+/** Every node of a `ui-tree` answer, depth first, as { role, label, focus, focused, depth }. */
+export function collectNodes(tree) {
+  const out = []
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object') return
+    out.push({
+      role: node.role ?? '?',
+      label: nodeName(node),
+      focus: (node.actions ?? []).includes('focus'),
+      focused: node.focused === true,
+      depth
+    })
+    for (const child of node.children ?? []) walk(child, depth + 1)
+  }
+  walk(tree?.tree ?? tree, 0)
+  return out
+}
+
+/** The tree as indented text lines (the `<state>-tree.txt` record). */
+export function flatTree(tree) {
+  return collectNodes(tree).map(
+    (node) =>
+      `${'  '.repeat(node.depth)}${node.role}${node.label ? ` "${node.label}"` : ''}` +
+      `${node.focused ? ' [FOCUSED]' : ''}${node.focus ? ' [focus]' : ''}`
+  )
+}
+
+/** What a Tab walk calls a stop: `role label`. */
+export function stopName(node) {
+  return `${node.role} ${node.label}`.trim()
+}
+
+/** The focused non-window control of a tree, as a stop name, or '(none)'. */
+export function focusedStop(tree) {
+  const focused = collectNodes(tree).filter((node) => node.focused && node.role !== 'window')
+  return focused.map(stopName).join(' / ') || '(none)'
+}
+
+/**
+ * What Shift-Tab from the last stop must visit if it retraces the walk. A walk that cycled (shorter than the cap)
+ * ends back on its first stop, so the first step back is its last stop; one that did not cycle ends on its last.
+ */
+export function shiftTabExpectation(walk, steps, maxTabs) {
+  const cycled = walk.length < maxTabs
+  return cycled ? walk.toReversed().slice(0, steps) : walk.slice(-1 - steps, -1).toReversed()
+}
+
+// -- Verdicts ------------------------------------------------------------------------------------------------------
+
+const RECORD_SHOTS = Object.freeze(['dark', 'light', 'contrast'])
+
+/**
+ * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
+ * source, role: string|null }. `readState(id)` returns { nodes, result, shots, private } for a swept state (nodes
+ * from collectNodes, result the state's `-result.json`, shots { dark, light, contrast } booleans, private whether
+ * the state shows personal window titles). A control line passes with its name, the `focus` action and the three
+ * shots; a text line with a node carrying its words. The Tab column is separate: 'reached', 'not reached', 'skipped',
+ * 'UNPROVEN' (a walk ran and focus never moved) or 'not run'; only 'not reached' fails a line.
+ */
+export function buildVerdicts({ rows, readState }) {
+  return rows.map((spec) => {
+    const rx = new RegExp(spec.label)
+    let found = null
+    for (const id of spec.states) {
+      const state = readState(id)
+      const node = state?.nodes?.find(
+        (candidate) => rx.test(candidate.label) && (!spec.role || candidate.role === spec.role)
+      )
+      if (node) {
+        found = { id, node, state }
+        break
+      }
+    }
+    const id = found?.id ?? spec.states[0]
+    const state = found?.state ?? readState(id) ?? {}
+    const result = state.result ?? {}
+    const reasons = []
+    const missingShots = RECORD_SHOTS.filter((look) => !state.shots?.[look])
+    if (missingShots.length > 0) reasons.push(`missing shot: ${missingShots.join(', ')}`)
+    if (result.error) {
+      reasons.push(
+        `state not reached${state.private ? '' : `: ${String(result.error).slice(0, 80)}`}`
+      )
+    }
+    if (!found) reasons.push('no node with this name in the tree')
+    else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
+
+    let tab = 'n/a'
+    if (spec.kind === 'control') {
+      const walk = result.tabWalk
+      if (result.tabWalkSkipped) tab = 'skipped'
+      else if (!Array.isArray(walk)) tab = 'not run'
+      else if (walk.length < 2 || (walk.length === 1 && walk[0] === '(none)')) tab = 'UNPROVEN'
+      else if (found && walk.some((stop) => stop.includes(found.node.label))) tab = 'reached'
+      else tab = 'not reached'
+      if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
+    }
+    const pass = reasons.length === 0
+    const tabNote = tab === 'reached' || tab === 'n/a' ? '' : ` (Tab ${tab})`
+    return {
+      row: spec.row,
+      title: spec.title,
+      kind: spec.kind,
+      state: id,
+      tab,
+      node: found
+        ? state.private
+          ? `${found.node.role} (name checked, not quoted: private state)`
+          : `${found.node.role} "${found.node.label}"`
+        : '(none)',
+      shots: missingShots.length === 0,
+      verdict: pass ? `PASS${tabNote}` : 'FAIL',
+      pass,
+      why: reasons.join('; ') || 'ok'
+    }
+  })
+}
+
+/** The summary a PR can cite: the header says what a pass means, then one table row per line. */
+export function renderSummary({ title, verdicts, runName, build }) {
+  const pass = verdicts.filter((verdict) => verdict.pass)
+  const lines = [
+    `# ${title}`,
+    '',
+    `Run \`${runName}\`${build ? ` on build \`${build}\`` : ''}. Per line: dark, light and Increase Contrast window shots of the`,
+    'state, the accessible name, the `focus` action and, where a walk ran, the Tab column.',
+    '**"Accessible name" is the label the app puts in its accessibility tree (`ui-tree`), the data a screen reader reads;',
+    'it is not a listening test.** A control line passes with name, `focus` action and the three shots; a text line with a',
+    'node carrying its words. The Tab column is only claimed when a real walk reached the control; "UNPROVEN" means a walk',
+    'ran and focus never moved, "not run" means no walk was asked for. States that show personal window titles are cited by',
+    'name only: their records live in a private folder and are deleted once this summary is written.',
+    '',
+    `PASS ${pass.length} / FAIL ${verdicts.length - pass.length} of ${verdicts.length}.`,
+    '',
+    '| Row | Control | Kind | State | Tab | Tree node | 3 shots | Verdict | Why |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    ...verdicts.map(
+      (v) =>
+        `| ${v.row} | ${v.title} | ${v.kind} | ${v.state} | ${v.tab} | ${v.node} | ${v.shots ? 'yes' : 'no'} | ${v.verdict} | ${v.why} |`
+    )
+  ]
+  return `${lines.join('\n')}\n`
+}
