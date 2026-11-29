@@ -13,6 +13,7 @@ const menu = (item) => [
   { group: [{ click: { name: 'Actions for Demo' } }, { click: { name: item, role: 'menu-item' } }] }
 ]
 const chip = (name) => [{ click: { name } }]
+const sw = (name) => ({ click: { name, role: 'switch' } })
 export const SCENARIOS = [
   // Studio page states
   { id: 'studio-idle', steps: [], close: esc },
@@ -67,6 +68,69 @@ export const SCENARIOS = [
   { id: 'sc-overlay-captions', open: sceneTab, steps: chip('Select Captions, off'), close: [] },
   { id: 'sc-overlay-avatar', open: sceneTab, steps: chip('Select Avatar, off'), close: [] },
   { id: 'sc-overlay-chat', open: sceneTab, steps: chip('Select Chat, off'), close: [] },
+  // C5 follow-up: the states that show the rest of five lines the first sweep showed in part.
+  // P515: a chip says which output shows the item (stream only / recording only), or that a selected banner is hidden.
+  {
+    id: 'sc-chip-stream-only',
+    open: sceneTab,
+    steps: [{ click: { name: 'Select Highlight' } }, sw('Show in recording')],
+    close: [sw('Show in recording')]
+  },
+  {
+    id: 'sc-chip-recording-only',
+    open: sceneTab,
+    steps: [{ click: { name: 'Select Highlight' } }, sw('Show on stream')],
+    close: [sw('Show on stream')]
+  },
+  {
+    id: 'sc-chip-hidden',
+    open: sceneTab,
+    steps: [
+      { click: { name: 'Select banner-lower-third' } },
+      { click: { name: 'Hide', role: 'button' } }
+    ],
+    close: [{ click: { name: 'Show', role: 'button' }, opt: true }]
+  },
+  // P540: the live preview docked here, so the stage offers "Pop out" (the first sweep saw only "Show preview here").
+  {
+    id: 'sc-preview-docked',
+    open: sceneTab,
+    steps: [lower, { click: { name: 'Show preview here' } }],
+    close: [{ cmd: ['preview-toggle-open'] }]
+  },
+  // P607: the banner at the front, so "Send to back" is the enabled one and "Bring to front" is disabled.
+  {
+    id: 'sc-banner-front',
+    open: sceneTab,
+    steps: [
+      { click: { name: 'Select banner-lower-third' } },
+      { click: { name: 'Bring to front' } }
+    ],
+    close: []
+  },
+  // P608: the Timing section open and its "Hide after" list open. The select closes its own combo node when it opens,
+  // so the driver's last wait on it is optional.
+  {
+    id: 'sc-timing-open',
+    open: sceneTab,
+    steps: [
+      { click: { name: 'Select banner-lower-third' } },
+      { click: { name: 'Timing', role: 'button' } },
+      { click: { name: 'Hide after', role: 'combo-box' }, opt: true }
+    ],
+    close: esc
+  },
+  // P595: a vertical stream armed (the gallery seam), the overlays on Vertical, an overlay selected.
+  {
+    id: 'sc-vertical-snap',
+    open: sceneTab,
+    steps: [
+      { cmd: ['gallery-seed-vertical-stream', { on: true }], wait: 1500 },
+      { click: { name: 'Vertical', role: 'radio-button' }, opt: true },
+      { click: { name: 'Select Highlight' } }
+    ],
+    close: [{ cmd: ['gallery-seed-vertical-stream', { on: false }], wait: 1500 }]
+  },
   // The Scene actions menu, walked with arrows (WAI-ARIA menu pattern).
   {
     id: 'sc-menu-walk',
@@ -519,6 +583,71 @@ export const ROWS = [
     label: '^Timing$',
     role: 'button'
   },
+  // The rest of P515, P540, P595, P607 and P608 (their first rows above show one part each).
+  {
+    row: 'P515',
+    title: 'Chip badge "Stream only": the state word in the chip name',
+    kind: 'control',
+    states: ['sc-chip-stream-only'],
+    label: '^Select Highlight, stream only$',
+    role: 'button'
+  },
+  {
+    row: 'P515',
+    title: 'Chip badge "Recording only": the state word in the chip name',
+    kind: 'control',
+    states: ['sc-chip-recording-only'],
+    label: '^Select Highlight, recording only$',
+    role: 'button'
+  },
+  {
+    row: 'P515',
+    title: 'Chip badge "Hidden": a selected banner that is hidden',
+    kind: 'control',
+    states: ['sc-chip-hidden'],
+    label: '^Select banner-lower-third, hidden$',
+    role: 'button'
+  },
+  {
+    row: 'P540',
+    title: '"Pop out" (the live preview is docked here)',
+    kind: 'control',
+    states: ['sc-preview-docked'],
+    label: '^Pop out$',
+    role: 'button'
+  },
+  {
+    row: 'P595',
+    title: '"Snap on the vertical stream": a placement button in the vertical view',
+    kind: 'control',
+    states: ['sc-vertical-snap'],
+    label: '^Top left$',
+    role: 'button'
+  },
+  {
+    row: 'P607',
+    title: 'Banner order: "Send to back" (the banner is at the front)',
+    kind: 'control',
+    states: ['sc-banner-front'],
+    label: '^Send to back$',
+    role: 'button'
+  },
+  {
+    row: 'P607',
+    title: 'Banner order: "Bring to front" present and disabled at the front',
+    kind: 'text',
+    states: ['sc-banner-front'],
+    label: '^Bring to front$',
+    role: 'button'
+  },
+  ...['Off', '10 s', '30 s', '1 min', '5 min'].map((word) => ({
+    row: 'P608',
+    title: `"Hide after" list: ${word}`,
+    kind: 'text',
+    states: ['sc-timing-open'],
+    label: `^${word}$`,
+    role: 'list-box-option'
+  })),
   {
     row: 'P625',
     title: 'Studio Scenes section: "Edit scene"',

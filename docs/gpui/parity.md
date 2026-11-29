@@ -82,9 +82,21 @@ listening test), the `focus` action and a real Tab walk with injected keys. 12 S
 P549, P550, P555, P589, P592, P593, P594, P597 and P625. Each has its words and name in the tree and is a Tab stop; Shift-Tab
 retraced every walk. Behavior (for example Enter or Escape in the position inputs) is not part of this proof.
 
-Left unticked on purpose, because the sweep showed only part of the line: P515 (only the "off" chips), P540 (only
-"Show preview here"), P595 (not the vertical stream's placement), P607 (only "Bring to front" is enabled) and P608 (the
-"Timing" toggle, not what is inside it). The Soundboard lines P341 and P342 wait for
+Four of the five lines the first sweep left unticked are now ticked on macOS (P515, P540, P595, P608), each by a second
+sweep that shows the part the first one did not: P515's other three chip words ("Select Highlight, stream only",
+"Select Highlight, recording only", and a selected banner that is hidden, "Select banner-lower-third, hidden"); P540's
+"Pop out" once the preview is docked; P595's "Snap on the vertical stream" row, with a vertical stream armed and the overlays
+on Vertical, whose placement buttons are named and are Tab stops (the label's words are in the three window shots, not in
+the tree: a plain text label is not a node); and P608's open "Timing" section with its "Hide after" list showing Off, 10 s,
+30 s, 1 min and 5 min. The states come from the sweep's own scenarios (`scripts/lib/parity-proof-rows.mjs`), and the
+vertical stream is armed with the existing `gallery-seed-vertical-stream` seam. Run on the sentinel build `0327d42bc`,
+`--keywalk`, dark, light and Increase Contrast; the five lines' 17 rows all passed.
+
+**P607 stays unticked.** The sweep now shows both buttons of "Order" ("Send to back" enabled and a Tab stop once the banner
+is at the front, "Bring to front" present and disabled), but not the reason the line promises ("already at the front" or
+"at the back"): it is a hover tooltip, which the accessibility tree does not carry and the driver cannot hover to shoot. It
+needs either the reason exposed as the disabled button's description or a hover seam; that is a gap to fix, not a proof gap.
+The Soundboard lines P341 and P342 wait for
 [#2679](https://github.com/TheOrcDev/videorc/issues/2679). The scene actions menu items (P468 to P475) follow the menu
 pattern: the arrow walk moves a menu container but the tree shows no highlighted item, so this sweep cannot confirm them;
 #2674's arrow-walk proof stands for those it ticked. Re-swept and still passing with a real Tab walk: every I18 line
@@ -798,7 +810,7 @@ until the runtime, visual and accessibility checks above can run.
 | P512 | Canvas description | "Changes save to “{scene}”…" or "Drag sources and overlays into place." | `renderer/components/tabs/layout-tab.tsx:819-821` | [x] | [ ] | [ ] |
 | P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [ ] | [ ] | [ ] |
 | P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [x] | [ ] | [ ] |
-| P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [ ] | [ ] | [ ] |
+| P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [x] | [ ] | [ ] |
 | P516 | Click a source on the canvas | Selects it and turns on edit mode | `renderer/components/scene/scene-stage.tsx:1205-1213; renderer/components/tabs/layout-tab.tsx:1104-1111` | [ ] | [ ] | [ ] |
 | P517 | Drag a source (move) | Moves the source box; commits on release | `renderer/components/scene/scene-stage.tsx:727-797, 913-961` | [ ] | [ ] | [ ] |
 | P518 | Resize handles ("Resize {id}") | 8 handles resize the selected box | `renderer/components/scene/scene-stage.tsx:1615-1706` | [ ] | [ ] | [ ] |
@@ -823,7 +835,7 @@ until the runtime, visual and accessibility checks above can run.
 | P537 | Redo | Not implemented (⇧⌘Z is explicitly not handled) *(n/a)* | `renderer/lib/layout-undo-shortcut.ts:8` | n/a | n/a | n/a |
 | P538 | "Make freeform" button | Shown after grabbing a box a preset owns; enters Freeform | `renderer/components/scene/scene-stage.tsx:737, 1570-1574` | [ ] | [ ] | [ ] |
 | P539 | "Snap" toggle | Turns snapping on or off in Freeform (off by default) | `renderer/components/scene/scene-stage.tsx:426-427, 1575-1587` | [x] | [ ] | [ ] |
-| P540 | "Pop out" / "Show preview here" | Floats or docks the live preview *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1591-1602` | [ ] | n/a | [ ] |
+| P540 | "Pop out" / "Show preview here" | Floats or docks the live preview *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1591-1602` | [x] | n/a | [ ] |
 | P541 | "Open Preview" / "Close Preview" | Plain preview window toggle *(Windows (and when the live canvas is unsupported))* | `renderer/components/scene/scene-stage.tsx:1603-1607` | [ ] | [ ] | [ ] |
 | P542 | Live placement hint "Changes apply to your stream when you let go." | Shown while recording or live | `renderer/components/tabs/layout-tab.tsx:164, 207` | [ ] | [ ] | [ ] |
 
@@ -898,7 +910,7 @@ until the runtime, visual and accessibility checks above can run.
 | P592 | "Show on stream" switch | Overlay on the stream | `renderer/components/tabs/layout-tab.tsx:1909-1919` | [x] | [ ] | [ ] |
 | P593 | "Show in recording" switch | Overlay in the recording | `renderer/components/tabs/layout-tab.tsx:1920-1930` | [x] | [ ] | [ ] |
 | P594 | Captions row "Live captions" (Off / On…) → Captions | Opens the Captions page | `renderer/components/tabs/layout-tab.tsx:1938-1961` | [x] | [ ] | [ ] |
-| P595 | "Snap to" / "Snap on the vertical stream": "Top left", "Top right", "Bottom left", "Bottom right", "Bottom center" | One-shot overlay placement | `renderer/components/tabs/layout-tab.tsx:1877-1889; renderer/lib/overlay-layout.ts:54-60` | [ ] | [ ] | [ ] |
+| P595 | "Snap to" / "Snap on the vertical stream": "Top left", "Top right", "Bottom left", "Bottom right", "Bottom center" | One-shot overlay placement | `renderer/components/tabs/layout-tab.tsx:1877-1889; renderer/lib/overlay-layout.ts:54-60` | [x] | [ ] | [ ] |
 
 ### Scene ⌘3: Banners (components/scene/banner-inspector.tsx, banners-section.tsx, banner-*)
 
@@ -916,7 +928,7 @@ until the runtime, visual and accessibility checks above can run.
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [ ] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [ ] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [ ] | [ ] | [ ] |
-| P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [ ] | [ ] | [ ] |
+| P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [x] | [ ] | [ ] |
 | P609 | "Show every" (Off, 5/10/15/30 min) + "Repeats only while you're recording or live." | Repeat timer | `renderer/components/scene/banner-inspector.tsx:542-571; renderer/lib/banner-timing.ts:16-19` | [ ] | [ ] | [ ] |
 | P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [x] | [ ] | [ ] |
 | P611 | (Images page) "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106-135` | [ ] | [ ] | [ ] |
