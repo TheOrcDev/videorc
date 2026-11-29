@@ -169,7 +169,7 @@ pub struct Preview {
     frame: Option<frame::PreviewFrame>,
     /// The output's size (`captureConfig.video`): the floating window keeps
     /// its aspect, so a vertical preset makes it portrait.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     output: (u32, u32),
     /// Close Preview, or its window closed by hand (P131): no window and no
     /// docked video; the Studio says so and offers both places to open it.
@@ -1604,7 +1604,7 @@ fn check_holds_preview(snapshot: &videorc_app_core::StudioSnapshot) -> bool {
 }
 
 /// The output's size (`captureConfig.video`'s width and height).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn output_size(snapshot: &videorc_app_core::StudioSnapshot) -> (u32, u32) {
     let video = videorc_app_core::livestream::plan::recording_video(&snapshot.settings.capture_doc);
     (video.width, video.height)

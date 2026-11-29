@@ -56,6 +56,11 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 /// Which store the writer reads each tick (the virtual camera's picker).
 pub type StorePicker = Box<dyn FnMut() -> Option<CompositorFrameStore> + Send>;
 
+/// The scene revision a program frame (by its sequence) was drawn from, read
+/// from the compositor's frame evidence; `None` when it is not known (a
+/// playback ring, an evidence entry already dropped).
+pub type SceneOfFrame = Box<dyn FnMut(u64) -> Option<u64> + Send>;
+
 /// Counters the status reads; the thread writes them.
 #[derive(Debug, Default)]
 struct Counters {
@@ -173,8 +178,9 @@ impl PreviewCpuRingService {
         owner: u64,
         pixel_demand: PixelDemand,
         picker: StorePicker,
+        scene_of: SceneOfFrame,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, Some(pixel_demand), picker)
+        self.open_with(owner, Some(pixel_demand), picker, Some(scene_of))
     }
 
     /// [`Self::open`] for a ring whose frames come from a store something
@@ -185,7 +191,7 @@ impl PreviewCpuRingService {
         owner: u64,
         picker: StorePicker,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, None, picker)
+        self.open_with(owner, None, picker, None)
     }
 
     fn open_with(
@@ -193,6 +199,7 @@ impl PreviewCpuRingService {
         owner: u64,
         pixel_demand: Option<PixelDemand>,
         picker: StorePicker,
+        scene_of: Option<SceneOfFrame>,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         {
             let mut current = self
@@ -222,7 +229,7 @@ impl PreviewCpuRingService {
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("videorc-preview-ring".to_string())
-            .spawn(move || Writer::new(thread_shared, picker).run())
+            .spawn(move || Writer::new(thread_shared, picker, scene_of).run())
             .map_err(|error| {
                 *self
                     .owner
@@ -338,7 +345,16 @@ pub async fn open(
             crate::compositor::preview_frame_lease::presented_frame_store(&compositor)
         })
     });
-    state.preview_cpu_ring.open(owner, pixel_demand, picker)
+    let evidence_compositor = state.compositor.clone();
+    let scene_of: SceneOfFrame = Box::new(move |sequence| {
+        evidence_compositor
+            .try_lock()
+            .ok()
+            .and_then(|compositor| compositor.scene_revision_of_frame(sequence))
+    });
+    state
+        .preview_cpu_ring
+        .open(owner, pixel_demand, picker, scene_of)
 }
 
 /// The compositor's tick, after a publish.
@@ -408,6 +424,7 @@ pub(crate) async fn handle_preview_cpu_ring_control(
 struct Writer {
     shared: Arc<Shared>,
     picker: StorePicker,
+    scene_of: Option<SceneOfFrame>,
     last_store: Option<CompositorFrameStore>,
     last_sequence: Option<u64>,
     ring: Option<RingWriter>,
@@ -423,10 +440,11 @@ struct Writer {
 const RETIRED_GRACE: Duration = Duration::from_secs(3);
 
 impl Writer {
-    fn new(shared: Arc<Shared>, picker: StorePicker) -> Self {
+    fn new(shared: Arc<Shared>, picker: StorePicker, scene_of: Option<SceneOfFrame>) -> Self {
         Self {
             shared,
             picker,
+            scene_of,
             last_store: None,
             last_sequence: None,
             ring: None,
@@ -521,7 +539,11 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        slot.publish(frame.sequence, captured_at_micros);
+        let scene_revision = self
+            .scene_of
+            .as_mut()
+            .and_then(|scene_of| scene_of(frame.sequence));
+        slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
         counters
@@ -1137,6 +1159,8 @@ mod tests {
                 7,
                 demand.clone(),
                 Box::new(move || Some(picker_store.clone())),
+                // Frame 1 was drawn from scene 5000, frame 2 from none known.
+                Box::new(|sequence| (sequence == 1).then_some(5000)),
             )
             .unwrap();
         assert!(status.open);
@@ -1166,6 +1190,7 @@ mod tests {
         {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 1);
+            assert_eq!(leased.scene_revision, Some(5000));
             // Y=U=V=128 is mid grey in video range: 1.1644*112 = 130.4.
             assert_eq!(&leased.pixels()[..4], &[130, 130, 130, 255]);
         }
@@ -1179,6 +1204,7 @@ mod tests {
         {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 2);
+            assert_eq!(leased.scene_revision, None);
             // Y=U=V=16: black luma, chroma at -112 each: G = 0.2132*112 +
             // 0.5329*112 = 83.6 (the float reference rounds to 84).
             assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
@@ -1200,7 +1226,7 @@ mod tests {
         let other = Arc::new(PixelDemand::new());
         assert!(
             service
-                .open(8, (*other).clone(), Box::new(|| None))
+                .open(8, (*other).clone(), Box::new(|| None), Box::new(|_| None))
                 .is_err()
         );
         drop(owner);

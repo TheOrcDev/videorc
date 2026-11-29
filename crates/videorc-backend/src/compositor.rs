@@ -5366,6 +5366,19 @@ pub(crate) fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
     rgb
 }
 
+impl CompositorRuntime {
+    /// The scene revision the program frame with this sequence was drawn from
+    /// (the CPU preview ring stamps it on the frame it publishes), while its
+    /// evidence is still kept.
+    pub(crate) fn scene_revision_of_frame(&self, sequence: u64) -> Option<u64> {
+        self.frame_evidence
+            .iter()
+            .rev()
+            .find(|evidence| evidence.sequence == sequence)
+            .and_then(|evidence| evidence.scene_revision)
+    }
+}
+
 pub async fn compositor_latest_frame_evidence(state: &AppState) -> Option<CompositorFrameEvidence> {
     state.compositor.lock().await.frame_evidence.back().copied()
 }
