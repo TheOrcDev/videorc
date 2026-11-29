@@ -370,6 +370,12 @@ export function talkShowRoomOptions(): RoomOptions {
  * named. An older guest page reads `onStage` and ignores the rest. */
 /** Plan 251: with two screens up, `screens` names both and `screen` stays the
  * first, which is all an older guest page reads. */
+/** Who gets the stage on the guest page's topic: everyone but the runner
+ * and the recorder (program pages read the stage from the cloud). */
+export function needsStage(identity: string): boolean {
+  return !isRunnerIdentity(identity) && !isRecorderIdentity(identity)
+}
+
 export function stageMessage(
   onStage: readonly string[],
   screen: string | null | readonly string[] = null,
@@ -1459,10 +1465,15 @@ export class TalkShowRoomClient {
       .on(RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
         this.#applySubscriptions()
         // A guest who just joined needs the stage (data is not replayed).
-        if (!isRunnerIdentity(participant.identity) && !isRecorderIdentity(participant.identity)) {
-          void this.sendStage(this.#lastStage, this.#lastScreen)
-        }
+        if (needsStage(participant.identity)) void this.sendStage(this.#lastStage, this.#lastScreen)
         this.#publish()
+      })
+      // ...and again once it can take data. A guest whose connection is
+      // still setting up when it joins (slow networks; seconds) drops a
+      // stage sent at its join, and then neither sees nor hears the other
+      // guests until the stage changes again.
+      .on(RoomEvent.ParticipantActive, (participant: Participant) => {
+        if (needsStage(participant.identity)) void this.sendStage(this.#lastStage, this.#lastScreen)
       })
       .on(RoomEvent.ParticipantDisconnected, (participant) => {
         this.#latency.left(participant.identity)
