@@ -358,7 +358,7 @@ export const DEFAULT_SENTINEL_REQUESTS_DIR = join(
   'cloud-test/reports/2026-11-23-plan-260/sentinel/backend-requests'
 )
 /**
- * Live pids of backend-test requests that wait for the exclusive admission, which starts only
+ * Live pids of lane backend-test requests that wait for the exclusive admission, which starts only
  * when no cargo or rustc runs anywhere. A request whose pid is dead (a stale file) is ignored,
  * as is a missing folder (CI, another machine).
  */
@@ -407,6 +407,9 @@ export function readSentinelWaiters({
     try {
       const request = JSON.parse(readFile(join(dir, name)))
       const pid = Number(request?.pid)
+      // The nightly suite waits for a quiet Mac on its own terms: lane builds never yield to it (a nightly that
+      // waits for a gap would otherwise stall the whole night shift). Lane requests still win.
+      if (String(request?.id ?? name).startsWith('nightly-')) continue
       if (
         request?.status === 'waiting-for-exclusive-admission' &&
         Number.isInteger(pid) &&
