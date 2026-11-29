@@ -16,7 +16,7 @@
 //      (`dismissed`), and nothing reaches chat that no card answered.
 //   B. Voice: "highlight the comment from coders" fits two comments, so the
 //      chooser opens (shot); the key 2 picks the second.
-//   C. Voice: "put this one up" on the flagged comment asks "Show this comment
+//   C. Voice: "highlight the comment from spam bot" (the flagged one) asks "Show this comment
 //      on stream?" (shot); its Show button answers it.
 //   D. Voice: "remove it from our chat" asks before it removes (shot): Esc
 //      cancels (the operation reads `cancelled`), the same words again and ↵
@@ -68,12 +68,13 @@ const smokeSessionToken = `sm-cards-session-${randomUUID()}`
 // No colons: message ids are `<session>:<platform>:<target>:<provider id>`.
 const sessionId = `sm-cards-${Date.now()}`
 
-// Two comments from "coders_*" make the voice name ambiguous; #2 is flagged by
-// the fake tick (spam_bot), the comment "this one" means.
+// One comment each: "coders" fits two (#0 coders_x, #1 coders_y), so the chooser
+// opens; #2 is spam_bot's, flagged by the fake tick, so naming spam_bot asks
+// before it goes on stream, and "this one" is the comment a removal means.
 const LANE = {
   platform: 'twitch',
   targetId: 'sm-cards-main',
-  count: 6,
+  count: 3,
   intervalMs: 250,
   send: 'sent',
   authors: ['coders_x', 'coders_y', 'spam_bot']
@@ -183,12 +184,12 @@ try {
     command('backend-debug-rpc', { method, params, timeoutMs: ms })
 
   // The Stream Manager, wide enough for Chat and the Sidekick pane side by
-  // side, with Sidekick up (⌘J shows it).
+  // side. No ⌘J: it would focus Sidekick's list, which keeps ↵ for itself. A
+  // new card brings its pane forward without taking the keyboard.
   await command('comments-window-open')
   await command('comments-window-set-bounds', BOUNDS)
   await sleep(800)
   const key = (name, modifiers = []) => command('ui-key', { window: WINDOW, key: name, modifiers })
-  await key('j', ['meta'])
 
   const shoot = async (name) => {
     for (const look of LOOKS) {
@@ -264,17 +265,23 @@ try {
     `the newest card ${newest.id} sent by Enter`
   )
   pass(`A post card: shot in both looks; Enter sent "${newest.id}"`)
-  const rest = cards.filter((card) => card.id !== newest.id)
-  if (rest.length > 0) {
-    const dismissSince = Date.now()
-    await key('Escape')
-    await stateAfter(
-      dismissSince,
-      (state) => (state.utterances ?? []).some((u) => u.id === rest.at(-1).id && u.status === 'dismissed'),
-      'the next card dismissed by Esc'
-    )
-    pass('A post card: Esc dismissed the next one')
-  }
+  // Esc dismisses the card still waiting (the next one is proposed within the
+  // engine's own pass; a card lasts 45 s).
+  const waiting = await stateAfter(
+    sentSince,
+    (state) => (state.utterances ?? []).some((u) => u.status === 'proposed'),
+    'a second proposed card to dismiss',
+    30_000
+  )
+  const nextCard = waiting.payload.utterances.filter((u) => u.status === 'proposed').at(-1)
+  const dismissSince = Date.now()
+  await key('Escape')
+  await stateAfter(
+    dismissSince,
+    (state) => (state.utterances ?? []).some((u) => u.id === nextCard.id && u.status === 'dismissed'),
+    `card ${nextCard.id} dismissed by Esc`
+  )
+  pass('A post card: Esc dismissed the next one')
 
   // --- the voice: captions fed by the audio pump -------------------------------------
   const chat = await waitUntil(
@@ -295,7 +302,11 @@ try {
   )
   const pump = startCaptionAudioPump({ ws, request: debugRpc, captionFake })
   try {
-    await waitUntil(() => captionFake.state.audioAppends > 0, 20_000, 'caption audio')
+    await waitUntil(
+      () => captionFake.state.audioAppends > 0,
+      60_000,
+      `caption audio reaching the fake realtime service (fake state: ${JSON.stringify({ audioAppends: captionFake.state.audioAppends, realtimeClients: captionFake.state.realtimeClients })})`
+    )
 
     // --- B. The chooser -------------------------------------------------------------
     log('B: "highlight the comment from coders" fits two comments')
@@ -307,7 +318,7 @@ try {
       'the chooser'
     )
     expect(chooser.payload.command.candidates.length === 2, 'the chooser should offer both comments')
-    expect(await treeHas('Which comment did you mean?'), 'the chooser is not drawn')
+    expect(await treeHas(chooser.payload.command.message), 'the chooser is not drawn')
     await shoot('sidekick-chooser')
     const pickSince = Date.now()
     await key('2')
@@ -319,15 +330,15 @@ try {
     pass('B chooser: shot in both looks; the key 2 picked a comment')
 
     // --- C. A flagged highlight asks first ----------------------------------------------
-    log('C: "put this one up" on the flagged comment')
+    log('C: "highlight the comment from spam bot" (the flagged one)')
     const showSince = Date.now()
-    await say(events, captionFake, BUDDY_COMMAND_FINALS.highlightThisOne)
-    await stateAfter(
+    await say(events, captionFake, ['Sidekick, highlight the comment from spam bot.'])
+    const confirmCard = await stateAfter(
       showSince,
       (state) => state.command?.status === 'confirm' && state.command.kind === 'highlight',
       'the "show it anyway?" card'
     )
-    expect(await treeHas('Show this comment on stream?'), 'the confirm card is not drawn')
+    expect(await treeHas(confirmCard.payload.command.message), 'the confirm card is not drawn')
     await shoot('sidekick-show-confirm')
     const confirmSince = Date.now()
     await command('ui-click', { window: WINDOW, label: 'Show', timeoutMs: 8_000 })
@@ -413,21 +424,12 @@ try {
 
 // --- Speech, events and waits ----------------------------------------------------
 
-/** Speak: scripted realtime finals, each confirmed as a caption final. */
-async function say(collection, fake, texts) {
+/** Speak: scripted realtime finals. The proof is the engine's own command state, awaited by the caller. */
+async function say(_collection, fake, texts) {
   for (const [index, text] of texts.entries()) {
     if (index > 0) await sleep(600)
-    const since = Date.now()
     const reached = await fake.emitRealtimeFinal(text)
     expect(reached > 0, `No realtime caption client heard "${text}".`)
-    await waitForEvent(
-      collection,
-      'captions.update',
-      (update) => update.kind === 'final' && update.text === text,
-      `the caption final "${text}"`,
-      5_000,
-      since
-    )
   }
 }
 

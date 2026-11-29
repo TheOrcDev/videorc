@@ -269,13 +269,17 @@ impl SidekickPane {
                             .on_click(move |_, _, cx| cx.open_url(&url)),
                     );
                 }
-                body.child(div().flex_none().p(px(8.)).child(alert))
+                body.overflow_y_scroll()
+                    .child(div().flex_none().p(px(8.)).child(alert))
                     .children(welcome_back)
                     .into_any_element()
             }
             // The whole cloud-AI disclosure and an action that opens the
             // consent dialog. Nothing is granted by this click.
+            // The pane scrolls when it is short, as Electron's does: the
+            // notice never paints over the talk footer.
             PaneMode::Consent => body
+                .overflow_y_scroll()
                 .child(
                     div()
                         .flex_none()
@@ -285,7 +289,10 @@ impl SidekickPane {
                 .children(welcome_back)
                 .into_any_element(),
             // Sidekick Live off: the header's switch already says so.
-            PaneMode::Disabled => body.children(welcome_back).into_any_element(),
+            PaneMode::Disabled => body
+                .overflow_y_scroll()
+                .children(welcome_back)
+                .into_any_element(),
             PaneMode::Live => self.live_body(body, welcome_back, now, window, t, cx),
         })
     }
