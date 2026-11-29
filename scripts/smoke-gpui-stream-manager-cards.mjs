@@ -83,7 +83,8 @@ const LANE = {
 const startedAt = Date.now()
 const results = []
 const shots = []
-const log = (label) => console.log(`[sm-cards +${((Date.now() - startedAt) / 1000).toFixed(1)}s] ${label}`)
+const log = (label) =>
+  console.log(`[sm-cards +${((Date.now() - startedAt) / 1000).toFixed(1)}s] ${label}`)
 const pass = (label) => {
   results.push(label)
   log(`PASS ${label}`)
@@ -100,7 +101,8 @@ let lock = null
 let exitCode = 1
 
 try {
-  if (!smokeAppIsGpui()) throw new Error('smoke:gpui-stream-manager-cards requires VIDEORC_APP=gpui.')
+  if (!smokeAppIsGpui())
+    throw new Error('smoke:gpui-stream-manager-cards requires VIDEORC_APP=gpui.')
   if (process.platform !== 'darwin') {
     console.log('SKIP: the window shots need macOS window capture (#2142).')
     process.exit(0)
@@ -114,7 +116,12 @@ try {
   )
   chmodSync(secretsPath, 0o600)
 
-  fakeCohost = await startFakeCohostService({ smokeSessionToken, flagMarker: FLAG_MARKER })
+  fakeCohost = await startFakeCohostService({
+    smokeSessionToken,
+    flagMarker: FLAG_MARKER,
+    // High: a voice highlight of the flagged comment asks "show it anyway?".
+    flagSeverity: 'high'
+  })
   captionFake = await startFakeCaptionService({
     smokeSessionToken,
     smokeRealtimeToken: `sm-cards-realtime-${randomUUID()}`,
@@ -155,7 +162,10 @@ try {
     VIDEORC_SECRETS_PATH: secretsPath,
     VIDEORC_DATABASE_PATH: join(appDataDir, 'videorc.sqlite3')
   }
-  const prebuildFailure = await prebuildDevBackend({ env: { ...process.env, ...appEnv }, onLine: log })
+  const prebuildFailure = await prebuildDevBackend({
+    env: { ...process.env, ...appEnv },
+    onLine: log
+  })
   if (prebuildFailure) throw new Error(prebuildFailure)
   // Built; from here the run drives the app, and only one such run at a time.
   lock = await requireAppRunLock({
@@ -261,7 +271,10 @@ try {
   )
   const cards = proposed.payload.utterances.filter((utterance) => utterance.status === 'proposed')
   expect(cards.length >= 1, 'no proposed card')
-  expect(await treeHas('Greeting · posts as you · to Twitch'), 'the card is not drawn in the Stream Manager')
+  expect(
+    await treeHas('Greeting · posts as you · to Twitch'),
+    'the card is not drawn in the Stream Manager'
+  )
   await shoot('sidekick-post-card')
   // ↵ sends the newest card (a newer one may have arrived since the state
   // above: read the latest at the press); the engine says so, and only then.
@@ -288,12 +301,14 @@ try {
   )
   // Esc goes to the NEWEST proposed card (as Electron's keys do), and a newer
   // one may have arrived since the state above: read the latest at the press.
-  const nextCard = newestProposed() ?? waiting.payload.utterances.filter((u) => u.status === 'proposed').at(-1)
+  const nextCard =
+    newestProposed() ?? waiting.payload.utterances.filter((u) => u.status === 'proposed').at(-1)
   const dismissSince = Date.now()
   await key('Escape')
   await stateAfter(
     dismissSince,
-    (state) => (state.utterances ?? []).some((u) => u.id === nextCard.id && u.status === 'dismissed'),
+    (state) =>
+      (state.utterances ?? []).some((u) => u.id === nextCard.id && u.status === 'dismissed'),
     `card ${nextCard.id} (the newest proposed) dismissed by Esc`
   )
   pass('A post card: Esc dismissed the next one')
@@ -331,7 +346,10 @@ try {
       (state) => state.command?.status === 'ambiguous',
       'the chooser'
     )
-    expect(chooser.payload.command.candidates.length === 2, 'the chooser should offer both comments')
+    expect(
+      chooser.payload.command.candidates.length === 2,
+      'the chooser should offer both comments'
+    )
     expect(await treeHas(chooser.payload.command.message), 'the chooser is not drawn')
     await shoot('sidekick-chooser')
     const pickSince = Date.now()
@@ -507,7 +525,8 @@ async function waitUntil(probe, deadlineMs, label) {
   for (;;) {
     const value = probe()
     if (value) return value
-    if (Date.now() >= deadline) throw new Error(`Timed out after ${deadlineMs}ms waiting for ${label}.`)
+    if (Date.now() >= deadline)
+      throw new Error(`Timed out after ${deadlineMs}ms waiting for ${label}.`)
     await sleep(100)
   }
 }
