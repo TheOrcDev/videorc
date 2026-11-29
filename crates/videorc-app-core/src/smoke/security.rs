@@ -329,6 +329,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-screen-privacy-seed",
+    // Debug-only parity/smoke seam: seeds fake Destinations platform
+    // accounts/credentials, category search results/pending state, and
+    // thumbnail preview/error state (`P730`-`P733`, `P753`-`P763`,
+    // `P808`-`P813`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-destinations-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

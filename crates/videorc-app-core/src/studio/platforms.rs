@@ -71,7 +71,7 @@ impl<B: StudioBackend> Studio<B> {
         self.platforms_tx.borrow().clone()
     }
 
-    fn edit_platforms(&self, edit: impl FnOnce(&mut PlatformsState)) {
+    pub(super) fn edit_platforms(&self, edit: impl FnOnce(&mut PlatformsState)) {
         self.platforms_tx.send_if_modified(|state| {
             let before = state.clone();
             edit(state);

@@ -165,6 +165,17 @@ impl PlatformsState {
     }
 }
 
+/// Debug-only smoke seed for deterministic category search responses
+/// (`studio-destinations-parity-seed`, `P753`-`P757`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeCategorySearchSeed {
+    /// When true, `search_categories` stays pending ("Searching…").
+    pub pending: bool,
+    /// Candidate `(id, name)` pairs filtered case-insensitively by query.
+    pub results: Vec<(String, String)>,
+}
+
 /// S3.5b: Stream details, the output check and Discord, apart from the
 /// snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,4 +196,8 @@ pub struct DetailsState {
     pub discord_error: Option<String>,
     /// The announcement failure already toasted (`discordFailureToastedAt`).
     pub discord_toasted_at: Option<String>,
+    #[cfg(debug_assertions)]
+    pub smoke_category_search: Option<SmokeCategorySearchSeed>,
+    #[cfg(debug_assertions)]
+    pub smoke_thumbnail_error: Option<String>,
 }

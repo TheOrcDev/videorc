@@ -1,24 +1,32 @@
-//! Chat commands on Destinations Setup (plan 226, P797–P813).
+//! Chat commands on Destinations Setup (plan 226, P797-P813).
 
-use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText, Window, div,
+    prelude::*, px,
+};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::chat_commands::{
     self, ChatCommand, ChatCommandSaveParams, DESCRIPTION_HINT, DESCRIPTION_LABEL,
-    DESCRIPTION_PLACEHOLDER, NAME_LABEL, NAME_PLACEHOLDER, REPLY_LABEL, REPLY_PLACEHOLDER,
+    DESCRIPTION_PLACEHOLDER, DraftErrors, Field as CommandField, NAME_LABEL, NAME_PLACEHOLDER,
+    REPLY_LABEL, REPLY_PLACEHOLDER,
 };
 use videorc_app_core::studio::chat_commands_store::ChatCommandsStore;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
-use videorc_kit::field::Field as KitField;
+use videorc_kit::field::{Field as KitField, FieldError};
+use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::input_group::{InputGroup, InputGroupAddon};
 use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::settings_row::{SettingsGroup, SettingsRow};
 use videorc_kit::switch::Switch;
+use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
-use videorc_kit::tokens::text;
+use videorc_kit::tokens::{radius, text};
 
 use super::DestinationsPanel;
 use crate::screens::dialogs::after_open_change;
@@ -37,8 +45,9 @@ pub(super) struct CommandEditor {
     pub editing: Option<Option<ChatCommand>>,
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
-    pub reply: Entity<InputState>,
+    pub reply: Entity<TextareaState>,
     pub enabled: bool,
+    pub errors: DraftErrors,
     pub error: Option<String>,
     pub pending: bool,
 }
@@ -51,18 +60,77 @@ impl DestinationsPanel {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(NAME_PLACEHOLDER));
         let description =
             cx.new(|cx| InputState::new(window, cx).placeholder(DESCRIPTION_PLACEHOLDER));
-        let reply = cx.new(|cx| InputState::new(window, cx).placeholder(REPLY_PLACEHOLDER));
-        for input in [&name, &description, &reply] {
-            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+        let reply = cx.new(|cx| TextareaState::new(window, cx).placeholder(REPLY_PLACEHOLDER));
+
+        cx.subscribe_in(
+            &name,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    let stripped = chat_commands::name_input(&raw);
+                    if stripped != raw {
+                        state.update(cx, |input, cx| input.set_value(stripped, window, cx));
+                    }
                     if let Some(editor) = this.command_editor.as_mut() {
+                        editor.errors.name = None;
                         editor.error = None;
                     }
                     cx.notify();
                 }
-            })
-            .detach();
-        }
+                InputEvent::PressEnter { .. } => {
+                    this.save_command(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &description,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(editor) = this.command_editor.as_mut() {
+                        editor.errors.description = None;
+                        editor.error = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.save_command(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &reply,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    let next = chat_commands::one_line(&raw);
+                    if next != raw {
+                        state.update(cx, |input, cx| input.set_value(next, window, cx));
+                    }
+                    if let Some(editor) = this.command_editor.as_mut() {
+                        editor.errors.reply = None;
+                        editor.error = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.save_command(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         self.command_editor = Some(CommandEditor {
             dialog: DialogHandle::new(false),
             editing: None,
@@ -70,6 +138,7 @@ impl DestinationsPanel {
             description,
             reply,
             enabled: true,
+            errors: DraftErrors::default(),
             error: None,
             pending: false,
         });
@@ -258,59 +327,150 @@ impl DestinationsPanel {
         let entity = cx.entity();
         let t = theme::current(window, cx).theme();
         let pending = editor.pending;
+        let errors = editor.errors.clone();
         let error = editor.error.clone();
 
         // Electron's `ChatCommandDialog` is a FieldGroup of plain Fields
-        // (`gap-4`): each label above its input, the hint under it. As
-        // SettingsRows the inputs took the dialog's width and squeezed each
-        // label to one letter a line, the dialog running off the window.
-        let reply_room = {
-            let reply = editor.reply.read(cx).value().to_string();
-            chat_commands::room_label(&reply)
+        // (`gap-4`): each label above its input, the hint under it.
+        let reply_value = editor.reply.read(cx).value().to_string();
+        let reply_room = chat_commands::room_label(&reply_value);
+        let reply_over = chat_commands::reply_over(&reply_value);
+        let two_x_posts = chat_commands::needs_two_x_posts(&reply_value);
+
+        let mut name_field = KitField::new("cmd-name").label(NAME_LABEL).child(
+            InputGroup::new("cmd-name-group", &editor.name)
+                .accessibility_label(NAME_LABEL)
+                .disabled(pending)
+                .invalid(errors.name.is_some())
+                .start(InputGroupAddon::start().child(static_text_with_id("cmd-name-prefix", "!"))),
+        );
+        if let Some(err) = errors.name {
+            name_field = name_field.error(err);
+        }
+
+        let mut description_field = KitField::new("cmd-description")
+            .label(DESCRIPTION_LABEL)
+            .footer(
+                div()
+                    .type_scale(text::META)
+                    .text_color(hsla(t.muted_foreground))
+                    .child(static_text_with_id(
+                        "cmd-description-hint",
+                        DESCRIPTION_HINT,
+                    )),
+            )
+            .child(
+                Input::new("cmd-description-input", &editor.description)
+                    .accessibility_label(DESCRIPTION_LABEL)
+                    .disabled(pending)
+                    .invalid(errors.description.is_some()),
+            );
+        if let Some(err) = errors.description {
+            description_field = description_field.error(err);
+        }
+
+        let mut reply_meta = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .type_scale(text::META)
+            .text_color(hsla(t.muted_foreground))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(reply_over, |row| {
+                        row.child(icon(IconName::WarningCircle, 12., hsla(t.destructive)))
+                    })
+                    .child(static_text_with_id("cmd-reply-room", reply_room)),
+            );
+        if two_x_posts {
+            reply_meta = reply_meta.child("·").child(static_text_with_id(
+                "cmd-reply-x-note",
+                chat_commands::X_TWO_POSTS_NOTE,
+            ));
+        }
+
+        let mut reply_field = KitField::new("cmd-reply")
+            .label(REPLY_LABEL)
+            .footer(reply_meta)
+            .child(
+                Textarea::new("cmd-reply-input", &editor.reply)
+                    .accessibility_label(REPLY_LABEL)
+                    .min_height(64.)
+                    .disabled(pending)
+                    .invalid(reply_over || errors.reply.is_some()),
+            );
+        if let Some(err) = errors.reply {
+            reply_field = reply_field.error(err);
+        }
+
+        let preview_text = chat_commands::preview(&reply_value);
+        let preview_body = preview_text
+            .clone()
+            .unwrap_or_else(|| chat_commands::PREVIEW_EMPTY.to_string());
+        let preview_a11y = format!("{} {}", chat_commands::PREVIEW_MENTION, preview_body);
+        let muted = HighlightStyle {
+            color: Some(hsla(t.muted_foreground)),
+            ..Default::default()
         };
-        let mut body = div().flex().flex_col().gap(px(8.)).child(
+        let mention_len = chat_commands::PREVIEW_MENTION.len();
+        let preview_highlights = if preview_text.is_some() {
+            vec![(0..mention_len, muted)]
+        } else {
+            vec![(0..preview_a11y.len(), muted)]
+        };
+        let preview_section = div()
+            .flex()
+            .w_full()
+            .min_w(px(0.))
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(19.25))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(t.foreground))
+                    .child(static_text_with_id(
+                        "cmd-preview-label",
+                        chat_commands::PREVIEW_LABEL,
+                    )),
+            )
+            .child(
+                div()
+                    .id("cmd-preview")
+                    .role(gpui::Role::Group)
+                    .aria_label(preview_a11y.clone())
+                    .w_full()
+                    .min_w(px(0.))
+                    .rounded(px(radius::ROW))
+                    .bg(hsla(t.inset))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(hsla(t.foreground))
+                    .child(
+                        StyledText::new(SharedString::from(preview_a11y))
+                            .with_highlights(preview_highlights),
+                    ),
+            );
+
+        let mut body = div().flex().flex_col().gap(px(12.)).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(16.))
-                .child(
-                    KitField::new("cmd-name").label(NAME_LABEL).child(
-                        Input::new("cmd-name-input", &editor.name)
-                            .accessibility_label(NAME_LABEL)
-                            .disabled(pending),
-                    ),
-                )
-                .child(
-                    KitField::new("cmd-description")
-                        .label(DESCRIPTION_LABEL)
-                        .description(DESCRIPTION_HINT)
-                        .child(
-                            Input::new("cmd-description-input", &editor.description)
-                                .accessibility_label(DESCRIPTION_LABEL)
-                                .disabled(pending),
-                        ),
-                )
-                .child(
-                    KitField::new("cmd-reply")
-                        .label(REPLY_LABEL)
-                        .description(reply_room)
-                        .child(
-                            Input::new("cmd-reply-input", &editor.reply)
-                                .accessibility_label(REPLY_LABEL)
-                                .disabled(pending)
-                                .invalid(chat_commands::reply_over(
-                                    editor.reply.read(cx).value().as_ref(),
-                                )),
-                        ),
-                ),
+                .child(name_field)
+                .child(description_field)
+                .child(reply_field)
+                .child(preview_section),
         );
         if let Some(error) = error {
-            body = body.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.destructive))
-                    .child(error),
-            );
+            body = body.child(FieldError::new(error));
         }
 
         Dialog::new("chat-command-dialog", &editor.dialog, title)
@@ -388,6 +548,7 @@ impl DestinationsPanel {
             input.set_value(reply, window, cx);
         });
         editor.enabled = enabled;
+        editor.errors = DraftErrors::default();
         editor.error = None;
         editor.pending = false;
         editor.editing = Some(command);
@@ -400,6 +561,8 @@ impl DestinationsPanel {
             return;
         };
         editor.editing = None;
+        editor.errors = DraftErrors::default();
+        editor.error = None;
         if editor.dialog.is_open() {
             editor.dialog.close(window, cx);
         }
@@ -433,10 +596,13 @@ impl DestinationsPanel {
             reply: params.reply.clone(),
         };
         if let Some(errors) = chat_commands::validate_draft(&draft, existing_list) {
-            editor.error = errors.name.or(errors.description).or(errors.reply);
+            editor.errors = errors;
+            editor.error = None;
             cx.notify();
             return;
         }
+        editor.errors = DraftErrors::default();
+        editor.error = None;
         editor.pending = true;
         cx.notify();
         let studio = self.studio.clone();
@@ -449,7 +615,17 @@ impl DestinationsPanel {
                 if let Some(editor) = this.command_editor.as_mut() {
                     editor.pending = false;
                     if let Some(refusal) = refused {
-                        editor.error = Some(refusal.message);
+                        editor.errors = DraftErrors::default();
+                        match refusal.field {
+                            Some(CommandField::Name) => editor.errors.name = Some(refusal.message),
+                            Some(CommandField::Description) => {
+                                editor.errors.description = Some(refusal.message)
+                            }
+                            Some(CommandField::Reply) => {
+                                editor.errors.reply = Some(refusal.message)
+                            }
+                            None => editor.error = Some(refusal.message),
+                        }
                     } else {
                         editor.editing = None;
                     }

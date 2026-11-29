@@ -21,6 +21,7 @@ mod x_details;
 mod x_live;
 mod youtube_consent;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::screens::dialogs::after_open_change;
@@ -100,6 +101,7 @@ fn badge_variant(tone: Tone) -> BadgeVariant {
 pub struct DestinationsPanel {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    user_data_dir: PathBuf,
     tab: DestinationsTab,
     memory: PageMemory,
     setup: SetupView,
@@ -149,6 +151,7 @@ pub struct DestinationsPanel {
     question_busy: bool,
     category_picker: Option<category::CategoryPicker>,
     thumbnail_field: thumbnail::Field,
+    thumbnail_probe: Option<thumbnail::ThumbnailProbe>,
     schedule: Option<schedule::ScheduleEditor>,
     /// Live on X while an X broadcast is on air (plan 260 L2).
     x_live_edit: Option<x_live::XLiveEdit>,
@@ -190,6 +193,7 @@ impl DestinationsPanel {
     pub fn new(
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
+        user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let setup = Self::build_setup(&studio, &PageMemory::default());
@@ -263,6 +267,7 @@ impl DestinationsPanel {
         let mut panel = Self {
             studio,
             runtime,
+            user_data_dir,
             tab: DestinationsTab::Setup,
             memory: PageMemory::default(),
             setup,
@@ -296,6 +301,7 @@ impl DestinationsPanel {
             disconnect_platform: None,
             category_picker: None,
             thumbnail_field: thumbnail::Field::default(),
+            thumbnail_probe: None,
             schedule: None,
             x_live_edit: None,
             upcoming_view: upcoming::UpcomingView::default(),

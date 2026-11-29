@@ -242,6 +242,12 @@ impl<B: StudioBackend> Studio<B> {
     /// `scheduledThumbnail.import`: pick a file path into the managed
     /// thumbnail root. Answers the asset id, or `None` when refused.
     pub async fn import_scheduled_thumbnail(&self, path: &str) -> Option<String> {
+        self.import_scheduled_thumbnail_result(path).await.ok()
+    }
+
+    /// `scheduledThumbnail.import`, returning the backend's refusal message
+    /// when import fails so the field can show it under Thumbnail.
+    pub async fn import_scheduled_thumbnail_result(&self, path: &str) -> Result<String, String> {
         match self
             .backend
             .livestream_request("scheduledThumbnail.import", json!({ "path": path }))
@@ -251,12 +257,18 @@ impl<B: StudioBackend> Studio<B> {
                 .get("id")
                 .or_else(|| value.get("assetId"))
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(str::to_string)
+                .ok_or_else(|| "Couldn't import that image.".to_string()),
             Err(error) => {
                 self.config.logger.warn(format!(
                     "Studio: scheduledThumbnail.import did not import ({error})."
                 ));
-                None
+                let message = error.message.trim();
+                if message.is_empty() {
+                    Err("Couldn't import that image.".to_string())
+                } else {
+                    Err(message.to_string())
+                }
             }
         }
     }
@@ -268,7 +280,31 @@ impl<B: StudioBackend> Studio<B> {
         if trimmed.chars().count() < 2 {
             self.edit_details(|state| {
                 state.category_results.clear();
+                state.category_pending = false;
                 state.category_searched = None;
+            });
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self.details_now().smoke_category_search {
+            if seed.pending {
+                self.edit_details(|state| {
+                    state.category_results.clear();
+                    state.category_pending = true;
+                    state.category_searched = None;
+                });
+                return;
+            }
+            let needle = trimmed.to_lowercase();
+            let filtered: Vec<(String, String)> = seed
+                .results
+                .into_iter()
+                .filter(|(_, name)| name.to_lowercase().contains(&needle))
+                .collect();
+            self.edit_details(|state| {
+                state.category_results = filtered;
+                state.category_pending = false;
+                state.category_searched = Some(trimmed.clone());
             });
             return;
         }
@@ -326,6 +362,90 @@ impl<B: StudioBackend> Studio<B> {
                 },
             );
         }
+    }
+
+    /// Debug-only smoke/parity seam (`studio-destinations-parity-seed`):
+    /// seeds or clears synthetic Destinations platform accounts/credentials,
+    /// category search results/pending state, and thumbnail state.
+    #[cfg(debug_assertions)]
+    pub fn seed_destinations_parity_for_smoke(&self, seed: SmokeDestinationsParitySeed) {
+        if seed.clear || seed.accounts.is_some() || seed.credentials.is_some() {
+            self.edit_platforms(|state| {
+                if seed.clear {
+                    state.accounts.clear();
+                    state.credentials.clear();
+                }
+                if let Some(accounts) = seed.accounts {
+                    state.accounts = accounts;
+                    state.loaded = true;
+                }
+                if let Some(credentials) = seed.credentials {
+                    state.credentials = credentials;
+                }
+            });
+        }
+        self.edit_details(|state| {
+            if seed.clear {
+                state.category_results.clear();
+                state.category_pending = false;
+                state.category_searched = None;
+                state.smoke_category_search = None;
+                state.smoke_thumbnail_error = None;
+                if let Some(draft) = state.draft.as_mut() {
+                    draft.thumbnail_asset_id = None;
+                    if let Some(twitch) = draft
+                        .target_overrides
+                        .iter_mut()
+                        .find(|t| t.platform == "twitch")
+                    {
+                        twitch.twitch_category_id = None;
+                        twitch.twitch_category_name = None;
+                    }
+                }
+            }
+            if let Some(category_search) = seed.category_search {
+                state.category_results.clear();
+                state.category_pending = false;
+                state.category_searched = None;
+                state.smoke_category_search = category_search;
+            }
+            if let Some(twitch_category) = seed.twitch_category {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                let target = if let Some(existing) = draft
+                    .target_overrides
+                    .iter_mut()
+                    .find(|t| t.platform == "twitch")
+                {
+                    existing
+                } else {
+                    draft.target_overrides.push(TargetDraft {
+                        platform: "twitch".to_string(),
+                        ..TargetDraft::default()
+                    });
+                    draft
+                        .target_overrides
+                        .last_mut()
+                        .expect("pushed twitch override")
+                };
+                match twitch_category {
+                    Some((id, name)) => {
+                        target.twitch_category_id = Some(id);
+                        target.twitch_category_name = Some(name);
+                    }
+                    None => {
+                        target.twitch_category_id = None;
+                        target.twitch_category_name = None;
+                    }
+                }
+            }
+            if let Some(asset_id) = seed.thumbnail_asset_id {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                draft.thumbnail_asset_id = asset_id;
+            }
+            if let Some(error) = seed.thumbnail_error {
+                state.smoke_thumbnail_error = error;
+            }
+        });
     }
 
     // --- Discord -------------------------------------------------------
@@ -569,4 +689,18 @@ impl<B: StudioBackend> Drop for RunningCheck<'_, B> {
             }
         });
     }
+}
+
+/// Debug-only smoke seed payload for Destinations parity scenarios
+/// (`studio-destinations-parity-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeDestinationsParitySeed {
+    pub clear: bool,
+    pub accounts: Option<Vec<crate::livestream::accounts::PlatformAccount>>,
+    pub credentials: Option<Vec<crate::livestream::accounts::ProviderCredentials>>,
+    pub category_search: Option<Option<crate::livestream::SmokeCategorySearchSeed>>,
+    pub twitch_category: Option<Option<(String, String)>>,
+    pub thumbnail_asset_id: Option<Option<String>>,
+    pub thumbnail_error: Option<Option<String>>,
 }

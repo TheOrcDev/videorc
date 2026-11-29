@@ -721,8 +721,14 @@ fn main() -> Result<()> {
                 cx,
             )
         });
-        let destinations =
-            cx.new(|cx| DestinationsPanel::new(studio.clone(), core_handle.clone(), cx));
+        let destinations = cx.new(|cx| {
+            DestinationsPanel::new(
+                studio.clone(),
+                core_handle.clone(),
+                paths.user_data_dir.clone(),
+                cx,
+            )
+        });
         let guests = cx.new(|cx| GuestsPanel::new(studio.clone(), core_handle.clone(), cx));
         // One poster cache for the Library and Clean cut (plan 260 L3),
         // before Sidekick, which observes it.

@@ -114,6 +114,8 @@ impl DestinationsPanel {
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .type_scale(text::META)
                         .text_color(hsla(t.foreground))
                         .child(page_copy::YOUTUBE_CONSENT_AGREE),
