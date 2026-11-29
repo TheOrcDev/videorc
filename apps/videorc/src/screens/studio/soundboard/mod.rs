@@ -550,6 +550,9 @@ impl Render for SoundboardSection {
             .size(ButtonSize::Xs)
             .disabled(!playing || self.disconnected.is_some())
             .tooltip(words::STOP_ALL)
+            // Named by its words: the kit button names itself from `label`,
+            // not from a child, so this read as an unnamed button (P341).
+            .accessibility_label(words::STOP_ALL)
             .child(icon(IconName::Stop, 14., ink))
             .child(words::STOP_ALL)
             .on_click(move |_, _, cx| {
