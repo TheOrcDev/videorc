@@ -13,10 +13,15 @@
 //   inherit plist's keys on every helper;
 // - an embedded Videorc Camera extension has the P0a shape (Electron's own
 //   check, `camera-extension-bundle-check.mjs`);
-// - with --release: no GPUI runtime_shaders development build.
+// - with --release (review I8): no GPUI runtime_shaders development build,
+//   and every code object signed by the Developer ID of the expected team
+//   (the camera extension's teamId): ad hoc, another identity or team, or
+//   --allow-unsigned fail it;
+// - with --notarized (implies --release): Gatekeeper accepts the app (and a
+//   given DMG) as notarised Developer ID code and each staple validates.
 //
 //   pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z]
-//                                  [--allow-unsigned] [--release]
+//                                  [--allow-unsigned] [--release] [--notarized]
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -43,9 +48,12 @@ import {
   GPUI_INHERIT_ENTITLEMENTS_PATH,
   RUNTIME_SHADER_MARKER,
   entitlementProblems,
+  gatekeeperFromSpctl,
   gpuiCodeTargets,
   gpuiLayoutProblems,
   infoPlistProblems,
+  notarizationProblems,
+  releaseSignatureProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
   signatureProblems
@@ -55,7 +63,7 @@ import { findEmbeddedProfiles } from './lib/macos-release-artifact-validation.mj
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function parseArgs(argv) {
-  const options = { allowUnsigned: false, release: false }
+  const options = { allowUnsigned: false, release: false, notarized: false }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--') continue
@@ -64,7 +72,10 @@ function parseArgs(argv) {
       options[arg.slice(2)] = argv[++index]
     } else if (arg === '--allow-unsigned') options.allowUnsigned = true
     else if (arg === '--release') options.release = true
-    else if (arg === '-h' || arg === '--help') options.help = true
+    else if (arg === '--notarized') {
+      options.notarized = true
+      options.release = true
+    } else if (arg === '-h' || arg === '--help') options.help = true
     else throw new Error(`unknown argument ${arg}`)
   }
   return options
@@ -124,15 +135,42 @@ function check(appPath, options) {
     '--verbose=2',
     appPath
   ])
+  const identifiers = loadCameraExtensionIdentifiers(root)
   problems.push(
     ...signatureProblems({
       signatures,
       verifyOk: verify.status === 0,
-      allowUnsigned: options.allowUnsigned
+      // A release never allows an unsigned bundle (review I8).
+      allowUnsigned: options.allowUnsigned && !options.release
     })
   )
-
-  const identifiers = loadCameraExtensionIdentifiers(root)
+  if (options.release)
+    problems.push(
+      ...releaseSignatureProblems({
+        signatures,
+        allowUnsigned: options.allowUnsigned,
+        expectedTeamId: identifiers.teamId
+      })
+    )
+  if (options.notarized) {
+    const assess = (label, args) => {
+      const shown = read('/usr/sbin/spctl', ['--assess', ...args, '--verbose'])
+      return { label, gatekeeper: gatekeeperFromSpctl(shown.text, { exitCode: shown.status }) }
+    }
+    const staple = (label, file) => ({
+      label,
+      ok: read('/usr/bin/xcrun', ['stapler', 'validate', file]).status === 0
+    })
+    const assessments = [assess('the app', ['--type', 'execute', appPath])]
+    const staples = [staple('the app', appPath)]
+    if (options.dmg) {
+      assessments.push(
+        assess('the DMG', ['--type', 'open', '--context', 'context:primary-signature', options.dmg])
+      )
+      staples.push(staple('the DMG', options.dmg))
+    }
+    problems.push(...notarizationProblems({ assessments, staples }))
+  }
   const restrictedKeys = restrictedCameraEntitlementKeys(identifiers)
   const entitlementKeys = (file) =>
     entitlementKeysFromPlistXml(
@@ -212,6 +250,7 @@ function check(appPath, options) {
           : signed[0].signature.adhoc
             ? 'ad hoc'
             : signed[0].signature.authority,
+      teamId: signed[0]?.signature.teamId ?? null,
       hardenedRuntime: signed.length > 0 && signed.every((entry) => entry.signature.runtime),
       codeObjects: targets.map((target) => target.label),
       cameraExtension: describeCameraExtensionLayout(layout, appSignature, identifiers),
@@ -224,7 +263,7 @@ function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--allow-unsigned] [--release]'
+      'pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z] [--allow-unsigned] [--release] [--notarized]'
     )
     return
   }
@@ -248,7 +287,10 @@ function main() {
     appPath = path.join(mount, `${APP_NAME}.app`)
   }
   try {
-    const { problems, report } = check(appPath, options)
+    const { problems, report } = check(appPath, {
+      ...options,
+      dmg: given.endsWith('.dmg') ? given : null
+    })
     console.log(JSON.stringify({ ...report, checked: given }, null, 2))
     if (problems.length > 0) {
       for (const problem of problems) console.error(`check:gpui-packaged-app: ${problem}`)

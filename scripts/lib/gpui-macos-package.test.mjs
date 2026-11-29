@@ -15,10 +15,13 @@ import {
   dmgCreateArgs,
   dmgFileName,
   entitlementProblems,
+  gatekeeperFromSpctl,
   gpuiCodeTargets,
   gpuiLayoutProblems,
   gpuiNestedCodePaths,
   infoPlistProblems,
+  notarizationProblems,
+  releaseSignatureProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
   signatureProblems,
@@ -202,6 +205,89 @@ describe('the GPUI macOS package', () => {
     assert.equal(runtimeShaderProblems({ carriesShaderSource: true, release: true }).length, 1)
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: true, release: false }), [])
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: false, release: true }), [])
+  })
+
+  it('fails a release that is ad hoc, unsigned, another identity or another team (review I8)', () => {
+    const TEAM = 'C2PA37RB58'
+    const entry = (label, signature) => ({ label, signature })
+    const developerId = (
+      teamId = TEAM,
+      authority = `Developer ID Application: Uros Miric (${teamId})`
+    ) => ({
+      signed: true,
+      adhoc: false,
+      runtime: true,
+      authority,
+      teamId
+    })
+    const adhoc = { signed: true, adhoc: true, runtime: true, authority: null, teamId: null }
+    const unsigned = { signed: false, adhoc: false, runtime: false, authority: null, teamId: null }
+    const release = (signatures, allowUnsigned = false) =>
+      releaseSignatureProblems({ signatures, allowUnsigned, expectedTeamId: TEAM })
+
+    // The owner's signed build: nothing to say.
+    assert.deepEqual(
+      release([entry('Contents/MacOS/Videorc', developerId()), entry('backend', developerId())]),
+      []
+    )
+    // What the I8 finding saw pass: the local ad hoc signing.
+    const adHoc = release([entry('Contents/MacOS/Videorc', adhoc), entry('backend', adhoc)])
+    assert.equal(adHoc.length, 2, adHoc.join('\n'))
+    assert.ok(adHoc.every((line) => line.includes('signed ad hoc')))
+    // ...and --allow-unsigned with an unsigned bundle.
+    const allowed = release([entry('Contents/MacOS/Videorc', unsigned)], true)
+    assert.deepEqual(allowed, [
+      '--allow-unsigned is refused with --release: a release is always signed.'
+    ])
+    // Another team's Developer ID, and an Apple Development identity.
+    assert.ok(release([entry('app', developerId('ZZZZZZZZZZ'))])[0].includes('expected C2PA37RB58'))
+    const development = release([
+      entry('app', developerId(TEAM, `Apple Development: Uros Miric (${TEAM})`))
+    ])
+    assert.equal(development.length, 1)
+    assert.ok(development[0].includes('not a Developer ID Application: identity'))
+    // No expected team is a problem, never a pass.
+    assert.equal(
+      releaseSignatureProblems({ signatures: [entry('app', developerId())], expectedTeamId: '' })
+        .length,
+      1
+    )
+  })
+
+  it("reads Gatekeeper's verdict and wants a notarised, stapled release (--notarized)", () => {
+    const notarised = gatekeeperFromSpctl(
+      '/x/Videorc.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Uros Miric (C2PA37RB58)\n'
+    )
+    assert.deepEqual(notarised, { accepted: true, source: 'Notarized Developer ID' })
+    const signedOnly = gatekeeperFromSpctl(
+      '/x/Videorc.app: rejected\nsource=Unnotarized Developer ID\n',
+      { exitCode: 3 }
+    )
+    assert.deepEqual(signedOnly, { accepted: false, source: 'Unnotarized Developer ID' })
+    // An exit code that says no wins over the words.
+    assert.equal(gatekeeperFromSpctl('x: accepted\n', { exitCode: 1 }).accepted, false)
+
+    assert.deepEqual(
+      notarizationProblems({
+        assessments: [{ label: 'the app', gatekeeper: notarised }],
+        staples: [{ label: 'the app', ok: true }]
+      }),
+      []
+    )
+    const problems = notarizationProblems({
+      assessments: [
+        { label: 'the app', gatekeeper: signedOnly },
+        // Accepted, but not as notarised (a developer machine's override).
+        { label: 'the DMG', gatekeeper: { accepted: true, source: 'Developer ID' } }
+      ],
+      staples: [
+        { label: 'the app', ok: false },
+        { label: 'the DMG', ok: true }
+      ]
+    })
+    assert.equal(problems.length, 3, problems.join('\n'))
+    assert.ok(problems[0].includes('rejected'))
+    assert.ok(problems[2].includes('stapler validate'))
   })
 
   it("names the DMG as Electron's and makes it compressed and read-only", () => {
