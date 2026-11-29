@@ -1,12 +1,22 @@
 #!/usr/bin/env node
 // Named scenes must run through the production StudioProvider actions and survive
 // a renderer restart. Media evidence stays in the isolated smoke directory.
+//
+// On the GPUI app (VIDEORC_APP=gpui, C8) every step runs without eval-js, as
+// smoke:smart-scenes' port does: the scene state from studio-scenes-state and
+// studio-state, the actions through the Studio smoke commands (save, apply,
+// apply with an explicit visual, edit, configure, layout, background, Camera
+// Off), the Sources page's real Refresh button and the inspector's real
+// "Visible in scene" switch through the UI driver, and a real app relaunch on
+// the same profile where Electron reloads its renderer. A step GPUI can't do
+// is a KNOWN GAP with its parity line: the run goes on to prove the rest and
+// then FAILS naming every gap, never a PASS.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import {
   evaluateVisibilityArtifacts,
@@ -21,25 +31,116 @@ const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
 const outputDirectory =
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-scene-presets-${Date.now()}`)
 mkdirSync(outputDirectory, { recursive: true })
-const launched = await launchDevApp({
-  requiredMarkers: ['backend-ready', 'preview-motion-ready'],
-  timeoutMs,
-  env: {
-    VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
-    VIDEORC_SMOKE_STATE_DIR: outputDirectory,
-    VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
-    VIDEORC_SMOKE_COMMAND_SERVER: '1',
-    VIDEORC_SMOKE_PREVIEW_MOTION: '1',
-    VIDEORC_NATIVE_PREVIEW_SURFACE: '1'
-  }
-})
-const smoke = launched.connections['preview-motion-ready']
+const gpuiApp = smokeAppIsGpui()
+// The same state dir every launch, so a GPUI relaunch reopens the same profile.
+const launch = () =>
+  launchDevApp({
+    requiredMarkers: ['backend-ready', 'preview-motion-ready'],
+    timeoutMs,
+    env: {
+      VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
+      VIDEORC_SMOKE_STATE_DIR: outputDirectory,
+      VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
+      VIDEORC_SMOKE_COMMAND_SERVER: '1',
+      VIDEORC_SMOKE_PREVIEW_MOTION: '1',
+      VIDEORC_NATIVE_PREVIEW_SURFACE: '1'
+    }
+  })
+let launched = await launch()
+let smoke = launched.connections['preview-motion-ready']
 let ws
+/** Steps the GPUI app can't run, each with its parity line: the run FAILS on them. */
+const knownGaps = []
+const knownGap = (line, what) => {
+  knownGaps.push(`${line}: ${what}`)
+  console.warn(`[scene-presets] KNOWN GAP ${line}: ${what}`)
+}
 const evaluate = async (code) => {
   const response = await requestSmokeCommand(smoke, 'eval-js', { code }, { timeoutMs })
   return response?.result ?? response
 }
-const state = () => evaluate(scenePresetStateReadCode)
+/** A GPUI command; one refused with "The scene is changing." (a switch still
+ * landing) is sent again until it lands, as smoke:smart-scenes' port does. */
+const command = async (name, params = {}) => {
+  const until = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      return await requestSmokeCommand(smoke, name, params, { timeoutMs })
+    } catch (error) {
+      if (!/The scene is changing/.test(error?.message ?? '') || Date.now() > until) throw error
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+}
+/** `__videorcSmokeScenePresets.state()`'s fields, from the GPUI Studio. */
+const gpuiState = async () => {
+  const [scenes, studio] = await Promise.all([
+    command('studio-scenes-state'),
+    command('studio-state')
+  ])
+  return {
+    canSave:
+      scenes.loaded === true &&
+      !scenes.readOnly &&
+      !scenes.pendingSceneId &&
+      !scenes.pendingLayout &&
+      scenes.transactionPending !== true,
+    // No list until the library has loaded, as Electron's hook has none then.
+    scenes: scenes.loaded === true ? (scenes.scenes ?? []) : null,
+    activeId: scenes.onStreamId ?? null,
+    pendingId: scenes.pendingSceneId ?? null,
+    pendingLayout: scenes.pendingLayout ?? null,
+    modified: scenes.modified,
+    visual: scenes.workingVisual,
+    recording: studio.status?.state ?? null,
+    // No background slot library on GPUI (KNOWN GAP P588/P1294).
+    backgroundSlots: null,
+    diagnostics: { wsStatus: studio.connection?.state, phase: studio.phase }
+  }
+}
+const state = () => (gpuiApp ? gpuiState() : evaluate(scenePresetStateReadCode))
+/** `apply(id, visual?)`: true once on stream, false when refused. */
+const applyScene = async (id, visual) => {
+  if (!gpuiApp) {
+    const args = [id, visual].filter((value) => value !== undefined).map((v) => JSON.stringify(v))
+    return evaluate(`return await window.__videorcSmokeScenePresets.apply(${args.join(', ')})`)
+  }
+  if (visual) return (await command('studio-scene-apply', { id, visual })).applied === true
+  try {
+    await command('studio-scene-apply', { id })
+    return true
+  } catch (error) {
+    console.log(`[scene-presets] studio-scene-apply ${id}: ${error?.message ?? error}`)
+    return false
+  }
+}
+const sceneLayout = (patch) =>
+  gpuiApp
+    ? command('studio-scene-layout', { patch })
+    : evaluate(`window.__videorcSmokeScenePresets.layout(${JSON.stringify(patch)}); return true`)
+/** `background(slotId)`: Electron's slots hold the bundled pictures by
+ * number (bg-01 holds builtin-bg-01); null takes it off. */
+const sceneBackground = (slotId) =>
+  gpuiApp
+    ? command('studio-scene-background', {
+        background: slotId === null ? null : { assetId: `builtin-${slotId}` }
+      })
+    : evaluate(
+        `window.__videorcSmokeScenePresets.background(${JSON.stringify(slotId)}); return true`
+      )
+/** Electron reloads its renderer; GPUI has none, so the app itself restarts
+ * on the same profile: the state must come back from what it saved. */
+const restartRenderer = async () => {
+  if (!gpuiApp) {
+    await evaluate(`window.location.reload(); return true`).catch(() => {})
+    return
+  }
+  ws?.close()
+  await launched.stop()
+  launched = await launch()
+  smoke = launched.connections['preview-motion-ready']
+  ws = await connectBackend(launched.connections['backend-ready'], timeoutMs)
+}
 const waitFor = async (predicate, description) => {
   const until = Date.now() + timeoutMs
   console.log(`[scene-presets] Waiting for ${description}`)
@@ -73,6 +174,29 @@ const saveScene = async (name, updateId) => {
   const before = (await state()).scenes.find((scene) => scene.id === updateId)?.updatedAt
   const started = Date.now()
   for (;;) {
+    if (gpuiApp) {
+      const params = updateId === undefined ? { name } : { name, updateId }
+      const answer = await command('studio-scene-save', params).catch((error) => ({ error }))
+      if (!answer.error) {
+        // Electron's save marks the saved scene as the one on stream. The
+        // GPUI command applies it, which a switch still landing can refuse:
+        // apply it again, and fail if it never goes on.
+        if (answer.applied !== true && !(await applyScene(answer.id)))
+          throw new Error(`Saved ${name} never went on stream: ${JSON.stringify(answer)}`)
+        await waitFor(
+          (now) => now.activeId === answer.id && !now.pendingId && !now.pendingLayout,
+          `${name} on stream after its save`
+        )
+        break
+      }
+      const current = await state()
+      if (current.canSave)
+        throw new Error(`Save refused with Save on: ${name}: ${answer.error.message}`)
+      console.log(`[scene-presets] ${name}: Save was off, waiting: ${answer.error.message}`)
+      if (Date.now() - started > timeoutMs) throw new Error(`Save stayed off: ${name}`)
+      await waitFor((now) => now.canSave, `Save on for ${name}`)
+      continue
+    }
     const attempt = await evaluate(`
       const hook = window.__videorcSmokeScenePresets;
       const current = hook.state();
@@ -112,7 +236,12 @@ const assertCameraOff = (current, description) => {
   assert.equal(current.visual.sources.cameraId, undefined, `${description}: camera reactivated`)
 }
 const chooseCameraOff = async () => {
-  await evaluate(`
+  if (gpuiApp) {
+    const id = (await state()).activeId
+    await command('select-camera-device', { off: true })
+    await applyScene(id)
+  } else
+    await evaluate(`
     const id = window.__videorcSmokeScenePresets.state().activeId;
     await window.__videorcSmokeScenePresets.pickCameraOff();
     return await window.__videorcSmokeScenePresets.apply(id);
@@ -125,8 +254,23 @@ const chooseCameraOff = async () => {
     'confirmed Camera Off'
   )
 }
+/** The Sources page's Refresh button, as a person presses it. */
+const gpuiRefreshDevices = async () => {
+  await command('open-tab', { tab: 'sources' })
+  await command('ui-click', { id: 'sources-refresh' })
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const found = await command('ui-find', { id: 'sources-refresh' }).catch(() => null)
+    const node = found?.node ?? found?.nodes?.[0] ?? found
+    if (node && node.disabled !== true && node.enabled !== false) return true
+  }
+  throw new Error('Device refresh did not finish.')
+}
 const refreshDevices = () =>
-  evaluate(`
+  gpuiApp
+    ? gpuiRefreshDevices()
+    : evaluate(`
   await openTab('sources');
   // Scoped to the Sources page: Destinations → Upcoming has its own Refresh,
   // which stays mounted (and may be throttled) once that page was visited.
@@ -167,24 +311,38 @@ try {
   await requestSmokeCommand(smoke, 'enable-synthetic-source', { settleMs: 500 }, { timeoutMs })
   // The fixture belongs to the scene now: the transient synthetic toggle
   // leaves a display id behind, which a saved scene correctly restores.
-  assert.equal(
-    await evaluate(`
+  if (gpuiApp) {
+    const scenes = await command('studio-scenes-state')
+    const scene = scenes.library.find((entry) => entry.id === scenes.onStreamId)
+    scene.shows = { kind: 'test-pattern' }
+    assert.equal((await command('studio-scene-edit', { scene })).edited, true)
+  } else
+    assert.equal(
+      await evaluate(`
     const library = JSON.parse(window.__videorcUiSettings?.getItem('videorc.scenes.v2'));
     const scene = library.scenes.find((entry) => entry.id === library.onStreamId);
     scene.shows = {kind: 'test-pattern'};
     return await window.__videorcSmokeScenePresets.edit(scene);
   `),
-    true
-  )
-  await requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs })
-  await evaluate(
-    `window.__videorcSmokeScenePresets.configure({video: {preset: 'custom', width: 640, height: 360, fps: 30, bitrateKbps: 2000}}); window.__videorcSmokeScenePresets.layout({layoutPreset: 'screen-only', cameraZoom: 125}); return true`
-  )
+      true
+    )
+  await (gpuiApp
+    ? command('select-camera-device', { settleMs: 500 })
+    : requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs }))
+  if (gpuiApp) {
+    await command('studio-capture-configure', {
+      config: { video: { preset: 'custom', width: 640, height: 360, fps: 30, bitrateKbps: 2000 } }
+    })
+    await sceneLayout({ layoutPreset: 'screen-only', cameraZoom: 125 })
+  } else
+    await evaluate(
+      `window.__videorcSmokeScenePresets.configure({video: {preset: 'custom', width: 640, height: 360, fps: 30, bitrateKbps: 2000}}); window.__videorcSmokeScenePresets.layout({layoutPreset: 'screen-only', cameraZoom: 125}); return true`
+    )
   await waitFor(
     (current) => current.canSave && current.visual.layout.layoutPreset === 'screen-only',
     'initial scene'
   )
-  await evaluate(`window.__videorcSmokeScenePresets.background('bg-01'); return true`)
+  await sceneBackground('bg-01')
   await waitFor(
     (current) => current.canSave && current.visual.background?.assetId === 'builtin-bg-01',
     'first background'
@@ -192,7 +350,9 @@ try {
   assertCameraOff(await chooseCameraOff(), 'before saving A')
   const first = await saveScene('Smoke A')
   assert.equal(first.visual.sources.cameraOff, true)
-  await requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs })
+  await (gpuiApp
+    ? command('select-camera-device', { settleMs: 500 })
+    : requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs }))
   await waitFor(
     (current) =>
       current.canSave &&
@@ -203,16 +363,14 @@ try {
   let second = await saveScene('Smoke B')
   // Plan 231 D11: edits stay in B; a layout no longer leaves a scene.
   // D9 keeps the shared camera; D11 saves framing and background edits in B.
-  await evaluate(
-    `window.__videorcSmokeScenePresets.layout({layoutPreset: 'screen-only', cameraZoom: 175}); return true`
-  )
+  await sceneLayout({ layoutPreset: 'screen-only', cameraZoom: 175 })
   await waitFor(
     (current) =>
       current.canSave && current.activeId === second.id && current.visual.layout.cameraZoom === 175,
     'second framing'
   )
   // Apply the background after the layout settles to exercise independent user edits.
-  await evaluate(`window.__videorcSmokeScenePresets.background('bg-02'); return true`)
+  await sceneBackground('bg-02')
   await waitFor(
     (current) => current.canSave && current.visual.background?.assetId === 'builtin-bg-02',
     'second background'
@@ -224,12 +382,7 @@ try {
     { ...first.visual, sources: second.visual.sources },
     "B's edits left Smoke A as it was saved"
   )
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(first.id)})`
-    ),
-    true
-  )
+  assert.equal(await applyScene(first.id), true)
   await waitFor(
     (current) => current.canSave && current.activeId === first.id,
     'scene A keeps the shared Camera On'
@@ -238,12 +391,7 @@ try {
   const sharedOn = await state()
   assert.equal(sharedOn.visual.sources.cameraOff, false, 'D9 keeps the selected camera on')
   assert.equal(sharedOn.visual.sources.cameraId, second.visual.sources.cameraId)
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(second.id)})`
-    ),
-    true
-  )
+  assert.equal(await applyScene(second.id), true)
   const restoredOn = await waitFor(
     (current) => current.canSave && current.activeId === second.id,
     'scene B keeps the shared Camera On'
@@ -262,10 +410,17 @@ try {
     await requestSmokeCommand(
       smoke,
       'open-tab',
-      { tab: 'studio', waitFor: '[data-videorc-preview-card]' },
+      gpuiApp ? { tab: 'studio' } : { tab: 'studio', waitFor: '[data-videorc-preview-card]' },
       { timeoutMs }
     )
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 2 && gpuiApp; pass++) {
+      const theme = pass === 0 ? 'dark' : 'light'
+      await command('ui-appearance', { theme })
+      const capture = await command('capture-page', { name: `scene-presets-${theme}` })
+      console.log(`Scene library UI evidence: ${capture.file}`)
+    }
+    if (gpuiApp) await command('ui-appearance', { theme: null })
+    for (let pass = 0; pass < 2 && !gpuiApp; pass++) {
       const theme = await evaluate(
         `await waitFor('button[aria-label="Actions for Smoke A"]'); const card = [...document.querySelectorAll('button')].find((entry) => entry.textContent?.includes('Smoke A')); card?.scrollIntoView({block: 'center'}); await new Promise((resolve) => { requestAnimationFrame(() => resolve()); setTimeout(resolve, 100); }); return document.documentElement.classList.contains('dark') ? 'dark' : 'light'`
       )
@@ -285,9 +440,7 @@ try {
   }
 
   assert.equal(first.visual.layout.layoutPreset, second.visual.layout.layoutPreset)
-  await evaluate(
-    `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(first.id)})`
-  )
+  await applyScene(first.id)
   await waitFor(
     (current) => current.canSave && current.activeId === first.id,
     'apply first saved scene'
@@ -302,16 +455,11 @@ try {
       windowId: 'window-that-does-not-exist'
     }
   }
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(second.id)}, ${JSON.stringify(bad)})`
-    ),
-    false
-  )
+  assert.equal(await applyScene(second.id, bad), false)
   assert.equal((await state()).activeId, first.id)
   // Plan 210 D3: an edit made while a saved scene is on saves into it, so
   // the checkpoint is never "modified" and the library carries the edit.
-  await evaluate(`window.__videorcSmokeScenePresets.layout({cameraZoom: 145}); return true`)
+  await sceneLayout({ cameraZoom: 145 })
   await waitFor(
     (current) =>
       current.canSave &&
@@ -320,13 +468,20 @@ try {
       current.scenes.find((scene) => scene.id === first.id)?.visual.layout.cameraZoom === 145,
     'auto-saved working checkpoint'
   )
-  await evaluate(`window.__videorcSmokeScenePresets.removeBackground('bg-03'); return true`)
-  await waitFor(
-    (current) =>
-      current.backgroundSlots.some((slot) => slot.id === 'bg-03' && slot.assetId === null),
-    'background removal'
-  )
-  await evaluate(`window.location.reload(); return true`).catch(() => {})
+  if (gpuiApp)
+    knownGap(
+      'P588/P1294',
+      "GPUI has no background slot library (the ten bundled pictures are a fixed set), so removeBackground('bg-03') and backgroundSlots can't be checked"
+    )
+  else {
+    await evaluate(`window.__videorcSmokeScenePresets.removeBackground('bg-03'); return true`)
+    await waitFor(
+      (current) =>
+        current.backgroundSlots.some((slot) => slot.id === 'bg-03' && slot.assetId === null),
+      'background removal'
+    )
+  }
+  await restartRenderer()
   await waitFor(
     (current) =>
       current.canSave && current.activeId === first.id && current.visual.layout.cameraZoom === 145,
@@ -338,7 +493,8 @@ try {
     JSON.stringify(beforeRecording, null, 2)
   )
   assertCameraOff(beforeRecording, 'working checkpoint after renderer restart')
-  assert.equal(beforeRecording.backgroundSlots.find((slot) => slot.id === 'bg-03').assetId, null)
+  if (!gpuiApp)
+    assert.equal(beforeRecording.backgroundSlots.find((slot) => slot.id === 'bg-03').assetId, null)
   const directory = await requestSmokeCommand(
     smoke,
     'authorize-smoke-resource',
@@ -364,14 +520,10 @@ try {
     (current) => ['recording', 'streaming'].includes(current.recording),
     'live provider state'
   )
-  await evaluate(
-    `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(first.id)})`
-  )
+  await applyScene(first.id)
   await waitFor((current) => current.activeId === first.id && !current.pendingId, 'live A')
   await new Promise((resolve) => setTimeout(resolve, 1700))
-  await evaluate(
-    `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(second.id)})`
-  )
+  await applyScene(second.id)
   await waitFor((current) => current.activeId === second.id && !current.pendingId, 'live B')
   assertCameraOff(await state(), 'live saved B')
   assert.equal((await request(ws, timeoutMs, 'recording.status')).sessionId, started.sessionId)
@@ -419,10 +571,14 @@ try {
   // The camera control uses the existing real-device selection contract, not
   // a synthetic source relabeled as camera. A denied/unavailable/dark camera
   // must block acceptance; the visible artifact proves foreground pixels exist.
-  await requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs })
-  await evaluate(
-    `window.__videorcSmokeScenePresets.layout({layoutPreset: 'camera-only', cameraZoom: 100, sourceVisibility: {camera: true, capture: true}}); return true`
-  )
+  await (gpuiApp
+    ? command('select-camera-device', { settleMs: 500 })
+    : requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs }))
+  await sceneLayout({
+    layoutPreset: 'camera-only',
+    cameraZoom: 100,
+    sourceVisibility: { camera: true, capture: true }
+  })
   await waitFor(
     (current) =>
       current.canSave &&
@@ -431,7 +587,7 @@ try {
       current.visual.layout.sourceVisibility.camera,
     'visible camera-only control'
   )
-  await evaluate(`window.__videorcSmokeScenePresets.background(null); return true`)
+  await sceneBackground(null)
   await waitFor(
     (current) => current.canSave && current.visual.background === null,
     'camera-only without background asset'
@@ -442,8 +598,21 @@ try {
     const scene = await request(ws, timeoutMs, 'scene.get')
     const camera = scene.sources.find((source) => source.kind === 'camera')
     assert.ok(camera, 'Camera source is unavailable for the visibility control')
-    await requestSmokeCommand(smoke, 'open-layout-tab', {}, { timeoutMs })
-    await evaluate(`
+    if (gpuiApp) {
+      // The inspector's real switch: the camera selected on the Scene page's
+      // stage, then "Visible in scene" pressed when it isn't as wanted.
+      await command('open-tab', { tab: 'layout' })
+      await command('scene-stage-select', { id: camera.id })
+      await command('main-window-focus')
+      // The switch itself, by its id: its row carries the same label.
+      const found = await command('ui-find', { id: 'scene-source-visible-switch' })
+      if (found?.element?.enabled === false)
+        throw new Error('Camera visibility control unavailable')
+      if (found?.element?.checked !== visible)
+        await command('ui-click', { id: 'scene-source-visible-switch' })
+    } else {
+      await requestSmokeCommand(smoke, 'open-layout-tab', {}, { timeoutMs })
+      await evaluate(`
       const select = [...document.querySelectorAll('button')].find((button) => button.getAttribute('aria-label') === ${JSON.stringify('Select ')} + ${JSON.stringify(camera.name)});
       if (!select || select.disabled) throw new Error('Camera inspector selection unavailable');
       select.click();
@@ -453,6 +622,7 @@ try {
       if (toggle.checked !== ${visible}) toggle.click();
       return true;
     `)
+    }
     const confirmed = await waitFor(
       (current) => current.canSave && current.visual.layout.sourceVisibility.camera === visible,
       `camera visibility ${visible}`
@@ -475,7 +645,7 @@ try {
   )
   const hiddenCamera = await saveScene('Hidden camera', visibleCamera.id)
   assert.equal(hiddenCamera.visual.layout.sourceVisibility.camera, false)
-  await evaluate(`window.__videorcSmokeScenePresets.layout({cameraZoom: 110}); return true`)
+  await sceneLayout({ cameraZoom: 110 })
   await waitFor(
     (current) =>
       current.canSave &&
@@ -500,12 +670,7 @@ try {
       shown.scenes.find((scene) => scene.id === id).visual.layout.sourceVisibility.camera,
       false
     )
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(hiddenCamera.id)})`
-    ),
-    true
-  )
+  assert.equal(await applyScene(hiddenCamera.id), true)
   await waitFor(
     (current) =>
       current.canSave &&
@@ -514,7 +679,7 @@ try {
       !current.visual.layout.sourceVisibility.camera,
     'saved hidden camera after show'
   )
-  await evaluate(`window.location.reload(); return true`).catch(() => {})
+  await restartRenderer()
   const hiddenRestart = await waitFor(
     (current) =>
       current.canSave &&
@@ -587,12 +752,7 @@ try {
       // readiness delay. Hidden analysis includes every frame from file start.
       await new Promise((resolve) => setTimeout(resolve, 1700))
       if (liveTargetId) {
-        assert.equal(
-          await evaluate(
-            `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(liveTargetId)})`
-          ),
-          true
-        )
+        assert.equal(await applyScene(liveTargetId), true)
         await waitFor(
           (current) =>
             current.recording === 'recording' &&
@@ -647,23 +807,13 @@ try {
   }
   // The original visible snapshot was updated to Hidden. Restore its captured
   // visual as an explicit apply target for the independent positive control.
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(hiddenCamera.id)}, ${JSON.stringify(visibleCamera.visual)})`
-    ),
-    true
-  )
+  assert.equal(await applyScene(hiddenCamera.id, visibleCamera.visual), true)
   await waitFor(
     (current) => current.canSave && current.visual.layout.sourceVisibility.camera,
     'visible artifact control apply'
   )
   const visibleArtifact = await recordCameraVisibility(visibleCamera.visual)
-  assert.equal(
-    await evaluate(
-      `return await window.__videorcSmokeScenePresets.apply(${JSON.stringify(hiddenCamera.id)})`
-    ),
-    true
-  )
+  assert.equal(await applyScene(hiddenCamera.id), true)
   await waitFor(
     (current) => current.canSave && !current.visual.layout.sourceVisibility.camera,
     'hidden artifact start intent'
@@ -689,6 +839,12 @@ try {
     )
   )
   assert.equal(visibility.pass, true, visibility.failures.join('; '))
+  if (knownGaps.length) {
+    // Every other step passed; the GPUI app still lacks these.
+    throw new Error(
+      `Scene presets smoke FAIL on the KNOWN GAPS (every other step passed): ${knownGaps.join('; ')}`
+    )
+  }
   console.log(
     `Scene presets smoke PASS: atomic apply, Camera Off/On round trips, exact source refusal, working restart, live switching, encoded background pixels and every-frame hidden-camera artifacts. ${reports.mdPath}`
   )

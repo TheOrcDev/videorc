@@ -48,6 +48,7 @@ use crate::scenes::store::normalize_scene;
 use crate::scenes::v2::Scene;
 use crate::scenes::view::scene_from_saved;
 use crate::studio::families::{add_password_manager, write_ai_consent};
+use crate::studio::scene_switch::ApplyOptions;
 use crate::studio::source_selection::SourceKind;
 use crate::studio::{Connection, StudioSnapshot};
 use crate::{BackendClient, SessionPhase, StartOutcome, Studio};
@@ -291,7 +292,18 @@ pub fn scenes_json(snapshot: &StudioSnapshot) -> Value {
             "id": scene.id,
             "name": scene.name,
             "visual": scene.visual,
+            // scene-presets: a save is seen by its new `updatedAt`.
+            "updatedAt": scene.updated_at,
         })).collect::<Vec<_>>(),
+        // scene-presets (`__videorcSmokeScenePresets.state()`): the layout a
+        // switch is applying (`layoutSwitchPending`), a transaction on its way
+        // (`visualTransactionPending`) and the working background.
+        "pendingLayout": view.pending_layout.as_ref().map(|target| json!({
+            "preset": target.preset,
+            "freeform": target.freeform,
+        })),
+        "transactionPending": view.transaction_pending,
+        "workingBackground": view.working_background,
         "visual": sources_json(snapshot),
     })
 }
@@ -900,6 +912,21 @@ impl StudioSmoke {
         let id = text_param(&params, "id")
             .ok_or("studio-scene-apply needs an id.")?
             .to_string();
+        // `applySavedScene(id, visual)`: the scene with these sources and
+        // layout (`repaired`); a source that isn't there is refused exactly,
+        // answered as `applied: false` with the refusal, as Electron's apply
+        // answers false.
+        if let Some(visual) = params.get("visual").filter(|visual| visual.is_object()) {
+            let result = self
+                .studio
+                .apply_saved_scene(&id, Some(visual.clone()), ApplyOptions::default())
+                .await;
+            return Ok(json!({
+                "applied": result.ok,
+                "message": result.message,
+                "state": scenes_json(&self.studio.snapshot()),
+            }));
+        }
         if params.get("wait").and_then(Value::as_bool) == Some(false) {
             // smart-scenes' timed switches: the request time is the caller's,
             // and the apply runs on.
@@ -1164,7 +1191,14 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-microphone-mute" => self.microphone_mute(params).await,
                 "select-camera-shape" => self.select_camera_shape(params).await,
                 "select-layout-preset" => self.select_layout_preset(params).await,
-                "studio-scenes-state" => Ok(scenes_json(&self.studio.snapshot())),
+                "studio-scenes-state" => {
+                    let mut state = scenes_json(&self.studio.snapshot());
+                    // The look on stream as a save would keep it (sources,
+                    // layout, background): `workingVisual`.
+                    state["workingVisual"] =
+                        self.studio.working_scene_visual().unwrap_or(Value::Null);
+                    Ok(state)
+                }
                 "preview-surface-scene-state" => Ok(surface_scene_json(&self.studio.snapshot())),
                 "studio-scene-save" => self.scene_save(params).await,
                 "studio-scene-apply" => self.scene_apply(params).await,
