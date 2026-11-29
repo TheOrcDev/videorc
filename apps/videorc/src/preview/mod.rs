@@ -17,7 +17,7 @@
 //! frames painted by GPUI itself as an image, docked or in its own window.
 
 #[cfg(target_os = "macos")]
-mod floating;
+pub(crate) mod floating;
 #[cfg(target_os = "macos")]
 pub(crate) mod frame;
 #[cfg(target_os = "linux")]

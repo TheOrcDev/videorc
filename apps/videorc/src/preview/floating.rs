@@ -52,6 +52,12 @@ impl FloatingPreview {
         if let Err(error) = crate::platform::current().set_keep_on_top(window, on_top) {
             eprintln!("[videorc-app] preview: Keep on top didn't apply: {error}");
         }
+        // The floating Preview stays dark in both light and dark app themes
+        // (Electron's `DARK_ALWAYS_ROLES` in `apps/desktop/src/main/window-glass.ts:199`
+        // and `finishGlassWindow` in `apps/desktop/src/main/index.ts:2657`).
+        if let Err(error) = crate::platform::current().pin_window_dark_appearance(window) {
+            eprintln!("[videorc-app] preview: dark appearance pin didn't apply: {error}");
+        }
         let closing = preview.clone();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = closing.update(cx, |preview, cx| preview.floating_closed(cx));

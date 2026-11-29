@@ -14,7 +14,10 @@ use std::sync::Arc;
 use gpui::Window;
 use objc2::ClassType;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindow, NSWindowSharingType};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSView, NSWindow,
+    NSWindowSharingType,
+};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureDevice, AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
 };
@@ -298,6 +301,20 @@ impl Platform for MacOs {
         Ok(())
     }
 
+    /// Pins the window's `NSAppearance` to `NSAppearanceNameDarkAqua` so its
+    /// titlebar and chrome stay dark even when the app is in light theme
+    /// (Electron's `set_window_appearance(..., "dark")` in
+    /// `crates/videorc-native-preview-addon/src/lib.rs:516-542`).
+    fn pin_window_dark_appearance(&self, window: &Window) -> OsResult<()> {
+        let ns = ns_window(window)?;
+        // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant string.
+        let name = unsafe { NSAppearanceNameDarkAqua };
+        let dark = NSAppearance::appearanceNamed(name)
+            .ok_or_else(|| "AppKit has no NSAppearanceNameDarkAqua".to_string())?;
+        ns.setAppearance(Some(&dark));
+        Ok(())
+    }
+
     /// AppKit's frames are bottom-left on the primary display; Electron's
     /// (and the smokes') are top-left, so y flips against its height.
     fn set_window_frame(&self, window: &Window, frame: ScreenFrame) -> OsResult<()> {
@@ -539,5 +556,21 @@ impl Platform for MacOs {
     /// reports a dev build unavailable before anything is submitted.
     fn camera_extension(&self) -> Option<Arc<dyn CameraExtensionBinding>> {
         Some(Arc::new(camera_extension::SystemExtensionBinding))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_aqua_appearance_resolves_for_preview_pin() {
+        // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant string.
+        let name = unsafe { NSAppearanceNameDarkAqua };
+        let dark = NSAppearance::appearanceNamed(name);
+        assert!(
+            dark.is_some(),
+            "NSAppearanceNameDarkAqua should resolve on macOS"
+        );
     }
 }
