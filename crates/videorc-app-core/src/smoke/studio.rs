@@ -92,6 +92,7 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-shortcut",
     "studio-state",
     "studio-stop",
+    #[cfg(debug_assertions)]
     "studio-watchdog-seed",
 ];
 
@@ -1017,11 +1018,6 @@ impl StudioSmoke {
         self.studio.seed_watchdog_alerts_for_smoke(view);
         Ok(json!({ "seeded": true, "count": count }))
     }
-
-    #[cfg(not(debug_assertions))]
-    fn watchdog_seed(&self, _params: Map<String, Value>) -> Result<Value, String> {
-        Err("studio-watchdog-seed is only available in debug builds.".into())
-    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1241,6 +1237,7 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-privacy-state" => Ok(privacy_json(&self.studio.snapshot())),
                 "studio-privacy-add-app" => self.privacy_add_app(params).await,
                 "studio-screen-privacy" => self.screen_privacy(params).await,
+                #[cfg(debug_assertions)]
                 "studio-watchdog-seed" => self.watchdog_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }

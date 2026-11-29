@@ -102,6 +102,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-shortcut",
     "studio-state",
     "studio-stop",
+    #[cfg(debug_assertions)]
     "studio-watchdog-seed",
 ];
 
@@ -756,6 +757,24 @@ mod tests {
     use super::*;
     use crate::smoke::admin::AdminFuture;
     use crate::smoke::security;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_watchdog_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-watchdog-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_watchdog_seed_command() {
+        let name = "studio-watchdog-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
 
     #[test]
     fn every_command_has_one_home_or_is_named_as_not_supported() {
