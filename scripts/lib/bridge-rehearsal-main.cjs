@@ -4,7 +4,8 @@
 // "electron", so `app.isPackaged` is true, with the real updater.ts bundled next
 // to it as updater.cjs. No window, no backend: it starts the updater the way the
 // app does, waits for the check to settle, writes what it saw to verdict.json
-// and quits. With no backend it reports the scenario's banner list itself
+// and quits (or, with REHEARSAL_HOLD=1, stays up until it is quit, writing
+// verdict.json then). With no backend it reports the scenario's banner list itself
 // (REHEARSAL_BANNERS), as the app's main does once the backend sends it: the
 // bridge holds its hand-over until it knows (plan 260 D17, R3).
 const { app, autoUpdater: nativeUpdater } = require('electron')
@@ -68,5 +69,8 @@ app.whenReady().then(async () => {
       )}\n`
     )
   })
+  // A crossover run quits the app itself, the way a user does (a quit hands a
+  // downloaded update to the installer); a rehearsal quits at once.
+  if (process.env.REHEARSAL_HOLD === '1') return
   app.quit()
 })
