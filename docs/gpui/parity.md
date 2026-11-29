@@ -74,6 +74,22 @@ window shots, the accessible name (the label in the app's accessibility tree, no
 ([#2649](https://github.com/TheOrcDev/videorc/issues/2649)), so no tick or untick here rests on it. Once it is wired, the
 real Tab walk (`proof.mjs --tabwalk`) settles the column.
 
+## Sweep of the Scene page lines (2026-11-29, slice C5)
+
+`pnpm proof:parity` (scripts/parity-proof.mjs) swept the Studio and Scene pages on main with Tab wired (#2674): dark, light
+and Increase Contrast window shots, the accessible name (the label in the app's accessibility tree, not a VoiceOver
+listening test), the `focus` action and a real Tab walk with injected keys. 12 Scene lines are ticked: P535, P539, P547,
+P549, P550, P555, P589, P592, P593, P594, P597 and P625. Each has its words and name in the tree and is a Tab stop; Shift-Tab
+retraced every walk. Behavior (for example Enter or Escape in the position inputs) is not part of this proof.
+
+Left unticked on purpose, because the sweep showed only part of the line: P515 (only the "off" chips), P540 (only
+"Show preview here"), P595 (not the vertical stream's placement), P607 (only "Bring to front" is enabled) and P608 (the
+"Timing" toggle, not what is inside it). The Soundboard lines P341 and P342 wait for
+[#2679](https://github.com/TheOrcDev/videorc/issues/2679). The scene actions menu items (P468 to P475) follow the menu
+pattern: the arrow walk moves a menu container but the tree shows no highlighted item, so this sweep cannot confirm them;
+#2674's arrow-walk proof stands for those it ticked. Re-swept and still passing with a real Tab walk: every I18 line
+(the picker cards P303 P305 P307 P308 P490 P494 P496 and the eight text lines).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -802,11 +818,11 @@ until the runtime, visual and accessibility checks above can run.
 | P532 | Auto-open docked preview on page entry | Opens the closed preview docked into the canvas *(macOS and Linux only)* | `renderer/components/tabs/layout-tab.tsx:766-789` | [ ] | n/a | [ ] |
 | P533 | Live hint (why the docked preview is hidden) | One footer line with the reason *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1513-1516; layout-tab.tsx:738-742` | [ ] | n/a | [ ] |
 | P534 | Footer key hints ("nudge", "constrain / aspect / bigger nudge", "no snap / crop edge", "cancel") | Lists the stage keys | `renderer/components/scene/scene-stage.tsx:1517-1547` | [ ] | [ ] | [ ] |
-| P535 | "Undo" button (⌘Z / Ctrl+Z chip) | Single-level undo of the last layout change | `renderer/components/scene/scene-stage.tsx:1556-1569; stage-undo-control.ts` | [ ] | [ ] | [ ] |
+| P535 | "Undo" button (⌘Z / Ctrl+Z chip) | Single-level undo of the last layout change | `renderer/components/scene/scene-stage.tsx:1556-1569; stage-undo-control.ts` | [x] | [ ] | [ ] |
 | P536 | ⌘Z / Ctrl+Z on the page | Same undo; ignored in text fields, dialogs and gestures | `renderer/components/tabs/layout-tab.tsx:701-716; renderer/lib/layout-undo-shortcut.ts:22-32` | [ ] | [ ] | [ ] |
 | P537 | Redo | Not implemented (⇧⌘Z is explicitly not handled) *(n/a)* | `renderer/lib/layout-undo-shortcut.ts:8` | n/a | n/a | n/a |
 | P538 | "Make freeform" button | Shown after grabbing a box a preset owns; enters Freeform | `renderer/components/scene/scene-stage.tsx:737, 1570-1574` | [ ] | [ ] | [ ] |
-| P539 | "Snap" toggle | Turns snapping on or off in Freeform (off by default) | `renderer/components/scene/scene-stage.tsx:426-427, 1575-1587` | [ ] | [ ] | [ ] |
+| P539 | "Snap" toggle | Turns snapping on or off in Freeform (off by default) | `renderer/components/scene/scene-stage.tsx:426-427, 1575-1587` | [x] | [ ] | [ ] |
 | P540 | "Pop out" / "Show preview here" | Floats or docks the live preview *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1591-1602` | [ ] | n/a | [ ] |
 | P541 | "Open Preview" / "Close Preview" | Plain preview window toggle *(Windows (and when the live canvas is unsupported))* | `renderer/components/scene/scene-stage.tsx:1603-1607` | [ ] | [ ] | [ ] |
 | P542 | Live placement hint "Changes apply to your stream when you let go." | Shown while recording or live | `renderer/components/tabs/layout-tab.tsx:164, 207` | [ ] | [ ] | [ ] |
@@ -819,15 +835,15 @@ until the runtime, visual and accessibility checks above can run.
 | P544 | "Visible in scene" switch | Shows or hides the source; locked while live | `renderer/components/tabs/layout-tab.tsx:1776-1803` | [x] | [ ] | [ ] |
 | P545 | Full-canvas source compact panel | Says "Fills the whole canvas… Use Freeform…" | `renderer/components/tabs/layout-tab.tsx:1238-1266` | [x] | [ ] | [ ] |
 | P546 | "Screen size" slider (60–100%) | Sets the background's visibility around the screen | `renderer/components/scene/screen-size-field.tsx:11-12, 58-60; layout-tab.tsx:1260-1265` | [ ] | [ ] | [ ] |
-| P547 | "Placement" "Reset" button | Resets the source's transform | `renderer/components/tabs/layout-tab.tsx:1283-1302` | [ ] | [ ] | [ ] |
+| P547 | "Placement" "Reset" button | Resets the source's transform | `renderer/components/tabs/layout-tab.tsx:1283-1302` | [x] | [ ] | [ ] |
 | P548 | Placement description and lock reasons | Hint text, or "Position and size are locked…" / "…isn't available on this recording…" | `renderer/components/tabs/layout-tab.tsx:149-209` | [ ] | [ ] | [ ] |
-| P549 | "Position and size": X, Y, W, H % inputs | Exact box; Enter commits, Escape reverts | `renderer/components/scene/source-transform-fields.tsx:121-181; transform-fields-math.ts:30-35` | [ ] | [ ] | [ ] |
-| P550 | Aspect lock button "Lock/Unlock aspect ratio" | Keeps or frees the box aspect | `renderer/components/scene/source-transform-fields.tsx:97-137` | [ ] | [ ] | [ ] |
+| P549 | "Position and size": X, Y, W, H % inputs | Exact box; Enter commits, Escape reverts | `renderer/components/scene/source-transform-fields.tsx:121-181; transform-fields-math.ts:30-35` | [x] | [ ] | [ ] |
+| P550 | Aspect lock button "Lock/Unlock aspect ratio" | Keeps or frees the box aspect | `renderer/components/scene/source-transform-fields.tsx:97-137` | [x] | [ ] | [ ] |
 | P551 | Pixel readout and forced-aspect reason | e.g. "The picture sets the shape. Crop to change it." | `renderer/components/scene/source-transform-fields.tsx:183-190; layout-tab.tsx:161` | [ ] | [ ] | [ ] |
 | P552 | Screen "Zoom" slider (100–400%) + hint | Zooms the screen; "Zooming softens text…" | `renderer/components/scene/screen-zoom-field.tsx:62-76; screen-zoom.ts:12-15` | [ ] | [ ] | [ ] |
 | P553 | "Crop": Left / Top / Right / Bottom % inputs | Crops the screen picture | `renderer/components/scene/source-transform-fields.tsx:202-270; transform-fields-math.ts:145-150` | [ ] | [ ] | [ ] |
 | P554 | "Reset crop" | Clears the crop | `renderer/components/scene/source-transform-fields.tsx:~275-282` | [ ] | [ ] | [ ] |
-| P555 | Nudge d-pad "Nudge source up/left/down/right" | Nudges the source; Shift for a bigger step | `renderer/components/tabs/layout-tab.tsx:1376-1431` | [ ] | [ ] | [ ] |
+| P555 | Nudge d-pad "Nudge source up/left/down/right" | Nudges the source; Shift for a bigger step | `renderer/components/tabs/layout-tab.tsx:1376-1431` | [x] | [ ] | [ ] |
 
 ### Scene ⌘3: Camera inspector, placement / lens / mask (layout-tab.tsx CameraInspector)
 
@@ -876,12 +892,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P589 | Section title "Highlight" / "Captions" / "Avatar" / "Chat" + description | The selected overlay item | `renderer/components/tabs/layout-tab.tsx:1809-1847; renderer/lib/overlay-layout.ts:31-36` | [ ] | [ ] | [ ] |
+| P589 | Section title "Highlight" / "Captions" / "Avatar" / "Chat" + description | The selected overlay item | `renderer/components/tabs/layout-tab.tsx:1809-1847; renderer/lib/overlay-layout.ts:31-36` | [x] | [ ] | [ ] |
 | P590 | Off line "Off. Viewers don't see your avatar/chat." | Shown when both outputs are off | `renderer/components/tabs/layout-tab.tsx:1824-1827` | [ ] | [ ] | [ ] |
 | P591 | Offline lock alert | Controls are off while reconnecting | `renderer/components/tabs/layout-tab.tsx:1870; overlay-stage.ts:292-294` | [ ] | [ ] | [ ] |
-| P592 | "Show on stream" switch | Overlay on the stream | `renderer/components/tabs/layout-tab.tsx:1909-1919` | [ ] | [ ] | [ ] |
-| P593 | "Show in recording" switch | Overlay in the recording | `renderer/components/tabs/layout-tab.tsx:1920-1930` | [ ] | [ ] | [ ] |
-| P594 | Captions row "Live captions" (Off / On…) → Captions | Opens the Captions page | `renderer/components/tabs/layout-tab.tsx:1938-1961` | [ ] | [ ] | [ ] |
+| P592 | "Show on stream" switch | Overlay on the stream | `renderer/components/tabs/layout-tab.tsx:1909-1919` | [x] | [ ] | [ ] |
+| P593 | "Show in recording" switch | Overlay in the recording | `renderer/components/tabs/layout-tab.tsx:1920-1930` | [x] | [ ] | [ ] |
+| P594 | Captions row "Live captions" (Off / On…) → Captions | Opens the Captions page | `renderer/components/tabs/layout-tab.tsx:1938-1961` | [x] | [ ] | [ ] |
 | P595 | "Snap to" / "Snap on the vertical stream": "Top left", "Top right", "Bottom left", "Bottom right", "Bottom center" | One-shot overlay placement | `renderer/components/tabs/layout-tab.tsx:1877-1889; renderer/lib/overlay-layout.ts:54-60` | [ ] | [ ] | [ ] |
 
 ### Scene ⌘3: Banners (components/scene/banner-inspector.tsx, banners-section.tsx, banner-*)
@@ -889,7 +905,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P596 | "Banners" section list (thumbnail, name, timing chip, "Showing") | Lists every banner; click selects it on the stage | `renderer/components/scene/banner-inspector.tsx:148-229; banner-timing-chip.tsx` | [x] | [ ] | [ ] |
-| P597 | Row "Show" / "Hide" ("Show {name}") | Toggles the banner; the limit reason is "Four banners are showing…" | `renderer/components/scene/banner-inspector.tsx:213-225; renderer/lib/banners.ts:15` | [ ] | [ ] | [ ] |
+| P597 | Row "Show" / "Hide" ("Show {name}") | Toggles the banner; the limit reason is "Four banners are showing…" | `renderer/components/scene/banner-inspector.tsx:213-225; renderer/lib/banners.ts:15` | [x] | [ ] | [ ] |
 | P598 | Offline alert | Shown while reconnecting | `renderer/components/scene/banner-inspector.tsx:181` | [ ] | [ ] | [ ] |
 | P599 | "Loading banners…" | Shown before the list loads | `renderer/components/scene/banner-inspector.tsx:230-237` | [ ] | [ ] | [ ] |
 | P600 | Empty "No banners yet." + "Open Images" | Empty state | `renderer/components/scene/banner-inspector.tsx:238-246` | [ ] | [ ] | [ ] |
@@ -927,7 +943,7 @@ until the runtime, visual and accessibility checks above can run.
 | P622 | Scene position keys 1–9 | Switch scenes from any app *(⌃⌥1–9 on macOS; Ctrl+Alt+Shift+1–9 on Windows and Linux)* | `shared/global-shortcuts.ts:24-33` | [ ] | [ ] | [ ] |
 | P623 | Custom per-scene key | Set via "Set key…" | `renderer/lib/scene-shortcuts.ts:43-44` | [ ] | [ ] | [ ] |
 | P624 | "Follow the app in front" switch | Puts the app's scene on stream when the app comes to front *(macOS only)* | `renderer/components/scene/follow-front-app-switch.tsx:15-35; renderer/components/scene-presets.tsx:166` | [x] | n/a | n/a |
-| P625 | Studio Scenes section (cards, "Edit scene", "Add scene…", "Studio orientation", ⌥← ⌥→ reorder) | Same scenes as cards on Studio | `renderer/components/scene-presets.tsx:116-268` | [ ] | [ ] | [ ] |
+| P625 | Studio Scenes section (cards, "Edit scene", "Add scene…", "Studio orientation", ⌥← ⌥→ reorder) | Same scenes as cards on Studio | `renderer/components/scene-presets.tsx:116-268` | [x] | [ ] | [ ] |
 
 ### Captions ⌘4 (components/tabs/captions-tab.tsx, components/captions/*)
 
