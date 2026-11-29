@@ -16,7 +16,7 @@
 //      (`dismissed`), and nothing reaches chat that no card answered.
 //   B. Voice: "highlight the comment from coders" fits two comments, so the
 //      chooser opens (shot); the key 2 picks the second.
-//   C. Voice: "highlight the comment from spam bot" (the flagged one) asks "Show this comment
+//   C. Voice: "highlight the comment from quinn X" (the flagged one) asks "Show this comment
 //      on stream?" (shot); its Show button answers it.
 //   D. Voice: "remove it from our chat" asks before it removes (shot): Esc
 //      cancels (the operation reads `cancelled`), the same words again and ↵
@@ -69,7 +69,7 @@ const smokeSessionToken = `sm-cards-session-${randomUUID()}`
 const sessionId = `sm-cards-${Date.now()}`
 
 // One comment each: "coders" fits two (#0 coders_x, #1 coders_y), so the chooser
-// opens; #2 is spam_bot's, flagged by the fake tick, so naming spam_bot asks
+// opens; #2 is quinn_x's, flagged by the fake tick, so naming quinn_x asks
 // before it goes on stream, and "this one" is the comment a removal means.
 const LANE = {
   platform: 'twitch',
@@ -77,7 +77,7 @@ const LANE = {
   count: 3,
   intervalMs: 250,
   send: 'sent',
-  authors: ['coders_x', 'coders_y', 'spam_bot']
+  authors: ['coders_x', 'coders_y', 'quinn_x']
 }
 
 const startedAt = Date.now()
@@ -95,6 +95,7 @@ let capabilities = null
 let serviceFlags = null
 let router = null
 let launched = null
+let pump = null
 let lock = null
 let exitCode = 1
 
@@ -180,8 +181,12 @@ try {
     requestSmokeCommand(smoke, name, params, { timeoutMs: opts.timeoutMs ?? 20_000 })
   // The caption audio seam is on the debug allowlist: the app sends it with
   // its own admin credential, so no admin socket leaves the app.
+  let debugRpcFailure = null
   const debugRpc = (_socket, ms, method, params) =>
-    command('backend-debug-rpc', { method, params, timeoutMs: ms })
+    command('backend-debug-rpc', { method, params, timeoutMs: ms }).catch((error) => {
+      debugRpcFailure = String(error?.message ?? error)
+      throw error
+    })
 
   // The Stream Manager, wide enough for Chat and the Sidekick pane side by
   // side. No ⌘J: it would focus Sidekick's list, which keeps ↵ for itself. A
@@ -245,6 +250,9 @@ try {
     streamTitle: 'Stream Manager cards smoke'
   })
   expect(started.status === 'listening', `cohost.start did not listen: ${JSON.stringify(started)}`)
+  // Captions need audio from the start (an idle caption session times out), so
+  // the pump runs through the card steps too, as the buddy-commands smoke does.
+  pump = startCaptionAudioPump({ ws, request: debugRpc, captionFake })
   const proposed = await stateAfter(
     cardsSince,
     (state) => (state.utterances ?? []).some((utterance) => utterance.status === 'proposed'),
@@ -255,8 +263,13 @@ try {
   expect(cards.length >= 1, 'no proposed card')
   expect(await treeHas('Greeting · posts as you · to Twitch'), 'the card is not drawn in the Stream Manager')
   await shoot('sidekick-post-card')
-  // ↵ sends the newest card; the engine says so, and only then.
-  const newest = cards.at(-1)
+  // ↵ sends the newest card (a newer one may have arrived since the state
+  // above: read the latest at the press); the engine says so, and only then.
+  const newestProposed = () => {
+    const last = [...events.list].reverse().find((entry) => entry.event === 'cohost.state')
+    return (last?.payload?.utterances ?? []).filter((u) => u.status === 'proposed').at(-1)
+  }
+  const newest = newestProposed() ?? cards.at(-1)
   const sentSince = Date.now()
   await key('Enter')
   await stateAfter(
@@ -273,13 +286,15 @@ try {
     'a second proposed card to dismiss',
     30_000
   )
-  const nextCard = waiting.payload.utterances.filter((u) => u.status === 'proposed').at(-1)
+  // Esc goes to the NEWEST proposed card (as Electron's keys do), and a newer
+  // one may have arrived since the state above: read the latest at the press.
+  const nextCard = newestProposed() ?? waiting.payload.utterances.filter((u) => u.status === 'proposed').at(-1)
   const dismissSince = Date.now()
   await key('Escape')
   await stateAfter(
     dismissSince,
     (state) => (state.utterances ?? []).some((u) => u.id === nextCard.id && u.status === 'dismissed'),
-    `card ${nextCard.id} dismissed by Esc`
+    `card ${nextCard.id} (the newest proposed) dismissed by Esc`
   )
   pass('A post card: Esc dismissed the next one')
 
@@ -293,19 +308,18 @@ try {
     'every scripted chat message'
   )
   const flagged = chat.find((message) => message.id.endsWith(':fake-2'))
-  expect(flagged?.authorName === 'spam_bot', 'the flagged comment is not spam_bot')
+  expect(flagged?.authorName === 'quinn_x', 'the flagged comment is not quinn_x')
   await stateAfter(
     0,
     (state) => state.flags?.some((flag) => flag.messageId === flagged.id),
     'the tick flagging the marker comment',
     45_000
   )
-  const pump = startCaptionAudioPump({ ws, request: debugRpc, captionFake })
   try {
     await waitUntil(
       () => captionFake.state.audioAppends > 0,
       60_000,
-      `caption audio reaching the fake realtime service (fake state: ${JSON.stringify({ audioAppends: captionFake.state.audioAppends, realtimeClients: captionFake.state.realtimeClients })})`
+      `caption audio reaching the fake realtime service (fake state: ${JSON.stringify({ audioAppends: captionFake.state.audioAppends, realtimeClients: captionFake.state.realtimeClients })}; last debug RPC failure: ${debugRpcFailure})`
     )
 
     // --- B. The chooser -------------------------------------------------------------
@@ -330,9 +344,9 @@ try {
     pass('B chooser: shot in both looks; the key 2 picked a comment')
 
     // --- C. A flagged highlight asks first ----------------------------------------------
-    log('C: "highlight the comment from spam bot" (the flagged one)')
+    log('C: "highlight the comment from quinn X" (the flagged one)')
     const showSince = Date.now()
-    await say(events, captionFake, ['Sidekick, highlight the comment from spam bot.'])
+    await say(events, captionFake, ['Sidekick, highlight the comment from quinn X.'])
     const confirmCard = await stateAfter(
       showSince,
       (state) => state.command?.status === 'confirm' && state.command.kind === 'highlight',
@@ -396,7 +410,7 @@ try {
     )
     pass('D removal: Enter removed it (removed)')
   } finally {
-    await pump.stop?.()
+    await pump?.stop?.()
   }
 
   console.log(
@@ -408,6 +422,7 @@ try {
 } catch (error) {
   console.error(`Stream Manager cards smoke FAIL: ${error?.stack ?? error}`)
 } finally {
+  pump?.stop?.()
   await launched?.stop?.().catch(() => {})
   await router?.close().catch(() => {})
   await serviceFlags?.close().catch(() => {})
