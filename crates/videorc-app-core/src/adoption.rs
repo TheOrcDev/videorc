@@ -157,6 +157,11 @@ pub fn check_adopt_answer(
     status: u16,
     body: &str,
 ) -> Attempt {
+    // 503: the backend can't read this adopter's identity right now; a
+    // retry may succeed (an unproved answer is never final).
+    if status == 503 {
+        return Attempt::Unverified("adopt-transient: HTTP 503".to_string());
+    }
     if status != 200 {
         return Attempt::Unverified(format!("adopt-refused: HTTP {status}"));
     }
@@ -592,6 +597,13 @@ mod tests {
         assert_eq!(
             name(check_adopt_answer(ADMIN, C, 900, backend, 409, "")),
             "adopt-refused"
+        );
+        // A transient refusal is retried, never final.
+        let transient = check_adopt_answer(ADMIN, C, 900, backend, 503, "");
+        assert_eq!(name(transient.clone()), "adopt-transient");
+        assert_eq!(
+            next_step(&transient, 1),
+            Next::Retry(Duration::from_millis(250))
         );
         assert_eq!(
             name(check_adopt_answer(ADMIN, C, 900, backend, 200, "{")),

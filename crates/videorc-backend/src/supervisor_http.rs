@@ -25,6 +25,7 @@ use serde::Deserialize;
 use videorc_protocol::backend_proof::{self, ProofKey};
 
 use crate::state::AppState;
+use crate::supervisor_watch::AdoptRefusal;
 use crate::{backend_rendezvous, supervisor_watch};
 
 /// Verified adoption challenges kept for the replay check.
@@ -66,7 +67,7 @@ fn first_use(challenge: &str) -> bool {
 /// `backend.supervisor.adopt`: only while a session runs (a backend with none
 /// is on its way out); `Ok(false)` changes nothing. Idempotent for the
 /// adopter that already supervises.
-pub(crate) fn adopt_if_session(pid: u32) -> Result<bool, String> {
+pub(crate) fn adopt_if_session(pid: u32) -> Result<bool, AdoptRefusal> {
     if !supervisor_watch::session_running() {
         return Ok(false);
     }
@@ -119,7 +120,7 @@ pub(crate) fn adopt_response(
     admin_token: &str,
     query: &AdoptQuery,
     first_use: impl FnOnce(&str) -> bool,
-    adopt: impl FnOnce(u32) -> Result<bool, String>,
+    adopt: impl FnOnce(u32) -> Result<bool, AdoptRefusal>,
     backend: (u32, Option<u64>),
 ) -> (StatusCode, serde_json::Value) {
     if !backend_proof::valid_challenge(&query.challenge) {
@@ -141,12 +142,20 @@ pub(crate) fn adopt_response(
             serde_json::json!({ "error": "replayed-challenge" }),
         );
     }
-    // A refusal (an adopter too old, gone, or unreadable) is final, so it is
+    // A final refusal (an adopter too old, out of range, this backend) is
     // answered as a proved "not adopted" with its reason: the adopter stops at
-    // once instead of retrying a verdict that will not change.
+    // once. A transient one (an identity that can't be read this moment) gets
+    // no proved answer, so the adopter's bounded retry asks again: a final
+    // "no" there would make it reap a backend holding a live session.
     let (adopted, reason) = match adopt(query.pid) {
         Ok(adopted) => (adopted, None),
-        Err(error) => (false, Some(error)),
+        Err(AdoptRefusal::Final(reason)) => (false, Some(reason)),
+        Err(AdoptRefusal::Transient(reason)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": "transient", "reason": reason }),
+            );
+        }
     };
     let (pid, start) = backend;
     (
@@ -274,7 +283,11 @@ mod tests {
             ADMIN,
             &query(900, &c, proof),
             |_| true,
-            |_| Err("Process 900 started before this backend.".to_string()),
+            |_| {
+                Err(AdoptRefusal::Final(
+                    "Process 900 started before this backend.".to_string(),
+                ))
+            },
             (4242, Some(7)),
         );
         assert_eq!(status, StatusCode::OK);
@@ -290,6 +303,29 @@ mod tests {
             Some(7),
             answer
         ));
+    }
+
+    #[test]
+    fn a_transient_refusal_gets_no_proved_answer_so_the_adopter_retries() {
+        let c = challenge(5);
+        let proof = backend_proof::adopt_request_proof(ADMIN, &c, 900);
+        let (status, body) = adopt_response(
+            ADMIN,
+            &query(900, &c, proof),
+            |_| true,
+            |_| {
+                Err(AdoptRefusal::Transient(
+                    "Process 900's start time can't be read.".to_string(),
+                ))
+            },
+            (4242, Some(7)),
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.get("answer").is_none(),
+            "a transient refusal was answered as final"
+        );
+        assert_eq!(body["error"], "transient");
     }
 
     #[test]

@@ -1332,7 +1332,12 @@ fn handle_supervisor_adopt(role: BackendRole, text: &str) -> Option<ServerRespon
             command.id,
             serde_json::json!({ "adopted": adopted, "sessionRunning": adopted }),
         ),
-        Err(error) => ServerResponse::error(command.id, "invalid-params", error),
+        Err(supervisor_watch::AdoptRefusal::Final(reason)) => {
+            ServerResponse::error(command.id, "invalid-params", reason)
+        }
+        Err(supervisor_watch::AdoptRefusal::Transient(reason)) => {
+            ServerResponse::error(command.id, "unavailable", reason)
+        }
     })
 }
 
