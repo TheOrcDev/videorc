@@ -413,6 +413,8 @@ test('a menu item passes on the WAI-ARIA menu pattern: named, its trigger is a T
     'UNPROVEN',
     'no highlight signal in the tree'
   )
+  // The 2026-11-29 sweep: only the menu container was ever the focused node. That is no per-item signal, not a failure.
+  assert.equal(menuItemTab({ ...base, walk: ['menu', 'menu', 'menu'] }), 'UNPROVEN')
   assert.equal(menuItemTab({ ...base, walk: ['menu-item Duplicate'] }), 'not reached')
   assert.equal(
     menuItemTab({ ...base, walk: ['menu-item Rename…'], triggerWalk: ['button Search'] }),
