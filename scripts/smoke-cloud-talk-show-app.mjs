@@ -24,6 +24,7 @@ import {
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { parsePtsTimes } from './lib/cloud-solo-gates.mjs'
 import {
+  describeGuestCameraRepublishes,
   evaluateCloudTalkShowReport,
   evaluateTilePlan,
   evaluateTones,
@@ -1534,6 +1535,11 @@ try {
     }
   )
 
+  // Review I17d: how often each stand-in guest published its stalled fake
+  // camera again, printed and bounded by the verdict (ten republishes no
+  // longer pass like none).
+  report.guestCameraRepublishes = await readGuestCameraRepublishes(guests)
+  log(`guest camera republishes: ${describeGuestCameraRepublishes(report.guestCameraRepublishes)}`)
   const verdict = evaluateCloudTalkShowReport(report)
   report.problems = verdict.problems
   report.ok = verdict.ok
@@ -2061,6 +2067,25 @@ async function openGuest(chrome, files, { url, label }) {
   guestPages.push({ label, page, consoleLog, startedAt })
   await page.goto(url, { waitUntil: 'load', timeout: 30_000 })
   return { browser, page, consoleLog }
+}
+
+/**
+ * Each guest's `cameraRestarts`, read live from its page; a page that is gone
+ * (the removed guest's) answers with its last polled state, else null (the
+ * verdict names an unread count).
+ */
+async function readGuestCameraRepublishes(guests) {
+  const counts = {}
+  for (const [key, guest] of Object.entries(guests)) {
+    let count = null
+    try {
+      count = await guest.page.evaluate(() => window.__guest?.cameraRestarts ?? null)
+    } catch {
+      // The page closed; its last polled state still has the count.
+    }
+    counts[key] = Number.isInteger(count) ? count : (guest.lastState?.cameraRestarts ?? null)
+  }
+  return counts
 }
 
 async function guestState(guest) {
