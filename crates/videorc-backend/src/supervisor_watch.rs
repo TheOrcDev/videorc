@@ -131,12 +131,19 @@ pub(crate) fn session_running() -> bool {
 }
 
 /// Reads `VIDEORC_SUPERVISOR_PID` once, at start.
-pub(crate) fn init_from_env() {
-    let pid = std::env::var("VIDEORC_SUPERVISOR_PID")
-        .ok()
+/// A supervisor pid as `VIDEORC_SUPERVISOR_PID` gives it: a process id above
+/// 1 that fits a `pid_t`, or 0 (none). Above `i32::MAX` it would become a
+/// negative `pid_t`, and `kill(-1, 0)` succeeds (it signals every process the
+/// backend may signal), so the supervisor would look alive forever. Pure.
+pub(crate) fn parse_supervisor_pid(value: Option<&str>) -> u32 {
+    value
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|pid| *pid > 1)
-        .unwrap_or(0);
+        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
+        .unwrap_or(0)
+}
+
+pub(crate) fn init_from_env() {
+    let pid = parse_supervisor_pid(std::env::var("VIDEORC_SUPERVISOR_PID").ok().as_deref());
     #[cfg(unix)]
     let start = match unix_look(pid) {
         UnixProcess::Running(start) if pid > 1 => start,
@@ -152,8 +159,10 @@ pub(crate) fn init_from_env() {
 /// `backend.supervisor.adopt`: `pid` (a live app) is the supervisor from
 /// now on, and a hold ends.
 pub(crate) fn adopt(pid: u32) -> Result<(), String> {
-    if pid <= 1 {
-        return Err("The supervisor's pid must be a process id above 1.".to_string());
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(
+            "The supervisor's pid must be a process id above 1 that fits a pid_t.".to_string(),
+        );
     }
     if pid == std::process::id() {
         return Err("The backend can't supervise itself.".to_string());
@@ -289,7 +298,9 @@ pub(crate) fn unix_supervisor_alive(
 /// minutes or days before the backend, far outside either.
 #[cfg(target_os = "macos")]
 pub(crate) const START_CLOCK_STEP_SLACK: u64 = 2_000_000;
+// Only adopt()'s Unix branch reads it; Windows watches the process handle.
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const START_CLOCK_STEP_SLACK: u64 = 0;
 
 /// The identity an adopt records on Unix: the start time, or a refusal when
@@ -447,6 +458,16 @@ fn macos_kinfo(pid: u32) -> Option<UnixProcess> {
     }
     if size > buffer.len() {
         return None;
+    }
+    // 0 is "no such process"; any other size but kinfo_proc's means this
+    // macOS changed the struct: say so once, then fall back to proc_pidinfo.
+    if size != 0 && size != KINFO_PROC_SIZE {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "[supervisor] sysctl(KERN_PROC_PID) answered {size} bytes, not kinfo_proc's {KINFO_PROC_SIZE}: reading the start time with proc_pidinfo instead"
+            );
+        }
     }
     macos_kinfo_parse(&buffer[..size], pid)
 }
@@ -989,6 +1010,34 @@ mod tests {
         assert!(
             adopted_start(4242, UnixProcess::Running(Some(0)), Some(slack + 1), slack).is_err()
         );
+    }
+
+    #[test]
+    fn a_supervisor_pid_must_fit_a_pid_t() {
+        assert_eq!(parse_supervisor_pid(Some("4242")), 4242);
+        assert_eq!(parse_supervisor_pid(Some(" 4242 ")), 4242);
+        assert_eq!(
+            parse_supervisor_pid(Some(&i32::MAX.to_string())),
+            i32::MAX as u32
+        );
+        // Above i32::MAX it would be a negative pid_t: kill(-1, 0) succeeds.
+        assert_eq!(
+            parse_supervisor_pid(Some(&(i32::MAX as u32 + 1).to_string())),
+            0
+        );
+        assert_eq!(parse_supervisor_pid(Some(&u32::MAX.to_string())), 0);
+        for none in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("0"),
+            Some("-5"),
+            Some("pid"),
+        ] {
+            assert_eq!(parse_supervisor_pid(none), 0, "{none:?}");
+        }
+        assert!(adopt(i32::MAX as u32 + 1).is_err());
+        assert!(adopt(u32::MAX).is_err());
     }
 
     #[test]
