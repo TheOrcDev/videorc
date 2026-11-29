@@ -259,6 +259,13 @@ pub fn local_date_time(at: &str) -> String {
     }
 }
 
+/// Use for Go Live's lock (`isSessionActive`, use-studio.tsx): a recording or
+/// livestream runs, starts or stops, or a Show's room is open. The Clips ring
+/// alone, a replay-only session, is no session.
+pub fn use_for_go_live_locked(session: &crate::studio::SessionView, show_open: bool) -> bool {
+    super::setup::session_locks_setup(session) || show_open
+}
+
 /// What a start repair offers (`ScheduledStartRepairView`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairAction {
@@ -1236,5 +1243,44 @@ mod tests {
         );
         assert!(shown.ends_with("AM") || shown.ends_with("PM"), "{shown}");
         assert_eq!(local_date_time("not a time"), "not a time");
+    }
+
+    fn session_with(
+        state: videorc_protocol::RecordingState,
+        replay_only: bool,
+        start_pending: bool,
+    ) -> crate::studio::SessionView {
+        use crate::studio::session::initial_status;
+        use crate::studio::test_support::{ready_snapshot, set_status};
+        let mut snapshot = ready_snapshot();
+        set_status(
+            &mut snapshot,
+            videorc_protocol::RecordingStatus {
+                state,
+                replay_only,
+                session_id: Some("s".into()),
+                ..initial_status()
+            },
+        );
+        snapshot.session.start_pending = start_pending;
+        snapshot.session
+    }
+
+    #[test]
+    fn use_for_go_live_locks_for_a_take_a_start_in_flight_or_a_show_but_not_the_clips_ring() {
+        use videorc_protocol::RecordingState;
+        let idle = session_with(RecordingState::Idle, false, false);
+        assert!(!use_for_go_live_locked(&idle, false));
+        // The Clips ring alone: a replay-only recording session.
+        let ring = session_with(RecordingState::Recording, true, false);
+        assert!(!use_for_go_live_locked(&ring, false));
+        let take = session_with(RecordingState::Recording, false, false);
+        assert!(use_for_go_live_locked(&take, false));
+        let starting = session_with(RecordingState::Idle, false, true);
+        assert!(
+            use_for_go_live_locked(&starting, false),
+            "a start in flight"
+        );
+        assert!(use_for_go_live_locked(&idle, true), "a Show's room is open");
     }
 }

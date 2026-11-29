@@ -302,8 +302,7 @@ impl DestinationsPanel {
         let label = scheduled::provider_label(&provider);
         let noun = scheduled::provider_noun(&provider);
         let title = event.requested.title.clone();
-        let session_active =
-            videorc_app_core::first_run::replay_locked(&self.studio.snapshot().session.status);
+        let session_active = self.studio.scheduled_go_live_locked();
         let repair = scheduled::start_repair(event);
 
         // The tile: the platform's mark (Electron shows the event's thumbnail
@@ -346,16 +345,27 @@ impl DestinationsPanel {
         }
 
         // The account and the time; the last platform check on hover.
+        // The time is what the row is for: a long account name gives way to
+        // it (Electron truncates the whole line, the time included).
         let mut meta = div()
             .id(SharedString::from(format!("event-meta-{}", event.id)))
-            .truncate()
+            .flex()
+            .min_w(px(0.))
+            .items_center()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(format!(
-                "{} · {}",
-                event.account_label,
-                scheduled::when_label(event)
-            ));
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(event.account_label.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(format!(" · {}", scheduled::when_label(event))),
+            );
         if let Some(synced) = event.last_synced_at.as_deref() {
             meta = meta.tooltip(tooltip(copy::last_checked_at(&scheduled::local_date_time(
                 synced,
@@ -385,6 +395,16 @@ impl DestinationsPanel {
         }
         if let Some(repair) = &repair {
             body = body.child(self.repair_line(event, repair, saved_error, pending, t, cx));
+        } else if let Some(error) = self.repairs.get(&event.id).and_then(|ui| ui.error.clone()) {
+            // A Recover that could not even list its candidates.
+            body = body.child(
+                Alert::new(SharedString::from(format!(
+                    "event-action-error-{}",
+                    event.id
+                )))
+                .variant(AlertVariant::Destructive)
+                .title(error),
+            );
         }
         if event.operation_state.as_deref() == Some("pending") {
             body = body.child(
@@ -623,6 +643,9 @@ impl DestinationsPanel {
     /// Fix time: the saved metadata sent again, through the scheduled update.
     fn fix_time(&mut self, event: Event, cx: &mut Context<Self>) {
         let id = event.id.clone();
+        if self.repairs.get(&id).is_some_and(|ui| ui.fixing) {
+            return;
+        }
         self.repairs.insert(
             id.clone(),
             RepairUi {
@@ -633,14 +656,18 @@ impl DestinationsPanel {
         cx.notify();
         let studio = self.studio.clone();
         let params = scheduled::start_repair_params(&event);
-        let job = self
-            .runtime
-            .spawn(async move { studio.scheduled_mutate("update", params).await });
+        // Inline: the row shows the failure, in the streamer's words, and the
+        // page's alert stays clear.
+        let job = self.runtime.spawn(async move {
+            studio
+                .scheduled_mutate_inline("update", params, "fix", "the time")
+                .await
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let error = match result {
                 Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(error.message),
+                Ok(Err(words)) => Some(words),
                 Err(_) => Some("Couldn't fix the time.".to_string()),
             };
             let _ = this.update(cx, |this, cx| {

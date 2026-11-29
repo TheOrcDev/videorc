@@ -144,6 +144,9 @@ pub struct DestinationsPanel {
     recover_dialog: DialogHandle,
     starting: Option<upcoming_dialogs::Starting>,
     start_dialog: DialogHandle,
+    /// One of the three questions' answers runs: its button is off at once,
+    /// before the request is spawned, so a double-click sends one.
+    question_busy: bool,
     category_picker: Option<category::CategoryPicker>,
     thumbnail_field: thumbnail::Field,
     schedule: Option<schedule::ScheduleEditor>,
@@ -303,6 +306,7 @@ impl DestinationsPanel {
             recover_dialog: DialogHandle::new(false),
             starting: None,
             start_dialog: DialogHandle::new(false),
+            question_busy: false,
         };
         panel.rebuild_from_studio();
         panel

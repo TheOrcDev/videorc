@@ -117,7 +117,7 @@ impl DestinationsPanel {
             )
         };
         let entity = cx.entity();
-        let busy = !self.scheduled.pending.is_empty();
+        let busy = self.question_busy || !self.scheduled.pending.is_empty();
         Dialog::new("scheduled-cancel", &self.cancel_dialog, title)
             .description(description)
             .close_button(false)
@@ -158,6 +158,12 @@ impl DestinationsPanel {
         let Some(event) = self.cancel_target.clone() else {
             return;
         };
+        // Pending before anything is spawned: a double-click sends one Cancel.
+        if self.question_busy {
+            return;
+        }
+        self.question_busy = true;
+        cx.notify();
         let studio = self.studio.clone();
         let params = json!({ "eventId": event.id, "expectedRevision": event.revision });
         let job = self
@@ -166,6 +172,7 @@ impl DestinationsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let ok = matches!(job.await, Ok(Ok(_)));
             let _ = this.update_in(cx, |this, window, cx| {
+                this.question_busy = false;
                 if ok {
                     this.cancel_target = None;
                     this.cancel_dialog.close(window, cx);
@@ -199,22 +206,44 @@ impl DestinationsPanel {
         }
         let studio = self.studio.clone();
         let id = event.id.clone();
+        self.repairs.remove(&id);
         let job = self.runtime.spawn(async move {
             studio
                 .scheduled_request("candidates", json!({ "eventId": id }))
                 .await
+                .map_err(|error| {
+                    videorc_app_core::studio::scheduled::scheduled_user_error(
+                        &error,
+                        "recover",
+                        "the event",
+                    )
+                })
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Ok(Ok(Value::Array(rows))) = answer {
-                    let candidates = rows.iter().filter_map(Candidate::from_json).collect();
-                    this.recovering = Some(Recovering {
-                        event,
-                        candidates,
-                        selected: None,
-                    });
-                    this.recover_dialog.open(window, cx);
+                match answer {
+                    Ok(Ok(Value::Array(rows))) => {
+                        let candidates = rows.iter().filter_map(Candidate::from_json).collect();
+                        this.recovering = Some(Recovering {
+                            event,
+                            candidates,
+                            selected: None,
+                        });
+                        this.recover_dialog.open(window, cx);
+                    }
+                    // The request failed: the row says so, in the streamer's
+                    // words (Electron's toastUserError; no toast for a press).
+                    Ok(Err(words)) => {
+                        this.repairs.insert(
+                            event.id.clone(),
+                            super::upcoming::RepairUi {
+                                fixing: false,
+                                error: Some(words),
+                            },
+                        );
+                    }
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -285,7 +314,7 @@ impl DestinationsPanel {
         for candidate in &recovering.candidates {
             select = select.option(candidate.id.clone(), candidate.label.clone());
         }
-        let busy = !self.scheduled.pending.is_empty();
+        let busy = self.question_busy || !self.scheduled.pending.is_empty();
         let chosen = recovering.selected.is_some();
         Dialog::new("scheduled-recover", &self.recover_dialog, title)
             .description(description)
@@ -331,6 +360,11 @@ impl DestinationsPanel {
         let Some(selected) = recovering.selected.clone() else {
             return;
         };
+        if self.question_busy {
+            return;
+        }
+        self.question_busy = true;
+        cx.notify();
         let kind = recovering
             .candidates
             .iter()
@@ -350,6 +384,7 @@ impl DestinationsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let ok = matches!(job.await, Ok(Ok(_)));
             let _ = this.update_in(cx, |this, window, cx| {
+                this.question_busy = false;
                 if ok {
                     this.recovering = None;
                     this.recover_dialog.close(window, cx);
@@ -486,7 +521,7 @@ impl DestinationsPanel {
             }
             column.into_any_element()
         };
-        let chosen = starting.target_id.is_some();
+        let chosen = starting.target_id.is_some() && !self.question_busy;
         Dialog::new(
             "scheduled-start",
             &self.start_dialog,
@@ -536,6 +571,11 @@ impl DestinationsPanel {
         let Some(target_id) = starting.target_id.clone() else {
             return;
         };
+        if self.question_busy {
+            return;
+        }
+        self.question_busy = true;
+        cx.notify();
         let event = starting.event.clone();
         let studio = self.studio.clone();
         let job = self
@@ -544,6 +584,7 @@ impl DestinationsPanel {
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.question_busy = false;
                 match result {
                     Ok(Ok(())) => {
                         this.starting = None;
