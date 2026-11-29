@@ -1279,9 +1279,27 @@ impl BackendProcess {
     }
 }
 
+/// Whether dropping an unsettled generation kills its backend. Pure. An
+/// early return must not leave a backend behind; but while this app panics
+/// (it is crashing, S4.M2's hook has the log) the backend's own supervisor
+/// watch decides, exactly as after a SIGKILL of the app: it holds a running
+/// session for the next app to adopt (S4.M1), and with none it exits within
+/// about 6 s, releasing the devices.
+pub(crate) fn drop_kills_backend(panicking: bool) -> bool {
+    !panicking
+}
+
 impl Drop for BackendProcess {
     fn drop(&mut self) {
         if self.settled {
+            return;
+        }
+        if !drop_kills_backend(std::thread::panicking()) {
+            // `kill_on_drop` would end the child: forget it instead (this
+            // process is going away; its handle goes with it).
+            if let Some(child) = self.child.take() {
+                std::mem::forget(child);
+            }
             return;
         }
         // A panic or an early return must not leave a backend behind. The
@@ -1408,6 +1426,14 @@ async fn http_post(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_panicking_app_leaves_its_backend_to_its_own_watch() {
+        // An early return (no panic) never leaves a backend behind.
+        assert!(drop_kills_backend(false));
+        // A crash (panic) leaves it to hold its session or exit on its own.
+        assert!(!drop_kills_backend(true));
+    }
 
     #[test]
     fn bootstrap_parse_mirrors_electron_main() {

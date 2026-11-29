@@ -200,6 +200,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "first-run-state"
             || command == "window-theme-tokens"
             || command == "notifications-state"
+            || (cfg!(debug_assertions) && command == FORCE_APP_PANIC)
             || command == "open-tab"
             || command == "main-window-id"
             || command == "global-shortcuts-state"
@@ -271,6 +272,10 @@ impl SmokeCommandHandler for ShellCommands {
                     return Err("notifications-state takes no parameters.".into());
                 }
                 return self.ui.run(|cx| shell(cx)?.notifications(cx)).await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == FORCE_APP_PANIC {
+                return force_app_panic(&self.ui, &params);
             }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;
@@ -607,6 +612,28 @@ fn room_switch_params(
 
 type Job = Box<dyn FnOnce(&mut App) + Send>;
 
+/// `force-app-panic`: a panic on GPUI's foreground, as a bug in a UI
+/// callback would raise one, for `smoke:gpui-app-crash-survival`'s panic mode
+/// (S4.M1 with S4.M2's crash log and notice). It answers first; the panic
+/// runs on the next foreground turn. Compiled into debug builds only (a
+/// release build neither handles nor contains it), and reachable only through
+/// the smoke command server, which runs only in smoke mode.
+pub const FORCE_APP_PANIC: &str = "force-app-panic";
+#[cfg(debug_assertions)]
+pub const FORCE_APP_PANIC_MESSAGE: &str = "forced app crash via the smoke command force-app-panic";
+
+#[cfg(debug_assertions)]
+fn force_app_panic(
+    ui: &UiThread,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    if !params.is_empty() {
+        return Err(format!("{FORCE_APP_PANIC} takes no parameters."));
+    }
+    ui.post(|_| panic!("{FORCE_APP_PANIC_MESSAGE}"))?;
+    Ok(serde_json::json!({ "panicking": true }))
+}
+
 /// A handle the server's tasks use to run work on GPUI's foreground.
 #[derive(Clone)]
 pub struct UiThread {
@@ -624,6 +651,14 @@ impl UiThread {
         })
         .detach();
         Self { jobs }
+    }
+
+    /// Queues `work` on the foreground without waiting for it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn post(&self, work: impl FnOnce(&mut App) + Send + 'static) -> Result<(), String> {
+        self.jobs
+            .send(Box::new(work))
+            .map_err(|_| "The app's UI thread has stopped.".to_string())
     }
 
     /// Runs `work` on the foreground and hands back its answer.
