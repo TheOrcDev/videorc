@@ -358,6 +358,9 @@ pub enum FeedCommand {
 /// What the contracts' watchdog and the UI read each tick.
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
+    /// The presenter's IOSurface import cache, as of its latest report (None
+    /// until the presenter has answered, and always on the CPU route).
+    pub import_counters: Option<crate::stats::ImportCounters>,
     /// Both sockets are open.
     pub connected: bool,
     /// A sink is attached: the layer's presenter, the texture route's sink,
@@ -784,9 +787,15 @@ impl Telemetry {
             native_preview_main_scene_mismatch_age_ms: None,
             native_preview_main_last_skipped_scene_revision: None,
             native_preview_main_last_skipped_frame_scene_revision: None,
-            native_preview_iosurface_import_live_count: None,
-            native_preview_iosurface_import_peak_count: None,
-            native_preview_iosurface_import_ceiling: Some(3),
+            native_preview_iosurface_import_live_count: self
+                .import_counters
+                .map(|counters| counters.live_count),
+            native_preview_iosurface_import_peak_count: self
+                .import_counters
+                .map(|counters| counters.peak_count),
+            native_preview_iosurface_import_ceiling: Some(
+                self.import_counters.map_or(3, |counters| counters.ceiling),
+            ),
             message,
             frame_polling_suppressed: false,
             source_pixels_present: self.presented > 0,
@@ -2577,6 +2586,9 @@ fn layer_outcome(
             }
         }
         Some(Ok(report)) => {
+            if let Ok(mut t) = telemetry.lock() {
+                t.import_counters = Some(report.counters);
+            }
             if let ImportOutcome::Failed(reason) = &report.import {
                 if let Ok(mut t) = telemetry.lock() {
                     t.dropped += 1;
@@ -2724,6 +2736,24 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    #[test]
+    fn present_params_carry_the_presenters_import_counters() {
+        let mut t = Telemetry::default();
+        let none = t.present_params();
+        assert_eq!(none.native_preview_iosurface_import_live_count, None);
+        assert_eq!(none.native_preview_iosurface_import_ceiling, Some(3));
+        let mut counters = crate::stats::ImportCounters::new(3);
+        counters.record_import(0, 1);
+        counters.record_import(0, 2);
+        counters.record_import(0, 3);
+        counters.record_import(1, 3);
+        t.import_counters = Some(counters);
+        let params = t.present_params();
+        assert_eq!(params.native_preview_iosurface_import_live_count, Some(3));
+        assert_eq!(params.native_preview_iosurface_import_peak_count, Some(3));
+        assert_eq!(params.native_preview_iosurface_import_ceiling, Some(3));
     }
 
     #[test]

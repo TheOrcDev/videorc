@@ -1222,11 +1222,15 @@ test('the GPUI app surface is ready when it is live, native, on a CAMetalLayer a
   assert.equal(appSurfaceReadyFailures(null).length, 4)
 })
 
-test('an app-owned surface has no presenter import evidence to judge, and the other points stay', () => {
-  assert.equal(retentionPointsFor().length, 4)
+test('an app-owned surface is judged on all four retention points, the presenter imports included', () => {
   assert.deepEqual(
-    retentionPointsFor({ appOwnsSurface: true }).map((point) => point.id),
-    ['metalCaptureSourceImports', 'metalTargetRingSlots', 'encoderInflightTargetRefs']
+    retentionPointsFor().map((point) => point.id),
+    [
+      'metalCaptureSourceImports',
+      'metalTargetRingSlots',
+      'encoderInflightTargetRefs',
+      'nativePreviewPresenterImports'
+    ]
   )
   assert.equal(captureDecayEvidenceGates({ env: {} }).appOwnsSurface, false)
   assert.equal(
@@ -1263,9 +1267,13 @@ test('retention teardown with an app-owned surface skips only the zero live-coun
       { appOwnsSurface: true }
     ).some((f) => f.includes('exceeds ceiling'))
   )
-  // The presenter's own counters are not asked for on GPUI; a missing backend
-  // counter still fails.
-  assert.deepEqual(retentionTeardownFailures(stats, {}, { appOwnsSurface: true }), [])
+  // The GPUI presenter reports its import counters now, so missing ones fail
+  // on the app-owned surface too, as does a missing backend counter.
+  assert.ok(
+    retentionTeardownFailures(stats, {}, { appOwnsSurface: true }).some((f) =>
+      f.includes('cached IOSurface imports')
+    )
+  )
   assert.ok(
     retentionTeardownFailures(
       { ...stats, compositorMetalTargetRingSlotsPeakCount: undefined },
