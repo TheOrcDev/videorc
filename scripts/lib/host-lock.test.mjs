@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   acquirePortLock,
@@ -14,6 +17,8 @@ import {
   waitForHostMemory,
   liveStreamPids,
   waitWhileVideorcLive,
+  readSentinelWaiters,
+  waitForSentinelAdmission,
   installedAppOnAirMarkerPath,
   onAirMarkerPid,
   readOnAirMarkerPids
@@ -388,4 +393,75 @@ test('launch preparation orders prebuild, release, app-run lock, host lock, memo
 
 portTest('port zero cannot accidentally disable mutual exclusion', async () => {
   await assert.rejects(acquirePortLock({ port: 0 }), /Invalid VIDEORC_SMOKE_LOCK_PORT/)
+})
+
+function sentinelDir(requests) {
+  const dir = mkdtempSync(join(tmpdir(), 'sentinel-requests-'))
+  for (const [id, request] of Object.entries(requests)) {
+    writeFileSync(join(dir, `${id}-result.json`), JSON.stringify({ id, ...request }))
+  }
+  return dir
+}
+
+test('a live waiting sentinel request holds the build slot; dead, admitted and missing do not', async () => {
+  const dir = sentinelDir({
+    waiting: { pid: process.pid, status: 'waiting-for-exclusive-admission' },
+    stale: { pid: 2147483646, status: 'waiting-for-exclusive-admission' },
+    admitted: { pid: process.pid, status: 'running' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir }), [{ id: 'waiting', pid: process.pid }])
+    assert.deepEqual(
+      readSentinelWaiters({ dir, isLive: () => false }),
+      [],
+      'a dead pid is a stale file, not a waiter'
+    )
+    assert.deepEqual(readSentinelWaiters({ dir: join(dir, 'missing') }), [])
+    const logs = []
+    let polls = 0
+    await waitForSentinelAdmission({
+      log: (line) => logs.push(line),
+      platform: 'darwin',
+      env: {},
+      pollMs: 1,
+      maxMs: 60000,
+      read: () => (++polls < 4 ? readSentinelWaiters({ dir }) : [])
+    })
+    assert.equal(polls, 4, 'waits while the request waits, returns when it is admitted')
+    assert.equal(logs.length, 1, 'one line says why')
+    assert.match(logs[0], /waiting/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the sentinel wait is capped, skipped by env and CI, and never throws on a failed read', async () => {
+  const waiter = [{ id: 'w', pid: 1 }]
+  const logs = []
+  const started = Date.now()
+  await waitForSentinelAdmission({
+    log: (line) => logs.push(line),
+    platform: 'darwin',
+    env: {},
+    pollMs: 5,
+    maxMs: 40,
+    read: () => waiter
+  })
+  assert.ok(Date.now() - started >= 40)
+  assert.match(logs.at(-1), /starting anyway/)
+  const never = () => assert.fail('read must not run')
+  await waitForSentinelAdmission({ platform: 'darwin', env: { CI: 'true' }, read: never })
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: { VIDEORC_SENTINEL_YIELD: '0' },
+    read: never
+  })
+  await waitForSentinelAdmission({ platform: 'win32', env: {}, read: never })
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: {},
+    read: () => {
+      throw new Error('boom')
+    }
+  })
 })
