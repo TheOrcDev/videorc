@@ -175,6 +175,10 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // crash records on disk), what Electron's smokes read with `eval-js
     // window.videorc.getRuntimeInfo()` (`smoke:backend-resilience`).
     "runtime-info",
+    // C8: Settings → Import from OBS…'s three admin reads as the dialog makes
+    // them (`obs_import::reads`), what Electron's `smoke:obs-import` reads
+    // with `eval-js window.videorc.obsDiscover/obsRead/obsReadStreamKey`.
+    "obs-import-read",
     // The cloud-parity seams Electron reaches through the renderer
     // (`__videorcSmokeScenePresets`): the microphone's mute and live pick,
     // and the open room's switches (sounds, scenes, graphics, avatar, the

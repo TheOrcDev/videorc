@@ -181,6 +181,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "notes-window-set-bounds",
     "notes-window-state",
     "notifications-state",
+    "obs-import-read",
     "open-layout-tab",
     "open-tab",
     "permissions-recheck",

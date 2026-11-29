@@ -3,14 +3,19 @@
 // fixture, the setup payload carries the collection WITHOUT the stream key,
 // and the key arrives only through the dedicated apply-time channel.
 //
-// Run: pnpm smoke:obs-import
+// Run: pnpm smoke:obs-import (VIDEORC_APP=gpui for the GPUI app)
+//
+// On the GPUI app (C8) there is no renderer to `eval-js` into: the same three
+// reads go through the `obs-import-read` smoke command, which runs the admin
+// reads the Settings → Import from OBS dialog makes and answers the backend's
+// JSON as the dialog receives it. Every assertion is the same.
 
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { isRetryableSmokeCommandError, requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { removeProfileDir } from './lib/profile-dir-removal.mjs'
 
@@ -23,7 +28,8 @@ export async function runObsImportSmoke({
   timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000),
   operationTimeoutMs = 15000,
   evidenceDirectory = process.env.VIDEORC_SMOKE_OUTPUT_DIR,
-  log = console.log
+  log = console.log,
+  gpuiApp = smokeAppIsGpui()
 } = {}) {
   if (evidenceDirectory) mkdirSync(evidenceDirectory, { recursive: true })
   const runDirectory = mkdtempSync(join(evidenceDirectory ?? tmpdir(), 'videorc-obs-smoke-'))
@@ -68,19 +74,18 @@ export async function runObsImportSmoke({
     }
     log('[obs-import] launch complete')
     const smoke = launched.connections['preview-motion-ready']
-    const evaluate = async (operation, code) => {
+    const evaluate = async (operation, code, gpuiParams) => {
       log(`[obs-import] ${operation} start`)
       try {
         // Both readiness markers have arrived. Setup reads also register
         // capabilities, so never replay an ambiguous timeout or disconnect.
-        const response = await requestCommand(
-          smoke,
-          'eval-js',
-          { code },
-          {
-            timeoutMs: Math.min(operationTimeoutMs, timeoutMs)
-          }
-        )
+        const options = { timeoutMs: Math.min(operationTimeoutMs, timeoutMs) }
+        if (gpuiApp) {
+          const answer = await requestCommand(smoke, 'obs-import-read', gpuiParams, options)
+          log(`[obs-import] ${operation} complete`)
+          return answer
+        }
+        const response = await requestCommand(smoke, 'eval-js', { code }, options)
         log(`[obs-import] ${operation} complete`)
         return response?.result ?? response
       } catch (error) {
@@ -89,7 +94,9 @@ export async function runObsImportSmoke({
       }
     }
 
-    const discovery = await evaluate('obsDiscover', 'return await window.videorc.obsDiscover()')
+    const discovery = await evaluate('obsDiscover', 'return await window.videorc.obsDiscover()', {
+      operation: 'discover'
+    })
     assertLike(discovery, 'obsDiscover discovery', (value) => value?.available === true)
     assertLike(
       discovery,
@@ -99,7 +106,8 @@ export async function runObsImportSmoke({
 
     const setup = await evaluate(
       'obsRead',
-      "return await window.videorc.obsRead('Fixture Collection', 'Fixture Profile')"
+      "return await window.videorc.obsRead('Fixture Collection', 'Fixture Profile')",
+      { operation: 'read', collection: 'Fixture Collection', profile: 'Fixture Profile' }
     )
     assertLike(setup, 'obsRead canvas', (value) => value?.canvasWidth === 3840 && value?.fps === 24)
     assertLike(
@@ -114,7 +122,8 @@ export async function runObsImportSmoke({
 
     const key = await evaluate(
       'obsReadStreamKey',
-      "return await window.videorc.obsReadStreamKey('Fixture Profile')"
+      "return await window.videorc.obsReadStreamKey('Fixture Profile')",
+      { operation: 'stream-key', profile: 'Fixture Profile' }
     )
     if (key !== 'fixture-not-a-real-key') {
       throw new Error(

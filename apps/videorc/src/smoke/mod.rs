@@ -42,6 +42,7 @@
 pub mod activate;
 pub mod capture;
 pub mod driver;
+pub mod obs_import;
 mod preview_drain;
 pub mod runtime_info;
 pub mod shell;
@@ -684,7 +685,10 @@ pub fn start(cx: &mut App, start: SmokeStart) -> bool {
     )))
     .with_handler(Arc::new(driver::UiDriver::new(ui.clone(), output_dir)))
     .with_handler(Arc::new(windows::WindowCommands::new(ui.clone())))
-    .with_handler(Arc::new(ShellCommands { ui }));
+    .with_handler(Arc::new(ShellCommands { ui }))
+    .with_handler(Arc::new(obs_import::ObsImportCommand::new(
+        start.backend.clone(),
+    )));
     if let Some(studio) = start.studio {
         commands = commands.with_handler(studio);
     }

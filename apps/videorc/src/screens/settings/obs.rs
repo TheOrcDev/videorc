@@ -1,6 +1,5 @@
 use super::*;
 use gpui::{AnyElement, SharedString};
-use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::settings_page::obs_import::{self as o, copy as c};
 use videorc_app_core::studio::{
     recordings_folder::StoredFolder,
@@ -71,7 +70,7 @@ impl SettingsScreen {
         let bootstrap = self.backend.borrow().bootstrap().cloned();
         let job = self.runtime.spawn(async move {
             let bootstrap = bootstrap.ok_or(c::NO_ANSWER)?;
-            let value = admin_request(&bootstrap, "obs.discover", json!({}), o::OBS_IMPORT_TIMEOUT)
+            let value = o::reads::discover(&bootstrap)
                 .await
                 .map_err(|_| c::NO_ANSWER)?;
             serde_json::from_value::<o::ObsDiscovery>(value).map_err(|_| c::NO_ANSWER)
@@ -104,14 +103,9 @@ impl SettingsScreen {
         let job = self.runtime.spawn(async move {
             let bootstrap = bootstrap.ok_or(c::NO_ANSWER.to_string())?;
             studio.refresh_sources().await.ok();
-            let value = admin_request(
-                &bootstrap,
-                "obs.read",
-                json!({"collection":collection,"profile":profile}),
-                o::OBS_IMPORT_TIMEOUT,
-            )
-            .await
-            .map_err(|_| c::PROFILE_UNREADABLE.to_string())?;
+            let value = o::reads::read(&bootstrap, &collection, &profile)
+                .await
+                .map_err(|_| c::PROFILE_UNREADABLE.to_string())?;
             let mut setup: Option<o::ObsSetup> =
                 serde_json::from_value(value).map_err(|_| c::PROFILE_UNREADABLE.to_string())?;
             if let Some(setup) = &mut setup
@@ -169,20 +163,10 @@ impl SettingsScreen {
         let job = self.runtime.spawn(async move {
             // Never store or log the raw key in UI state. Fetch only on consent.
             let raw_key = if plan.stream.as_ref().is_some_and(o::StreamPlan::has_key) {
-                let value = admin_request(
-                    &bootstrap,
-                    "obs.readStreamKey",
-                    json!({"profile":profile}),
-                    o::OBS_IMPORT_TIMEOUT,
-                )
-                .await
-                .map_err(|_| ())?;
                 Some(
-                    value
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or(())?
-                        .to_string(),
+                    o::reads::stream_key(&bootstrap, &profile)
+                        .await
+                        .map_err(|_| ())?,
                 )
             } else {
                 None

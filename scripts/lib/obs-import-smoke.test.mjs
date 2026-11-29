@@ -48,176 +48,207 @@ const scenarios = [
   { name: 'setup transport reset', calls: 2, error: /obsRead transport failed/, fail: 'reset' }
 ]
 
-for (const scenario of scenarios) {
-  test(
-    `OBS smoke awaits its launched owner exactly once on ${scenario.name}`,
-    { timeout: 5_000 },
-    async () => {
-      const requests = []
-      const server = createServer((request, response) => {
-        let body = ''
-        request.setEncoding('utf8')
-        request.on('data', (chunk) => {
-          body += chunk
-        })
-        request.on('end', () => {
-          // Only the smoke's JSON commands count. A stray local client (T3 Code
-          // probes every listener of an agent shell's process) gets a 400.
-          let command
-          try {
-            command = JSON.parse(body)
-          } catch {
-            response.writeHead(400)
-            response.end()
-            return
-          }
-          requests.push({ command, headers: request.headers })
-          const code = command.params.code
-          if (scenario.fail === 'discovery' && code.includes('obsDiscover')) {
-            response.writeHead(500)
-            response.end(JSON.stringify({ error: `Private diagnostic: ${fixtureKey}` }))
-            return
-          }
-          if (scenario.fail === 'json') {
-            response.end(`Malformed private response ${fixtureKey}`)
-            return
-          }
-          const isSetup = code.includes('obsRead(')
-          if (isSetup && scenario.fail === 'timeout') return
-          if (isSetup && scenario.fail === 'reset') {
-            request.socket.destroy()
-            return
-          }
-          const result = code.includes('obsDiscover')
-            ? discovery
-            : code.includes('obsReadStreamKey')
-              ? scenario.fail === 'key'
-                ? 'wrong-private-key'
-                : fixtureKey
-              : scenario.fail === 'shape'
-                ? { privateData: fixtureKey }
-                : scenario.fail === 'leak'
-                  ? { ...setup, privateKey: fixtureKey }
-                  : setup
-          response.end(JSON.stringify({ ok: true, result }))
-        })
-      })
-      server.listen(0, '127.0.0.1')
-      await withDeadline(once(server, 'listening'))
-      const messages = []
-      let runDirectory
-      let obsRoot
-      let stopCalls = 0
-      let settled = false
-      let ownerAlive = true
-      const stopEntered = Promise.withResolvers()
-      const releaseStop = Promise.withResolvers()
-      const run = runObsImportSmoke({
-        launchApp: async ({ env, requiredMarkers }) => {
-          obsRoot = env.VIDEORC_OBS_ROOT
-          runDirectory = env.VIDEORC_SMOKE_STATE_DIR
-          assert.deepEqual(requiredMarkers, ['backend-ready', 'preview-motion-ready'])
-          assert.equal(dirname(obsRoot), runDirectory)
-          assert.equal(env.VIDEORC_SMOKE_OUTPUT_DIR, runDirectory)
-          // Preserve the real recording-folder fixture rather than bypassing storage.
-          assert.equal(
-            readFileSync(join(obsRoot, 'basic/profiles/Fixture Profile/basic.ini'), 'utf8'),
-            readFileSync(new URL('../../protocol-fixtures/obs/basic.ini', import.meta.url), 'utf8')
-          )
-          return {
-            connections: {
-              'preview-motion-ready': { host: '127.0.0.1', port: server.address().port, capability }
-            },
-            process: { pid: 123 },
-            stop: async () => {
-              stopCalls += 1
-              stopEntered.resolve()
-              await releaseStop.promise
-              ownerAlive = false
+// The GPUI app (C8) answers the same three reads through `obs-import-read`
+// (the dialog's admin reads) instead of `eval-js`; every scenario runs on both.
+const GPUI_OPERATION = { discover: 'discover', read: 'read', 'stream-key': 'key' }
+
+for (const gpui of [false, true])
+  for (const scenario of scenarios) {
+    test(
+      `OBS smoke awaits its launched owner exactly once on ${scenario.name}${gpui ? ' (GPUI)' : ''}`,
+      { timeout: 5_000 },
+      async () => {
+        const requests = []
+        const server = createServer((request, response) => {
+          let body = ''
+          request.setEncoding('utf8')
+          request.on('data', (chunk) => {
+            body += chunk
+          })
+          request.on('end', () => {
+            // Only the smoke's JSON commands count. A stray local client (T3 Code
+            // probes every listener of an agent shell's process) gets a 400.
+            let command
+            try {
+              command = JSON.parse(body)
+            } catch {
+              response.writeHead(400)
+              response.end()
+              return
             }
+            requests.push({ command, headers: request.headers })
+            // Each mode sends only its own command: eval-js on Electron,
+            // obs-import-read (never eval-js) on GPUI.
+            assert.equal(command.command, gpui ? 'obs-import-read' : 'eval-js')
+            const code = command.params.code ?? ''
+            const op = gpui
+              ? GPUI_OPERATION[command.params.operation]
+              : code.includes('obsDiscover')
+                ? 'discover'
+                : code.includes('obsReadStreamKey')
+                  ? 'key'
+                  : 'read'
+            if (gpui && op === 'read') {
+              assert.equal(command.params.collection, 'Fixture Collection')
+              assert.equal(command.params.profile, 'Fixture Profile')
+            }
+            if (gpui && op === 'key') assert.equal(command.params.profile, 'Fixture Profile')
+            if (scenario.fail === 'discovery' && op === 'discover') {
+              response.writeHead(500)
+              response.end(JSON.stringify({ error: `Private diagnostic: ${fixtureKey}` }))
+              return
+            }
+            if (scenario.fail === 'json') {
+              response.end(`Malformed private response ${fixtureKey}`)
+              return
+            }
+            const isSetup = op === 'read'
+            if (isSetup && scenario.fail === 'timeout') return
+            if (isSetup && scenario.fail === 'reset') {
+              request.socket.destroy()
+              return
+            }
+            const result =
+              op === 'discover'
+                ? discovery
+                : op === 'key'
+                  ? scenario.fail === 'key'
+                    ? 'wrong-private-key'
+                    : fixtureKey
+                  : scenario.fail === 'shape'
+                    ? { privateData: fixtureKey }
+                    : scenario.fail === 'leak'
+                      ? { ...setup, privateKey: fixtureKey }
+                      : setup
+            response.end(JSON.stringify({ ok: true, result }))
+          })
+        })
+        server.listen(0, '127.0.0.1')
+        await withDeadline(once(server, 'listening'))
+        const messages = []
+        let runDirectory
+        let obsRoot
+        let stopCalls = 0
+        let settled = false
+        let ownerAlive = true
+        const stopEntered = Promise.withResolvers()
+        const releaseStop = Promise.withResolvers()
+        const run = runObsImportSmoke({
+          launchApp: async ({ env, requiredMarkers }) => {
+            obsRoot = env.VIDEORC_OBS_ROOT
+            runDirectory = env.VIDEORC_SMOKE_STATE_DIR
+            assert.deepEqual(requiredMarkers, ['backend-ready', 'preview-motion-ready'])
+            assert.equal(dirname(obsRoot), runDirectory)
+            assert.equal(env.VIDEORC_SMOKE_OUTPUT_DIR, runDirectory)
+            // Preserve the real recording-folder fixture rather than bypassing storage.
+            assert.equal(
+              readFileSync(join(obsRoot, 'basic/profiles/Fixture Profile/basic.ini'), 'utf8'),
+              readFileSync(
+                new URL('../../protocol-fixtures/obs/basic.ini', import.meta.url),
+                'utf8'
+              )
+            )
+            return {
+              connections: {
+                'preview-motion-ready': {
+                  host: '127.0.0.1',
+                  port: server.address().port,
+                  capability
+                }
+              },
+              process: { pid: 123 },
+              stop: async () => {
+                stopCalls += 1
+                stopEntered.resolve()
+                await releaseStop.promise
+                ownerAlive = false
+              }
+            }
+          },
+          operationTimeoutMs: 1000,
+          evidenceDirectory: null,
+          gpuiApp: gpui,
+          log: (message) => messages.push(message)
+        })
+        // Observe rejection immediately, including while teardown is blocked.
+        const outcome = run.then(
+          () => {
+            settled = true
+            return {}
+          },
+          (error) => {
+            settled = true
+            return { error }
           }
-        },
-        operationTimeoutMs: 1000,
-        evidenceDirectory: null,
-        log: (message) => messages.push(message)
-      })
-      // Observe rejection immediately, including while teardown is blocked.
-      const outcome = run.then(
-        () => {
-          settled = true
-          return {}
-        },
-        (error) => {
-          settled = true
-          return { error }
-        }
-      )
-      try {
-        await withDeadline(Promise.race([stopEntered.promise, outcome]))
-        assert.equal(stopCalls, 1)
-        assert.equal(settled, false)
-        assert.equal(ownerAlive, true)
-        assert.equal(existsSync(obsRoot), true)
-        releaseStop.resolve()
-        const result = await withDeadline(outcome)
-        assert.equal(stopCalls, 1)
-        assert.equal(ownerAlive, false)
-        assert.equal(requests.length, scenario.calls)
-        assert.equal(
-          requests.every(({ headers }) => headers.connection === 'close'),
-          true
         )
-        assert.equal(
-          requests.every(({ headers }) => headers.authorization === `Bearer ${capability}`),
-          true
-        )
-        if (scenario.error) {
-          assert.equal(scenario.error.test(result.error?.message), true)
+        try {
+          await withDeadline(Promise.race([stopEntered.promise, outcome]))
+          assert.equal(stopCalls, 1)
+          assert.equal(settled, false)
+          assert.equal(ownerAlive, true)
           assert.equal(existsSync(obsRoot), true)
+          releaseStop.resolve()
+          const result = await withDeadline(outcome)
+          assert.equal(stopCalls, 1)
+          assert.equal(ownerAlive, false)
+          assert.equal(requests.length, scenario.calls)
           assert.equal(
-            messages.some((message) => message.startsWith('OBS import smoke OK')),
+            requests.every(({ headers }) => headers.connection === 'close'),
+            true
+          )
+          assert.equal(
+            requests.every(({ headers }) => headers.authorization === `Bearer ${capability}`),
+            true
+          )
+          if (scenario.error) {
+            assert.equal(scenario.error.test(result.error?.message), true)
+            assert.equal(existsSync(obsRoot), true)
+            assert.equal(
+              messages.some((message) => message.startsWith('OBS import smoke OK')),
+              false
+            )
+          } else {
+            assert.equal(result.error, undefined)
+            assert.equal(existsSync(runDirectory), false)
+            assert.equal(
+              messages.some((message) => message.startsWith('OBS import smoke OK')),
+              true
+            )
+            assert.equal(
+              messages.indexOf('[obs-import] owned teardown complete') <
+                messages.indexOf('[obs-import] fixture/profile cleanup complete'),
+              true
+            )
+          }
+          assert.equal(String(result.error).includes(fixtureKey), false)
+          assert.equal(
+            messages.some((message) => message.includes(fixtureKey)),
             false
           )
-        } else {
-          assert.equal(result.error, undefined)
-          assert.equal(existsSync(runDirectory), false)
           assert.equal(
-            messages.some((message) => message.startsWith('OBS import smoke OK')),
-            true
+            messages.some((message) => message.includes(capability)),
+            false
           )
-          assert.equal(
-            messages.indexOf('[obs-import] owned teardown complete') <
-              messages.indexOf('[obs-import] fixture/profile cleanup complete'),
-            true
-          )
-        }
-        assert.equal(String(result.error).includes(fixtureKey), false)
-        assert.equal(
-          messages.some((message) => message.includes(fixtureKey)),
-          false
-        )
-        assert.equal(
-          messages.some((message) => message.includes(capability)),
-          false
-        )
-        assert.equal(messages.includes('[obs-import] obsDiscover start'), true)
-        if (scenario.calls > 1) assert.equal(messages.includes('[obs-import] obsRead start'), true)
-        if (scenario.calls > 2)
-          assert.equal(messages.includes('[obs-import] obsReadStreamKey start'), true)
-      } finally {
-        releaseStop.resolve()
-        try {
-          await withDeadline(outcome)
+          assert.equal(messages.includes('[obs-import] obsDiscover start'), true)
+          if (scenario.calls > 1)
+            assert.equal(messages.includes('[obs-import] obsRead start'), true)
+          if (scenario.calls > 2)
+            assert.equal(messages.includes('[obs-import] obsReadStreamKey start'), true)
         } finally {
-          server.closeAllConnections()
-          await withDeadline(new Promise((resolve) => server.close(resolve)))
-          // This is a mocked owner; its successful stop was observed before deleting data.
-          if (!ownerAlive && runDirectory) await rm(runDirectory, { recursive: true, force: true })
+          releaseStop.resolve()
+          try {
+            await withDeadline(outcome)
+          } finally {
+            server.closeAllConnections()
+            await withDeadline(new Promise((resolve) => server.close(resolve)))
+            // This is a mocked owner; its successful stop was observed before deleting data.
+            if (!ownerAlive && runDirectory)
+              await rm(runDirectory, { recursive: true, force: true })
+          }
         }
       }
-    }
-  )
-}
+    )
+  }
 
 for (const failOperation of [false, true]) {
   test(`OBS smoke preserves fixture/profile data when owned teardown fails (operation failure: ${failOperation})`, async () => {
