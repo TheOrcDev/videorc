@@ -44,12 +44,17 @@ import { launchDevApp, repoRoot, gpuiAppBinaryPath } from './lib/app-launcher.mj
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { decodePng, parseHexColor } from './lib/image-stats.mjs'
-import { evaluateGpuiGround, GPUI_GROUND_SAMPLES } from './lib/ui-glass-gpui.mjs'
+import {
+  evaluateGpuiGround,
+  GPUI_DEFAULT_ROLES,
+  GPUI_GROUND_SAMPLES
+} from './lib/ui-glass-gpui.mjs'
 
 const OPEN_COMMAND = {
   chat: 'comments-window-open',
   captions: 'captions-window-open',
-  notes: 'notes-window-open'
+  notes: 'notes-window-open',
+  preview: 'preview-window-open'
 }
 const SET_BOUNDS_COMMAND = {
   chat: 'comments-window-set-bounds',
@@ -66,7 +71,7 @@ export async function run(argv) {
     argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback
   const gate = flag('gate')
   const themes = option('themes', 'dark,light').split(',')
-  const roles = option('roles', 'main,chat,captions,notes').split(',')
+  const roles = option('roles', GPUI_DEFAULT_ROLES.join(',')).split(',')
   const report = {
     app: 'gpui',
     gate,
@@ -81,12 +86,11 @@ export async function run(argv) {
     console.log(`SKIP ${name}: ${reason}`)
   }
   for (const [name, reason] of [
-    ['mode / noVibrancy', 'GPUI windows have no NSVisualEffectView or glass mode to read back'],
-    ['noGround', 'the GPUI app has no chrome-ground image to mount'],
     [
-      'preview window',
-      "`raise-window` has no preview role on GPUI; the Preview's dark-always chrome is held by the preview probes"
-    ]
+      'mode / noVibrancy',
+      'Electron-only: GPUI windows have no NSVisualEffectView or glass mode to read back'
+    ],
+    ['noGround', 'Electron-only: the GPUI app has no chrome-ground image to mount']
   ]) {
     skip(name, reason)
   }
@@ -146,7 +150,9 @@ export async function run(argv) {
       if (OPEN_COMMAND[role]) {
         await command(OPEN_COMMAND[role])
         await delay(SETTLE_MS)
-        await command(SET_BOUNDS_COMMAND[role], { x: 120, y: 60, ...WINDOW_SIZE })
+        if (SET_BOUNDS_COMMAND[role]) {
+          await command(SET_BOUNDS_COMMAND[role], { x: 120, y: 60, ...WINDOW_SIZE })
+        }
       }
     }
     await command('main-window-set-bounds', { x: 80, y: 40, ...WINDOW_SIZE })
@@ -176,16 +182,18 @@ export async function run(argv) {
           continue
         }
       }
-      let windowId
-      try {
-        const raised = await command('raise-window', { role, level: 'floating', focus: false })
-        await delay(SETTLE_MS)
-        windowId = await windowIdFor(role, raised?.windowId)
-      } catch (error) {
-        report.validity.status = 'INVALID'
-        report.validity.samples.push({ role, reason: String(error?.message ?? error) })
-        console.error(`INVALID ${role}: ${error?.message ?? error}`)
-        continue
+      let windowId = null
+      if (role !== 'preview') {
+        try {
+          const raised = await command('raise-window', { role, level: 'floating', focus: false })
+          await delay(SETTLE_MS)
+          windowId = await windowIdFor(role, raised?.windowId)
+        } catch (error) {
+          report.validity.status = 'INVALID'
+          report.validity.samples.push({ role, reason: String(error?.message ?? error) })
+          console.error(`INVALID ${role}: ${error?.message ?? error}`)
+          continue
+        }
       }
       for (const theme of themes) {
         await command('ui-appearance', { theme, increaseContrast: null, reduceMotion: null })
@@ -202,10 +210,24 @@ export async function run(argv) {
         const shots = []
         try {
           for (const attempt of [0, 1]) {
-            const file = join(outputDir, `${theme}-${role}-${attempt}.png`)
-            execFileSync('screencapture', ['-x', '-o', '-l', String(windowId), file], {
-              stdio: 'pipe'
-            })
+            let file
+            if (role === 'preview') {
+              // The floating Preview window is captured directly by its own
+              // CGWindowID via `capture-page` (no `raise-window` role needed).
+              const captured = await command('capture-page', {
+                window: 'preview',
+                name: `${theme}-preview-${attempt}`
+              })
+              file = captured?.file
+              if (!file || !existsSync(file)) {
+                throw new Error(`capture-page returned no preview capture: ${JSON.stringify(captured)}`)
+              }
+            } else {
+              file = join(outputDir, `${theme}-${role}-${attempt}.png`)
+              execFileSync('screencapture', ['-x', '-o', '-l', String(windowId), file], {
+                stdio: 'pipe'
+              })
+            }
             shots.push(decodePng(readFileSync(file)))
             if (attempt === 0) await delay(SECOND_CAPTURE_MS)
           }
@@ -217,7 +239,7 @@ export async function run(argv) {
             windowId,
             reason: `capture failed: ${String(error?.stderr ?? error?.message ?? error).trim()}`
           })
-          console.error(`INVALID ${theme} ${role}: window ${windowId} could not be captured`)
+          console.error(`INVALID ${theme} ${role}: window ${windowId ?? 'preview'} could not be captured`)
           continue
         }
         const [first] = shots

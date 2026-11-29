@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { GPUI_GROUND_SAMPLES, evaluateGpuiGround, minAlpha } from './ui-glass-gpui.mjs'
+import {
+  GPUI_DEFAULT_ROLES,
+  GPUI_GROUND_SAMPLES,
+  evaluateGpuiGround,
+  minAlpha
+} from './ui-glass-gpui.mjs'
 
 const solid = (rgb, size = 8, alpha = 255) => {
   const data = new Uint8Array(size * size * 4)
@@ -90,12 +95,17 @@ test('the Preview stays dark under the light theme and has no theme or contrast 
   )
 })
 
-test('every role has at least one named sample rect inside a 1100x700 window', () => {
+test('every role has at least one named sample rect inside a 1100x700 window and default roles include preview', () => {
+  assert.equal(GPUI_DEFAULT_ROLES.includes('preview'), true)
   for (const [role, samples] of Object.entries(GPUI_GROUND_SAMPLES)) {
     assert.ok(samples.length > 0, role)
     for (const sample of samples) {
-      const r = sample.rect({ width: 1100, height: 700 })
-      assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.width <= 1100 && r.y + r.height <= 700, `${role}/${sample.name}`)
+      const size = role === 'preview' ? { width: 960, height: 568 } : { width: 1100, height: 700 }
+      const r = sample.rect(size)
+      assert.ok(
+        r.x >= 0 && r.y >= 0 && r.x + r.width <= size.width && r.y + r.height <= size.height,
+        `${role}/${sample.name}`
+      )
     }
   }
 })

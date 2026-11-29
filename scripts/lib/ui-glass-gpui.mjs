@@ -13,6 +13,7 @@ export const GPUI_GROUND_LUMINANCE = Object.freeze({ darkMax: 0.2, lightMin: 0.6
 // The Preview stays dark in both themes (the dark-always video chrome).
 export const GPUI_PINNED_DARK_MAX = 0.12
 const PINNED_DARK_ROLES = new Set(['preview'])
+export const GPUI_DEFAULT_ROLES = Object.freeze(['main', 'chat', 'captions', 'notes', 'preview'])
 
 // Sample rects in window points (the window's own size), text-free in the
 // layout the gallery shoots at 1100x700: the middle of the title row, the
