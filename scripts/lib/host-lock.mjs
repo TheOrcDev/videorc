@@ -362,9 +362,36 @@ export const DEFAULT_SENTINEL_REQUESTS_DIR = join(
  * when no cargo or rustc runs anywhere. A request whose pid is dead (a stale file) is ignored,
  * as is a missing folder (CI, another machine).
  */
+const psField = (pid, field) => {
+  try {
+    return execFileSync('ps', ['-o', `${field}=`, '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 5000
+    }).trim()
+  } catch {
+    return ''
+  }
+}
+/**
+ * Is the process behind a sentinel request really there? `kill(pid, 0)` alone is not enough: it also
+ * succeeds for a zombie (a killed process whose parent has not reaped it yet, which can take many
+ * minutes) and for a pid the system has since given to an unrelated process. Both make a stale file
+ * look like a live waiter and hold every build slot until the cap. EPERM still counts as alive.
+ */
+export function sentinelPidAlive(pid, request = {}, { run = psField, isLive = live } = {}) {
+  if (!isLive(pid)) return false
+  const stat = run(pid, 'stat')
+  if (stat === '' || stat.startsWith('Z')) return false // gone between the calls, or killed and not reaped
+  const started = Date.parse(run(pid, 'lstart'))
+  const savedAt = Date.parse(request?.time)
+  // The request file is saved after the process starts: a process that started later than the file's last
+  // save (with a little slack) is another process that got the pid.
+  if (Number.isFinite(started) && Number.isFinite(savedAt) && started > savedAt + 5000) return false
+  return true
+}
 export function readSentinelWaiters({
   dir = DEFAULT_SENTINEL_REQUESTS_DIR,
-  isLive = live,
+  isLive = sentinelPidAlive,
   readDir = readdirSync,
   readFile = (path) => readFileSync(path, 'utf8')
 } = {}) {
@@ -384,7 +411,7 @@ export function readSentinelWaiters({
         request?.status === 'waiting-for-exclusive-admission' &&
         Number.isInteger(pid) &&
         pid > 0 &&
-        isLive(pid)
+        isLive(pid, request)
       ) {
         waiters.push({ id: String(request.id ?? name), pid })
       }

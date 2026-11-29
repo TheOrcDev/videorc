@@ -18,6 +18,7 @@ import {
   liveStreamPids,
   waitWhileVideorcLive,
   readSentinelWaiters,
+  sentinelPidAlive,
   waitForSentinelAdmission,
   installedAppOnAirMarkerPath,
   onAirMarkerPid,
@@ -464,4 +465,67 @@ test('the sentinel wait is capped, skipped by env and CI, and never throws on a 
       throw new Error('boom')
     }
   })
+})
+
+test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still is', () => {
+  const ps = (fields) => (_pid, field) => fields[field] ?? ''
+  const live = () => true
+  const request = { time: '2026-11-29T03:25:35+00:00' }
+  // A healthy process that started before the request file was saved.
+  assert.equal(
+    sentinelPidAlive(10, request, {
+      isLive: live,
+      run: ps({ stat: 'SN', lstart: 'Sun Nov 29 04:00:03 2026' })
+    }),
+    true
+  )
+  // kill(pid, 0) succeeds for a zombie: the process was killed and not reaped.
+  assert.equal(
+    sentinelPidAlive(10, request, {
+      isLive: live,
+      run: ps({ stat: 'Z', lstart: 'Sun Nov 29 04:00:03 2026' })
+    }),
+    false
+  )
+  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: ps({ stat: 'Z+' }) }), false)
+  // ps no longer knows it: gone between the two calls.
+  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: ps({}) }), false)
+  // A pid given to a process that started after the request file's last save.
+  assert.equal(
+    sentinelPidAlive(
+      10,
+      { time: '2026-11-29T03:00:00+00:00' },
+      { isLive: live, run: ps({ stat: 'S', lstart: 'Sun Nov 29 05:30:00 2026' }) }
+    ),
+    false
+  )
+  // No usable time on the request: the start-time check is skipped.
+  assert.equal(
+    sentinelPidAlive(
+      10,
+      {},
+      { isLive: live, run: ps({ stat: 'S', lstart: 'Sun Nov 29 05:30:00 2026' }) }
+    ),
+    true
+  )
+  // kill(pid, 0) says gone.
+  assert.equal(
+    sentinelPidAlive(10, request, { isLive: () => false, run: ps({ stat: 'S' }) }),
+    false
+  )
+  // The folder read passes the request to the check, so a zombie's file does not hold the slot.
+  const dir = sentinelDir({
+    zombie: { pid: 10, status: 'waiting-for-exclusive-admission', time: request.time }
+  })
+  try {
+    assert.deepEqual(
+      readSentinelWaiters({
+        dir,
+        isLive: (pid, req) => sentinelPidAlive(pid, req, { isLive: live, run: ps({ stat: 'Z' }) })
+      }),
+      []
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
