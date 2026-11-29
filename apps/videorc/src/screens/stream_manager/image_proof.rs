@@ -4,10 +4,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Window, px,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Image, InspectorElementId,
+    IntoElement, LayoutId, Pixels, RenderImage, Window, px,
 };
 use serde_json::{Value, json};
 
@@ -58,17 +59,23 @@ impl PaintedImages {
         if !self.enabled {
             return child;
         }
-        let Some(Picture::Decoded { image, route }) = picture else {
-            return child;
+        let (route, source) = match picture {
+            Some(Picture::Decoded { image, route }) => {
+                (route.clone(), ObservedSource::Decoded(image.clone()))
+            }
+            Some(Picture::Ready {
+                image,
+                route: Some(route),
+            }) => (route.clone(), ObservedSource::Lazy(image.clone())),
+            _ => return child,
         };
-        let size = image.size(0);
         PaintObserved {
             child,
             proof: self.clone(),
             row: row.into(),
             slot,
-            route: route.clone(),
-            decoded: image.frame_count() > 0 && size.width.0 > 0 && size.height.0 > 0,
+            route,
+            source,
         }
         .into_any_element()
     }
@@ -89,13 +96,31 @@ impl PaintedImages {
     }
 }
 
+enum ObservedSource {
+    Decoded(Arc<RenderImage>),
+    Lazy(Arc<Image>),
+}
+
+impl ObservedSource {
+    fn is_decoded(&self, window: &mut Window, cx: &mut App) -> bool {
+        let render_image = match self {
+            Self::Decoded(image) => Some(image.clone()),
+            Self::Lazy(image) => image.clone().get_render_image(window, cx),
+        };
+        render_image.is_some_and(|image| {
+            let size = image.size(0);
+            image.frame_count() > 0 && size.width.0 > 0 && size.height.0 > 0
+        })
+    }
+}
+
 struct PaintObserved {
     child: AnyElement,
     proof: PaintedImages,
     row: String,
     slot: &'static str,
     route: String,
-    decoded: bool,
+    source: ObservedSource,
 }
 
 impl Element for PaintObserved {
@@ -139,11 +164,12 @@ impl Element for PaintObserved {
     ) {
         self.child.paint(window, cx);
         let clipped = bounds.intersect(&window.content_mask().bounds);
+        let decoded = self.source.is_decoded(window, cx);
         self.proof.note_paint(
             &self.row,
             self.slot,
             &self.route,
-            self.decoded,
+            decoded,
             clipped.size.width > px(0.) && clipped.size.height > px(0.),
         );
     }
