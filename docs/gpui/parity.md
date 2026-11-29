@@ -35,7 +35,9 @@ except for an urgent problem (#1909).
 - **Cells:** `[ ]` to do, `[x]` passed (with the PR that proved it in the
   screen slice's PR description), `n/a` Electron does not have it on that
   platform today, so it is not a row there (the reason is in the
-  description), `dev` development builds only, not a parity line.
+  description), or the row guards against a failure the GPUI app's design
+  can't have (the description says `GPUI:` and what covers it instead),
+  `dev` development builds only, not a parity line.
 - **`Source`** points at where Electron builds the control today, relative
   to `apps/desktop/src/` (`renderer/` is `apps/desktop/src/renderer/src/`).
   Line numbers are from `0b32fb218` and drift; the file is the anchor.
@@ -59,7 +61,7 @@ except for an urgent problem (#1909).
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,496 | 1,446 | 1,454 |
+| Controls (P lines) | 1,534 | 1,495 | 1,446 | 1,454 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -2223,9 +2225,38 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1520 | `open-url` handler | Receives deep links (queued until ready) *(macOS)* | `main/index.ts:18259` | [ ] | n/a | n/a |
 | P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [ ] | [ ] | [ ] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
-| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes | `main/index.ts:2835` | [ ] | [ ] | [ ] |
+| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI: no renderer process; see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [ ] |
 | P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* | `main/index.ts:17089` | n/a | [ ] | [ ] |
 | P1525 | Linux password store | Forces libsecret on desktops Chromium doesn't recognize *(Linux only)* | `main/linux-password-store.ts:1` | n/a | n/a | [ ] |
+
+**P1523 on GPUI: no renderer process** (coordinator, 2026-11-28). Electron's
+dialog answers a renderer that keeps crashing under a living main process.
+The GPUI app draws its windows in its own process, so that failure can't
+happen: a crash ends the whole app. What covers a whole-app crash instead:
+
+- **The backend notices and stops.** The app passes its pid as
+  `VIDEORC_SUPERVISOR_PID` (`crates/videorc-app-core/src/process.rs`); the
+  backend's orphan watchdog (`spawn_orphan_watchdog_thread`,
+  `crates/videorc-backend/src/main.rs`) exits once that pid or its parent is
+  gone, after a bounded stop.
+- **The take survives.** Recordings are Matroska while they record, which
+  stays playable when cut off. At the next start the backend marks the
+  orphaned session (`reconcile_orphaned_sessions`) and exports the
+  interrupted take to MP4 (`recover_interrupted_takes`), which the Library
+  shows as Recovered. Tests:
+  `an_unindexed_interrupted_take_is_recovered_as_a_playable_mp4`,
+  `an_interrupted_take_without_decodable_media_is_marked_failed_and_keeps_its_mkv`
+  (`recording.rs`), `interrupted_takes_with_media_are_claimed_once_and_settled`
+  (`storage.rs`).
+- **The relaunch clears leftovers.** The supervisor kills the previous run's
+  ledgered processes before a new backend starts (`ledger.rs`,
+  `supervisor.rs`; `smoke:backend-single-instance` runs on GPUI).
+- **A managed cloud show resumes.** `smoke:cloud-solo-managed` ("SIGKILL then
+  Resume …") and `smoke:cloud-talk-show-managed` ("relaunch Resume …").
+
+The gaps (no smoke kills only the app; no end-to-end crash, relaunch and
+Recovered check; no crash log or next-launch notice for the app itself)
+are in `briefs/gpui-remaining-gaps.md`.
 
 ### OS integration: global shortcuts
 

@@ -145,3 +145,30 @@ fn gain_reads_and_resets_as_the_faders_do() {
         "Muted"
     );
 }
+
+/// P1530: a refused key says why once, with the fix when there is one.
+#[test]
+fn a_refused_system_audio_key_says_why() {
+    use crate::notices::NoticeAction;
+    let permission = system_audio_key_refusal(Some(&DeviceStatus::PermissionRequired));
+    assert_eq!(
+        permission.title,
+        "System audio needs Screen Recording access"
+    );
+    assert_eq!(permission.id.as_deref(), Some(SYSTEM_AUDIO_KEY_NOTICE_ID));
+    let action = permission.action.as_ref().expect("Open Permissions");
+    assert_eq!(action.label, "Open Permissions");
+    assert_eq!(
+        action.action,
+        NoticeAction::OpenSettings(crate::settings_page::SettingsTab::Permissions)
+    );
+    for status in [None, Some(DeviceStatus::Unavailable)] {
+        let missing = system_audio_key_refusal(status.as_ref());
+        assert_eq!(
+            missing.title,
+            "System audio isn't available on this computer"
+        );
+        assert_eq!(missing.id.as_deref(), Some(SYSTEM_AUDIO_KEY_NOTICE_ID));
+        assert!(missing.action.is_none());
+    }
+}

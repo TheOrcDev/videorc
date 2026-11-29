@@ -24,8 +24,9 @@ use gpui::App;
 use videorc_app_core::Logger;
 use videorc_app_core::desktop::accelerator::normalize_accelerator;
 use videorc_app_core::desktop::global_shortcuts::{
-    GlobalShortcutGate, GlobalShortcutsConfig, RegistrationNotice, ShortcutRegistry,
-    global_shortcut_entries, global_shortcut_label, registration_notice, unavailable_reason,
+    GlobalShortcutGate, GlobalShortcutsConfig, REGISTRATION_BROKE_DESCRIPTION,
+    REGISTRATION_BROKE_TITLE, RegistrationNotice, ShortcutRegistry, global_shortcut_entries,
+    global_shortcut_label, registration_notice, unavailable_reason,
 };
 
 /// `SHORTCUT_RECORDER_IDLE_MS`: an armed recorder with no disarm hands the
@@ -128,12 +129,19 @@ impl ShortcutActions for StudioActions {
                 "mic-toggle" => {
                     studio.set_microphone_muted(MicrophoneMode::Toggle).await;
                 }
+                // Electron `toggleSystemAudio`: the mixer's switch as shown,
+                // flipped only when the device can run; else say why once
+                // (P1530).
                 "system-audio-toggle" => {
-                    studio
-                        .set_system_audio_enabled(
-                            !snapshot.settings.capture.audio.system_audio_enabled,
-                        )
-                        .await;
+                    use videorc_app_core::notices::NoticeCommand;
+                    use videorc_app_core::studio::audio_mixer;
+                    let (status, shown) = videorc_app_core::studio::remote::system_audio(&snapshot);
+                    match audio_mixer::system_audio_target("toggle", status.as_ref(), shown) {
+                        Some(target) => studio.set_system_audio_enabled(target).await,
+                        None => studio.post_notices(vec![NoticeCommand::Show(
+                            audio_mixer::system_audio_key_refusal(status.as_ref()),
+                        )]),
+                    }
                 }
                 "clip-mark" => {
                     studio.mark_clip(Some(30)).await;
@@ -220,7 +228,15 @@ struct State {
     armed_at: Option<Instant>,
     result: videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult,
     logger: Logger,
+    /// What goes behind the bell after each apply (plan 250, P1536): the
+    /// notifications hub reads it ([`Hotkeys::take_notices`]).
+    notices: tokio::sync::mpsc::UnboundedSender<RegistrationNotice>,
+    notices_rx: Option<tokio::sync::mpsc::UnboundedReceiver<RegistrationNotice>>,
 }
+
+/// The app's [`Hotkeys`], for the smoke's `global-shortcuts-*` commands.
+pub struct HotkeysGlobal(pub Hotkeys);
+impl gpui::Global for HotkeysGlobal {}
 
 /// The app's global shortcuts, on the main thread.
 #[derive(Clone)]
@@ -248,6 +264,7 @@ impl Hotkeys {
                 None
             }
         };
+        let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
         let hotkeys = Self {
             state: Rc::new(RefCell::new(State {
                 gate,
@@ -255,6 +272,8 @@ impl Hotkeys {
                 armed_at: None,
                 result: Default::default(),
                 logger,
+                notices,
+                notices_rx: Some(notices_rx),
             })),
         };
         let pump = hotkeys.clone();
@@ -271,6 +290,13 @@ impl Hotkeys {
         })
         .detach();
         hotkeys
+    }
+
+    /// The registration notices, once: the notifications hub puts each
+    /// behind the bell (a problem with Open Shortcuts, resolved or withdrawn
+    /// by a later apply).
+    pub fn take_notices(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<RegistrationNotice>> {
+        self.state.borrow_mut().notices_rx.take()
     }
 
     /// The streamer's keys (`settings.globalShortcuts`), again on every
@@ -294,19 +320,27 @@ impl Hotkeys {
             gate,
             logger,
             result: last_result,
+            notices,
             ..
         } = &mut *state;
         let Some(gate) = gate.as_mut() else {
-            last_result.unavailable = Some("Global shortcuts didn't register".into());
+            // No registry at all: the keys can't work, and that is said
+            // (`REGISTRATION_BROKE_*`, as Electron's failed IPC).
+            last_result.unavailable = Some(REGISTRATION_BROKE_TITLE.into());
+            let _ = notices.send(RegistrationNotice::Problem {
+                title: REGISTRATION_BROKE_TITLE.into(),
+                description: REGISTRATION_BROKE_DESCRIPTION.into(),
+            });
             return;
         };
         let result = gate.apply(requested);
         *last_result = result.clone();
-        match registration_notice(config, &result) {
-            Some(RegistrationNotice::Problem { title, description }) => {
-                logger.warn(format!("[shortcuts] {title}: {description}"))
+        if let Some(notice) = registration_notice(config, &result) {
+            if let RegistrationNotice::Problem { title, description } = &notice {
+                logger.warn(format!("[shortcuts] {title}: {description}"));
             }
-            Some(RegistrationNotice::Resolve) | Some(RegistrationNotice::Withdraw) | None => {}
+            // No reader (a smoke without the hub) is not an error.
+            let _ = notices.send(notice);
         }
     }
 
@@ -336,6 +370,17 @@ impl Hotkeys {
         &self,
     ) -> videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult {
         self.state.borrow().result.clone()
+    }
+
+    /// Runs `action` as its key press would (the smoke's
+    /// `global-shortcuts-fire`). False when the app can't run it.
+    pub fn run_action(&self, action: &str) -> bool {
+        let actions = self.state.borrow().actions.clone();
+        if !actions.supported(action) {
+            return false;
+        }
+        actions.run(action);
+        true
     }
 
     /// At quit: every key goes back to the OS.

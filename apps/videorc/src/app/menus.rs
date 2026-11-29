@@ -339,10 +339,17 @@ fn item_bindings(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>
 }
 
 /// The windows that exist; each handles its own command
-/// (`screens::stream_manager::window::install`, `screens::notes`, and the
-/// Preview's in `main.rs`). Captions reader waits on its window install.
+/// (`screens::stream_manager::window::install`, `screens::notes`,
+/// `screens::captions::reader::install`, and the Preview's in `main.rs`).
+/// Listing one gives it its Window menu item and its chord, bound in every
+/// window: ⇧⌘C for the Captions reader (P1506, P1559).
 fn windows() -> Vec<WindowId> {
-    vec![WindowId::Preview, WindowId::StreamManager, WindowId::Notes]
+    vec![
+        WindowId::Preview,
+        WindowId::StreamManager,
+        WindowId::Notes,
+        WindowId::Captions,
+    ]
 }
 
 /// Only the menu labels change. Digit actions are bound once and resolve
@@ -433,5 +440,39 @@ mod tests {
         assert_eq!(keystroke("Ctrl+Alt+Shift+1"), "ctrl-alt-shift-1");
         assert_eq!(keystroke("Command+Option+Esc"), "cmd-alt-escape");
         assert_eq!(keystroke("F13"), "f13");
+    }
+
+    /// P1506, P1559: every window the app has is in the Window menu with
+    /// its chord, the Captions reader's ⇧⌘C included.
+    #[test]
+    fn every_window_gets_its_window_menu_item_and_chord() {
+        use videorc_app_core::desktop::menu::{
+            MenuCommand, MenuEntry, MenuPlatform, WindowId, app_menu_template, every_entry,
+        };
+        let availability = videorc_app_core::nav::menu_availability(&super::windows(), true);
+        let template = app_menu_template(MenuPlatform::Mac, "Videorc", &availability, true)
+            .expect("the macOS menu bar");
+        let windows: Vec<(WindowId, Option<String>)> = every_entry(&template)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item {
+                    command: MenuCommand::ToggleWindow(window),
+                    ..
+                } => Some((*window, entry.accelerator())),
+                _ => None,
+            })
+            .collect();
+        for window in [
+            WindowId::Preview,
+            WindowId::Notes,
+            WindowId::StreamManager,
+            WindowId::Captions,
+        ] {
+            assert!(
+                windows.iter().any(|(listed, _)| *listed == window),
+                "{window:?} is not in the Window menu: {windows:?}"
+            );
+        }
+        assert!(windows.contains(&(WindowId::Captions, Some("CmdOrCtrl+Shift+C".to_string()))));
     }
 }

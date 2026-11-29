@@ -11,6 +11,11 @@ use videorc_app_core::desktop::deep_link::{DeepLinks, LinkSource};
 
 pub type Links = Arc<DeepLinks<BackendClient>>;
 
+/// The app's links, for the smoke's `deep-link-apple-event` and
+/// `deep-links-state`.
+pub struct LinksGlobal(pub Links);
+impl gpui::Global for LinksGlobal {}
+
 /// Hands each link to the core. Must run inside the core's Tokio runtime
 /// (the main thread holds its `enter` guard), where the core's follow-up
 /// work runs.

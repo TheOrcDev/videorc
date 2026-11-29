@@ -267,6 +267,7 @@ impl Hub {
             let kind = match button.action {
                 NoticeAction::OpenHealth
                 | NoticeAction::OpenPage(_)
+                | NoticeAction::OpenSettings(_)
                 | NoticeAction::OpenUrl { .. }
                 | NoticeAction::OpenLibrary { .. } => ActionKind::Door,
                 _ => ActionKind::Fix,

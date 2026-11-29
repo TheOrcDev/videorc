@@ -767,6 +767,17 @@ impl AvatarScreen {
         (Some(problem) != self.quiet_problem.as_ref()).then(|| problem.clone())
     }
 
+    /// `videorc://buddy` (P1519): Profile; Make it Alive (`alive=`) also
+    /// opens the creator on the persona's idle picture, as Electron's
+    /// `openAvatar('profile')` and `openBuddyPetCreator({ reference:
+    /// 'persona-idle' })`.
+    pub(crate) fn show_from_link(&mut self, open_creator: bool, cx: &mut Context<Self>) {
+        self.select_tab(0, cx);
+        if open_creator {
+            self.show_creator(None, cx);
+        }
+    }
+
     pub(crate) fn select_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         let tab = Tab::from_index(index);
         if self.tab == tab {

@@ -187,6 +187,49 @@ impl Hub {
             cx.notify();
         }
     }
+    /// P1536: the global shortcuts' registration, behind the bell
+    /// (Electron's `publishGlobalShortcutsProblem` / `resolveGlobalShortcuts`
+    /// / `withdrawGlobalShortcuts`): a key another app holds, or no keys at
+    /// all, is said with Open Shortcuts until a later apply takes every key.
+    pub fn attach_shortcuts(
+        &mut self,
+        mut notices: tokio::sync::mpsc::UnboundedReceiver<
+            videorc_app_core::desktop::global_shortcuts::RegistrationNotice,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |entity, cx| {
+            while let Some(notice) = notices.recv().await {
+                let gone = entity
+                    .update(cx, |this, cx| {
+                        use videorc_app_core::desktop::global_shortcuts::RegistrationNotice;
+                        match notice {
+                            RegistrationNotice::Problem { title, description } => {
+                                this.store.publish(
+                                    sources::app::global_shortcuts_problem(&title, &description),
+                                    now(),
+                                )
+                            }
+                            RegistrationNotice::Resolve => this.store.resolve(
+                                sources::app::GLOBAL_SHORTCUTS_KEY,
+                                sources::app::global_shortcuts_registered(),
+                                now(),
+                            ),
+                            RegistrationNotice::Withdraw => {
+                                this.store
+                                    .withdraw(sources::app::GLOBAL_SHORTCUTS_KEY, None, now())
+                            }
+                        }
+                        this.flush(cx);
+                    })
+                    .is_err();
+                if gone {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     pub fn attach_library(
         &mut self,
         mut notices: tokio::sync::broadcast::Receiver<videorc_app_core::library::LibraryNotice>,

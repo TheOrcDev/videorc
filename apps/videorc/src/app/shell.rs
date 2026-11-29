@@ -377,6 +377,10 @@ impl Shell {
                     this.open_page(*page, window, cx);
                     window.activate_window();
                 }
+                NoticeNavigate::Action(NoticeAction::OpenSettings(tab)) => {
+                    this.open_settings(Some(*tab), window, cx);
+                    window.activate_window();
+                }
                 NoticeNavigate::Action(NoticeAction::Copy { text }) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
                 }
@@ -718,6 +722,20 @@ impl Shell {
     pub fn smoke_scene_stage(&mut self, cx: &mut Context<Self>) -> serde_json::Value {
         self.scene
             .update(cx, |scene, cx| scene.smoke_stage_state(cx))
+    }
+
+    /// `videorc://buddy` (P1519): the Avatar page as Electron's buddy
+    /// navigation opens it, with the window up.
+    pub fn show_buddy_link(
+        &mut self,
+        open_creator: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page(PageId::Avatar, window, cx);
+        self.avatar
+            .update(cx, |avatar, cx| avatar.show_from_link(open_creator, cx));
+        window.activate_window();
     }
 
     /// `scene-stage-select`: the Scene page's chip for `stage_id`, clicked.
