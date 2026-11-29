@@ -1103,7 +1103,7 @@ export function planTickHighlights(messages, rule, flagMarker = null) {
  */
 export function planCohostTick(
   body,
-  { mintId, flagMarker = null, memory = new Map(), highlights = null } = {}
+  { mintId, flagMarker = null, flagSeverity = 'medium', memory = new Map(), highlights = null } = {}
 ) {
   const openByKey = new Map()
   for (const open of body.openQuestions ?? []) {
@@ -1157,7 +1157,7 @@ export function planCohostTick(
     .map((message) => ({
       messageId: message.id,
       kind: 'spam',
-      severity: 'medium',
+      severity: flagSeverity,
       reason: `Contains the smoke marker ${flagMarker}.`
     }))
 
@@ -1211,6 +1211,9 @@ export function planCohostTick(
 export async function startFakeCohostService({
   smokeSessionToken,
   flagMarker = null,
+  // `high` makes a voice highlight of the flagged comment ask first (a `medium`
+  // flag is the streamer's call and goes on stream at once).
+  flagSeverity = 'medium',
   spotlightMatches = [],
   tickHighlights = null,
   // Plan 209 S21: `buddy.act` in the capabilities this fake serves (null:
@@ -1413,6 +1416,7 @@ export async function startFakeCohostService({
     const planned = planCohostTick(body, {
       mintId,
       flagMarker,
+      flagSeverity,
       memory: state.memory,
       highlights: state.tickHighlights
     })
