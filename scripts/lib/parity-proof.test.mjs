@@ -1,0 +1,347 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import {
+  PROOF_LOOKS,
+  buildVerdicts,
+  collectNodes,
+  flatTree,
+  focusedStop,
+  isInside,
+  lookParams,
+  nodeName,
+  parseHidIdleTime,
+  personIsPresent,
+  renderSummary,
+  shiftTabExpectation,
+  waitForQuiet
+} from './parity-proof.mjs'
+import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
+
+const tree = {
+  role: 'window',
+  children: [
+    { role: 'button', label: 'Open Sources', actions: ['focus'] },
+    { role: 'heading', label: 'On stream: Demo' },
+    { role: 'label', label: '', value: 'Changes save to “Demo” as you make them.' },
+    { role: 'switch', label: 'Visible in scene', actions: ['focus'], focused: true },
+    { role: 'slider', label: '', value: '50' }
+  ]
+}
+
+test('a static-text node is named by its value, other nodes by their label', () => {
+  assert.equal(nodeName({ role: 'label', label: '', value: 'Words' }), 'Words')
+  assert.equal(nodeName({ role: 'button', label: 'Go', value: 'x' }), 'Go')
+  assert.equal(nodeName({ role: 'slider', label: '', value: '50' }), '')
+  const nodes = collectNodes(tree)
+  assert.deepEqual(
+    nodes.map((node) => [node.role, node.label, node.focus]),
+    [
+      ['window', '', false],
+      ['button', 'Open Sources', true],
+      ['heading', 'On stream: Demo', false],
+      ['label', 'Changes save to “Demo” as you make them.', false],
+      ['switch', 'Visible in scene', true],
+      ['slider', '', false]
+    ]
+  )
+  const lines = flatTree({ tree })
+  assert.match(lines[1], /^ {2}button "Open Sources" \[focus\]$/)
+  assert.match(lines[4], /switch "Visible in scene" \[FOCUSED\] \[focus\]/)
+  assert.equal(focusedStop(tree), 'switch Visible in scene')
+  assert.equal(focusedStop({ role: 'window', children: [] }), '(none)')
+  assert.equal(focusedStop(null), '(none)')
+})
+
+test('the looks are dark, light and dark with Increase Contrast forced in the app', () => {
+  assert.deepEqual([...PROOF_LOOKS], ['dark', 'light', 'contrast'])
+  assert.deepEqual(lookParams('contrast'), {
+    theme: 'dark',
+    increaseContrast: true,
+    reduceMotion: null
+  })
+  assert.deepEqual(lookParams('light'), {
+    theme: 'light',
+    increaseContrast: false,
+    reduceMotion: null
+  })
+  assert.throws(() => lookParams('sepia'), /Unknown look/)
+})
+
+test('the quiet-Mac guard reads HIDIdleTime and treats unknown as a person being there', () => {
+  const sample = `    | |   "HIDIdleTime" = 15427879897833\n    | |   "Other" = 1`
+  assert.equal(Math.round(parseHidIdleTime(sample)), 15428)
+  assert.equal(parseHidIdleTime('nothing here'), null)
+  assert.equal(parseHidIdleTime(undefined), null)
+  assert.equal(personIsPresent(300), false)
+  assert.equal(personIsPresent(119.9), true)
+  assert.equal(personIsPresent(null), true)
+  assert.equal(personIsPresent(Number.NaN), true)
+})
+
+test('waitForQuiet waits while a person is there, then lets the caller go; it gives up at its cap', async () => {
+  const idle = [5, 40, 90, 400]
+  const logs = []
+  const sleeps = []
+  const quiet = await waitForQuiet({
+    read: () => idle.shift(),
+    sleep: async (ms) => sleeps.push(ms),
+    log: (line) => logs.push(line),
+    label: 'walk'
+  })
+  assert.equal(quiet, true)
+  assert.equal(sleeps.length, 3, 'slept once per busy reading')
+  assert.match(
+    logs[0],
+    /walk: a person may be at the machine \(idle 5 s < 120 s\); not taking focus/
+  )
+  // Always busy: false once the cap is spent, never true.
+  const gaveUp = await waitForQuiet({
+    read: () => 1,
+    sleep: async () => {},
+    maxMs: 60_000,
+    pollMs: 15_000
+  })
+  assert.equal(gaveUp, false)
+  // Unknown idle time never counts as quiet.
+  assert.equal(
+    await waitForQuiet({ read: () => null, sleep: async () => {}, maxMs: 30_000, pollMs: 15_000 }),
+    false
+  )
+})
+
+test('Shift-Tab is expected to retrace the walk, for a cycled and an uncycled walk', () => {
+  // Cycled (shorter than the cap): back from the last stop visits the last stop first.
+  assert.deepEqual(shiftTabExpectation(['a', 'b', 'c', 'd'], 3, 120), ['d', 'c', 'b'])
+  // Uncycled (hit the cap): the walk ends on its last stop, so back starts one before it.
+  assert.deepEqual(shiftTabExpectation(['a', 'b', 'c', 'd'], 3, 4), ['c', 'b', 'a'])
+})
+
+test('records inside the repo are refused', () => {
+  assert.equal(isInside('/repo/records', '/repo'), true)
+  assert.equal(isInside('/repo', '/repo'), true)
+  assert.equal(isInside('/elsewhere/records', '/repo'), false)
+  assert.equal(isInside('/repo-other/records', '/repo'), false)
+  assert.equal(isInside('/repo/../out', '/repo'), false)
+})
+
+// -- verdicts -----------------------------------------------------------------------------------------------------
+
+const specs = [
+  {
+    row: 'P1',
+    title: 'Open Sources',
+    kind: 'control',
+    states: ['studio'],
+    label: '^Open Sources$',
+    role: 'button'
+  },
+  { row: 'P2', title: 'Header', kind: 'text', states: ['studio'], label: '^On stream', role: null },
+  {
+    row: 'P3',
+    title: 'Description',
+    kind: 'text',
+    states: ['studio'],
+    label: 'Fills the whole canvas',
+    role: null
+  },
+  {
+    row: 'P4',
+    title: 'A card',
+    kind: 'control',
+    states: ['picker'],
+    label: '^Calendar',
+    role: 'button'
+  },
+  {
+    row: 'P5',
+    title: 'No focus',
+    kind: 'control',
+    states: ['studio'],
+    label: '^On stream',
+    role: 'heading'
+  }
+]
+const allShots = { dark: true, light: true, contrast: true }
+const readState =
+  (overrides = {}) =>
+  (id) =>
+    ({
+      studio: { nodes: collectNodes(tree), result: {}, shots: allShots, private: false },
+      picker: {
+        nodes: [
+          {
+            role: 'button',
+            label: 'Calendar, Inbox from Mail',
+            focus: true,
+            focused: false,
+            depth: 1
+          }
+        ],
+        result: {},
+        shots: allShots,
+        private: true
+      },
+      ...overrides
+    })[id]
+
+test('a control passes with name, focus action and shots; a text line with its words; a missing node fails', () => {
+  const verdicts = buildVerdicts({ rows: specs, readState: readState() })
+  const by = Object.fromEntries(verdicts.map((v) => [v.row, v]))
+  assert.equal(by.P1.pass, true)
+  assert.equal(by.P1.tab, 'not run')
+  assert.equal(by.P1.verdict, 'PASS (Tab not run)')
+  assert.equal(by.P2.pass, true, 'a text line needs only a node carrying its words')
+  assert.equal(by.P2.tab, 'n/a')
+  assert.equal(by.P2.verdict, 'PASS')
+  assert.equal(by.P3.pass, false)
+  assert.match(by.P3.why, /no node with this name in the tree/)
+  assert.equal(by.P5.pass, false)
+  assert.match(by.P5.why, /node has no focus action/)
+})
+
+test('a private state is cited by name only: no node label and no error text is quoted', () => {
+  const verdicts = buildVerdicts({
+    rows: specs,
+    readState: readState({
+      picker: {
+        nodes: [
+          {
+            role: 'button',
+            label: 'Calendar, Inbox from Mail',
+            focus: true,
+            focused: false,
+            depth: 1
+          }
+        ],
+        result: { error: 'Timed out waiting for label "Finder, 2 windows"' },
+        shots: allShots,
+        private: true
+      }
+    })
+  })
+  const card = verdicts.find((v) => v.row === 'P4')
+  assert.equal(card.node, 'button (name checked, not quoted: private state)')
+  assert.equal(card.why, 'state not reached')
+  const summary = renderSummary({ title: 'T', verdicts, runName: 'run' })
+  assert.doesNotMatch(summary, /Inbox from Mail|Finder, 2 windows/)
+})
+
+test('missing shots and an unreached state fail the line; the Tab column is judged on its own', () => {
+  const missing = buildVerdicts({
+    rows: [specs[0]],
+    readState: readState({
+      studio: {
+        nodes: collectNodes(tree),
+        result: {},
+        shots: { dark: true, light: false, contrast: false },
+        private: false
+      }
+    })
+  })[0]
+  assert.equal(missing.pass, false)
+  assert.match(missing.why, /missing shot: light, contrast/)
+
+  const walk = (tabWalk, extra = {}) =>
+    buildVerdicts({
+      rows: [specs[0]],
+      readState: readState({
+        studio: {
+          nodes: collectNodes(tree),
+          result: { tabWalk, ...extra },
+          shots: allShots,
+          private: false
+        }
+      })
+    })[0]
+  assert.equal(walk(['button Search', 'button Open Sources']).tab, 'reached')
+  assert.equal(walk(['button Search', 'button Open Sources']).verdict, 'PASS')
+  assert.equal(walk(['(none)']).tab, 'UNPROVEN')
+  assert.equal(walk(['(none)']).verdict, 'PASS (Tab UNPROVEN)')
+  const never = walk(['button Search', 'button Sign in'])
+  assert.equal(never.tab, 'not reached')
+  assert.equal(never.pass, false)
+  assert.match(never.why, /Tab walk never reached it/)
+  assert.equal(walk(['x', 'y'], { tabWalkSkipped: 'a person was there' }).tab, 'skipped')
+})
+
+test('the default row set is the 45 I18 lines, each in a scenario, and the private states are the pickers', () => {
+  assert.equal(ROWS.length, 45)
+  assert.equal(new Set(ROWS.map((row) => row.row)).size, 45)
+  const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
+  for (const row of ROWS) {
+    assert.ok(['control', 'text'].includes(row.kind), row.row)
+    assert.doesNotThrow(() => new RegExp(row.label), row.row)
+    for (const state of row.states) assert.ok(scenarioIds.has(state), `${row.row}: ${state}`)
+  }
+  for (const id of PRIVATE_STATES) assert.ok(scenarioIds.has(id), id)
+  assert.deepEqual([...PRIVATE_STATES].toSorted(), [
+    'add-scene',
+    'add-scene-two',
+    'change-screen',
+    'sc-add-two',
+    'sc-change'
+  ])
+})
+
+// -- the command line ----------------------------------------------------------------------------------------------
+
+const script = resolve(import.meta.dirname, '..', 'parity-proof.mjs')
+
+test('--summarize builds the summary from records, deletes private/, and refuses records inside the repo', () => {
+  const out = mkdtempSync(join(tmpdir(), 'parity-proof-test-'))
+  try {
+    const run = join(out, 'run')
+    mkdirSync(join(run, 'private'), { recursive: true })
+    const state = (dir, id, nodes) => {
+      writeFileSync(
+        join(dir, `${id}-tree.json`),
+        JSON.stringify({ role: 'window', children: nodes })
+      )
+      writeFileSync(join(dir, `${id}-result.json`), JSON.stringify({ id }))
+      for (const look of PROOF_LOOKS) writeFileSync(join(dir, `${id}-${look}.png`), 'x')
+    }
+    state(run, 'studio-idle', [{ role: 'button', label: 'Open Sources', actions: ['focus'] }])
+    state(join(run, 'private'), 'add-scene', [
+      { role: 'button', label: 'Notes, Secret Window Title', actions: ['focus'] }
+    ])
+    execFileSync(process.execPath, [script, '--summarize', run, '--out', out], { encoding: 'utf8' })
+    const summary = readFileSync(join(run, 'summary.md'), 'utf8')
+    assert.match(summary, /^# Parity proof sweep/m)
+    assert.match(summary, /\| P249 \| "Open Sources" cog \| control \| studio-idle \|/)
+    assert.doesNotMatch(summary, /Secret Window Title/)
+    assert.equal(existsSync(join(run, 'private')), false, 'private/ is deleted with the summary')
+    const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
+    assert.equal(rows.find((row) => row.row === 'P249').pass, true)
+    assert.equal(rows.length, 45)
+
+    const refused = spawnSync(
+      process.execPath,
+      [script, '--summarize', run, '--out', join(import.meta.dirname, 'records')],
+      {
+        encoding: 'utf8'
+      }
+    )
+    assert.notEqual(refused.status, 0)
+    assert.match(refused.stderr, /Records go outside the repo/)
+  } finally {
+    rmSync(out, { recursive: true, force: true })
+  }
+})
+
+test('--keep-private keeps the private folder', () => {
+  const out = mkdtempSync(join(tmpdir(), 'parity-proof-test-'))
+  try {
+    const run = join(out, 'run')
+    mkdirSync(join(run, 'private'), { recursive: true })
+    execFileSync(process.execPath, [script, '--summarize', run, '--out', out, '--keep-private'], {
+      encoding: 'utf8'
+    })
+    assert.equal(existsSync(join(run, 'private')), true)
+  } finally {
+    rmSync(out, { recursive: true, force: true })
+  }
+})
