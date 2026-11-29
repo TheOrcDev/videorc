@@ -75,8 +75,16 @@ pub(crate) fn path_from_env() -> Option<PathBuf> {
 
 /// After READY: writes the rendezvous and remembers it for [`rewrite_adopted`].
 pub(crate) fn publish(path: &Path, bootstrap: &BackendBootstrap) -> Result<()> {
+    publish_with(path, bootstrap, sync_folder)
+}
+
+fn publish_with(
+    path: &Path,
+    bootstrap: &BackendBootstrap,
+    sync: fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let mut held = written();
-    write(path, bootstrap, None)?;
+    write_with(path, bootstrap, None, sync)?;
     *held = Some((path.to_path_buf(), bootstrap.clone()));
     Ok(())
 }
@@ -92,6 +100,13 @@ pub(crate) fn rewrite_adopted(supervisor_pid: u32) {
     }
 }
 
+/// [`withdraw`] on a throwaway thread, for the hard abort: the abort must
+/// never wait on the lock (a rewrite stuck on a hung filesystem holds it),
+/// so the file goes if it can before the abort, and the abort runs anyway.
+pub(crate) fn withdraw_in_background() -> std::thread::JoinHandle<()> {
+    std::thread::spawn(withdraw)
+}
+
 /// The backend is shutting down: no app should find it any more.
 pub(crate) fn withdraw() {
     let mut held = written();
@@ -105,6 +120,26 @@ pub(crate) fn write(
     path: &Path,
     bootstrap: &BackendBootstrap,
     supervisor_pid: Option<u32>,
+) -> Result<()> {
+    write_with(path, bootstrap, supervisor_pid, sync_folder)
+}
+
+/// The folder's entry on disk, so the rename survives a power cut.
+fn sync_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn write_with(
+    path: &Path,
+    bootstrap: &BackendBootstrap,
+    supervisor_pid: Option<u32>,
+    sync: fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let body = serde_json::to_vec(&Rendezvous {
         version: VERSION,
@@ -130,13 +165,11 @@ pub(crate) fn write(
         drop(file);
         replace(&temporary, path)
             .with_context(|| format!("Could not move the rendezvous to {}", path.display()))?;
-        // The rename itself survives a power cut only once the folder's
-        // entry is on disk too.
-        #[cfg(unix)]
-        if let Some(folder) = path.parent() {
-            std::fs::File::open(folder)
-                .and_then(|folder| folder.sync_all())
-                .with_context(|| format!("Could not sync {}", folder.display()))?;
+        // The file is in place from here on: a failed folder sync only costs
+        // durability across a power cut, and must not hide the path from the
+        // withdraw (which would leave the token file behind).
+        if let Err(error) = sync(path) {
+            tracing::warn!("[supervisor] the rendezvous folder was not synced: {error}");
         }
         Ok(())
     })();
@@ -258,6 +291,15 @@ mod windows_acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that use the process-wide `WRITTEN` run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("videorc-rendezvous-{}", uuid::Uuid::new_v4()));
@@ -386,6 +428,7 @@ mod tests {
 
     #[test]
     fn publish_rewrite_and_withdraw() {
+        let _serial = serial();
         let dir = scratch();
         let path = dir.join("backend-rendezvous.json");
         publish(&path, &bootstrap()).unwrap();
@@ -406,6 +449,52 @@ mod tests {
         assert!(
             !path.exists(),
             "a rewrite after the withdraw recreated the file"
+        );
+    }
+
+    #[test]
+    fn the_abort_path_never_waits_on_a_held_lock() {
+        let _serial = serial();
+        let dir = scratch();
+        let path = dir.join("backend-rendezvous.json");
+        publish(&path, &bootstrap()).unwrap();
+        // A rewrite stuck on a hung filesystem holds the lock.
+        let stuck = written();
+        let started = std::time::Instant::now();
+        let withdrawing = withdraw_in_background();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "the abort path waited on the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !withdrawing.is_finished(),
+            "the withdraw ran under a held lock"
+        );
+        drop(stuck);
+        withdrawing.join().unwrap();
+        assert!(
+            !path.exists(),
+            "the withdraw never removed the file once free"
+        );
+    }
+
+    #[test]
+    fn a_failed_folder_sync_still_records_the_path_for_the_withdraw() {
+        let _serial = serial();
+        let dir = scratch();
+        let path = dir.join("backend-rendezvous.json");
+        publish_with(&path, &bootstrap(), |_| {
+            Err(std::io::Error::other("no sync"))
+        })
+        .unwrap();
+        assert!(path.exists(), "the renamed file is in place");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
+        withdraw();
+        assert!(
+            !path.exists(),
+            "a failed sync hid the path from the withdraw"
         );
     }
 }

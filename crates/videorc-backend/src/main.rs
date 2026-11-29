@@ -468,8 +468,10 @@ impl std::io::Write for FailSilentStderr {
 fn hard_abort_after_delay(grace: Duration) -> ! {
     // S4.M1: an exit is under way. The rendezvous goes now, so the abort
     // (which skips the teardown that withdraws it) never leaves the token
-    // file behind for a backend that is gone.
-    backend_rendezvous::withdraw();
+    // file behind for a backend that is gone. On its own thread: the abort
+    // below never waits on it (a write stuck on a hung filesystem holds its
+    // lock), so the devices are always let go.
+    let _ = backend_rendezvous::withdraw_in_background();
     std::thread::sleep(grace);
     // `process::exit` runs Rust/C runtime cleanup and registered exit handlers;
     // either can wait on the same wedged stdio/runtime state. `abort` skips

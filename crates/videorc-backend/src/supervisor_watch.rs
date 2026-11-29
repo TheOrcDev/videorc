@@ -164,7 +164,11 @@ pub(crate) fn adopt(pid: u32) -> Result<(), String> {
     // after an adopt the parent-is-init rule no longer applies, so a pid-only
     // watch would read a reused pid as the supervisor.
     #[cfg(unix)]
-    let start = Some(adopted_start(pid, unix_look(pid))?);
+    let start = Some(adopted_start(
+        pid,
+        unix_look(pid),
+        unix_look(std::process::id()).start(),
+    )?);
     #[cfg(not(unix))]
     let start = {
         if !process_alive(pid) {
@@ -232,6 +236,17 @@ pub(crate) enum UnixProcess {
     Running(Option<u64>),
 }
 
+impl UnixProcess {
+    /// The start time, when running and readable.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn start(self) -> Option<u64> {
+        match self {
+            UnixProcess::Running(start) => start,
+            UnixProcess::Gone => None,
+        }
+    }
+}
+
 /// Whether the supervisor lives, on Unix. Pure. Launchd (or init) adopted
 /// this backend: the app that started it is gone, unless an app adopted it
 /// since (then only that app's identity counts). Under a Linux subreaper the
@@ -265,10 +280,20 @@ pub(crate) fn unix_supervisor_alive(
 }
 
 /// The identity an adopt records on Unix: the start time, or a refusal when
-/// the process is gone or its start time can't be read. Pure.
+/// the process is gone, its start time can't be read, or it started before
+/// this backend (`own_start`): the app that adopts is always a relaunch, so
+/// a long-lived process (Finder, a shell) never becomes the supervisor.
+/// Pure.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn adopted_start(pid: u32, look: UnixProcess) -> Result<u64, String> {
+pub(crate) fn adopted_start(
+    pid: u32,
+    look: UnixProcess,
+    own_start: Option<u64>,
+) -> Result<u64, String> {
     match look {
+        UnixProcess::Running(Some(start)) if own_start.is_some_and(|own| start < own) => Err(
+            format!("Process {pid} started before this backend, so it isn't a relaunched app."),
+        ),
         UnixProcess::Running(Some(start)) => Ok(start),
         UnixProcess::Running(None) => Err(format!(
             "Process {pid}'s start time can't be read, so it can't be watched safely."
@@ -742,10 +767,20 @@ mod tests {
 
     #[test]
     fn an_adopt_records_the_start_time_or_refuses() {
-        assert_eq!(adopted_start(4242, UnixProcess::Running(Some(7))), Ok(7));
+        assert_eq!(
+            adopted_start(4242, UnixProcess::Running(Some(7)), None),
+            Ok(7)
+        );
+        // A relaunched app started after this backend: adopted.
+        assert_eq!(
+            adopted_start(4242, UnixProcess::Running(Some(9)), Some(5)),
+            Ok(9)
+        );
+        // One that started before it (Finder, a shell) never is.
+        assert!(adopted_start(4242, UnixProcess::Running(Some(3)), Some(5)).is_err());
         // Never pid-only after an adopt: that would reopen the reuse hole.
-        assert!(adopted_start(4242, UnixProcess::Running(None)).is_err());
-        assert!(adopted_start(4242, UnixProcess::Gone).is_err());
+        assert!(adopted_start(4242, UnixProcess::Running(None), Some(5)).is_err());
+        assert!(adopted_start(4242, UnixProcess::Gone, Some(5)).is_err());
     }
 
     #[test]
