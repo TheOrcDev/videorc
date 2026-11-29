@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 
 use videorc_app_core::Logger;
 use videorc_app_core::desktop::linux::desktop_entry::{
-    DesktopTool, RegistrationOutcome, appimage_to_register, apply_registration,
+    DesktopTool, ICON_RESOURCE_NAME, IconSource, RegistrationOutcome, appimage_to_register,
+    apply_registration, png_square_size,
 };
 
 /// Runs one desktop tool (`xdg-mime`, `update-desktop-database`); a missing
@@ -25,6 +26,27 @@ fn run_tool(logger: &Logger, (tool, args): DesktopTool) {
         Ok(status) => logger.warn(format!("[desktop] {tool} exited with {status}")),
         Err(error) => logger.warn(format!("[desktop] {tool} could not run: {error}")),
     }
+}
+
+/// The logo the package ships under its resources folder, as the launcher's
+/// icon: `<resources>/videorc-logo.png` and its size read from the PNG. `None`
+/// outside a package, or when the file is missing or not a square PNG (the
+/// entry then names the theme icon `videorc`, as before).
+fn bundled_icon() -> Option<IconSource> {
+    use std::io::Read;
+    let exe = std::env::current_exe().ok()?;
+    let resources =
+        videorc_app_core::bundled::packaged_resources_dir(&exe, |name| std::env::var(name).ok())?;
+    let path = resources.join(ICON_RESOURCE_NAME);
+    let mut header = [0_u8; 24];
+    std::fs::File::open(&path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    Some(IconSource {
+        size: png_square_size(&header)?,
+        path,
+    })
 }
 
 /// Registers the AppImage this run came from, when it is one and the build
@@ -45,19 +67,24 @@ pub fn register_in_background(logger: Logger) {
     let spawned = std::thread::Builder::new()
         .name("videorc-desktop-entry".into())
         .spawn(move || {
-            // The AppImage carries no icon the GPUI app can name yet; the
-            // entry names the `videorc` icon theme name either way.
+            // The package's own logo is the launcher's icon, installed under
+            // the icon theme's name `videorc` (the entry names it either way).
+            let icon = bundled_icon();
             let outcome = apply_registration(
                 &appimage,
                 &home,
                 xdg_data_home.as_deref(),
-                None,
+                icon.as_ref(),
                 |tool| run_tool(&logger, tool),
             );
             match outcome {
-                Ok(RegistrationOutcome::Registered { decision, .. }) => {
-                    logger.info(format!("[desktop] videorc:// registered ({decision:?})"))
-                }
+                Ok(RegistrationOutcome::Registered {
+                    decision,
+                    icon_installed,
+                    ..
+                }) => logger.info(format!(
+                    "[desktop] videorc:// registered ({decision:?}, icon installed: {icon_installed})"
+                )),
                 Ok(RegistrationOutcome::LeftAlone(path)) => logger.info(format!(
                     "[desktop] {} isn't Videorc's: left alone",
                     path.display()
