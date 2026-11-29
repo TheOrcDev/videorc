@@ -1230,22 +1230,23 @@ mod tests {
         fn capture(&mut self) {
             self.sequence += 1;
             self.clock += FRAME;
-            let frame = EffectFrame {
-                width: W,
-                height: H,
-                pixels: EffectPixels::Bytes(vec![RAW; (W * H * 4) as usize]),
-            };
+            // The bytes stay plain until the armed branch wraps them: off
+            // macOS `EffectPixels` has only `Bytes`, so unwrapping it again
+            // with a let-else is irrefutable (Windows clippy --all-targets).
+            let bytes = vec![RAW; (W * H * 4) as usize];
             let mut guard = self.shared.lock().unwrap();
             if guard.effect.is_armed() {
+                let frame = EffectFrame {
+                    width: W,
+                    height: H,
+                    pixels: EffectPixels::Bytes(bytes),
+                };
                 let pending = on_armed_capture(&mut guard, frame, self.sequence, self.clock);
                 drop(guard);
                 if let Some(pending) = pending {
                     finish_cover(&self.shared, pending);
                 }
             } else {
-                let EffectPixels::Bytes(bytes) = frame.pixels else {
-                    unreachable!()
-                };
                 let sequence = self.sequence;
                 let clock = self.clock;
                 guard.frame_store.publish_with_source_handles(
