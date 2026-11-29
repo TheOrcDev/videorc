@@ -529,3 +529,25 @@ test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('lane builds do not yield to a waiting nightly request, only to lane requests', () => {
+  const dir = sentinelDir({
+    'nightly-2026-11-29': { pid: process.pid, status: 'waiting-for-exclusive-admission' },
+    'lane-run': { pid: process.pid, status: 'waiting-for-exclusive-admission' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir, isLive: () => true }), [
+      { id: 'lane-run', pid: process.pid }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const only = sentinelDir({
+    'nightly-2026-11-29': { pid: process.pid, status: 'waiting-for-exclusive-admission' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir: only, isLive: () => true }), [])
+  } finally {
+    rmSync(only, { recursive: true, force: true })
+  }
+})
