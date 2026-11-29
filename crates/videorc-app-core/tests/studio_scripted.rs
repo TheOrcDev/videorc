@@ -915,8 +915,8 @@ async fn the_plan_arrives_by_event_and_an_unreadable_one_leaves_none_held() {
         .await;
     let held = studio.snapshot().entitlements.expect("the plan");
     assert_eq!(held.limits.streaming.max_destinations, 3);
-    // Something that isn't a plan: unknown, so none is held and the gates are
-    // off (they fail open).
+    // Something that isn't a plan: unknown, so none is held and the gates
+    // fall back to Basic.
     studio
         .handle_event(BackendEvent::Untyped {
             event: "entitlements.updated".to_string(),

@@ -3,10 +3,11 @@
 //! (`inspector::StartGates::of_snapshot`): Record and Go Live read the same
 //! entitlements Electron's `startBlockedReasonFor` does.
 //!
-//! The gates fail open (`inspector::plan_is_known`), so this never keeps a
-//! plan it can't vouch for: a read that fails, or an answer or event that
-//! isn't a plan, CLEARS the held one, and a start the app can't prove over
-//! the plan's limits is left to the backend, which enforces the plan.
+//! A read that fails, or an answer or event that isn't a plan, CLEARS the
+//! held one, so the gates fall back to Basic (Electron's
+//! `entitlements ?? DEFAULT_BASIC_ENTITLEMENTS`) rather than keep a plan
+//! the backend no longer stands behind; the backend checks the plan again
+//! at the start.
 
 use serde_json::Value;
 

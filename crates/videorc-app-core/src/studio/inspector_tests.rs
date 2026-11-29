@@ -325,9 +325,8 @@ fn the_gates_block_in_the_renderers_order() {
 
 // ── The entitlement gates (`StartGates::of_snapshot`) ─────────────────────
 
-/// A KNOWN plan (an account's: signed cache, no expiry), Basic's shape, with
-/// `edit` laid over it. The gates fail open on any plan that isn't known, so
-/// every gate test starts from this.
+/// An account's plan (signed cache, no expiry), Basic's shape, with `edit`
+/// laid over it.
 fn plan(edit: impl FnOnce(&mut videorc_protocol::EntitlementsSnapshot)) -> StudioSnapshot {
     let mut snapshot = idle();
     let mut entitlements = crate::account::entitlements::default_basic_entitlements();
@@ -338,11 +337,14 @@ fn plan(edit: impl FnOnce(&mut videorc_protocol::EntitlementsSnapshot)) -> Studi
 }
 
 fn gates_of(snapshot: &StudioSnapshot) -> StartGates {
-    StartGates::of_snapshot_at(snapshot, now())
+    StartGates::of_snapshot(snapshot)
 }
 
+/// I15 (review 2026-11-28): no plan read yet gates as Basic
+/// (`DEFAULT_BASIC_ENTITLEMENTS`, Electron's `entitlements ?? Basic`), never
+/// as nothing: what Basic allows starts, and Basic's own caps block.
 #[test]
-fn no_plan_read_yet_gates_as_basic_and_blocks_nothing() {
+fn no_plan_read_yet_gates_as_basic() {
     let snapshot = idle();
     assert!(snapshot.entitlements.is_none());
     let gates = gates_of(&snapshot);
@@ -461,9 +463,10 @@ fn the_go_live_gate_follows_the_destinations_cap() {
     assert_eq!(gates_of(&snapshot).go_live, None);
 }
 
-/// A snapshot that is over EVERY entitlement limit: six destinations on, an
-/// 8K recording, a plan with no livestreaming, and tight limits. A known plan
-/// blocks all of it; an unknown one must block none of it.
+/// A snapshot that is over EVERY limit of its plan: six destinations on, a
+/// plan with no livestreaming, and recording and streaming limits of 720p
+/// under a 1080p30 recording. Whatever the plan's source or expiry, it
+/// blocks all of it.
 fn over_every_limit(
     edit: impl FnOnce(&mut videorc_protocol::EntitlementsSnapshot),
 ) -> StudioSnapshot {
@@ -487,72 +490,91 @@ fn over_every_limit(
     snapshot
 }
 
-fn blocks_nothing(snapshot: &StudioSnapshot) {
+/// Every gate of [`over_every_limit`] blocks, in the plan's own words.
+fn blocks_all_of_it(snapshot: &StudioSnapshot) {
     let gates = gates_of(snapshot);
-    assert_eq!(gates.recording_profile, None);
-    assert_eq!(gates.streaming_profile, None);
-    assert_eq!(gates.livestreaming, None);
-    assert_eq!(gates.go_live, None);
-    assert_eq!(record_blocked_reason(snapshot, &gates), None);
-    assert_eq!(live_stream_blocked_reason(snapshot, &gates), None);
+    assert!(gates.recording_profile.is_some(), "{gates:?}");
+    assert!(gates.streaming_profile.is_some(), "{gates:?}");
+    assert_eq!(
+        gates.livestreaming.as_deref(),
+        Some("Livestreaming is part of Videorc Premium.")
+    );
+    assert_eq!(gates.go_live, gates.livestreaming);
+    assert_eq!(
+        record_blocked_reason(snapshot, &gates),
+        gates.recording_profile
+    );
+    assert!(live_stream_blocked_reason(snapshot, &gates).is_some());
 }
 
 #[test]
-fn a_known_current_plan_over_its_limits_is_the_only_thing_that_blocks() {
-    let known = over_every_limit(|_| {});
-    let gates = gates_of(&known);
-    assert!(gates.recording_profile.is_some());
-    assert!(gates.streaming_profile.is_some());
-    assert!(gates.livestreaming.is_some());
-    assert!(gates.go_live.is_some());
-    // An expiry still ahead is current; an env override is a known plan too.
-    let current = over_every_limit(|e| e.expires_at = Some("2026-11-11T00:00:00Z".to_string()));
-    assert!(gates_of(&current).go_live.is_some());
-    let developer = over_every_limit(|e| {
+fn an_accounts_plan_over_its_limits_blocks() {
+    blocks_all_of_it(&over_every_limit(|_| {}));
+    // An expiry still ahead, and a developer build's override, the same.
+    blocks_all_of_it(&over_every_limit(|e| {
+        e.expires_at = Some("2026-11-11T00:00:00Z".to_string());
+    }));
+    blocks_all_of_it(&over_every_limit(|e| {
         e.source = videorc_protocol::EntitlementSource::EnvOverride;
-    });
-    assert!(gates_of(&developer).go_live.is_some());
+    }));
 }
 
+/// I15: no plan loaded gates as Basic: Basic's destination cap (five) blocks
+/// a sixth, the tight limits of a plan that isn't held don't.
 #[test]
-fn a_plan_not_loaded_yet_blocks_nothing() {
+fn a_plan_not_loaded_yet_gates_as_basic() {
     let mut snapshot = over_every_limit(|_| {});
     snapshot.entitlements = None;
-    blocks_nothing(&snapshot);
+    let gates = gates_of(&snapshot);
+    assert_eq!(gates.recording_profile, None, "Basic records 1080p30");
+    assert_eq!(gates.livestreaming, None, "Basic livestreams");
+    assert_eq!(
+        gates.go_live.as_deref(),
+        Some("You can stream to up to 5 destinations at once.")
+    );
+    assert_eq!(record_blocked_reason(&snapshot, &gates), None);
+    assert_eq!(
+        live_stream_blocked_reason(&snapshot, &gates).as_deref(),
+        Some("You can stream to up to 5 destinations at once.")
+    );
 }
 
+/// I15: signed out, offline, or with a token that expired, the backend
+/// answers its local default; that plan applies its own limits, as Electron
+/// applies `studio.entitlements` whatever its source.
 #[test]
-fn a_signed_out_or_unreachable_cloud_blocks_nothing() {
-    // The backend's local default is what it answers signed out, offline, with
-    // an expired or unverifiable token, or before it ever hydrated.
-    let local = over_every_limit(|e| {
+fn a_signed_out_or_unreachable_clouds_plan_applies_its_own_limits() {
+    blocks_all_of_it(&over_every_limit(|e| {
         e.source = videorc_protocol::EntitlementSource::LocalDefault;
-    });
-    blocks_nothing(&local);
-    // Even the real local default, with a seventh destination, is left to the backend.
+    }));
+    // The real local default: Basic's cap blocks a sixth destination.
     let mut basic = idle();
     basic.entitlements = Some(crate::account::entitlements::default_basic_entitlements());
     let six: Vec<_> = (0..6)
         .map(|n| destination(&format!("custom-{n}"), "Custom RTMP", true))
         .collect();
     set_destinations(&mut basic, six);
-    blocks_nothing(&basic);
+    let gates = gates_of(&basic);
+    assert_eq!(
+        gates.go_live.as_deref(),
+        Some("You can stream to up to 5 destinations at once.")
+    );
+    assert_eq!(record_blocked_reason(&basic, &gates), None);
 }
 
+/// I15: a plan past its `expiresAt` (or with one that can't be read) is
+/// still the plan the Studio holds; Electron never reads the expiry.
 #[test]
-fn a_stale_plan_blocks_nothing() {
-    // Expired a day before `now()`.
-    let expired = over_every_limit(|e| e.expires_at = Some("2026-11-09T12:00:00Z".to_string()));
-    blocks_nothing(&expired);
-    // Expiring exactly now is expired.
-    let at_the_edge = over_every_limit(|e| e.expires_at = Some("2026-11-10T12:00:00Z".to_string()));
-    blocks_nothing(&at_the_edge);
-}
-
-#[test]
-fn a_plan_with_an_unreadable_expiry_blocks_nothing() {
-    let unreadable = over_every_limit(|e| e.expires_at = Some("next tuesday".to_string()));
-    blocks_nothing(&unreadable);
+fn a_stale_plan_applies_its_own_limits() {
+    blocks_all_of_it(&over_every_limit(|e| {
+        e.expires_at = Some("2026-11-09T12:00:00Z".to_string());
+    }));
+    blocks_all_of_it(&over_every_limit(|e| {
+        e.expires_at = Some("2000-01-01T00:00:00Z".to_string());
+    }));
+    blocks_all_of_it(&over_every_limit(|e| {
+        e.expires_at = Some("next tuesday".to_string());
+    }));
 }
 
 /// A destination on with no key: on, but not ready to start.
