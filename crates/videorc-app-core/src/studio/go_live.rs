@@ -65,6 +65,22 @@ pub fn go_live_captions_readiness(
     suppress_for_session: bool,
     ai_capabilities: Option<&Value>,
 ) -> crate::livestream::captions_preflight::Readiness {
+    go_live_captions_readiness_on(
+        super::health_page::current_platform(),
+        capture,
+        suppress_for_session,
+        ai_capabilities,
+    )
+}
+
+/// [`go_live_captions_readiness`] on `platform` (`process.platform`'s
+/// names): Linux can't caption, so captions on read as skipped there.
+pub fn go_live_captions_readiness_on(
+    platform: &str,
+    capture: &Value,
+    suppress_for_session: bool,
+    ai_capabilities: Option<&Value>,
+) -> crate::livestream::captions_preflight::Readiness {
     use crate::livestream::captions_preflight::{self, BurnTarget};
 
     let enabled = capture["captions"]["enabled"].as_bool().unwrap_or(false);
@@ -82,9 +98,7 @@ pub fn go_live_captions_readiness(
         suppress_for_session,
         ai_capabilities,
         output_rule,
-        super::captions_readiness::captions_platform_unavailable_reason(
-            super::health_page::current_platform(),
-        ),
+        super::captions_readiness::captions_platform_unavailable_reason(platform),
     )
 }
 

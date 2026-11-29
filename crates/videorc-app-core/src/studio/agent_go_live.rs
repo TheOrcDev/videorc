@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use videorc_protocol::streaming::StreamingSettings;
 
 use super::agent::AgentIntentOutcome;
-use super::go_live::{GoLiveState, go_live_captions_readiness};
+use super::go_live::{GoLiveState, go_live_captions_readiness_on};
 use super::remote::copy as remote_copy;
 use super::session::SessionStartIntent;
 use super::{Studio, StudioBackend, connection_blocked_reason};
@@ -213,12 +213,26 @@ pub fn headless_captions(
     without_captions: bool,
     ai_capabilities: Option<&Value>,
 ) -> (Readiness, bool) {
-    let as_shown = go_live_captions_readiness(capture, false, ai_capabilities);
+    headless_captions_on(
+        super::health_page::current_platform(),
+        capture,
+        without_captions,
+        ai_capabilities,
+    )
+}
+
+/// [`headless_captions`] on `platform` (`process.platform`'s names).
+pub fn headless_captions_on(
+    platform: &str,
+    capture: &Value,
+    without_captions: bool,
+    ai_capabilities: Option<&Value>,
+) -> (Readiness, bool) {
+    let readiness =
+        |suppress| go_live_captions_readiness_on(platform, capture, suppress, ai_capabilities);
+    let as_shown = readiness(false);
     if without_captions && as_shown.blocks_start {
-        (
-            go_live_captions_readiness(capture, true, ai_capabilities),
-            true,
-        )
+        (readiness(true), true)
     } else {
         (as_shown, false)
     }

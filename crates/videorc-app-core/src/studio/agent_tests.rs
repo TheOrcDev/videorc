@@ -948,11 +948,13 @@ async fn start_recording_and_go_live_answer_the_start_block_reason_and_start_not
 /// I14: `go_live`'s captions read the preflight's capabilities (Electron's
 /// `run.capabilities`): ready captions never block, so `withoutCaptions` is
 /// never needed for them and they stay on; unknown or unavailable ones
-/// block, and `withoutCaptions` skips them for this Go Live only.
+/// block, and `withoutCaptions` skips them for this Go Live only. On Linux,
+/// which can't caption, captions on are skipped for every session and never
+/// block. Both platforms are judged here, whatever this test runs on.
 #[test]
 fn go_live_captions_read_the_preflights_capabilities_and_skip_only_when_blocked() {
     use crate::livestream::captions_preflight::ReadinessKind;
-    use crate::studio::agent_go_live::headless_captions;
+    use crate::studio::agent_go_live::headless_captions_on;
 
     let capture = json!({
         "captions": { "enabled": true },
@@ -962,34 +964,48 @@ fn go_live_captions_read_the_preflights_capabilities_and_skip_only_when_blocked(
     });
     let ready = json!({ "captions": { "available": true, "preferredTransport": "realtime", "reasonCode": "ready-realtime" } });
     let quota = json!({ "captions": { "available": false, "preferredTransport": null, "reasonCode": "captions-monthly-quota-exhausted" } });
+    let mac =
+        |capture: &Value, without, caps| headless_captions_on("darwin", capture, without, caps);
 
-    let (shown, skip) = headless_captions(&capture, false, Some(&ready));
+    let (shown, skip) = mac(&capture, false, Some(&ready));
     assert_eq!(
         (shown.kind, shown.blocks_start, skip),
         (ReadinessKind::Ready, false, false)
     );
-    let (shown, skip) = headless_captions(&capture, true, Some(&ready));
+    let (shown, skip) = mac(&capture, true, Some(&ready));
     assert_eq!(
         (shown.kind, skip),
         (ReadinessKind::Ready, false),
         "captions that can start stay on"
     );
 
-    let (shown, skip) = headless_captions(&capture, false, None);
+    let (shown, skip) = mac(&capture, false, None);
     assert!(
         shown.blocks_start && !skip,
         "unverified captions fail closed"
     );
-    let (shown, skip) = headless_captions(&capture, false, Some(&quota));
+    let (shown, skip) = mac(&capture, false, Some(&quota));
     assert!(shown.blocks_start && !skip);
     assert!(shown.description.contains("allowance is exhausted"));
-    let (shown, skip) = headless_captions(&capture, true, Some(&quota));
+    let (shown, skip) = mac(&capture, true, Some(&quota));
     assert_eq!(
         (shown.kind, shown.blocks_start, skip),
         (ReadinessKind::Skipped, false, true)
     );
 
     let off = json!({ "captions": { "enabled": false } });
-    let (shown, skip) = headless_captions(&off, true, None);
+    let (shown, skip) = mac(&off, true, None);
     assert_eq!((shown.kind, skip), (ReadinessKind::Disabled, false));
+
+    // Linux: captions on never block and never need withoutCaptions.
+    for caps in [Some(&ready), Some(&quota), None] {
+        for without in [false, true] {
+            let (shown, skip) = headless_captions_on("linux", &capture, without, caps);
+            assert_eq!(
+                (shown.kind, shown.blocks_start, skip),
+                (ReadinessKind::Skipped, false, false),
+                "linux, without {without}, caps {caps:?}"
+            );
+        }
+    }
 }
