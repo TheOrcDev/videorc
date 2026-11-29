@@ -649,7 +649,8 @@ silently or being dropped on import.
   bridge build and the GPUI app read; the last Electron build (the bridge)
   updates installs into the GPUI app with the same bundle id and team on
   macOS, the same NSIS install on Windows and plan 257's packages on Linux,
-  all in the same release. The last Electron build
+  all in the same release (the GPUI app one version above the bridge
+  build, see "The bridge release has two versions"). The last Electron build
   stays downloadable for one release cycle; the UI never changes the
   backend's schema, so a rollback reads the same data.
 - **No platform order (D8, decided 2026-11-23): all three switch
@@ -1416,6 +1417,24 @@ can simply not opt in. The bridge release (S5.5) moves every install, and
 with it the streamers who use an HTML banner today would lose it with no
 way back but a manual download. So the bridge build leaves an install that
 has an HTML banner on Electron's feed until the page host ships.
+
+**The bridge release has two versions (review 2026-11-28, I7).**
+electron-updater offers only a strictly newer version (an equal one is "no
+update"), and the GPUI app takes the bridge build's own version
+(`apps/videorc/build.rs` reads `apps/desktop/package.json`). So a bridge
+build and a GPUI app cut at one version never hand over. The rule: the
+GPUI app on the GPUI feed is a plain `x.y.z` at least one patch above the
+bridge build's plain `x.y.z`. The bridge release is cut at V (the bridge
+build on Electron's feed), and the GPUI app the GPUI feed serves is the
+next version bump (V plus at least one patch), with its own changelog
+entry; neither app computes its version, both still read the one source.
+No prerelease tag or build metadata may carry the difference (a
+prerelease bridge reads its tag's channel file; metadata is ignored). The
+check is `scripts/lib/gpui-bridge-version.mjs`, tested against
+electron-updater's own version check, and the release runs
+`check:gpui-packaged-app -- --release --bridge-version V` on the GPUI
+bundle it publishes. The GPUI version source is a file inside the
+Electron app, so it moves in Phase 6.
 
 ### Phase 6: delete Electron
 
