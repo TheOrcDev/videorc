@@ -102,9 +102,10 @@ export const SCENARIOS = [
   {
     id: 'sc-banner-front',
     open: sceneTab,
+    // The click moves the banner to the front, which disables the very button the driver then waits on again.
     steps: [
       { click: { name: 'Select banner-lower-third' } },
-      { click: { name: 'Bring to front' } }
+      { click: { name: 'Bring to front' }, opt: true }
     ],
     close: []
   },
@@ -634,11 +635,24 @@ export const ROWS = [
   },
   {
     row: 'P607',
-    title: 'Banner order: "Bring to front" present and disabled at the front',
+    title:
+      'Banner order: "Bring to front" disabled at the front, with its reason as the description',
     kind: 'text',
     states: ['sc-banner-front'],
     label: '^Bring to front$',
-    role: 'button'
+    role: 'button',
+    disabled: true,
+    description: '^This banner is already in front\\.$'
+  },
+  {
+    row: 'P607',
+    title: 'Banner order: "Send to back" disabled at the back, with its reason as the description',
+    kind: 'text',
+    states: ['sc-src-banner'],
+    label: '^Send to back$',
+    role: 'button',
+    disabled: true,
+    description: '^This banner is already at the back\\.$'
   },
   ...['Off', '10 s', '30 s', '1 min', '5 min'].map((word) => ({
     row: 'P608',

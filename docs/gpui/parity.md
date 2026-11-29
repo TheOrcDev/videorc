@@ -82,7 +82,7 @@ listening test), the `focus` action and a real Tab walk with injected keys. 12 S
 P549, P550, P555, P589, P592, P593, P594, P597 and P625. Each has its words and name in the tree and is a Tab stop; Shift-Tab
 retraced every walk. Behavior (for example Enter or Escape in the position inputs) is not part of this proof.
 
-Four of the five lines the first sweep left unticked are now ticked on macOS (P515, P540, P595, P608), each by a second
+Four of the five lines the first sweep left unticked are now ticked on macOS (P515, P540, P595, P608), and P607 follows, each by a second
 sweep that shows the part the first one did not: P515's other three chip words ("Select Highlight, stream only",
 "Select Highlight, recording only", and a selected banner that is hidden, "Select banner-lower-third, hidden"); P540's
 "Pop out" once the preview is docked; P595's "Snap on the vertical stream" row, with a vertical stream armed and the overlays
@@ -92,15 +92,7 @@ the tree: a plain text label is not a node); and P608's open "Timing" section wi
 vertical stream is armed with the existing `gallery-seed-vertical-stream` seam. Run on the sentinel build `0327d42bc`,
 `--keywalk`, dark, light and Increase Contrast; the five lines' 17 rows all passed.
 
-**P607 stays unticked.** The sweep now shows both buttons of "Order" ("Send to back" enabled and a Tab stop once the banner
-is at the front, "Bring to front" present and disabled), but not the reason the line promises ("already at the front" or
-"at the back"): it is a hover tooltip, which the accessibility tree does not carry and the driver cannot hover to shoot. It
-needs either the reason exposed as the disabled button's description or a hover seam; that is a gap to fix, not a proof gap.
-The Soundboard lines P341 and P342 wait for
-[#2679](https://github.com/TheOrcDev/videorc/issues/2679). The scene actions menu items (P468 to P475) follow the menu
-pattern: the arrow walk moves a menu container but the tree shows no highlighted item, so this sweep cannot confirm them;
-#2674's arrow-walk proof stands for those it ticked. Re-swept and still passing with a real Tab walk: every I18 line
-(the picker cards P303 P305 P307 P308 P490 P494 P496 and the eight text lines).
+**P607 is ticked on macOS (slice P607).** The sweep now shows both "Order" buttons in both states: "Bring to front" enabled and a Tab stop with the banner at the back, "Send to back" enabled with it at the front, and each one disabled in the other state with its reason as its accessible description ("This banner is already at the back." / "This banner is already in front."), read from the accessibility tree. The reason used to be a hover tooltip only; the buttons now also carry it as their description (`Button::accessibility_description`, the Studio transport's pattern), so a screen reader or a keyboard user reaches it without hovering.
 
 ## Counts
 
@@ -927,7 +919,7 @@ until the runtime, visual and accessibility checks above can run.
 | P604 | HTML overlay status line | Page loading, failed or blocked network | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | [ ] |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [ ] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [ ] |
-| P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [ ] | [ ] | [ ] |
+| P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [x] | [ ] | [ ] |
 | P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [x] | [ ] | [ ] |
 | P609 | "Show every" (Off, 5/10/15/30 min) + "Repeats only while you're recording or live." | Repeat timer | `renderer/components/scene/banner-inspector.tsx:542-571; renderer/lib/banner-timing.ts:16-19` | [ ] | [ ] | [ ] |
 | P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [x] | [ ] | [ ] |

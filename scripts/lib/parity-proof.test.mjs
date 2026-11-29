@@ -274,7 +274,7 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
 test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
   // 62 lines. Five Scene lines (P515, P540, P595, P607, P608) show their parts in several states, so they have
   // several rows each: a line passes only when every one of its rows does.
-  assert.equal(ROWS.length, 74)
+  assert.equal(ROWS.length, 75)
   assert.equal(new Set(ROWS.map((row) => row.row)).size, 62)
   const perLine = Object.groupBy(ROWS, (row) => row.row)
   assert.deepEqual(
@@ -283,7 +283,7 @@ test('the default row set is the 45 I18 lines plus the C5 lines, each in a scena
         .filter(([, rows]) => rows.length > 1)
         .map(([line, rows]) => [line, rows.length])
     ),
-    { P515: 4, P540: 2, P595: 2, P607: 3, P608: 6 }
+    { P515: 4, P540: 2, P595: 2, P607: 4, P608: 6 }
   )
   const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
   for (const row of ROWS) {
@@ -339,7 +339,7 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 74)
+    assert.equal(rows.length, 75)
 
     const refused = spawnSync(
       process.execPath,
@@ -569,4 +569,50 @@ test('a scenario cleanup runs after success, after a throwing body, and never ma
   )
   assert.equal(both.error.message, 'step failed')
   assert.equal(both.cleanupError.message, 'restore failed')
+
+test('a row can require a description and a disabled node: the reason a disabled button gives (P607)', () => {
+  const dump = (button) =>
+    collectNodes({
+      role: 'window',
+      children: [{ role: 'button', label: 'Bring to front', ...button }]
+    })
+  const verdict = (button, extra = {}) =>
+    buildVerdicts({
+      rows: [
+        {
+          row: 'P607',
+          title: 'Bring to front, disabled, with its reason',
+          kind: 'text',
+          states: ['s'],
+          label: '^Bring to front$',
+          role: 'button',
+          disabled: true,
+          description: '^This banner is already in front\\.$',
+          ...extra
+        }
+      ],
+      readState: () => ({ nodes: dump(button), result: {}, shots: allShots, private: false })
+    })[0]
+  const good = { enabled: false, description: 'This banner is already in front.' }
+  assert.equal(
+    collectNodes({ role: 'button', label: 'x', description: 'why' })[0].description,
+    'why'
+  )
+  assert.equal(collectNodes({ role: 'button', label: 'x' })[0].description, '')
+  assert.equal(verdict(good).pass, true)
+  // Enabled: the reason is moot, and the line says so.
+  const enabled = verdict({ ...good, enabled: true })
+  assert.equal(enabled.pass, false)
+  assert.match(enabled.why, /node is not disabled/)
+  // Disabled with no description, or another one: the reason is not there for a screen reader.
+  for (const description of [undefined, '', 'Something else.']) {
+    const result = verdict({ enabled: false, description })
+    assert.equal(result.pass, false, String(description))
+    assert.match(result.why, /node has no matching description/)
+  }
+  // A row that asks for neither is judged as before.
+  assert.equal(
+    verdict({ enabled: true }, { description: undefined, disabled: undefined }).pass,
+    true
+  )
 })
