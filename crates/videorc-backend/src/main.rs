@@ -22,6 +22,7 @@ mod audio;
 mod audio_capture_adapter;
 mod autorelease_pool;
 mod backend_authority;
+mod backend_rendezvous;
 mod background_effects;
 mod banner_prepare;
 mod banner_timers;
@@ -151,6 +152,7 @@ mod room_scene;
 #[cfg(backend_room)]
 mod room_screen;
 mod room_system_audio;
+mod supervisor_watch;
 // Plan 168 Phase F: the pet builder (S-F1 to S-F3) and the creator's RPCs (S-F4).
 mod buddy_pet_build;
 mod buddy_pet_create;
@@ -635,7 +637,10 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let _ = objc2_core_graphics::CGMainDisplayID();
     }
-    spawn_orphan_watchdog_thread();
+    // S4.M1: the supervisor's death ends a backend with no session (the
+    // orphan-device guarantee) and holds one that runs.
+    supervisor_watch::init_from_env();
+    supervisor_watch::spawn_watchdog_thread(hard_abort_after_delay);
     secrets::init_secret_store();
     diagnostics::start_runtime_resource_sampler();
 
@@ -853,6 +858,14 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     let ready = backend_bootstrap(&state);
     println!("READY {}", serde_json::to_string(&ready)?);
     std::io::stdout().flush()?;
+    // S4.M1: where a relaunched app finds this backend if its app dies with
+    // a session running (owner-only; never logged). Only when the app asked.
+    if let Some(path) = backend_rendezvous::path_from_env()
+        && let Err(error) = backend_rendezvous::publish(&path, &ready)
+    {
+        tracing::warn!("[supervisor] the rendezvous was not written: {error:#}");
+    }
+    spawn_session_tracker(state.clone());
 
     match state
         .database
@@ -1022,6 +1035,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
 }
 
 async fn prepare_capture_finalization_for_process_shutdown(state: &AppState) -> Result<()> {
+    // S4.M1: a shutting-down backend is never adopted.
+    backend_rendezvous::withdraw();
     state.request_process_shutdown();
     // Plan 200 C6: a running repair or quality check is cancelled (its
     // FFmpeg killed, its temp removed) instead of outliving the backend.
@@ -1115,6 +1130,8 @@ async fn cleanup_process_owners_after_finalization(state: AppState) {
     if let Some(path) = crate::remote_control::discovery_path(state.database.path()) {
         crate::remote_control::remove_discovery(&path);
     }
+    // S4.M1: also when the teardown came without a preparation.
+    backend_rendezvous::withdraw();
     crate::remote_lan_server::stop(&state);
     crate::agent_mcp::shutdown(&state);
     let cloud_downloads = cloud_show::lock(&state.cloud_show).downloads.clone();
@@ -1164,10 +1181,10 @@ async fn shutdown_signal(state: AppState) {
                     std::future::pending::<()>().await;
                 }
             } => {}
-            _ = orphaned_by_parent_exit() => {
+            _ = supervisor_watch::supervisor_lost(hard_abort_after_delay) => {
                 state.emit_log(
                     "warn",
-                    "Parent process exited; shutting down so capture devices (camera/mic/screen) are released.",
+                    "The app that started the backend is gone with no session running; shutting down so capture devices (camera/mic/screen) are released.",
                 );
             }
             _ = state.wait_for_process_shutdown_request() => {}
@@ -1184,6 +1201,14 @@ async fn shutdown_signal(state: AppState) {
                         format!("Could not listen for shutdown signal: {error}"),
                     );
                 }
+            }
+            // S4.M1: Windows finalizes the take too, instead of the hard
+            // edge alone, when its supervisor is gone with no session.
+            _ = supervisor_watch::supervisor_lost(hard_abort_after_delay) => {
+                state.emit_log(
+                    "warn",
+                    "The app that started the backend is gone with no session running; shutting down so capture devices (camera/mic/screen) are released.",
+                );
             }
             _ = state.wait_for_process_shutdown_request() => {}
         }
@@ -1227,80 +1252,79 @@ async fn shutdown_signal(state: AppState) {
     }
 }
 
-/// A dedicated OS thread that kills this process when its parent dies. This MUST be
-/// a plain thread, not a tokio task: the async watchdog variant below failed in the
-/// field because a wedged runtime stops polling exactly when the process most needs
-/// to die. Orphaned backends hold the camera/microphone/ScreenCaptureKit and starve
-/// fresh app instances (screen layers fall to the synthetic pattern mid-session).
-///
-/// On Windows the same guarantee comes from waiting on a `VIDEORC_SUPERVISOR_PID`
-/// process handle: when the Electron supervisor exits (including a crash), the wait
-/// completes and the backend exits, and the backend-owned Job Object
-/// (`process_job.rs`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) tears down its ffmpeg
-/// children with it. See docs/windows-port-plan.md, Phase 1.
-fn spawn_orphan_watchdog_thread() {
-    #[cfg(unix)]
-    {
-        // The ppid==1 check alone misses the dev process chain (electron -> cargo
-        // -> backend): killing Electron leaves cargo alive as our parent, and the
-        // backend survived as a "zombie with a living parent". The supervisor pid
-        // (the Electron main process) closes that hole: when it is gone, we go.
-        let supervisor_pid = std::env::var("VIDEORC_SUPERVISOR_PID")
-            .ok()
-            .and_then(|value| value.trim().parse::<i32>().ok())
-            .filter(|pid| *pid > 1);
-        std::thread::spawn(move || {
-            loop {
-                let orphaned = std::os::unix::process::parent_id() == 1;
-                let supervisor_gone = supervisor_pid.is_some_and(|pid| {
-                    let result = unsafe { libc::kill(pid, 0) };
-                    result == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                });
-                if orphaned || supervisor_gone {
-                    // Give the async graceful path a moment, then exit
-                    // unconditionally; process teardown releases every capture
-                    // device.
-                    hard_abort_after_delay(std::time::Duration::from_secs(5));
-                }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
-    }
+/// S4.M1: publishes whether a session runs (a recording or stream, or a
+/// take finalizing; the Clips replay ring alone is no session) for the
+/// supervisor watch, whose thread can't wait on the runtime's locks.
+fn spawn_session_tracker(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            let recording = state
+                .recording
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|active| !active.replay_only);
+            let finalizing = state.ffmpeg_work.snapshot().finalizing_active;
+            supervisor_watch::set_session_running(recording || finalizing);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+}
 
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::{
-            INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-        };
-
-        let Some(supervisor_pid) = std::env::var("VIDEORC_SUPERVISOR_PID")
-            .ok()
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|pid| *pid > 1)
-        else {
-            // No supervisor (bare `cargo run` / smoke harness): nothing to watch.
-            return;
-        };
-        std::thread::spawn(move || {
-            let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, supervisor_pid) } {
-                Ok(handle) => handle,
-                // The supervisor is already gone (or unwaitable): treat it as
-                // dead rather than running unsupervised with live devices.
-                Err(_) => {
-                    hard_abort_after_delay(std::time::Duration::from_secs(5));
-                }
-            };
-            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
-            if wait == WAIT_OBJECT_0 {
-                // Give the async graceful path a moment, then exit
-                // unconditionally; process teardown releases every capture
-                // device and drops the Job Object holding the ffmpeg children.
-                hard_abort_after_delay(std::time::Duration::from_secs(5));
-            }
-        });
+/// S4.M1: `backend.supervisor.adopt {pid}`, the main-process credential
+/// only: while a session runs, a relaunched app becomes this backend's
+/// supervisor (and a held session is its again). With no session it answers
+/// `adopted: false` and changes nothing.
+fn handle_supervisor_adopt(role: BackendRole, text: &str) -> Option<ServerResponse> {
+    if !text.contains("backend.supervisor.adopt") {
+        return None;
     }
+    let command = serde_json::from_str::<ClientCommand>(text).ok()?;
+    if command.method != "backend.supervisor.adopt" {
+        return None;
+    }
+    if role != BackendRole::Admin {
+        return Some(ServerResponse::error(
+            command.id,
+            "forbidden",
+            "Adopting the backend requires the main-process credential.".to_string(),
+        ));
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Params {
+        pid: u32,
+    }
+    let params = match serde_json::from_value::<Params>(command.params) {
+        Ok(params) => params,
+        Err(error) => {
+            return Some(ServerResponse::error(
+                command.id,
+                "invalid-params",
+                error.to_string(),
+            ));
+        }
+    };
+    // Only a held session is worth adopting: a backend with none is on its
+    // way out (the orphan-device exit), and the app starts a fresh one.
+    if !supervisor_watch::session_running() {
+        return Some(ServerResponse::ok(
+            command.id,
+            serde_json::json!({ "adopted": false, "sessionRunning": false }),
+        ));
+    }
+    Some(match supervisor_watch::adopt(params.pid) {
+        Ok(()) => {
+            // A second crash is survivable too: the file names the new
+            // supervisor (same credentials).
+            backend_rendezvous::rewrite_adopted(params.pid);
+            ServerResponse::ok(
+                command.id,
+                serde_json::json!({ "adopted": true, "sessionRunning": true }),
+            )
+        }
+        Err(error) => ServerResponse::error(command.id, "invalid-params", error),
+    })
 }
 
 fn backend_connection(port: u16, token: String) -> BackendConnection {
@@ -1343,26 +1367,6 @@ fn current_parent_pid() -> Option<u32> {
 #[cfg(not(unix))]
 fn current_parent_pid() -> Option<u32> {
     None
-}
-
-/// Resolves when this process is orphaned (its parent died and launchd adopted it).
-/// The Electron app normally stops the backend on quit, but force-quits and crashes
-/// skip that path — an orphaned backend used to keep the camera/microphone/screen
-/// capture running indefinitely (the "camera light stays on" bug).
-///
-/// Before returning, arm a HARD exit: the graceful path (stop captures, drain axum)
-/// can itself wedge — orphans were observed alive minutes after triggering — and an
-/// orphan that lingers holds devices and confuses fresh app instances. Ten seconds
-/// of grace for cleanup, then the process is gone unconditionally.
-#[cfg(unix)]
-async fn orphaned_by_parent_exit() {
-    loop {
-        if std::os::unix::process::parent_id() == 1 {
-            std::thread::spawn(|| hard_abort_after_delay(std::time::Duration::from_secs(10)));
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -10263,6 +10267,19 @@ async fn websocket_session_with_handler_role_and_redaction(
                         &reliable_metrics,
                         Message::Text(serde_json::to_string(&response).unwrap_or_default().into()),
                         &slow_pressure,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(response) = handle_supervisor_adopt(role, text.as_str()) {
+                    if !queue_websocket_response(
+                        &outgoing_tx,
+                        &reliable_metrics,
+                        &slow_pressure,
+                        response,
                     )
                     .await
                     {
@@ -20662,6 +20679,59 @@ async fn ffmpeg_status(ffmpeg_path: &str) -> ToolStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod supervisor_adopt {
+        use super::*;
+
+        fn adopt_text(pid: u32) -> String {
+            serde_json::json!({
+                "id": "a1",
+                "method": "backend.supervisor.adopt",
+                "params": { "pid": pid },
+            })
+            .to_string()
+        }
+
+        #[test]
+        fn other_messages_pass_through() {
+            let text = serde_json::json!({ "id": "x", "method": "recording.status" }).to_string();
+            assert!(handle_supervisor_adopt(BackendRole::Admin, &text).is_none());
+        }
+
+        #[test]
+        fn only_the_main_process_credential_adopts() {
+            let response =
+                handle_supervisor_adopt(BackendRole::Renderer, &adopt_text(std::process::id()))
+                    .expect("answered");
+            assert!(!response.ok);
+            assert_eq!(response.error.unwrap().code, "forbidden");
+        }
+
+        #[test]
+        fn unknown_params_are_refused() {
+            let text = serde_json::json!({
+                "id": "a1",
+                "method": "backend.supervisor.adopt",
+                "params": { "pid": 4242, "extra": true },
+            })
+            .to_string();
+            let response = handle_supervisor_adopt(BackendRole::Admin, &text).expect("answered");
+            assert_eq!(response.error.unwrap().code, "invalid-params");
+        }
+
+        #[test]
+        fn with_no_session_nothing_is_adopted() {
+            // No test in this binary marks a session running.
+            let response =
+                handle_supervisor_adopt(BackendRole::Admin, &adopt_text(std::process::id()))
+                    .expect("answered");
+            assert!(response.ok);
+            assert_eq!(
+                response.payload.unwrap(),
+                serde_json::json!({ "adopted": false, "sessionRunning": false })
+            );
+        }
+    }
 
     #[test]
     fn test_cloud_runs_beside_the_clips_ring_but_not_a_session() {
