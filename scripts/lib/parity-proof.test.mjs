@@ -12,6 +12,7 @@ import {
   focusedStop,
   isInside,
   lookParams,
+  runWithCleanup,
   nodeName,
   menuItemTab,
   parseHidIdleTime,
@@ -535,4 +536,37 @@ test('a control that is disabled in the swept state reads DISABLED, not a regres
   // A dump from before the disabled readings has no `enabled: false`: nothing changes for it.
   assert.equal(collectNodes({ role: 'button', label: 'x' })[0].enabled, true)
   assert.match(flatTree({ role: 'button', label: 'x', enabled: false }).join('\n'), /\[disabled\]/)
+})
+
+test('a scenario cleanup runs after success, after a throwing body, and never masks the body error', async () => {
+  const ran = []
+  assert.deepEqual(
+    await runWithCleanup(
+      async () => ran.push('body'),
+      async () => ran.push('cleanup')
+    ),
+    {}
+  )
+  assert.deepEqual(ran, ['body', 'cleanup'])
+
+  ran.length = 0
+  const failed = await runWithCleanup(
+    async () => {
+      throw new Error('step failed')
+    },
+    async () => ran.push('cleanup')
+  )
+  assert.equal(failed.error.message, 'step failed')
+  assert.deepEqual(ran, ['cleanup'])
+
+  const both = await runWithCleanup(
+    async () => {
+      throw new Error('step failed')
+    },
+    async () => {
+      throw new Error('restore failed')
+    }
+  )
+  assert.equal(both.error.message, 'step failed')
+  assert.equal(both.cleanupError.message, 'restore failed')
 })

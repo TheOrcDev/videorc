@@ -52,6 +52,7 @@ import {
   lookParams,
   parseHidIdleTime,
   renderSummary,
+  runWithCleanup,
   shiftTabExpectation,
   stopName,
   waitForQuiet
@@ -644,68 +645,86 @@ try {
   for (const scenario of scenarioSet.filter((entry) => !only || only.includes(entry.id))) {
     currentId = scenario.id
     const result = { id: scenario.id, rows: scenario.rows ?? [], missing: [], found: [] }
-    try {
-      for (const look of looks) {
-        await command('ui-appearance', lookParams(look))
-        await command('open-tab', scenario.open ?? { tab: 'studio' })
-        await sleep(1500)
-        await closeDock()
-        await command('ui-scroll', { dy: -100000 }).catch(() => {})
-        await sleep(300)
-        await runSteps(scenario.steps)
-        currentWindow = scenario.window ?? null
-        if (currentWindow) {
-          await sleep(1200)
-          await runSteps(scenario.windowSteps, { window: currentWindow })
-        }
-        await sleep(900)
-        await shoot(recordPath(scenario.id, `${scenario.id}-${look}.png`), `${scenario.id}-${look}`)
-        if (look === 'dark') {
-          const tree = await readTree()
-          writeFileSync(
-            recordPath(scenario.id, `${scenario.id}-tree.txt`),
-            flatTree(tree).join('\n')
-          )
-          writeFileSync(
-            recordPath(scenario.id, `${scenario.id}-tree.json`),
-            JSON.stringify(tree, null, 1)
-          )
-          const have = labelsIn(tree)
-          for (const expected of scenario.expect ?? []) {
-            const hit = [...have].some((label) =>
-              expected instanceof RegExp ? expected.test(label) : label === expected
-            )
-            ;(hit ? result.found : result.missing).push(String(expected))
+    const outcome = await runWithCleanup(
+      async () => {
+        for (const look of looks) {
+          await command('ui-appearance', lookParams(look))
+          await command('open-tab', scenario.open ?? { tab: 'studio' })
+          await sleep(1500)
+          await closeDock()
+          await command('ui-scroll', { dy: -100000 }).catch(() => {})
+          await sleep(300)
+          await runSteps(scenario.steps)
+          currentWindow = scenario.window ?? null
+          if (currentWindow) {
+            await sleep(1200)
+            await runSteps(scenario.windowSteps, { window: currentWindow })
           }
-          if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
-            await walkMenu(scenario.id, scenario.menuWalk, result)
-          } else if (values.tabwalk || values.keywalk) {
-            if (values.tabwalk && !(await waitForQuietMac(scenario.id))) {
-              result.tabWalkSkipped = 'a person was at the Mac (HIDIdleTime under 120 s) for 30 min'
-              log(`${scenario.id}: Tab walk skipped, a person is at the Mac`)
-            } else {
-              if (values.tabwalk) result.hidIdleSecondsBeforeWalk = Math.round(idleSeconds() ?? -1)
-              await walkKeys(scenario.id, tree, result)
+          await sleep(900)
+          await shoot(
+            recordPath(scenario.id, `${scenario.id}-${look}.png`),
+            `${scenario.id}-${look}`
+          )
+          if (look === 'dark') {
+            const tree = await readTree()
+            writeFileSync(
+              recordPath(scenario.id, `${scenario.id}-tree.txt`),
+              flatTree(tree).join('\n')
+            )
+            writeFileSync(
+              recordPath(scenario.id, `${scenario.id}-tree.json`),
+              JSON.stringify(tree, null, 1)
+            )
+            const have = labelsIn(tree)
+            for (const expected of scenario.expect ?? []) {
+              const hit = [...have].some((label) =>
+                expected instanceof RegExp ? expected.test(label) : label === expected
+              )
+              ;(hit ? result.found : result.missing).push(String(expected))
+            }
+            if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
+              await walkMenu(scenario.id, scenario.menuWalk, result)
+            } else if (values.tabwalk || values.keywalk) {
+              if (values.tabwalk && !(await waitForQuietMac(scenario.id))) {
+                result.tabWalkSkipped =
+                  'a person was at the Mac (HIDIdleTime under 120 s) for 30 min'
+                log(`${scenario.id}: Tab walk skipped, a person is at the Mac`)
+              } else {
+                if (values.tabwalk)
+                  result.hidIdleSecondsBeforeWalk = Math.round(idleSeconds() ?? -1)
+                await walkKeys(scenario.id, tree, result)
+              }
             }
           }
+          currentWindow = null
+          await runSteps(scenario.close ?? [{ key: 'Escape' }])
+          await ui.press('Escape').catch(() => {})
+          await sleep(400)
         }
+        if (shotFailures.length > 0) result.shotsUnavailable = shotFailures.splice(0)
+        result.ok = result.missing.length === 0
+      },
+      async () => {
+        // Always runs, even when a step threw: put back anything the scenario switched off
+        // (for example the Notes window's capture protection).
         currentWindow = null
-        await runSteps(scenario.close ?? [{ key: 'Escape' }])
-        await ui.press('Escape').catch(() => {})
-        await sleep(400)
+        if (scenario.finally?.length) await runSteps(scenario.finally)
       }
-      if (shotFailures.length > 0) result.shotsUnavailable = shotFailures.splice(0)
-      result.ok = result.missing.length === 0
-    } catch (error) {
-      result.error = error.message
+    )
+    if (outcome.error) {
+      result.error = outcome.error.message
       await ui.press('Escape').catch(() => {})
+    }
+    if (outcome.cleanupError) {
+      result.cleanupError = outcome.cleanupError.message
+      result.ok = false
     }
     writeFileSync(
       recordPath(scenario.id, `${scenario.id}-result.json`),
       JSON.stringify(result, null, 1)
     )
     log(
-      `${scenario.id}: ${result.error ? `ERROR ${result.error.slice(0, 120)}` : result.ok ? 'ok' : `MISSING ${result.missing.join('; ')}`}`
+      `${scenario.id}: ${result.cleanupError ? `CLEANUP FAILED ${result.cleanupError.slice(0, 120)} ` : ''}${result.error ? `ERROR ${result.error.slice(0, 120)}` : result.ok ? 'ok' : `MISSING ${result.missing.join('; ')}`}`
     )
   }
 

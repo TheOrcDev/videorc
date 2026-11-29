@@ -8,6 +8,23 @@ import { relative, resolve, isAbsolute } from 'node:path'
 export const PROOF_LOOKS = Object.freeze(['dark', 'light', 'contrast'])
 
 /** `ui-appearance` params for a look. 'contrast' is dark with Increase Contrast forced, never the OS setting. */
+// Runs `body`, then ALWAYS `cleanup` (a scenario's `finally` steps). A throwing body is returned as
+// `error`; a throwing cleanup is returned as `cleanupError` and never hides the body's error.
+export async function runWithCleanup(body, cleanup) {
+  const outcome = {}
+  try {
+    await body()
+  } catch (error) {
+    outcome.error = error
+  }
+  try {
+    await cleanup()
+  } catch (error) {
+    outcome.cleanupError = error
+  }
+  return outcome
+}
+
 export function lookParams(look) {
   if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
   if (look === 'dark' || look === 'light') {
