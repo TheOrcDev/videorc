@@ -204,6 +204,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "native-preview-surface-status",
     "notes-window-close",
     "notes-window-open",
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
@@ -247,6 +249,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "scroll-studio",
     "session-player-geometry",
     "session-player-open",
+    #[cfg(debug_assertions)]
+    "shell-dialogs-parity-seed",
     "studio-dock-slot",
     // Gallery: scroll Studio to the Vertical stream panel (GPUI window).
     "studio-reveal-vertical-stream",
@@ -835,6 +839,42 @@ mod tests {
     #[test]
     fn a_release_build_has_no_notes_capture_protection_seam() {
         let name = "notes-window-set-capture-protection";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn notes_window_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "notes-window-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_notes_window_parity_seed_command() {
+        let name = "notes-window-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn shell_dialogs_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "shell-dialogs-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_shell_dialogs_parity_seed_command() {
+        let name = "shell-dialogs-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

@@ -18,15 +18,47 @@ use videorc_app_core::studio::session::{
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
 
-use super::DialogsHost;
+use super::{DialogsHost, after_open_change};
 use crate::app::exit::{ExitGuard, exit_kind};
 
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone)]
+pub(super) struct SeededEndLivestream {
+    pub question: videorc_app_core::studio::session::StopConfirmation,
+    pub hand_off: bool,
+}
+
 impl DialogsHost {
+    #[cfg(debug_assertions)]
+    pub fn smoke_seed_end_livestream(
+        &mut self,
+        question: Option<(videorc_app_core::studio::session::StopConfirmation, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.seeded_end =
+            question.map(|(question, hand_off)| SeededEndLivestream { question, hand_off });
+        self.sync_end_livestream(window, cx);
+        cx.notify();
+    }
+
+    fn current_stop_question(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<(videorc_app_core::studio::session::StopConfirmation, bool)> {
+        #[cfg(debug_assertions)]
+        if let Some(seeded) = &self.seeded_end {
+            return Some((seeded.question.clone(), seeded.hand_off));
+        }
+        let question = self.controls.read(cx).value().stop_question.clone()?;
+        let hand_off = offers_hand_off(self.studio.cloud_now().status.as_ref());
+        Some((question, hand_off))
+    }
+
     pub(super) fn end_livestream_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(question) = self.controls.read(cx).value().stop_question.clone() else {
+        let Some((question, hand_off)) = self.current_stop_question(cx) else {
             return div().into_any_element();
         };
-        let hand_off = offers_hand_off(self.studio.cloud_now().status.as_ref());
         let title = end_livestream_title(question.origin);
         let body = if hand_off {
             hand_off_question_body(&question)
@@ -39,11 +71,19 @@ impl DialogsHost {
         } else {
             DialogSize::Md
         };
+        let host = cx.entity().downgrade();
 
         let mut dialog = Dialog::new("end-livestream", &self.end, title)
             .description(body)
             .size(size)
             .close_button(false)
+            .on_open_change(move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&host, window, cx, |host, window, cx| {
+                        host.sync_end_livestream(window, cx);
+                    });
+                }
+            })
             .footer(
                 Button::new("end-livestream-cancel")
                     .label(KEEP_STREAMING_LABEL)
@@ -77,6 +117,11 @@ impl DialogsHost {
         if self.end.is_open() {
             self.end.close(window, cx);
         }
+        #[cfg(debug_assertions)]
+        if self.seeded_end.take().is_some() {
+            cx.notify();
+            return;
+        }
         self.studio.cancel_stop();
         cx.notify();
     }
@@ -85,6 +130,11 @@ impl DialogsHost {
         self.end_was_open = false;
         if self.end.is_open() {
             self.end.close(window, cx);
+        }
+        #[cfg(debug_assertions)]
+        if self.seeded_end.take().is_some() {
+            cx.notify();
+            return;
         }
         let studio = self.studio.clone();
         let (tx, rx) = oneshot::channel();
@@ -101,6 +151,11 @@ impl DialogsHost {
         self.end_was_open = false;
         if self.end.is_open() {
             self.end.close(window, cx);
+        }
+        #[cfg(debug_assertions)]
+        if self.seeded_end.take().is_some() {
+            cx.notify();
+            return;
         }
         // The exit the question held ("Quit and keep it live"), before the
         // question is cleared.
@@ -136,7 +191,7 @@ impl DialogsHost {
 
     /// Opens when the core asks; Escape / backdrop keeps streaming.
     pub(super) fn sync_end_livestream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waiting = self.controls.read(cx).value().stop_question.is_some();
+        let waiting = self.current_stop_question(cx).is_some();
         let open = self.end.is_open();
         match (waiting, open, self.end_was_open) {
             (true, false, false) => {
@@ -146,6 +201,11 @@ impl DialogsHost {
             (true, false, true) => {
                 // Dismissed without an answer button.
                 self.end_was_open = false;
+                #[cfg(debug_assertions)]
+                if self.seeded_end.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 self.studio.cancel_stop();
             }
             (false, true, _) => {

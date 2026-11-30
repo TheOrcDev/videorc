@@ -24,6 +24,7 @@ use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::icon::IconName;
 use videorc_kit::input::InputState;
+use videorc_kit::label::static_text;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::shortcut_keys::ShortcutKeys;
@@ -31,6 +32,8 @@ use videorc_kit::status_dot::StatusTone;
 use videorc_kit::textarea::TextareaState;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
+
+use crate::screens::dialogs::after_open_change;
 
 pub type AppStudio = Studio<BackendClient>;
 
@@ -843,7 +846,7 @@ impl Render for GoLiveDialog {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(copy::NO_DESTINATION_ON),
+                    .child(static_text(copy::NO_DESTINATION_ON)),
             );
         } else {
             body = body.child(self.destination_rows(t, cx));
@@ -907,9 +910,18 @@ impl Render for GoLiveDialog {
                 }
             });
 
+        let owner = entity.downgrade();
         Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
             .size(DialogSize::Xl)
             .description(copy::GO_LIVE_DESCRIPTION)
+            .on_open_change(move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&owner, window, cx, |this, _, _| {
+                        this.dismissing = true;
+                        this.cancel();
+                    });
+                }
+            })
             .child(body)
             .footer(
                 Button::new("go-live-cancel")

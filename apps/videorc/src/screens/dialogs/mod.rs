@@ -13,6 +13,7 @@ mod confirm;
 pub mod copy;
 mod end_livestream;
 mod start_blocked;
+mod whats_new;
 
 use std::sync::Arc;
 
@@ -87,13 +88,15 @@ pub struct StartBlocked {
 
 type ConfirmAction = Box<dyn FnOnce(&mut DialogsHost, &mut Window, &mut Context<DialogsHost>)>;
 
-/// The shell's dialog host: End livestream, Confirm, start-blocked.
+/// The shell's dialog host: End livestream, Confirm, start-blocked, What's New.
 pub struct DialogsHost {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     controls: Entity<Mirror<SessionControls>>,
     end: DialogHandle,
     end_was_open: bool,
+    #[cfg(debug_assertions)]
+    seeded_end: Option<end_livestream::SeededEndLivestream>,
     confirm: DialogHandle,
     confirm_was_open: bool,
     confirm_question: Option<ConfirmRequest>,
@@ -104,6 +107,7 @@ pub struct DialogsHost {
     start_blocked: Option<StartBlocked>,
     /// Set from an async refusal; [`sync_start_blocked`] opens it with a window.
     pending_start_blocked: Option<String>,
+    whats_new: whats_new::WhatsNewState,
 }
 
 impl DialogsHost {
@@ -120,6 +124,8 @@ impl DialogsHost {
             controls,
             end: DialogHandle::new(false),
             end_was_open: false,
+            #[cfg(debug_assertions)]
+            seeded_end: None,
             confirm: DialogHandle::new(false),
             confirm_was_open: false,
             confirm_question: None,
@@ -129,6 +135,7 @@ impl DialogsHost {
             blocked_was_open: false,
             start_blocked: None,
             pending_start_blocked: None,
+            whats_new: whats_new::WhatsNewState::default(),
         }
     }
 }
@@ -138,10 +145,12 @@ impl Render for DialogsHost {
         self.sync_end_livestream(window, cx);
         self.sync_confirm(window, cx);
         self.sync_start_blocked(window, cx);
+        self.sync_whats_new(window, cx);
         div()
             .child(self.end_livestream_dialog(cx))
             .child(self.confirm_dialog(cx))
             .child(self.start_blocked_dialog(cx))
+            .child(self.whats_new_dialog(window, cx))
     }
 }
 

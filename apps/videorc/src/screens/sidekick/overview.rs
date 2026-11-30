@@ -4,11 +4,13 @@
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::buddy::copy as words;
+use videorc_app_core::stream_manager::buddy::{CLOUD_AI_KEEPS, cloud_ai_uses};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::field::FieldGroup;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::page::PageStack;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::shortcut_keys::ShortcutKeys;
@@ -17,6 +19,8 @@ use videorc_kit::switch::Switch;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, size, text};
 use videorc_kit::tooltip::tooltip;
+
+use crate::screens::dialogs::after_open_change;
 
 use super::live::{LiveView, StatusKind};
 use super::{
@@ -356,12 +360,42 @@ pub fn render_overview(
         .into_any_element()
 }
 
-pub fn consent_dialog(handle: &DialogHandle, cx: &mut Context<SidekickScreen>) -> Dialog {
+pub fn consent_dialog(
+    handle: &DialogHandle,
+    window: &Window,
+    cx: &mut Context<SidekickScreen>,
+) -> Dialog {
+    let t = theme::resolve(None, window, cx);
     let entity = cx.entity();
+    let owner = entity.downgrade();
     let decline = entity.clone();
+    let mut uses = div().flex().flex_col().gap(px(4.)).pl(px(16.));
+    for line in cloud_ai_uses() {
+        uses = uses.child(
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text(format!("• {line}"))),
+        );
+    }
+    let body = div().flex().flex_col().gap(px(10.)).child(uses).child(
+        div()
+            .type_scale(text::META)
+            .text_color(hsla(t.muted_foreground))
+            .child(static_text(CLOUD_AI_KEEPS)),
+    );
     Dialog::new("sidekick-consent", handle, words::CONSENT_TITLE)
         .description(words::CONSENT_DESCRIPTION)
         .close_button(false)
+        .on_open_change(move |open, _, window, cx| {
+            if !open {
+                after_open_change(&owner, window, cx, |screen, _, cx| {
+                    screen.pending_on = false;
+                    cx.notify();
+                });
+            }
+        })
+        .child(body)
         .footer(
             Button::new("consent-not-now")
                 .variant(ButtonVariant::Ghost)

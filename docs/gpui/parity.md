@@ -1583,18 +1583,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1037 | Window header "Notes" | Title row; default 640×420, min 360×240 | `renderer/components/notes-window.tsx:215; main/index.ts:3780` | [ ] | [ ] | [ ] |
+| P1037 | Window header "Notes" | Title row; default 640×420, min 360×240 | `renderer/components/notes-window.tsx:215; main/index.ts:3780` | [x] | [ ] | [ ] |
 | P1038 | Notes textarea ("Notes for this recording…") | Teleprompter text; autosaves; Esc blurs | `renderer/components/notes-window.tsx:216` | [x] | [ ] | [ ] |
-| P1039 | "These notes can appear in your recording" alert | Capture protection unavailable/failed *(Linux (unsupported) or failure (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:249` | [ ] | [ ] | [ ] |
-| P1040 | "Couldn't open your notes…" + "Retry" | Load failure retry | `renderer/components/notes-window.tsx:263` | [ ] | [ ] | [ ] |
-| P1041 | "Couldn't save your notes…" + "Retry" | Save failure retry | `renderer/components/notes-window.tsx:289` | [ ] | [ ] | [ ] |
+| P1039 | "These notes can appear in your recording" alert | Capture protection unavailable/failed *(Linux (unsupported) or failure (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:249` | [x] | [ ] | [ ] |
+| P1040 | "Couldn't open your notes…" + "Retry" | Load failure retry | `renderer/components/notes-window.tsx:263` | [x] | [ ] | [ ] |
+| P1041 | "Couldn't save your notes…" + "Retry" | Save failure retry | `renderer/components/notes-window.tsx:289` | [x] | [ ] | [ ] |
 | P1042 | Word count | "N words" in footer | `renderer/components/notes-window.tsx:318` | [x] | [ ] | [ ] |
 | P1043 | Save state ("Saved"/"Saving…"/"Not saved") | Autosave status | `renderer/components/notes-window.tsx:320` | [x] | [ ] | [ ] |
 | P1044 | "Hidden from recordings and streams" | Capture protection holds *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:324` | [x] | [ ] | n/a |
-| P1045 | "Text size" ("Small"/"Medium"/"Large") | 18/24/32 px text, saved | `renderer/components/notes-window.tsx:333` | [ ] | [ ] | [ ] |
-| P1046 | Pin error ("Couldn't keep on top"/"Keep on top isn't available") | Why pin failed | `renderer/components/notes-window.tsx:348` | [ ] | [ ] | [ ] |
-| P1047 | "Keep on top" pin | Always-on-top toggle | `renderer/components/notes-window.tsx:360` | [ ] | [ ] | [ ] |
-| P1048 | Close flush | Last save before window closes | `renderer/components/notes-window.tsx:171` | [ ] | [ ] | [ ] |
+| P1045 | "Text size" ("Small"/"Medium"/"Large") | 18/24/32 px text, saved | `renderer/components/notes-window.tsx:333` | [x] | [ ] | [ ] |
+| P1046 | Pin error ("Couldn't keep on top"/"Keep on top isn't available") | Why pin failed | `renderer/components/notes-window.tsx:348` | [x] | [ ] | [ ] |
+| P1047 | "Keep on top" pin | Always-on-top toggle | `renderer/components/notes-window.tsx:360` | [x] | [ ] | [ ] |
+| P1048 | Close flush | Last save before window closes | `renderer/components/notes-window.tsx:171` | [x] | [ ] | [ ] |
 
 
 ## Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘,
@@ -2124,26 +2124,26 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1433 | What's New "What's new in Videorc {v}" | Highlights after an update; waits until setup is done *(entries filtered by platform (hooks/use-whats-new.ts:11))* | `renderer/components/whats-new-dialog.tsx:55; app-shell.tsx:785` | [ ] | [ ] | [ ] |
-| P1434 | What's New "Full release notes" / "Continue" | Opens web notes / closes | `renderer/components/whats-new-dialog.tsx:77` | [ ] | [ ] | [ ] |
-| P1435 | What's New reopen | From Settings → About (`onShowWhatsNew`) | `renderer/components/tabs/settings-tab.tsx:72` | [ ] | [ ] | [ ] |
-| P1436 | End livestream "End livestream?" / "…and quit?" / "…and close?" | Asks before every stop while live | `renderer/components/end-livestream-dialog.tsx:49; renderer/lib/session-stop.ts:69` | [ ] | [ ] | [ ] |
-| P1437 | End livestream "Keep streaming" (focus, Esc) | Cancels | `renderer/components/end-livestream-dialog.tsx:62` | [ ] | [ ] | [ ] |
-| P1438 | End livestream "End livestream" / "…and quit" / "…and close" | Ends the stream | `renderer/components/end-livestream-dialog.tsx:76; renderer/lib/session-stop.ts:81` | [ ] | [ ] | [ ] |
-| P1439 | End livestream hand-off "Continue on another device" / "Quit and keep it live" / "Close and keep it live" | Keeps a managed cloud show live | `renderer/components/end-livestream-dialog.tsx:66; renderer/lib/cloud-handoff-view.ts:42` | [ ] | [ ] | [ ] |
-| P1440 | Go Live dialog (GoLiveDialogGate) | Go Live confirmation over any page | `renderer/components/go-live-dialog-gate.tsx:1; app-shell.tsx:776` | [ ] | [ ] | [ ] |
-| P1441 | Command palette dialog | ⌘K overlay (section 1f) | `renderer/components/app-shell.tsx:779` | [ ] | [ ] | [ ] |
-| P1442 | First-run setup (whole window) | Section 2a *(not auto-shown on Linux)* | `renderer/components/app-shell.tsx:622` | [ ] | [ ] | [ ] |
-| P1443 | AgentsWatcher | Agent activity toasts | `renderer/components/app-shell.tsx:794; renderer/components/agents-watcher.tsx:15` | [ ] | [ ] | [ ] |
-| P1444 | Toaster (sonner), offset per window | Global toasts | `renderer/components/window-providers.tsx:55` | [ ] | [ ] | [ ] |
-| P1445 | Root error "Videorc hit a problem" ("Try again", reload, "Copy details") | App-level crash panel | `renderer/components/root-error-panel.tsx:45` | [ ] | [ ] | [ ] |
-| P1446 | Page error "This page hit a problem" ("Try again") | Per-page crash panel | `renderer/components/page-error-panel.tsx:22` | [ ] | [ ] | [ ] |
-| P1447 | ConfirmDialog (generic; default "Cancel") | Shared confirm used by about 40 callers across pages | `renderer/components/confirm-dialog.tsx:35` | [ ] | [ ] | [ ] |
-| P1448 | Cloud AI consent "Allow cloud AI" / "Not now" | Cloud AI opt-in (onboarding, Sidekick tab, pet creator, create gate) | `renderer/components/cloud-ai-consent-dialog.tsx:34` | [ ] | [ ] | [ ] |
-| P1449 | Sidekick consent "Turn on Sidekick Live?" / "Not now" | Sidekick Live cloud AI opt-in (Sidekick tab, avatar section) | `renderer/components/buddy-consent-dialog.tsx:36` | [ ] | [ ] | [ ] |
-| P1450 | YouTube consent "Connect YouTube to Videorc" ("Cancel" / "Continue to Google") | Policy acceptance before YouTube OAuth | `renderer/components/streaming/destination-card.tsx:858` | [ ] | [ ] | [ ] |
-| P1451 | Lock alert ("Sign in" / "View Premium") | Shared gate alert with an unlock action | `renderer/components/lock-alert.tsx:22` | [ ] | [ ] | [ ] |
-| P1452 | OBS import dialog | Import from OBS (opened from Settings → General) | `renderer/components/obs-import-dialog.tsx:46; renderer/components/settings/general-settings.tsx` | [ ] | [ ] | [ ] |
+| P1433 | What's New "What's new in Videorc {v}" | Highlights after an update; waits until setup is done *(entries filtered by platform (hooks/use-whats-new.ts:11))* | `renderer/components/whats-new-dialog.tsx:55; app-shell.tsx:785` | [x] | [ ] | [ ] |
+| P1434 | What's New "Full release notes" / "Continue" | Opens web notes / closes | `renderer/components/whats-new-dialog.tsx:77` | [x] | [ ] | [ ] |
+| P1435 | What's New reopen | From Settings → About (`onShowWhatsNew`) | `renderer/components/tabs/settings-tab.tsx:72` | [x] | [ ] | [ ] |
+| P1436 | End livestream "End livestream?" / "…and quit?" / "…and close?" | Asks before every stop while live | `renderer/components/end-livestream-dialog.tsx:49; renderer/lib/session-stop.ts:69` | [x] | [ ] | [ ] |
+| P1437 | End livestream "Keep streaming" (focus, Esc) | Cancels | `renderer/components/end-livestream-dialog.tsx:62` | [x] | [ ] | [ ] |
+| P1438 | End livestream "End livestream" / "…and quit" / "…and close" | Ends the stream | `renderer/components/end-livestream-dialog.tsx:76; renderer/lib/session-stop.ts:81` | [x] | [ ] | [ ] |
+| P1439 | End livestream hand-off "Continue on another device" / "Quit and keep it live" / "Close and keep it live" | Keeps a managed cloud show live | `renderer/components/end-livestream-dialog.tsx:66; renderer/lib/cloud-handoff-view.ts:42` | [x] | [ ] | [ ] |
+| P1440 | Go Live dialog (GoLiveDialogGate) | Go Live confirmation over any page | `renderer/components/go-live-dialog-gate.tsx:1; app-shell.tsx:776` | [x] | [ ] | [ ] |
+| P1441 | Command palette dialog | ⌘K overlay (section 1f) | `renderer/components/app-shell.tsx:779` | [x] | [ ] | [ ] |
+| P1442 | First-run setup (whole window) | Section 2a *(not auto-shown on Linux)* | `renderer/components/app-shell.tsx:622` | [x] | [ ] | [ ] |
+| P1443 | AgentsWatcher | Agent activity toasts | `renderer/components/app-shell.tsx:794; renderer/components/agents-watcher.tsx:15` | [x] | [ ] | [ ] |
+| P1444 | Toaster (sonner), offset per window | Global toasts | `renderer/components/window-providers.tsx:55` | [x] | [ ] | [ ] |
+| P1445 | Root error "Videorc hit a problem" ("Try again", reload, "Copy details") | App-level crash panel | `renderer/components/root-error-panel.tsx:45` | [x] | [ ] | [ ] |
+| P1446 | Page error "This page hit a problem" ("Try again") | Per-page crash panel | `renderer/components/page-error-panel.tsx:22` | [x] | [ ] | [ ] |
+| P1447 | ConfirmDialog (generic; default "Cancel") | Shared confirm used by about 40 callers across pages | `renderer/components/confirm-dialog.tsx:35` | [x] | [ ] | [ ] |
+| P1448 | Cloud AI consent "Allow cloud AI" / "Not now" | Cloud AI opt-in (onboarding, Sidekick tab, pet creator, create gate) | `renderer/components/cloud-ai-consent-dialog.tsx:34` | [x] | [ ] | [ ] |
+| P1449 | Sidekick consent "Turn on Sidekick Live?" / "Not now" | Sidekick Live cloud AI opt-in (Sidekick tab, avatar section) | `renderer/components/buddy-consent-dialog.tsx:36` | [x] | [ ] | [ ] |
+| P1450 | YouTube consent "Connect YouTube to Videorc" ("Cancel" / "Continue to Google") | Policy acceptance before YouTube OAuth | `renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [ ] |
+| P1451 | Lock alert ("Sign in" / "View Premium") | Shared gate alert with an unlock action | `renderer/components/lock-alert.tsx:22` | [x] | [ ] | [ ] |
+| P1452 | OBS import dialog | Import from OBS (opened from Settings → General) | `renderer/components/obs-import-dialog.tsx:46; renderer/components/settings/general-settings.tsx` | [x] | [ ] | [ ] |
 | P1453 | Native main-process dialogs | Windows 11 required; window stopped working; HTML banner pick *(see section 3b)* | `main/index.ts:10801; index.ts:2835; index.ts:17089` | [ ] | [ ] | [ ] |
 
 

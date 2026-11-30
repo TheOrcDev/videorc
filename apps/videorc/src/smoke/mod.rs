@@ -102,6 +102,14 @@ pub trait ShellSmoke: 'static {
     /// `room-switch-set`: one of the open room's switches, through the code
     /// its control runs ([`ROOM_SWITCHES`]).
     fn room_switch(&self, switch: &str, enabled: bool, cx: &mut App) -> Result<Value, String>;
+    /// Debug-only parity seed (`shell-dialogs-parity-seed`) for global dialogs
+    /// and shell error panels.
+    #[cfg(debug_assertions)]
+    fn dialogs_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -212,6 +220,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "scene-stage-gesture"
             || command == "scene-stage-select"
             || command == "room-switch-set"
+            || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
     }
 
@@ -276,6 +285,13 @@ impl SmokeCommandHandler for ShellCommands {
             #[cfg(debug_assertions)]
             if command == FORCE_APP_PANIC {
                 return force_app_panic(&self.ui, &params);
+            }
+            #[cfg(debug_assertions)]
+            if command == "shell-dialogs-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.dialogs_parity_seed(&params, cx))
+                    .await?;
             }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;
