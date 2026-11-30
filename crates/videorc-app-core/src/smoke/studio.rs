@@ -111,6 +111,10 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     #[cfg(debug_assertions)]
     "studio-stream-manager-parity-seed",
     #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    #[cfg(debug_assertions)]
     "studio-library-cloud-parity-seed",
     #[cfg(debug_assertions)]
     "studio-avatar-parity-seed",
@@ -1676,6 +1680,79 @@ impl StudioSmoke {
         }))
     }
 
+    /// Debug-only smoke seam (`studio-cohost-parity-seed`): seeds local
+    /// Co-host pane states and intercepts Co-host/overlay/highlight/entitlements
+    /// RPCs with zero cloud AI spend (`P1256`-`P1280`).
+    #[cfg(debug_assertions)]
+    async fn cohost_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use crate::client::cohost_parity_mock::SmokeCohostParitySeed;
+        use crate::studio::live_chat::SmokeChatSeed;
+        use crate::studio::settings::{SettingWrite, keys};
+
+        let seed: SmokeCohostParitySeed = serde_json::from_value(Value::Object(params))
+            .map_err(|error| format!("studio-cohost-parity-seed params did not read: {error}"))?;
+        let clear = seed.clear;
+        if clear {
+            self.studio.backend().seed_cohost_parity_mock(&seed);
+            self.studio.seed_chat_for_smoke(SmokeChatSeed {
+                clear: true,
+                ..Default::default()
+            });
+            return Ok(json!({ "seeded": false, "cleared": true, "emitted": 0 }));
+        }
+
+        let mut writes: Vec<SettingWrite> = Vec::new();
+        if let Some(consent) = seed.ai_consent {
+            writes.push(write_ai_consent(consent));
+        }
+        if let Some(posting) = seed.posting_consent {
+            writes.push(SettingWrite::text(
+                keys::BUDDY_AUTO_CHAT_CONSENT,
+                if posting { "1" } else { "0" },
+            ));
+        }
+        if let Some(nudge) = seed.nudge_dismissed {
+            writes.push(SettingWrite::text(
+                keys::COHOST_NUDGE_DISMISSED,
+                if nudge { "1" } else { "0" },
+            ));
+        }
+        if let Some(listen) = seed.listen_prompt_dismissed {
+            writes.push(SettingWrite::text(
+                keys::COHOST_LISTEN_PROMPT_DISMISSED,
+                if listen { "1" } else { "0" },
+            ));
+        }
+        if !writes.is_empty() {
+            self.settings_ready().await?;
+            self.studio
+                .write_settings(writes)
+                .await
+                .map_err(|error| format!("Co-host parity settings write failed: {error}"))?;
+        }
+        if seed.on_air.is_some() || seed.chat.is_some() {
+            self.studio.seed_chat_for_smoke(SmokeChatSeed {
+                on_air: seed.on_air,
+                snapshot: seed.chat.clone(),
+                ..Default::default()
+            });
+        }
+        let emitted = self.studio.backend().seed_cohost_parity_mock(&seed);
+        Ok(json!({
+            "seeded": true,
+            "cleared": false,
+            "emitted": emitted,
+        }))
+    }
+
+    /// Debug-only smoke seam (`studio-cohost-parity-calls`): returns the RPC
+    /// mutation calls recorded by the local Co-host parity mock.
+    #[cfg(debug_assertions)]
+    fn cohost_parity_calls(&self) -> Result<Value, String> {
+        let calls = self.studio.backend().cohost_parity_mock_calls();
+        Ok(json!({ "calls": calls }))
+    }
+
     /// Debug-only smoke seam (`studio-library-cloud-parity-seed`): seeds or
     /// clears Library player/markers, Library Cloud recordings/markers/ISO/
     /// archive, and Output Cloud Clips states for parity proofs (`P1352`-`P1377`).
@@ -1973,6 +2050,10 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-discord-parity-seed" => self.discord_parity_seed(params).await,
                 #[cfg(debug_assertions)]
                 "studio-stream-manager-parity-seed" => self.stream_manager_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-cohost-parity-seed" => self.cohost_parity_seed(params).await,
+                #[cfg(debug_assertions)]
+                "studio-cohost-parity-calls" => self.cohost_parity_calls(),
                 #[cfg(debug_assertions)]
                 "studio-library-cloud-parity-seed" => self.library_cloud_parity_seed(params),
                 #[cfg(debug_assertions)]

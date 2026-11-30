@@ -1880,31 +1880,31 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1256 | Upsell alert + "View Premium" | Shown when Sidekick is locked | `renderer/components/cohost-pane.tsx:256` | [ ] | [ ] | [ ] |
-| P1257 | "Sidekick needs cloud AI" + "Allow cloud AI…" | Consent prompt | `renderer/components/cohost-pane.tsx:284` | [ ] | [ ] | [ ] |
-| P1258 | Nudge "Sidekick is off…" + "Turn on" / dismiss | Offers to turn Sidekick on | `renderer/components/cohost-nudge.tsx:28` | [ ] | [ ] | [ ] |
+| P1256 | Upsell alert + "View Premium" | Shown when Sidekick is locked | `renderer/components/cohost-pane.tsx:256` | [x] | [ ] | [ ] |
+| P1257 | "Sidekick needs cloud AI" + "Allow cloud AI…" | Consent prompt | `renderer/components/cohost-pane.tsx:284` | [x] | [ ] | [ ] |
+| P1258 | Nudge "Sidekick is off…" + "Turn on" / dismiss | Offers to turn Sidekick on | `renderer/components/cohost-nudge.tsx:28` | [x] | [ ] | [ ] |
 | P1259 | Status pill (tooltip, unread badge) | Sidekick state and new-question count | `renderer/components/cohost-status.tsx:48` | [ ] | [ ] | [ ] |
-| P1260 | Trend alerts (warning) | Shows repeated chat themes | `renderer/components/cohost-pane.tsx:398` | [ ] | [ ] | [ ] |
+| P1260 | Trend alerts (warning) | Shows repeated chat themes | `renderer/components/cohost-pane.tsx:398` | [x] | [ ] | [ ] |
 | P1261 | "Sidekick questions and flags" list (↑/↓ select) | Questions and flags queue | `renderer/components/cohost-pane.tsx:436` | [ ] | [ ] | [ ] |
 | P1262 | Question badges "On topic" / "Answered from About you" / "Talking about this" | Context on each question | `renderer/components/cohost-question-row.tsx:84` | [ ] | [ ] | [ ] |
-| P1263 | "Reply" (R) | Drafts a reply | `renderer/components/cohost-pane.tsx:557` | [ ] | [ ] | [ ] |
-| P1264 | "Show on stream" (H) | Puts the question on stream | `renderer/components/cohost-pane.tsx:567` | [ ] | [ ] | [ ] |
-| P1265 | "Answered" (A) | Marks the question answered | `renderer/components/cohost-pane.tsx:577` | [ ] | [ ] | [ ] |
-| P1266 | "Dismiss" (Backspace) | Dismisses a question or flag | `renderer/components/cohost-pane.tsx:586` | [ ] | [ ] | [ ] |
-| P1267 | "Jump to message" (Enter) | Scrolls chat to the flagged message | `renderer/components/cohost-pane.tsx:598` | [ ] | [ ] | [ ] |
+| P1263 | "Reply" (R) | Drafts a reply | `renderer/components/cohost-pane.tsx:557` | [x] | [ ] | [ ] |
+| P1264 | "Show on stream" (H) | Puts the question on stream | `renderer/components/cohost-pane.tsx:567` | [x] | [ ] | [ ] |
+| P1265 | "Answered" (A) | Marks the question answered | `renderer/components/cohost-pane.tsx:577` | [x] | [ ] | [ ] |
+| P1266 | "Dismiss" (Backspace) | Dismisses a question or flag | `renderer/components/cohost-pane.tsx:586` | [x] | [ ] | [ ] |
+| P1267 | "Jump to message" (Enter) | Scrolls chat to the flagged message | `renderer/components/cohost-pane.tsx:598` | [x] | [ ] | [ ] |
 | P1268 | Remove from chat (Shift+Backspace) | Deletes the flagged message on the platform | `renderer/components/cohost-pane.tsx:614` | [ ] | [ ] | [ ] |
-| P1269 | "Draft a recap" | Writes a recap for new viewers | `renderer/components/cohost-pane.tsx:520` | [ ] | [ ] | [ ] |
-| P1270 | Recap card "Edit in chat box" / "Dismiss" | Uses or dismisses the recap | `renderer/components/cohost-pane.tsx:1229` | [ ] | [ ] | [ ] |
-| P1271 | Answered-on-air "Restore" / "{n} more answered on air" | Restores answered items | `renderer/components/cohost-pane.tsx:974` | [ ] | [ ] | [ ] |
-| P1272 | Promises "Done" / "Dismiss" | Clears open promises | `renderer/components/cohost-pane.tsx:1056` | [ ] | [ ] | [ ] |
-| P1273 | "Say hi" list "Greeted" | Marks first-timers as greeted | `renderer/components/cohost-pane.tsx:1128` | [ ] | [ ] | [ ] |
-| P1274 | "Welcome back" list actions | Returning viewers | `renderer/components/cohost-pane.tsx:1193` | [ ] | [ ] | [ ] |
-| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [ ] | [ ] | [ ] |
-| P1276 | Off-outputs alert + actions (show on stream / use Suggest) | Explains that the avatar is not visible | `renderer/components/cohost-pane.tsx:761` | [ ] | [ ] | [ ] |
-| P1277 | "Say something on stream" input (Enter talk, ⌘/Ctrl+Enter laugh) | Avatar speaks typed text in its bubble | `renderer/components/cohost-pane.tsx:809` | [ ] | [ ] | [ ] |
-| P1278 | "React on stream" chips (disabled reasons) | Triggers avatar reactions | `renderer/components/cohost-pane.tsx:831` | [ ] | [ ] | [ ] |
-| P1279 | "{name} on stream" switch | Shows or hides the avatar overlay | `renderer/components/cohost-pane.tsx:879` | [ ] | [ ] | [ ] |
-| P1280 | Listen prompt "Sidekick can hear you while you're live" ("Turn on" / "Not now") | Offers microphone listening | `renderer/components/cohost-pane.tsx:920` | [ ] | [ ] | [ ] |
+| P1269 | "Draft a recap" | Writes a recap for new viewers | `renderer/components/cohost-pane.tsx:520` | [x] | [ ] | [ ] |
+| P1270 | Recap card "Edit in chat box" / "Dismiss" | Uses or dismisses the recap | `renderer/components/cohost-pane.tsx:1229` | [x] | [ ] | [ ] |
+| P1271 | Answered-on-air "Restore" / "{n} more answered on air" | Restores answered items | `renderer/components/cohost-pane.tsx:974` | [x] | [ ] | [ ] |
+| P1272 | Promises "Done" / "Dismiss" | Clears open promises | `renderer/components/cohost-pane.tsx:1056` | [x] | [ ] | [ ] |
+| P1273 | "Say hi" list "Greeted" | Marks first-timers as greeted | `renderer/components/cohost-pane.tsx:1128` | [x] | [ ] | [ ] |
+| P1274 | "Welcome back" list actions | Returning viewers | `renderer/components/cohost-pane.tsx:1193` | [x] | [ ] | [ ] |
+| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [x] | [ ] | [ ] |
+| P1276 | Off-outputs alert + actions (show on stream / use Suggest) | Explains that the avatar is not visible | `renderer/components/cohost-pane.tsx:761` | [x] | [ ] | [ ] |
+| P1277 | "Say something on stream" input (Enter talk, ⌘/Ctrl+Enter laugh) | Avatar speaks typed text in its bubble | `renderer/components/cohost-pane.tsx:809` | [x] | [ ] | [ ] |
+| P1278 | "React on stream" chips (disabled reasons) | Triggers avatar reactions | `renderer/components/cohost-pane.tsx:831` | [x] | [ ] | [ ] |
+| P1279 | "{name} on stream" switch | Shows or hides the avatar overlay | `renderer/components/cohost-pane.tsx:879` | [x] | [ ] | [ ] |
+| P1280 | Listen prompt "Sidekick can hear you while you're live" ("Turn on" / "Not now") | Offers microphone listening | `renderer/components/cohost-pane.tsx:920` | [x] | [ ] | [ ] |
 
 ### Images page (⇧⌘G; tabs/assets-tab.tsx)
 

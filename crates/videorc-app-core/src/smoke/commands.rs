@@ -86,6 +86,10 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     #[cfg(debug_assertions)]
     "studio-chat-seed",
     #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
     "studio-destinations-parity-seed",
     #[cfg(debug_assertions)]
     "studio-discord-parity-seed",
@@ -1014,6 +1018,26 @@ mod tests {
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_cohost_parity_commands_are_debug_only_unpackaged() {
+        for name in ["studio-cohost-parity-seed", "studio-cohost-parity-calls"] {
+            assert!(security::is_smoke_command(name));
+            assert!(STUDIO_COMMANDS.contains(&name));
+            assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_cohost_parity_commands() {
+        for name in ["studio-cohost-parity-seed", "studio-cohost-parity-calls"] {
+            assert!(!security::is_smoke_command(name));
+            assert!(!STUDIO_COMMANDS.contains(&name));
+            assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+        }
     }
 
     #[cfg(debug_assertions)]
