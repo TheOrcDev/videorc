@@ -413,6 +413,7 @@ impl DestinationsPanel {
             made_for_kids: editor.made_for_kids.unwrap_or(false),
             ..editor.metadata.clone()
         };
+        let submitted_event_id = editor.event_id.clone();
         let submission = ScheduleSubmission {
             provider: editor.provider.clone(),
             account_id: editor.account_id.clone(),
@@ -439,6 +440,16 @@ impl DestinationsPanel {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
+                // Escape, the backdrop and the close button still dismiss the
+                // dialog during a save: a result belongs only to the editor
+                // still saving its event, never to one opened since.
+                let still_saving = this
+                    .schedule
+                    .as_ref()
+                    .is_some_and(|editor| editor.saving && editor.event_id == submitted_event_id);
+                if !still_saving {
+                    return;
+                }
                 match result {
                     Ok(Ok(())) => this.schedule = None,
                     Ok(Err((message, latest))) => {

@@ -12,7 +12,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Offset, Timelike, Utc};
 use jiff::tz::{AmbiguousOffset, TimeZone as Zone, TimeZoneDatabase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -373,11 +373,12 @@ fn zone(name: &str) -> Option<Zone> {
     BUNDLED.get(name).ok()
 }
 
-/// This computer's zone, by its IANA name (`/etc/localtime`'s link on Unix,
-/// the CLDR mapping on Windows), with the bundled rules for that name: the
-/// OS's own rules can lag the law. `None` when the system names no zone.
-fn system_zone() -> Option<Zone> {
-    zone(Zone::try_system().ok()?.iana_name()?)
+/// The zone an event's wall times are read in: its IANA name with the
+/// bundled rules (the OS's own can lag the law), or UTC for a name they don't
+/// know, as [`system_time_zone`] sends then. The time a wall clock shows and
+/// the zone sent with it always describe the same instant.
+fn event_zone(time_zone: &str) -> Zone {
+    zone(time_zone).unwrap_or(Zone::UTC)
 }
 
 /// `systemTimeZone`: the IANA name a new event's times are in (issue 2663):
@@ -406,7 +407,8 @@ pub fn submission_metadata(provider: &str, requested: &Requested) -> Value {
             .as_deref()
             .is_some_and(|end| !end.is_empty() && end > values.local_start.as_str());
         if !end_after_start {
-            values.planned_end_local = Some(default_planned_end(&values.local_start));
+            values.planned_end_local =
+                Some(default_planned_end(&values.local_start, &values.time_zone));
         }
         values.available_for_replay = Some(values.available_for_replay.unwrap_or(true));
     } else {
@@ -449,8 +451,7 @@ enum WallOffsets {
     Never,
 }
 
-/// A zone that turns wall times into instants and back: a bundled IANA zone,
-/// or `chrono::Local`, the OS's rules, when the system names no IANA zone.
+/// A zone that turns wall times into instants and back (a bundled IANA zone).
 trait WallZone {
     fn offset_at(&self, at: DateTime<Utc>) -> i32;
     fn wall_offsets(&self, wall: NaiveDateTime) -> WallOffsets;
@@ -471,27 +472,6 @@ impl WallZone for Zone {
                 WallOffsets::Twice(before.seconds(), after.seconds())
             }
             AmbiguousOffset::Gap { .. } => WallOffsets::Never,
-        }
-    }
-}
-
-impl WallZone for chrono::Local {
-    fn offset_at(&self, at: DateTime<Utc>) -> i32 {
-        self.offset_from_utc_datetime(&at.naive_utc())
-            .fix()
-            .local_minus_utc()
-    }
-
-    fn wall_offsets(&self, wall: NaiveDateTime) -> WallOffsets {
-        match self.from_local_datetime(&wall) {
-            chrono::LocalResult::Single(at) => {
-                WallOffsets::Once(at.offset().fix().local_minus_utc())
-            }
-            chrono::LocalResult::Ambiguous(a, b) => WallOffsets::Twice(
-                a.offset().fix().local_minus_utc(),
-                b.offset().fix().local_minus_utc(),
-            ),
-            chrono::LocalResult::None => WallOffsets::Never,
         }
     }
 }
@@ -615,13 +595,10 @@ fn wall_time<Z: WallZone>(at: DateTime<Utc>, zone: &Z) -> String {
         .to_string()
 }
 
-/// `defaultPlannedEnd`: two hours of real time after the start, read as this
-/// computer's local time (`datetime-local`) and written back as its wall clock.
-pub fn default_planned_end(local_start: &str) -> String {
-    match system_zone() {
-        Some(zone) => default_planned_end_in(local_start, &zone),
-        None => default_planned_end_in(local_start, &chrono::Local),
-    }
+/// `defaultPlannedEnd`: two hours of real time after the start, both read as
+/// wall clocks in the event's zone.
+pub fn default_planned_end(local_start: &str, time_zone: &str) -> String {
+    default_planned_end_in(local_start, &event_zone(time_zone))
 }
 
 fn default_planned_end_in<Z: WallZone>(local_start: &str, zone: &Z) -> String {
@@ -808,13 +785,11 @@ pub fn planned_end_error(
     }
 }
 
-/// `freshMetadata`: an hour of real time from now, in this computer's zone;
-/// X gets its planned end and replay.
+/// `freshMetadata`: an hour of real time from now, as a wall clock in
+/// `time_zone` (this computer's, from [`system_time_zone`]); X gets its
+/// planned end and replay.
 pub fn fresh_metadata(provider: &str, now: DateTime<Utc>, time_zone: &str) -> Requested {
-    match system_zone() {
-        Some(zone) => fresh_metadata_in(provider, now, time_zone, &zone),
-        None => fresh_metadata_in(provider, now, time_zone, &chrono::Local),
-    }
+    fresh_metadata_in(provider, now, time_zone, &event_zone(time_zone))
 }
 
 fn fresh_metadata_in<Z: WallZone>(
@@ -1212,7 +1187,25 @@ mod tests {
             local_time_offsets("2035-03-25T02:30", "Europe/Madrid"),
             Vec::<i32>::new()
         );
-        assert_eq!(default_planned_end("2035-01-01T23:30"), "2035-01-02T01:30");
+        assert_eq!(
+            default_planned_end("2035-01-01T23:30", "UTC"),
+            "2035-01-02T01:30"
+        );
+        // The event's zone, not this computer's (CodeRabbit on #2669): a UTC
+        // event gets two hours in UTC, and a name the rules don't know reads
+        // as UTC, the zone `system_time_zone` sends then.
+        assert_eq!(
+            default_planned_end("2035-03-11T00:30", "UTC"),
+            "2035-03-11T02:30"
+        );
+        assert_eq!(
+            default_planned_end("2035-03-11T02:30", "America/New_York"),
+            "2035-03-11T05:30"
+        );
+        assert_eq!(
+            default_planned_end("2035-01-01T23:30", "Not/AZone"),
+            "2035-01-02T01:30"
+        );
         // New York's clocks go back at 02:00 on 2035-11-04 and forward on
         // 2035-03-11: two real hours, from the earlier 01:30 and from the 02:30
         // that doesn't exist (read as 03:30), as JavaScript's Date does.
