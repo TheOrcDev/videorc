@@ -110,6 +110,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
+    /// sources and layout-only stage states.
+    #[cfg(debug_assertions)]
+    fn scene_stage_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -219,6 +227,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "scene-stage-state"
             || command == "scene-stage-gesture"
             || command == "scene-stage-select"
+            || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -293,6 +302,13 @@ impl SmokeCommandHandler for ShellCommands {
                     .run(move |cx| shell(cx)?.dialogs_parity_seed(&params, cx))
                     .await?;
             }
+            #[cfg(debug_assertions)]
+            if command == "scene-stage-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.scene_stage_parity_seed(&params, cx))
+                    .await?;
+            }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;
             }
@@ -365,8 +381,11 @@ impl SmokeCommandHandler for ShellCommands {
                     .await?;
             }
             if command == "scene-stage-gesture" {
-                let (action, at) = stage_gesture_params(&params)?;
-                return self.ui.run(move |cx| stage_gesture(action, at, cx)).await?;
+                let (action, at, modifiers) = stage_gesture_params(&params)?;
+                return self
+                    .ui
+                    .run(move |cx| stage_gesture(action, at, modifiers, cx))
+                    .await?;
             }
             if command == "scene-stage-select" {
                 if params.keys().any(|key| key != "id") {
@@ -542,16 +561,17 @@ enum StageGestureAction {
     Release,
 }
 
-/// `{action: "press" | "move" | "release", x, y}`, main-window points.
+/// `{action: "press" | "move" | "release", x, y, modifiers?: ["shift" | "alt" | ...]}`,
+/// main-window points.
 fn stage_gesture_params(
     params: &serde_json::Map<String, Value>,
-) -> Result<(StageGestureAction, (f64, f64)), String> {
+) -> Result<(StageGestureAction, (f64, f64), gpui::Modifiers), String> {
     if let Some(key) = params
         .keys()
-        .find(|key| !matches!(key.as_str(), "action" | "x" | "y"))
+        .find(|key| !matches!(key.as_str(), "action" | "x" | "y" | "modifiers"))
     {
         return Err(format!(
-            "scene-stage-gesture takes action, x and y, not {key:?}."
+            "scene-stage-gesture takes action, x, y and optional modifiers, not {key:?}."
         ));
     }
     let action = match params.get("action").and_then(Value::as_str) {
@@ -567,7 +587,26 @@ fn stage_gesture_params(
             .filter(|value| value.is_finite())
             .ok_or_else(|| format!("scene-stage-gesture needs {key} in main-window points."))
     };
-    Ok((action, (number("x")?, number("y")?)))
+    let mut modifiers = gpui::Modifiers::none();
+    if let Some(raw) = params.get("modifiers") {
+        let Some(items) = raw.as_array() else {
+            return Err(
+                "scene-stage-gesture's modifiers must be an array of modifier names.".into(),
+            );
+        };
+        for item in items {
+            match item.as_str() {
+                Some("shift") => modifiers.shift = true,
+                Some("alt") => modifiers.alt = true,
+                Some("control") => modifiers.control = true,
+                Some("command" | "meta") => modifiers.platform = true,
+                _ => {
+                    return Err(format!("scene-stage-gesture: unknown modifier {item:?}."));
+                }
+            }
+        }
+    }
+    Ok((action, (number("x")?, number("y")?), modifiers))
 }
 
 /// One pointer step on the main window, between two frames: the one it hits
@@ -576,12 +615,12 @@ fn stage_gesture_params(
 fn stage_gesture(
     action: StageGestureAction,
     at: (f64, f64),
+    modifiers: gpui::Modifiers,
     cx: &mut App,
 ) -> Result<Value, String> {
     let handle = shell(cx)?
         .window(UiWindow::Main, cx)
         .ok_or(MAIN_WINDOW_NOT_READY)?;
-    let modifiers = gpui::Modifiers::none();
     handle
         .update(cx, |_, window, cx| {
             // Hit-testing reads the last frame's hitboxes: draw the page as it
@@ -789,11 +828,36 @@ mod tests {
     fn a_stage_gesture_is_one_pointer_step_in_window_points() {
         assert_eq!(
             stage_gesture_params(&params(json!({ "action": "press", "x": 10.5, "y": 20 }))),
-            Ok((StageGestureAction::Press, (10.5, 20.0)))
+            Ok((
+                StageGestureAction::Press,
+                (10.5, 20.0),
+                gpui::Modifiers::none()
+            ))
+        );
+        assert_eq!(
+            stage_gesture_params(&params(json!({
+                "action": "move",
+                "x": 12,
+                "y": 24,
+                "modifiers": ["shift", "alt"]
+            }))),
+            Ok((
+                StageGestureAction::Move,
+                (12.0, 24.0),
+                gpui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..gpui::Modifiers::none()
+                }
+            ))
         );
         assert_eq!(
             stage_gesture_params(&params(json!({ "action": "release", "x": 0, "y": 0 }))),
-            Ok((StageGestureAction::Release, (0.0, 0.0)))
+            Ok((
+                StageGestureAction::Release,
+                (0.0, 0.0),
+                gpui::Modifiers::none()
+            ))
         );
         assert!(
             stage_gesture_params(&params(json!({ "action": "tap", "x": 1, "y": 2 })))
@@ -811,6 +875,13 @@ mod tests {
             ))
             .unwrap_err()
             .contains("\"steps\"")
+        );
+        assert!(
+            stage_gesture_params(&params(
+                json!({ "action": "move", "x": 1, "y": 2, "modifiers": ["bogus"] })
+            ))
+            .unwrap_err()
+            .contains("unknown modifier")
         );
     }
 

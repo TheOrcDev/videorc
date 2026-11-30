@@ -787,6 +787,20 @@ impl Shell {
             .update(cx, |scene, cx| scene.smoke_select_stage(stage_id, cx))
     }
 
+    /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
+    /// sources and layout-only stage states.
+    #[cfg(debug_assertions)]
+    pub fn smoke_scene_stage_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.scene.update(cx, |scene, cx| {
+            scene.smoke_stage_parity_seed(params, window, cx)
+        })
+    }
+
     /// Debug-only parity seed (`shell-dialogs-parity-seed`) for global dialogs
     /// and shell error panels (P1433-P1452).
     #[cfg(debug_assertions)]
