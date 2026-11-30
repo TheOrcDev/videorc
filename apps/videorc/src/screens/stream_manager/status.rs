@@ -21,6 +21,7 @@ use videorc_app_core::stream_manager::copy::{
 };
 use videorc_app_core::stream_manager::send::{chat_state_label, waiting_provider_message};
 use videorc_app_core::studio::clips::clip_length_label;
+use videorc_app_core::studio::families::StatsLayout;
 use videorc_app_core::studio::sources::copy::{HIDE_SCREEN, SHOW_SCREEN};
 use videorc_kit::{
     button::{Button, ButtonSize, ButtonVariant},
@@ -50,6 +51,9 @@ type ScreenAction = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type BannerAction = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 type SoundAction = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AnchorAction = Rc<dyn Fn(super::chat::HighlightAnchor, &mut Window, &mut App)>;
+type StatsLayoutAction = Rc<dyn Fn(StatsLayout, &mut App)>;
+
+const SHOW_OR_HIDE_STATS: &str = "Show or hide stats";
 
 const CLEAR: &str = "Clear";
 const CLEAR_VIEW: &str = "Clear view";
@@ -160,6 +164,8 @@ pub fn status_bar(
     sounds: Option<Vec<SoundRow>>,
     on_sound: impl Fn(String, &mut Window, &mut App) + 'static,
     on_sound_stop_all: impl Fn(&mut Window, &mut App) + 'static,
+    stats_layout: StatsLayout,
+    on_stats_layout: impl Fn(StatsLayout, &mut App) + 'static,
 ) -> AnyElement {
     let tier = Tier::of(width);
     let labels = full_labels(width);
@@ -385,6 +391,7 @@ pub fn status_bar(
         let notices_for_menu = notices.clone();
         let on_pin: ToggleClickAction = Rc::new(on_pin);
         let on_hide: ToggleClickAction = Rc::new(on_hide);
+        let on_stats_layout: StatsLayoutAction = Rc::new(on_stats_layout);
         bar = bar.child(NarrowMoreAndSounds {
             width,
             pinned,
@@ -401,6 +408,7 @@ pub fn status_bar(
             banners,
             sounds,
             notices: notices_for_menu,
+            stats_layout,
             on_pin,
             on_hide,
             on_clear,
@@ -411,6 +419,7 @@ pub fn status_bar(
             on_banner_hide_all,
             on_sound,
             on_sound_stop_all,
+            on_stats_layout,
         });
     }
 
@@ -709,6 +718,7 @@ struct NarrowMoreAndSounds {
     banners: Option<Vec<BannerRow>>,
     sounds: Option<Vec<SoundRow>>,
     notices: Entity<crate::screens::notifications::Centre>,
+    stats_layout: StatsLayout,
     on_pin: ToggleClickAction,
     on_hide: ToggleClickAction,
     on_clear: WindowAction,
@@ -719,6 +729,7 @@ struct NarrowMoreAndSounds {
     on_banner_hide_all: WindowAction,
     on_sound: SoundAction,
     on_sound_stop_all: WindowAction,
+    on_stats_layout: StatsLayoutAction,
 }
 
 impl RenderOnce for NarrowMoreAndSounds {
@@ -765,6 +776,8 @@ impl RenderOnce for NarrowMoreAndSounds {
                 let on_banner = self.on_banner;
                 let hide_all = self.on_banner_hide_all;
                 let notices_for_menu = self.notices;
+                let stats_layout = self.stats_layout;
+                let on_stats_layout = self.on_stats_layout;
                 let screen_item = self.screen_item;
                 let screen_off = self.screen_disabled;
                 let screen_hidden = self.screen_hidden;
@@ -868,6 +881,13 @@ impl RenderOnce for NarrowMoreAndSounds {
                             .on_select(move |_, app| {
                                 notices_menu.update(app, |centre, cx| centre.toggle(cx));
                             }),
+                    )
+                    .submenu(
+                        SHOW_OR_HIDE_STATS,
+                        super::stats::show_or_hide_stats_menu(stats_layout.clone(), {
+                            let on_stats_layout = on_stats_layout.clone();
+                            move |next, app| on_stats_layout(next, app)
+                        }),
                     )
                     .separator()
                     .item(

@@ -101,6 +101,8 @@ impl SidekickPane {
                                 "cohost.settings.changed" => {
                                     if let Some(settings) = CohostSettingsView::from_json(&payload)
                                     {
+                                        pane.avatar_name =
+                                            settings.persona.as_ref().map(|p| p.name.clone());
                                         pane.settings = settings;
                                     }
                                     pane.consented =
@@ -527,14 +529,13 @@ impl SidekickPane {
     }
 
     fn answer_talk_consent(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.pending_talk.take().unwrap_or(CohostTalkMode::Suggest);
         self.talk_consent.close(window, cx);
         if !accept {
-            self.pending_talk = None;
             cx.notify();
             return;
         }
         let studio = self.studio.clone();
-        let next = self.pending_talk.take().unwrap_or(CohostTalkMode::Suggest);
         let write = self.runtime.spawn(async move {
             studio
                 .write_settings(vec![write_buddy_auto_chat_consent()])
@@ -764,13 +765,26 @@ impl Render for SidekickPane {
                     cx.listener(|this, _, window, cx| this.answer_live_consent(true, window, cx)),
                 )),
             )
-            .child(
+            .child({
+                let this = cx.entity().downgrade();
                 Dialog::new(
                     "buddy-talk-consent",
                     &self.talk_consent,
                     posting_consent_title(name.as_deref()),
                 )
+                .close_button(false)
                 .description(posting_consent_sentence(name.as_deref()))
+                .on_open_change(move |open, _, _, app| {
+                    if !open {
+                        let this = this.clone();
+                        app.defer(move |cx| {
+                            let _ = this.update(cx, |pane, cx| {
+                                pane.pending_talk = None;
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
                 .footer(
                     Button::new("talk-consent-not-now")
                         .label(NOT_NOW)
@@ -787,7 +801,7 @@ impl Render for SidekickPane {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.answer_talk_consent(true, window, cx)
                         })),
-                ),
-            )
+                )
+            })
     }
 }

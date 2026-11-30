@@ -641,6 +641,34 @@ fn stats_context_menu(
         .label(DRAG_HINT_LABEL)
 }
 
+/// Narrow More menu's `"Show or hide stats"` submenu (`stream-manager-status-bar.tsx:860`,
+/// P1021): per-stat visibility checkboxes for all non-locked stats + `"Reset stats"`.
+pub(super) fn show_or_hide_stats_menu(
+    layout: StatsLayout,
+    on_layout: impl Fn(StatsLayout, &mut App) + Clone + 'static,
+) -> Menu {
+    let default_layout = is_default_layout(&layout);
+    let mut menu = Menu::new();
+    for &(stat_id, stat_name) in TOGGLEABLE_STATS {
+        let checked = !layout.hidden.iter().any(|hidden| hidden == stat_id);
+        let current = layout.clone();
+        let on_toggle = on_layout.clone();
+        menu = menu.checkbox(stat_name, checked, move |next_checked, _, app| {
+            let next = set_stat_hidden(&current, stat_id, !next_checked);
+            if next != current {
+                on_toggle(next, app);
+            }
+        });
+    }
+    menu.separator().item(
+        MenuItem::new(RESET_STATS_LABEL)
+            .disabled(default_layout)
+            .on_select(move |_, app| {
+                on_layout(StatsLayout::default(), app);
+            }),
+    )
+}
+
 type LayoutChange = Rc<dyn Fn(StatsLayout, &mut App)>;
 
 #[derive(IntoElement)]

@@ -1877,7 +1877,7 @@ impl ChatPane {
                     match accepted {
                         Ok(value) => {
                             let status = value.get("status").and_then(Value::as_str).unwrap_or("");
-                            if status != "accepted" && !status.is_empty() {
+                            if !cohost_act_awaits_result(status) {
                                 Ok(value)
                             } else {
                                 let deadline = std::time::Duration::from_secs(20);
@@ -3611,6 +3611,10 @@ fn finish_media_load(
     pictures.insert(url, picture)
 }
 
+fn cohost_act_awaits_result(status: &str) -> bool {
+    matches!(status, "" | "working" | "accepted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3809,5 +3813,16 @@ mod tests {
             hint: String::new(),
         };
         assert_eq!(completion_draft_value(&edit), None);
+    }
+
+    #[test]
+    fn cohost_act_awaits_result_for_working_accepted_and_empty_only() {
+        assert!(cohost_act_awaits_result(""));
+        assert!(cohost_act_awaits_result("working"));
+        assert!(cohost_act_awaits_result("accepted"));
+        assert!(!cohost_act_awaits_result("done"));
+        assert!(!cohost_act_awaits_result("refused"));
+        assert!(!cohost_act_awaits_result("unavailable"));
+        assert!(!cohost_act_awaits_result("not-found"));
     }
 }
