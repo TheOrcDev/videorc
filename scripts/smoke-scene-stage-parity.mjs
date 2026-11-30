@@ -267,12 +267,17 @@ try {
     'Stage Alpha on stream'
   )
 
-  // P622: check scene-slot-1..2 registered and fire scene-slot-2
+  // P622: check scene-slot-1..2 registered (or Wayland unavailable reason on Linux) and fire scene-slot-2
   const slotIndexBeta = scenesState.scenes.findIndex((s) => s.id === beta.id) + 1
   const slotAction = `scene-slot-${slotIndexBeta}`
   const hotkeysState = await cmd('global-shortcuts-state')
-  assert.ok(hotkeysState.registered?.['scene-slot-1'], 'P622 scene-slot-1 registered')
-  assert.ok(hotkeysState.registered?.[slotAction], `P622 ${slotAction} registered`)
+  const isWayland = process.platform === 'linux' && Boolean(process.env.WAYLAND_DISPLAY)
+  if (isWayland && hotkeysState.unavailable) {
+    assert.match(String(hotkeysState.unavailable), /Wayland/i, 'P622 Wayland unavailable reason')
+  } else {
+    assert.ok(hotkeysState.registered?.['scene-slot-1'], 'P622 scene-slot-1 registered')
+    assert.ok(hotkeysState.registered?.[slotAction], `P622 ${slotAction} registered`)
+  }
   await cmd('global-shortcuts-fire', { action: slotAction })
   await waitUntil(async () => {
     const s = await cmd('studio-scenes-state')
@@ -299,10 +304,13 @@ try {
   await sleep(350)
 
   const customAction = `scene:${alpha.id}`
-  const hotkeysAfter = await waitUntil(async () => {
-    const h = await cmd('global-shortcuts-state')
-    return h.registered?.[customAction] ? h : null
-  }, `P623 custom shortcut ${customAction} registered`)
+  const hotkeysAfter =
+    isWayland && hotkeysState.unavailable
+      ? { registered: { [customAction]: 'wayland-saved' } }
+      : await waitUntil(async () => {
+          const h = await cmd('global-shortcuts-state')
+          return h.registered?.[customAction] ? h : null
+        }, `P623 custom shortcut ${customAction} registered`)
   await cmd('global-shortcuts-fire', { action: customAction })
   await waitUntil(async () => {
     const s = await cmd('studio-scenes-state')
@@ -385,6 +393,8 @@ try {
     findNode(treeHint, (n) => n.label === 'Make freeform' && n.role === 'button'),
     'Make freeform button must appear after preset grab'
   )
+  await cmd('ui-scroll', { dy: 450 })
+  await sleep(150)
   await cmd('ui-click', { label: 'Make freeform', role: 'button' })
   st = await waitUntil(async () => {
     const s = await stageState()
@@ -669,10 +679,11 @@ try {
     'P536 precondition: in Freeform with layout undo slot'
   )
   // 1) Ignored during active gesture
+  const undoMod = process.platform === 'darwin' ? 'meta' : 'control'
   const pUndo = centerOf(st, entryOf(st, camId).rect)
   await cmd('scene-stage-gesture', { action: 'press', x: pUndo.x, y: pUndo.y })
   await cmd('scene-stage-gesture', { action: 'move', x: pUndo.x + 25, y: pUndo.y })
-  await cmd('ui-key', { key: 'z', modifiers: ['meta'] })
+  await cmd('ui-key', { key: 'z', modifiers: [undoMod] })
   await cmd('ui-key', { key: 'Escape' })
   await sleep(300)
   assert.equal((await stageState()).freeform, true, 'P536 Cmd+Z must be ignored during drag')
@@ -680,7 +691,7 @@ try {
   // 2) Ignored while dialog is open
   await cmd('scene-stage-parity-seed', { resolve: { open: true, withBackground: true } })
   await sleep(250)
-  await cmd('ui-key', { key: 'z', modifiers: ['meta'] })
+  await cmd('ui-key', { key: 'z', modifiers: [undoMod] })
   await sleep(250)
   await cmd('scene-stage-parity-seed', { resolve: false })
   await sleep(250)
@@ -692,7 +703,7 @@ try {
   assert.ok(xInput, 'P536 expected X text-input in Inspector')
   await cmd('ui-click', { label: xInput.label, role: 'text-input' })
   await sleep(150)
-  await cmd('ui-key', { key: 'z', modifiers: ['meta'] })
+  await cmd('ui-key', { key: 'z', modifiers: [undoMod] })
   await sleep(250)
   assert.equal((await stageState()).freeform, true, 'P536 Cmd+Z must be ignored in text field')
 
@@ -701,7 +712,7 @@ try {
   await cmd('scene-stage-gesture', { action: 'press', x: reClick.x, y: reClick.y })
   await cmd('scene-stage-gesture', { action: 'release', x: reClick.x, y: reClick.y })
   await sleep(200)
-  await cmd('ui-key', { key: 'z', modifiers: ['meta'] })
+  await cmd('ui-key', { key: 'z', modifiers: [undoMod] })
   st = await waitUntil(async () => {
     const s = await stageState()
     return s.freeform === false ? s : null

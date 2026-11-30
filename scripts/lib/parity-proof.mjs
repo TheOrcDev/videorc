@@ -71,9 +71,16 @@ const SWAY_WINDOW_TITLE = Object.freeze({
   preview: /\bpreview\b/i
 })
 
+export const SWAY_BOUNDS_COMMAND_ROLES = Object.freeze({
+  'comments-window-set-bounds': 'comments',
+  'notes-window-set-bounds': 'notes',
+  'captions-window-set-bounds': 'captions',
+  'preview-window-set-bounds': 'preview'
+})
+
 /**
  * Picks the Sway window belonging to `pid` for `role` (`null`/`'main'` for the main window, or a secondary window
- * role like `'notes'`, `'comments'`, `'captions'`, `'preview'`). Returns `{ name, focused, rect }` or `null`.
+ * role like `'notes'`, `'comments'`, `'captions'`, `'preview'`). Returns `{ id, name, focused, rect }` or `null`.
  */
 export function selectSwayWindow(tree, { pid, role = null } = {}) {
   if (!tree || typeof tree !== 'object' || !Number.isFinite(pid)) return null
@@ -82,6 +89,7 @@ export function selectSwayWindow(tree, { pid, role = null } = {}) {
     if (!node || typeof node !== 'object') return
     if (node.pid === pid && node.rect && node.rect.width > 0 && node.rect.height > 0) {
       windows.push({
+        id: node.id ?? null,
         name: String(node.name ?? ''),
         focused: node.focused === true,
         rect: {
@@ -110,6 +118,30 @@ export function selectSwayWindow(tree, { pid, role = null } = {}) {
   const mainNamed = windows.filter((win) => /\bvideorc\b/i.test(win.name))
   if (mainNamed.length > 0) return mainNamed.sort(byAreaDesc)[0]
   return windows.sort(byAreaDesc)[0]
+}
+
+/**
+ * Formats a Sway command that floats, resizes, and positions `conId` to match `bounds` inside `output`
+ * (used on Wayland where clients cannot place their own windows via GPUI smoke `*-window-set-bounds`).
+ */
+export function buildSwayBoundsCommand(conId, bounds, output = { width: 1920, height: 1080 }) {
+  if (!Number.isFinite(conId) || !bounds || typeof bounds !== 'object') return null
+  if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return null
+  const maxW = Math.max(200, Math.round(output?.width ?? 1920))
+  const maxH = Math.max(200, Math.round(output?.height ?? 1080))
+  const w = Math.max(200, Math.min(maxW, Math.round(bounds.width)))
+  const h = Math.max(200, Math.min(maxH, Math.round(bounds.height)))
+  const rawX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : 80
+  const rawY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : 60
+  const x = Math.max(0, Math.min(maxW - w, rawX))
+  const y = Math.max(0, Math.min(maxH - h, rawY))
+  return `[con_id=${Math.trunc(conId)}] floating enable, resize set width ${w} px height ${h} px, move position ${x} px ${y} px`
+}
+
+/** Formats a Sway focus command for `conId` (Wayland fallback for smoke `raise-window`). */
+export function buildSwayFocusCommand(conId) {
+  if (!Number.isFinite(conId)) return null
+  return `[con_id=${Math.trunc(conId)}] focus`
 }
 
 // -- The quiet-Mac guard ---------------------------------------------------------------------------------------
