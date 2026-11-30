@@ -2624,6 +2624,33 @@ pub fn open_chat_commands_in_main(cx: &mut gpui::App) {
     });
 }
 
+/// The Stream Manager's Sidekick behaviour chips (P1003), from any window:
+/// brings the main window up on Avatar → Greetings for `"greetings"` and
+/// Sidekick → Chat for `"answers"` / `"banter"`.
+pub fn open_buddy_behaviour_in_main(behaviour_id: &'static str, cx: &mut gpui::App) {
+    let Some(main) = super::exit::ExitGuard::main_window(cx) else {
+        return;
+    };
+    let Some(main) = main.downcast::<Shell>() else {
+        return;
+    };
+    let _ = main.update(cx, |shell, window, cx| {
+        if behaviour_id == "greetings" {
+            shell.open_page(PageId::Avatar, window, cx);
+            shell
+                .avatar
+                .update(cx, |avatar, cx| avatar.select_tab(1, cx));
+        } else {
+            shell.open_page(PageId::Ai, window, cx);
+            shell
+                .sidekick
+                .update(cx, |sidekick, cx| sidekick.select_tab(1, cx));
+        }
+        window.activate_window();
+    });
+    cx.activate(true);
+}
+
 /// The Stream Manager's "Open Preview" (P1019), from any window: opens or
 /// shows the Preview window.
 pub fn open_preview_in_main(cx: &mut gpui::App) {

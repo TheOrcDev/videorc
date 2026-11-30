@@ -29,6 +29,7 @@ use videorc_kit::{
     tokens::radius,
 };
 
+use super::person_card::PersonCardTarget;
 use crate::screens::chat_media::{self, Picture};
 
 /// Person-menu words (Electron `ChatPersonMenu`).
@@ -40,6 +41,8 @@ const X_SELF_LINK_REASON: &str = "X accounts can't be linked as the same person 
 pub type OnHighlight = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// ⋯ Remove from chat, by message id.
 pub type OnRemove = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+/// Right-click "About {name}" / "Same person as…" (P1006).
+pub type OnPerson = Rc<dyn Fn(PersonCardTarget, bool, &mut Window, &mut App)>;
 
 /// One chat row: body + ⋯ menu, wrapped in the person right-click menu.
 #[allow(
@@ -58,6 +61,7 @@ pub(super) fn chat_row(
     painted_images: &super::image_proof::PaintedImages,
     on_highlight: OnHighlight,
     on_remove: OnRemove,
+    on_person: OnPerson,
 ) -> AnyElement {
     let view = ManagerRow::new(message, highlight, live, mention_names);
     let highlightable = view.row.highlightable;
@@ -114,6 +118,11 @@ pub(super) fn chat_row(
 
     let author = view.row.author.clone();
     let platform = message.platform.clone();
+    let author_id = message
+        .author_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| author.clone());
     let person_name = author.clone();
     let has_person =
         !author.is_empty() && message.event_type != "system" && message.event_type != "moderation";
@@ -169,19 +178,36 @@ pub(super) fn chat_row(
         SharedString::from(format!("chat-person-{}", view.row.id)),
         row,
     )
-    .menu(move |_, _| person_menu(&person_name, &platform))
+    .menu(move |_, _| {
+        let target = PersonCardTarget {
+            platform: platform.clone(),
+            author_id: author_id.clone(),
+            name: person_name.clone(),
+        };
+        person_menu(&person_name, &platform, target, on_person.clone())
+    })
     .into_any_element()
 }
 
-fn person_menu(name: &str, platform: &str) -> Menu {
+fn person_menu(name: &str, platform: &str, target: PersonCardTarget, on_person: OnPerson) -> Menu {
     let x = platform == "x";
-    let mut same = MenuItem::new(SAME_PERSON).disabled(x).on_select(|_, _| {});
+    let link_target = target.clone();
+    let on_link = on_person.clone();
+    let mut same = MenuItem::new(SAME_PERSON)
+        .disabled(x)
+        .on_select(move |window, cx| {
+            on_link(link_target.clone(), true, window, cx);
+        });
     if x {
         same = same.disabled_reason(X_SELF_LINK_REASON);
     }
     Menu::new()
         .label(name.to_string())
-        .item(MenuItem::new(format!("About {name}")).on_select(|_, _| {}))
+        .item(
+            MenuItem::new(format!("About {name}")).on_select(move |window, cx| {
+                on_person(target.clone(), false, window, cx);
+            }),
+        )
         .item(same)
         .item(MenuItem::new(MARK_AS_BOT).on_select(|_, _| {}))
 }

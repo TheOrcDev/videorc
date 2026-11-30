@@ -39,6 +39,7 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "comments-window-set-highlight-anchor",
     "comments-window-set-smoke-marker",
     "comments-window-state",
+    "comments-window-submit-message",
     "comments-window-toggle",
     "main-window-focus",
     "main-window-set-bounds",
@@ -54,6 +55,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "raise-window",
     "session-player-geometry",
     "session-player-open",
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
 ];
 
 const NOTES_CLOSED: &str = "Notes window is not open.";
@@ -264,6 +267,25 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             let view = stream_manager::window::view(cx).ok_or(CHAT_CLOSED)?;
             view.update(cx, |sm, _, cx| sm.smoke_reader_state(cx))
                 .map_err(|_| CHAT_CLOSED.to_string())
+        }
+        "comments-window-submit-message" => {
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or("comments-window-submit-message takes text.")?
+                .to_string();
+            let view = stream_manager::window::view(cx).ok_or(CHAT_CLOSED)?;
+            let submitted = view
+                .update(cx, |sm, _, cx| sm.smoke_submit_message(&text, cx))
+                .map_err(|_| CHAT_CLOSED.to_string())?;
+            Ok(json!({ "submitted": submitted }))
+        }
+        #[cfg(debug_assertions)]
+        "stream-manager-cards-composer-seed" => {
+            let view = stream_manager::window::view(cx).ok_or(CHAT_CLOSED)?;
+            view.update(cx, |sm, window, cx| sm.parity_seed(params, window, cx))
+                .map_err(|_| CHAT_CLOSED.to_string())?;
+            Ok(json!({ "ok": true }))
         }
         "comments-window-command-trace" => {
             let view = stream_manager::window::view(cx).ok_or(CHAT_CLOSED)?;

@@ -100,14 +100,6 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P1562 | Category select in Go Live and Schedule dialogs (X) | partial | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | Go Live X Category select is wired and proven on macOS; Schedule dialog X Category in schedule.rs remains for #2651. |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - panes and shortcuts (stream-manager.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P952 | Below-Wide tabs "Chat" / "Activity" / "Sidekick" | partial | apps/videorc/src/screens/stream_manager/panes.rs:90 (Panes::pick), layout.rs:105 | Pane selection logic exists but no Chat/Activity/Sidekick tab strip is rendered below Wide |
-| P954 | Tab unseen badge (count, "99+", "New"), status dot, "On stream" dot | missing | apps/videorc/src/screens/stream_manager/layout.rs:142 | unseen_badge/sidekick_dot helpers exist but are not used; tabs at window.rs:1008 carry no badge or dots |
-| P956 | Auto-reveal Sidekick pane on new card | partial | apps/videorc/src/screens/stream_manager/panes.rs:124,142 | Panes::cards/cards_settled logic exists and is tested, but window.rs never calls it |
-
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - chat pane filters and list (chat-pane.tsx)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -123,41 +115,11 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | partial | apps/videorc/src/screens/stream_manager/rows.rs:131-143 | Right-click menu with About/Same person as…/Mark as bot (X disabled) drawn, but every item's on_select is a no-op |
 | P969 | "Mark as bot" toast + "Undo" | missing | apps/videorc/src/screens/stream_manager/rows.rs:36 | Mark as bot does nothing, so no toast or Undo |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - composer (chat-pane.tsx Composer)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P972 | Mode tag ("Local · current session", "Sidekick", "All chats", "Local") | missing | apps/videorc/src/screens/stream_manager/chat.rs:1492-1573 | No mode tag ('Local · current session'/'Sidekick'/'All chats'/'Local') in the composer |
-| P973 | Message input ("Message, /marker [title] or /clip…") | partial | apps/videorc/src/screens/stream_manager/chat.rs:1511-1515,911-943 | Input with Electron placeholders and Enter-to-send exist; local commands (/marker, /clip, /hide…) are not run, text just goes to chat |
-| P974 | Character counter (n/max, marker n/120) | partial | apps/videorc/src/screens/stream_manager/chat.rs:1516-1524 | n/max counter shown; no marker n/120 limit and no over-limit icon |
-| P976 | Completions: /hide, /show, /marker, /clip, /clip 60, /banner, /sound, /buddy, /help, !comm | partial | apps/videorc/src/screens/stream_manager/chat.rs:1543-1571; crates/videorc-app-core/src/stream_manager/completi | Slash completions list present; named !commands missing (only bare '!'), 'Edit chat commands…' does nothing (chat.rs:892) |
-| P977 | Marker voice status line | missing | apps/videorc/src/screens/stream_manager/chat.rs | No marker voice status line |
-| P978 | Notice line + "Undo" (marker) | missing | apps/videorc/src/screens/stream_manager/chat.rs | No notice line or marker Undo in the composer |
-| P979 | "Sidekick's draft. Enter sends it." | missing | apps/videorc/src/screens/stream_manager/chat.rs:957-962 | prefill() puts the draft in, but no "Sidekick's draft. Enter sends it." hint |
-| P980 | Destination status + "Retry" | partial | apps/videorc/src/screens/stream_manager/chat.rs:1346-1355 | Destination notes line (e.g. 'X read-only') exists; no failed-send status or Retry |
-| P982 | "Sending…" delivery badge | missing | apps/videorc/src/screens/stream_manager/rows.rs | No 'Sending…' delivery badge on rows |
-
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - activity pane (activity-pane.tsx)
 
 | # | Control | Status | In GPUI | What is missing |
 | --- | --- | --- | --- | --- |
 | P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | partial | apps/videorc/src/screens/stream_manager/activity.rs; crates/videorc-app-core/src/stream_manager/activity.rs | Show on stream/Take off stream (with On stream badge), Reconnect Twitch, Copy, icons, thank_you_draft, and ActivityEvent::PrefillChat are wired and proven; subscribing ActivityEvent::PrefillChat into ChatPane composer in stream_manager/window.rs remains for #2647. |
-
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sidekick pane and cards
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P992 | "N waiting" + polite announcement | partial | apps/videorc/src/screens/stream_manager/sidekick.rs:363-383 | 'N waiting' shown (count>1), no polite announcement, and no card bodies to wait on |
-| P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:1-6 | Card bodies not drawn so no Enter/Esc/Backspace/1-3 card keys; only the triage list has its own keys (cohost.rs:105-114) |
-| P994 | "Which comment did you mean?" chooser + "Cancel" | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:1-6 | No 'Which comment did you mean?' chooser |
-| P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:1-6 | No 'Show this comment on stream?' / 'Remember this?' cards |
-| P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:696-721; apps/videorc/src/screens/stream_manager/chat.r | Flag rows have Remove from chat with 3 s Undo toast; no 'Remove {author}'s message from {platform}?' card with timer, Remove now or Cancel |
-| P997 | "{name} wants to post" ("Send"/"Dismiss") | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:180-190 | Proposed utterances are counted only; no '{name} wants to post' card with Send/Dismiss |
-| P998 | "{name}'s milestone" ("Show on stream") | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:1-6 | No '{name}'s milestone' card with Show on stream |
-| P999 | "Linked A and B" ("Undo"/"Keep") | missing | apps/videorc/src/screens/stream_manager/sidekick.rs:1-6 | No 'Linked A and B' card with Undo/Keep |
-| P1000 | "Reconnect {platform} to let Sidekick remove messages." + "Reconnect" | missing | apps/videorc/src/screens/stream_manager/sidekick.rs | No 'Reconnect {platform} to let Sidekick remove messages.' row |
-| P1003 | Behaviour chips ("What {name} says") | partial | apps/videorc/src/screens/stream_manager/sidekick.rs:412-420 | Behaviour chips drawn as plain badges; clicking doesn't open that behaviour's settings |
-| P1006 | Person card: popover/"About {name}" dialog (<640 px), "View Premium", Forget dialogs | partial | apps/videorc/src/screens/stream_manager/rows.rs:131-143; apps/videorc/src/screens/sidekick/community.rs:259 | Person card/Forget dialogs exist on the Sidekick page, but Stream Manager hosts none: About {name} is a no-op, no popover/narrow dialog |
 
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - status bar (stream-manager-status-bar.tsx)
 
@@ -165,27 +127,11 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on  | partial | apps/videorc/src/screens/stream_manager/status.rs:344-407 | #2743 wired Chat commands…, Open Preview, and Highlight position; hints, Notifications (n), and 'Show or hide stats' still remain outside the Narrow More menu. |
 
-### Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1259 | Status pill (tooltip, unread badge) | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:158-188 | `#cohost-status` pill is a plain `div` with `.aria_label(...)` and no `.role(...)`, no `track_focus`, and no `.tab_stop(true)`, so it is invisible to AccessKit and unreachable by Tab, with no separate unread badge node (#2647). |
-| P1261 | "Sidekick questions and flags" list (↑/↓ select) | partial | apps/videorc/src/screens/stream_manager/cohost.rs:186; apps/videorc/src/screens/stream_manager/cohost_list.rs:444-457,556-681 | `↑`/`↓` selection works after `⌘J`, but `list_focus` lacks `.tab_stop(true)` (Tab skips the list), `#cohost-list` has `.aria_label(...)` with no `.role(...)` (invisible in AccessKit), and question/flag rows have no `.aria_label(...)` or AccessKit text nodes (#2647). |
-| P1262 | Question badges "On topic" / "Answered from About you" / "Talking about this" | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:536-540 | `"On topic"`, `"Talking about this"`, and `"On stream"` badges appear in AccessKit, but the `"Answered from About you"` icon `div` has `.aria_label(...)` with no `.role(...)`, so it is invisible in AccessKit (#2647). |
-| P1268 | Remove from chat (Shift+Backspace) | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:759 | `Shift+Backspace` binding works, but the button renders `ShortcutKeys::keystrokes(REMOVE_FLAGGED_KEY)` with Electron syntax `"Shift+Backspace"` instead of `"shift-backspace"`, visibly printing raw `shift+backspace` in the keycap chip instead of `⇧⌫` (#2647). |
-
 ### Dialogs › Global dialogs (not owned by one page)
 
 | # | Control | Status | In GPUI | What is missing |
 | --- | --- | --- | --- | --- |
 | P1453 | Native main-process dialogs | partial | apps/videorc/src/screens/images_sounds/images.rs:430 (HTML banner file pick via prompt_for_paths); apps/videorc/src/platform/windows/ (#2701) | Windows 11 required dialog landed in #2701; HTML banner picker still takes a single .html file only (directories: false; folder import awaits videorc-page-host). |
-
-### OS › OS integration: permissions, camera, power, protection, windows, updates, notifications
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1551 | Stream Manager per-screen frames | partial | apps/videorc/src/screens/stream_manager/frame.rs:157-204 | Per-screen frame persistence logic exists, but manual move/close does not save `screenFrames` back to disk yet (#2647). |
-| P1559 | Aux-window key forwarding | partial | apps/videorc/src/screens/stream_manager/window.rs:103 | Captions, Notes, and Preview aux-window toggle forwarding works, but synchronous `ToggleStreamManager` from an active Stream Manager window fails to close it (#2647). |
 
 ## Lines added by S5.0 (P1560 to P1566)
 
@@ -212,6 +158,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Added three unticked genuine gaps exposed during live sweeps: `P1551` (`partial`), `P1559` (`partial`), and `P1562` (`missing`).
 - Co-host live sweep (`P1256` to `P1280`): proved 21 rows on macOS and exposed four `#2647`-owned `cohost.rs` / `cohost_list.rs` gaps (`P1259`, `P1261`, `P1262`, `P1268`), now listed as `partial` above.
 - Stream Manager Sounds popover (`P1023`, `P1024`, `P1025`) moved from `partial` to `present` and proven on macOS alongside Studio Soundboard (`P341` to `P346`, completing `Studio ⌘1 and Sources ⌘2` at 303/303) and `#2651` `DropdownMenu` per-item focus (`videorc-ui#119`, `videorc-ui#123`).
+- Stream Manager Sidekick cards, composer, panes, OS window fixes, and Co-host accessibility (`feat/gpui-stream-manager-cards-composer`, superseding `#2647`): built and proven on macOS (39 rows ticked `[x]`, removing 29 audit rows: `P952`, `P954`, `P956`, `P972` to `P974`, `P976` to `P980`, `P982`, `P992` to `P1000`, `P1003`, `P1006`, `P1259`, `P1261`, `P1262`, `P1268`, `P1551`, and `P1559`). This completes `Avatar, Sidekick, Images, Sounds, Library & Settings` at 379/379 (100%) and lifts macOS `OS` to 54/55 (98.2%). `P1004` ("Let {name} post as you?" posting-consent dialog) remains unticked pending a dedicated modal sweep.
 - Go Live X Category (`P1562` Go Live half), Stream Manager `stats.rs` (`P946`, `P949`, plus `P945` ON AIR/Recording and `StatsView::apply_history`), and `activity.rs` (`P988` Show on stream/Take off stream + `thank_you_draft` + `ActivityEvent::PrefillChat`, `P985` narrow trigger polish): `P946` and `P949` are proven `[x]` on macOS and removed from the gaps table; `P1562` narrowed from `missing` to `partial` (Schedule dialog half remains in `schedule.rs` for `#2651`); `P988` narrowed to its 2-line `ActivityEvent::PrefillChat` subscription in `stream_manager/window.rs` (`#2647`).
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
