@@ -917,6 +917,8 @@ impl Shell {
                     let _ = main.update(cx, |_, window, _| {
                         crate::platform::macos::hide_window(window)
                     });
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = main;
                 }
             });
         }
