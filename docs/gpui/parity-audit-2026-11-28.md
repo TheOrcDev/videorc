@@ -4,8 +4,8 @@ Every macOS line of [parity.md](parity.md) that was still unticked on `origin/ma
 
 On **2026-11-30** this audit was synced against `origin/main` `e3930fbb8` plus `P613` (Images drag-reorder and inline rename): 62 lines that have since been built (60 already ticked `[x]` on macOS in [parity.md](parity.md), plus `P613` and `P985`) were removed from the gaps table below, `P946` and `P988` moved from `missing` to `partial` after `#2743`, `P1021` and `P1453` were narrowed to their remaining sub-gaps, and three genuinely partial/missing unticked lines exposed by the OS and X category parity sweeps (`P1551`, `P1559`, `P1562`) were added.
 
-- **present** (512 of the 572 tracked lines, including `P1560` to `P1566`): GPUI draws the control with the same words and behaviour (most already ticked `[x]` on macOS in [parity.md](parity.md); remaining unticked ones wait for proof). Not listed below.
-- **partial** (32) and **missing** (28): listed below with the file that holds what exists and what is different or absent (60 lines total).
+- **present** (508 of the 572 tracked lines, including `P1560` to `P1566`): GPUI draws the control with the same words and behaviour (most already ticked `[x]` on macOS in [parity.md](parity.md); remaining unticked ones wait for proof). Not listed below.
+- **partial** (36) and **missing** (28): listed below with the file that holds what exists and what is different or absent (64 lines total).
 - **removed** (0): none; Electron removed no control that had a line.
 
 Line numbers in the evidence column are approximate where marked with `~`; the file is the anchor.
@@ -55,7 +55,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Notes window (notes-window.tsx) | 12 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Avatar onboarding dialog (buddy-onboarding.tsx, copy in lib/buddy-onboarding-copy.ts) | 17 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Alive creator (buddy-pet-creator.tsx) | 17 | 0 | 0 |
-| Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx) | 25 | 0 | 0 |
+| Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx) | 21 | 4 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Library: player, markers and cloud markers (media/*, session-markers-dialog.tsx, cloud-markers-dialog.tsx) | 12 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Library → Cloud (library-cloud-recordings.tsx, library-cloud-iso.tsx, library-cloud-archive.tsx) | 11 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Cloud clips (tabs/cloud-clips-section.tsx; rendered on the Output page, not Library) | 3 | 0 | 0 |
@@ -179,6 +179,15 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | P1024 | Sound pads (4 per row) | partial | apps/videorc/src/screens/stream_manager/status.rs:460-467 | Each sound is a menu row that plays it, not a 4-per-row pad grid; no stop-on-press |
 | P1025 | "Loading sounds…" / "No sounds yet. Add them in Sounds." | partial | apps/videorc/src/screens/stream_manager/status.rs:451-457 | 'Loading sounds…' matches; empty state is disabled 'Import sounds in Sounds' not 'No sounds yet. Add them in Sounds.' |
 
+### Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx)
+
+| # | Control | Status | In GPUI | What is missing |
+| --- | --- | --- | --- | --- |
+| P1259 | Status pill (tooltip, unread badge) | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:158-188 | `#cohost-status` pill is a plain `div` with `.aria_label(...)` and no `.role(...)`, no `track_focus`, and no `.tab_stop(true)`, so it is invisible to AccessKit and unreachable by Tab, with no separate unread badge node (#2647). |
+| P1261 | "Sidekick questions and flags" list (↑/↓ select) | partial | apps/videorc/src/screens/stream_manager/cohost.rs:186; apps/videorc/src/screens/stream_manager/cohost_list.rs:444-457,556-681 | `↑`/`↓` selection works after `⌘J`, but `list_focus` lacks `.tab_stop(true)` (Tab skips the list), `#cohost-list` has `.aria_label(...)` with no `.role(...)` (invisible in AccessKit), and question/flag rows have no `.aria_label(...)` or AccessKit text nodes (#2647). |
+| P1262 | Question badges "On topic" / "Answered from About you" / "Talking about this" | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:536-540 | `"On topic"`, `"Talking about this"`, and `"On stream"` badges appear in AccessKit, but the `"Answered from About you"` icon `div` has `.aria_label(...)` with no `.role(...)`, so it is invisible in AccessKit (#2647). |
+| P1268 | Remove from chat (Shift+Backspace) | partial | apps/videorc/src/screens/stream_manager/cohost_list.rs:759 | `Shift+Backspace` binding works, but the button renders `ShortcutKeys::keystrokes(REMOVE_FLAGGED_KEY)` with Electron syntax `"Shift+Backspace"` instead of `"shift-backspace"`, visibly printing raw `shift+backspace` in the keycap chip instead of `⇧⌫` (#2647). |
+
 ### Dialogs › Global dialogs (not owned by one page)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -215,6 +224,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Removed 62 built rows (60 already ticked `[x]` on macOS in [parity.md](parity.md), plus `P613` and `P985` built in `#2743`): `P267`, `P347`, `P356`, `P518`, `P533`, `P576`, `P588`, `P612`, `P613`, `P614`, `P754`, `P758`, `P809`, `P811`, `P812`, `P841`, `P843`, `P844`, `P845`, `P849`, `P850`, `P851`, `P852`, `P853`, `P854`, `P855`, `P856`, `P857`, `P858`, `P859`, `P879`, `P881`, `P884`, `P893`, `P894`, `P895`, `P947`, `P951`, `P985`, `P986`, `P987`, `P989`, `P1007`, `P1009`, `P1016`, `P1018`, `P1019`, `P1038`, `P1040`, `P1362`, `P1364`, `P1367`, `P1368`, `P1369`, `P1371`, `P1372`, `P1373`, `P1374`, `P1433`, `P1445`, `P1446`, `P1506`.
 - Upgraded `P946` and `P988` from `missing` to `partial` (partially wired in `#2743`), and narrowed `P1021` (`#2743`) and `P1453` (`#2701`).
 - Added three unticked genuine gaps exposed during live sweeps: `P1551` (`partial`), `P1559` (`partial`), and `P1562` (`missing`).
+- Co-host live sweep (`P1256` to `P1280`): proved 21 rows on macOS and exposed four `#2647`-owned `cohost.rs` / `cohost_list.rs` gaps (`P1259`, `P1261`, `P1262`, `P1268`), now listed as `partial` above.
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 

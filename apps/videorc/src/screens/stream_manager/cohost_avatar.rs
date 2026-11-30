@@ -4,7 +4,7 @@
 //! box, the reaction chips and "{name} on stream"; and the one-time
 //! listening card. All of it is free (plan 164 D6), on air and off.
 
-use gpui::{AnyElement, ImageSource, ObjectFit, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, ImageSource, ObjectFit, Role, Window, div, img, prelude::*, px};
 use videorc_app_core::stream_manager::buddy::{
     REACTION_CHIPS, display_name, listen_disclosure, off_outputs_notice, reaction_disabled_reason,
     sidekick_writes_lines, words as pane_words,
@@ -13,6 +13,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::Input;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::switch::Switch;
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -88,7 +89,10 @@ impl SidekickPane {
                         .type_scale(text::META)
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground))
-                        .child(display_name(Some(persona.name.as_str()))),
+                        .child(static_text_with_id(
+                            "buddy-identity-name",
+                            display_name(Some(persona.name.as_str())),
+                        )),
                 )
                 .children(bubble.map(|bubble| {
                     div()
@@ -100,7 +104,10 @@ impl SidekickPane {
                         .line_height(px(16.))
                         .text_color(hsla(t.muted_foreground))
                         .tooltip(tooltip(bubble.clone()))
-                        .child(format!("“{bubble}”"))
+                        .child(static_text_with_id(
+                            "buddy-bubble-text",
+                            format!("“{bubble}”"),
+                        ))
                 }))
                 .into_any_element(),
         )
@@ -180,12 +187,13 @@ impl SidekickPane {
             div()
                 .id(("buddy-reaction", index))
                 .flex_none()
-                .tooltip(tooltip(hint))
+                .tooltip(tooltip(hint.clone()))
                 .child(
                     Button::new(("buddy-reaction-chip", index))
                         .label(label)
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
+                        .accessibility_description(hint)
                         .disabled(reason.is_some())
                         .on_click(cx.listener(move |pane, _, _, cx| pane.react(id, cx))),
                 )
@@ -262,6 +270,7 @@ impl SidekickPane {
                         .child(
                             div()
                                 .id("buddy-reactions")
+                                .role(Role::Group)
                                 .flex()
                                 .flex_none()
                                 .items_center()

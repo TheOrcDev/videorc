@@ -1,0 +1,534 @@
+//! Debug-only local RPC mock for Stream Manager Co-host pane parity proofs
+//! (`P1256`-`P1280`). Intercepts Co-host, entitlements, overlay layout,
+//! highlight, and moderation RPCs in memory with zero cloud AI spend and
+//! records every mutation call for verification.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use videorc_protocol::{EntitlementState, EntitlementTier, FeatureId};
+
+use super::RpcError;
+use crate::account::entitlements::default_basic_entitlements;
+use crate::chat::model::LiveChatSnapshotWire;
+
+/// Parameters accepted by debug-only `studio-cohost-parity-seed`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeCohostParitySeed {
+    pub clear: bool,
+    pub premium: Option<bool>,
+    pub on_air: Option<bool>,
+    pub ai_consent: Option<bool>,
+    pub posting_consent: Option<bool>,
+    pub nudge_dismissed: Option<bool>,
+    pub listen_prompt_dismissed: Option<bool>,
+    pub chat: Option<LiveChatSnapshotWire>,
+    pub settings: Option<Value>,
+    pub state: Option<Value>,
+    pub packs: Option<Value>,
+    pub buddy: Option<Value>,
+    pub overlay_layout: Option<Value>,
+    pub highlight: Option<Value>,
+    pub recap_draft_text: Option<String>,
+    /// When true, clears previously recorded RPC mutation calls.
+    pub reset_calls: bool,
+}
+
+/// Intercepted RPC response paired with synthetic backend events to broadcast.
+pub type MockRpcResponse = (Result<Value, RpcError>, Vec<(String, Value)>);
+
+#[derive(Debug, Clone)]
+pub struct CohostParityMock {
+    pub entitlements: Value,
+    pub settings: Value,
+    pub state: Value,
+    pub packs: Value,
+    pub buddy: Value,
+    pub overlay_layout: Value,
+    pub highlight: Value,
+    pub recap_draft_text: String,
+    pub max_tick_seq: u64,
+    pub calls: Vec<Value>,
+}
+
+impl Default for CohostParityMock {
+    fn default() -> Self {
+        Self {
+            entitlements: entitlements_json(true),
+            settings: json!({
+                "enabled": true,
+                "sensitivity": "balanced",
+                "listen": false,
+                "autoChat": {
+                    "talk": "bubble",
+                    "answers": { "enabled": true },
+                    "banter": { "enabled": true },
+                    "greetings": { "enabled": true, "ai": true }
+                }
+            }),
+            state: json!({
+                "enabled": true,
+                "status": "active",
+                "tickSeq": 1,
+                "questions": [],
+                "flags": [],
+                "alerts": [],
+                "promises": [],
+                "sayHi": [],
+                "welcomeBack": [],
+                "recentlyResolved": [],
+                "utterances": []
+            }),
+            packs: json!([]),
+            buddy: json!({
+                "state": "idle",
+                "bubble": null
+            }),
+            overlay_layout: json!({
+                "buddy": {
+                    "showOnStream": true,
+                    "showInRecording": true
+                }
+            }),
+            highlight: json!({ "phase": "idle" }),
+            recap_draft_text:
+                "Quick recap: we're walking through the Stream Manager Sidekick triage tools."
+                    .to_string(),
+            max_tick_seq: 1,
+            calls: Vec::new(),
+        }
+    }
+}
+
+pub fn entitlements_json(premium: bool) -> Value {
+    let mut snapshot = default_basic_entitlements();
+    if premium {
+        snapshot.tier = EntitlementTier::Premium;
+        for cap in &mut snapshot.capabilities {
+            if matches!(
+                cap.feature_id,
+                FeatureId::CloudAi | FeatureId::NoiseCleanup | FeatureId::LiveCohost
+            ) {
+                cap.state = EntitlementState::Enabled;
+                cap.reason = None;
+            }
+        }
+    }
+    serde_json::to_value(snapshot).unwrap_or(Value::Null)
+}
+
+fn iso_offset(seconds_from_now: u64) -> String {
+    let target = SystemTime::now() + Duration::from_secs(seconds_from_now);
+    let secs = target
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| "2099-01-01T00:00:00.000Z".to_string())
+}
+
+fn substitute_time_tokens(value: &mut Value) {
+    match value {
+        Value::String(s) if s == "__NOW__" => *s = iso_offset(0),
+        Value::String(s) if s == "__FUTURE__" => *s = iso_offset(600),
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_time_tokens(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                substitute_time_tokens(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn merge_json_object(target: &mut Value, patch: &Value) {
+    let (Some(dst), Some(src)) = (target.as_object_mut(), patch.as_object()) else {
+        return;
+    };
+    for (k, v) in src {
+        if let (Some(existing), Some(_)) = (dst.get_mut(k), v.as_object())
+            && existing.is_object()
+        {
+            merge_json_object(existing, v);
+        } else {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+impl CohostParityMock {
+    pub fn apply_seed(&mut self, seed: &SmokeCohostParitySeed) -> Vec<(String, Value)> {
+        if seed.reset_calls {
+            self.calls.clear();
+        }
+        if let Some(premium) = seed.premium {
+            self.entitlements = entitlements_json(premium);
+        }
+        if let Some(settings) = &seed.settings {
+            self.settings = settings.clone();
+        }
+        if let Some(state) = &seed.state {
+            self.state = state.clone();
+            substitute_time_tokens(&mut self.state);
+            self.bump_tick();
+        }
+        if let Some(packs) = &seed.packs {
+            self.packs = packs.clone();
+        }
+        if let Some(buddy) = &seed.buddy {
+            self.buddy = buddy.clone();
+            substitute_time_tokens(&mut self.buddy);
+        }
+        if let Some(layout) = &seed.overlay_layout {
+            self.overlay_layout = layout.clone();
+        }
+        if let Some(highlight) = &seed.highlight {
+            self.highlight = highlight.clone();
+        }
+        if let Some(recap) = &seed.recap_draft_text {
+            self.recap_draft_text = recap.clone();
+        }
+        vec![
+            ("account.changed".to_string(), json!({})),
+            ("cohost.settings.changed".to_string(), self.settings.clone()),
+            ("cohost.state".to_string(), self.state.clone()),
+            ("cohost.buddy.state".to_string(), self.buddy.clone()),
+            ("overlays.layout".to_string(), self.overlay_layout.clone()),
+            (
+                "comments.highlight.status".to_string(),
+                self.highlight.clone(),
+            ),
+        ]
+    }
+
+    fn record(&mut self, method: &str, params: &Value) {
+        self.calls.push(json!({
+            "method": method,
+            "params": params,
+        }));
+    }
+
+    fn bump_tick(&mut self) {
+        if let Some(obj) = self.state.as_object_mut() {
+            let cur = obj.get("tickSeq").and_then(Value::as_u64).unwrap_or(0);
+            self.max_tick_seq = self.max_tick_seq.max(cur).saturating_add(1);
+            obj.insert("tickSeq".to_string(), json!(self.max_tick_seq));
+        }
+    }
+
+    /// Returns `Some((result, events))` for intercepted Co-host / overlay /
+    /// highlight / entitlements methods, or `None` to fall through to the real
+    /// backend socket.
+    pub fn handle_request(&mut self, method: &str, params: &Value) -> Option<MockRpcResponse> {
+        match method {
+            "entitlements.get" => Some((Ok(self.entitlements.clone()), Vec::new())),
+            "cohost.settings.get" => Some((Ok(self.settings.clone()), Vec::new())),
+            "cohost.settings.set" => {
+                self.record(method, params);
+                merge_json_object(&mut self.settings, params);
+                if let Some(enabled) = params.get("enabled").and_then(Value::as_bool)
+                    && let Some(obj) = self.state.as_object_mut()
+                {
+                    obj.insert("enabled".to_string(), json!(enabled));
+                    obj.insert(
+                        "status".to_string(),
+                        json!(if enabled { "active" } else { "off" }),
+                    );
+                }
+                let settings = self.settings.clone();
+                let state = self.state.clone();
+                Some((
+                    Ok(settings.clone()),
+                    vec![
+                        ("cohost.settings.changed".to_string(), settings),
+                        ("cohost.state".to_string(), state),
+                    ],
+                ))
+            }
+            "cohost.pet.list" => Some((Ok(self.packs.clone()), Vec::new())),
+            "cohost.buddy.status" => Some((Ok(self.buddy.clone()), Vec::new())),
+            "overlays.layout.get" => Some((Ok(self.overlay_layout.clone()), Vec::new())),
+            "overlays.layout.set" => {
+                self.record(method, params);
+                if params.is_object() {
+                    self.overlay_layout = params.clone();
+                }
+                let layout = self.overlay_layout.clone();
+                Some((
+                    Ok(layout.clone()),
+                    vec![("overlays.layout".to_string(), layout)],
+                ))
+            }
+            "comments.highlight.status" => Some((Ok(self.highlight.clone()), Vec::new())),
+            "comments.highlight.set" => {
+                self.record(method, params);
+                let message_id = params
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        params
+                            .get("comment")
+                            .and_then(|c| c.get("messageId"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("msg-1")
+                    .to_string();
+                let mut next = Map::new();
+                next.insert("phase".to_string(), json!("live"));
+                next.insert("messageId".to_string(), json!(message_id));
+                self.highlight = Value::Object(next);
+                let hl = self.highlight.clone();
+                Some((
+                    Ok(hl.clone()),
+                    vec![("comments.highlight.status".to_string(), hl)],
+                ))
+            }
+            "comments.highlight.clear" => {
+                self.record(method, params);
+                self.highlight = json!({ "phase": "idle" });
+                let hl = self.highlight.clone();
+                Some((
+                    Ok(hl.clone()),
+                    vec![("comments.highlight.status".to_string(), hl)],
+                ))
+            }
+            "cohost.question.answered" => {
+                self.record(method, params);
+                let qid = params
+                    .get("questionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut removed = None;
+                if let Some(list) = self
+                    .state
+                    .get_mut("questions")
+                    .and_then(Value::as_array_mut)
+                    && let Some(pos) = list
+                        .iter()
+                        .position(|q| q.get("id").and_then(Value::as_str) == Some(qid))
+                {
+                    removed = Some(list.remove(pos));
+                }
+                if let Some(q) = removed {
+                    let resolved = json!({
+                        "question": q,
+                        "resolvedAt": iso_offset(0),
+                    });
+                    if let Some(rr) = self
+                        .state
+                        .get_mut("recentlyResolved")
+                        .and_then(Value::as_array_mut)
+                    {
+                        rr.insert(0, resolved);
+                    }
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.question.dismiss" => {
+                self.record(method, params);
+                let qid = params
+                    .get("questionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self
+                    .state
+                    .get_mut("questions")
+                    .and_then(Value::as_array_mut)
+                {
+                    list.retain(|q| q.get("id").and_then(Value::as_str) != Some(qid));
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.question.restore" => {
+                self.record(method, params);
+                let qid = params
+                    .get("questionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut restored = None;
+                if let Some(rr) = self
+                    .state
+                    .get_mut("recentlyResolved")
+                    .and_then(Value::as_array_mut)
+                    && let Some(pos) = rr.iter().position(|entry| {
+                        entry
+                            .get("question")
+                            .and_then(|q| q.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(qid)
+                    })
+                {
+                    restored = Some(rr.remove(pos));
+                }
+                if let Some(item) = restored
+                    && let Some(list) = self
+                        .state
+                        .get_mut("questions")
+                        .and_then(Value::as_array_mut)
+                {
+                    let question = item.get("question").cloned().unwrap_or_else(|| {
+                        json!({
+                            "id": qid,
+                            "text": "Restored question",
+                            "priority": "high",
+                            "askers": ["Viewer"],
+                            "platforms": ["twitch"],
+                            "messageIds": ["msg-restored"],
+                            "suggestedReply": "Happy to clarify that!"
+                        })
+                    });
+                    list.insert(0, question);
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.flag.dismiss" => {
+                self.record(method, params);
+                let mid = params
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self.state.get_mut("flags").and_then(Value::as_array_mut) {
+                    list.retain(|f| f.get("messageId").and_then(Value::as_str) != Some(mid));
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.promise.done" | "cohost.promise.dismiss" => {
+                self.record(method, params);
+                let pid = params
+                    .get("promiseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self.state.get_mut("promises").and_then(Value::as_array_mut) {
+                    list.retain(|p| p.get("id").and_then(Value::as_str) != Some(pid));
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.recap.draft" => {
+                self.record(method, params);
+                let recap = json!({
+                    "text": self.recap_draft_text,
+                    "at": iso_offset(0),
+                    "expiresAt": iso_offset(600),
+                });
+                if let Some(obj) = self.state.as_object_mut() {
+                    obj.insert("recap".to_string(), recap);
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.recap.dismiss" => {
+                self.record(method, params);
+                if let Some(obj) = self.state.as_object_mut() {
+                    obj.remove("recap");
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.author.greeted" => {
+                self.record(method, params);
+                let author_key = params
+                    .get("authorKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self.state.get_mut("sayHi").and_then(Value::as_array_mut) {
+                    list.retain(|a| a.get("authorKey").and_then(Value::as_str) != Some(author_key));
+                }
+                self.bump_tick();
+                let state = self.state.clone();
+                Some((Ok(state.clone()), vec![("cohost.state".to_string(), state)]))
+            }
+            "cohost.community.wave" => {
+                self.record(method, params);
+                let person_id = params
+                    .get("personId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self
+                    .state
+                    .get_mut("welcomeBack")
+                    .and_then(Value::as_array_mut)
+                {
+                    list.retain(|p| p.get("personId").and_then(Value::as_str) != Some(person_id));
+                }
+                let state = self.state.clone();
+                Some((
+                    Ok(json!({ "ok": true })),
+                    vec![("cohost.state".to_string(), state)],
+                ))
+            }
+            "cohost.pet.react" => {
+                self.record(method, params);
+                let reaction = params
+                    .get("reaction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("laugh");
+                if let Some(obj) = self.buddy.as_object_mut() {
+                    obj.insert("state".to_string(), json!(reaction));
+                }
+                let buddy = self.buddy.clone();
+                Some((
+                    Ok(json!({ "ok": true })),
+                    vec![("cohost.buddy.state".to_string(), buddy)],
+                ))
+            }
+            "cohost.utterance.say" => {
+                self.record(method, params);
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let state_name = params
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("talk");
+                if let Some(obj) = self.buddy.as_object_mut() {
+                    obj.insert("state".to_string(), json!(state_name));
+                    obj.insert(
+                        "bubble".to_string(),
+                        json!({ "text": text, "until": iso_offset(300) }),
+                    );
+                }
+                let buddy = self.buddy.clone();
+                Some((
+                    Ok(json!({ "ok": true })),
+                    vec![("cohost.buddy.state".to_string(), buddy)],
+                ))
+            }
+            "liveChat.moderation.request" => {
+                self.record(method, params);
+                let mid = params
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(list) = self.state.get_mut("flags").and_then(Value::as_array_mut) {
+                    list.retain(|f| f.get("messageId").and_then(Value::as_str) != Some(mid));
+                }
+                let state = self.state.clone();
+                Some((
+                    Ok(json!({ "ok": true })),
+                    vec![("cohost.state".to_string(), state)],
+                ))
+            }
+            _ => None,
+        }
+    }
+}

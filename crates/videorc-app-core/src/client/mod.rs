@@ -20,6 +20,8 @@
 //! The admin credential never reaches this client: frame leases and the
 //! shutdown handshake are the supervisor's and the preview's business.
 
+#[cfg(debug_assertions)]
+pub mod cohost_parity_mock;
 pub mod events;
 pub mod methods;
 pub mod socket;
@@ -107,6 +109,8 @@ struct Shared {
     events: broadcast::Sender<BackendEvent>,
     state: watch::Sender<ConnectionState>,
     config: ClientConfig,
+    #[cfg(debug_assertions)]
+    cohost_parity_mock: Mutex<Option<cohost_parity_mock::CohostParityMock>>,
 }
 
 impl Shared {
@@ -155,6 +159,8 @@ impl BackendClient {
             events,
             state,
             config,
+            #[cfg(debug_assertions)]
+            cohost_parity_mock: Mutex::new(None),
         });
         let (stop, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run(shared.clone(), backend, stop_rx));
@@ -222,11 +228,67 @@ impl BackendClient {
     /// One untyped request on the open socket, for the methods the
     /// [`methods`] module does not type.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        #[cfg(debug_assertions)]
+        {
+            let intercepted = self
+                .shared
+                .cohost_parity_mock
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut()
+                        .and_then(|mock| mock.handle_request(method, &params))
+                });
+            if let Some((result, events)) = intercepted {
+                for (event, payload) in events {
+                    self.shared.emit(BackendEvent::Untyped { event, payload });
+                }
+                return result;
+            }
+        }
         let socket = self
             .shared
             .current_socket()
             .ok_or_else(|| RpcError::not_connected(method))?;
         socket.request(method, params).await
+    }
+
+    /// Debug-only smoke seam (`studio-cohost-parity-seed`): installs or updates
+    /// the local in-memory Co-host RPC mock and broadcasts its events.
+    #[cfg(debug_assertions)]
+    pub fn seed_cohost_parity_mock(
+        &self,
+        seed: &cohost_parity_mock::SmokeCohostParitySeed,
+    ) -> usize {
+        if seed.clear {
+            if let Ok(mut guard) = self.shared.cohost_parity_mock.lock() {
+                *guard = None;
+            }
+            return 0;
+        }
+        let events = if let Ok(mut guard) = self.shared.cohost_parity_mock.lock() {
+            let mock = guard.get_or_insert_with(cohost_parity_mock::CohostParityMock::default);
+            mock.apply_seed(seed)
+        } else {
+            Vec::new()
+        };
+        let emitted = events.len();
+        for (event, payload) in events {
+            self.shared.emit(BackendEvent::Untyped { event, payload });
+        }
+        emitted
+    }
+
+    /// Debug-only smoke seam (`studio-cohost-parity-calls`): returns the RPC
+    /// mutations intercepted by the local Co-host mock.
+    #[cfg(debug_assertions)]
+    pub fn cohost_parity_mock_calls(&self) -> Vec<Value> {
+        self.shared
+            .cohost_parity_mock
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.calls.clone()))
+            .unwrap_or_default()
     }
 
     /// Closes the socket and stops reconnecting.

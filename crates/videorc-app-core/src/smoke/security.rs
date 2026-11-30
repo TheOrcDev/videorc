@@ -384,6 +384,14 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-stream-manager-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Co-host pane states and
+    // intercepts Co-host/overlay/highlight/entitlements RPCs with zero cloud AI
+    // spend (`P1256`-`P1280`). Compiled out of release builds and never in
+    // packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
     // Debug-only parity/smoke seam: seeds fake Library player/markers, Library
     // Cloud recordings/markers/ISO/archive, and Output Cloud Clips states
     // (`P1352`-`P1377`) locally without hitting cloud servers. Compiled out of
