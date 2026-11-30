@@ -2,10 +2,11 @@
 //! the backend, never through a second settings file. Only the selected tab
 //! is device-local. The kit owns every control and section.
 mod about;
-mod changelog;
 pub mod connect_agent;
 mod general;
 mod obs;
+#[cfg(debug_assertions)]
+pub use obs::SmokeObsSeed;
 mod permissions;
 mod phone;
 mod remote;
@@ -134,6 +135,11 @@ impl EventEmitter<Navigate> for SettingsScreen {}
 pub struct OpenSetup;
 impl EventEmitter<OpenSetup> for SettingsScreen {}
 
+/// Shell opens What's New from Settings -> About (P1435).
+#[derive(Debug, Clone, Copy)]
+pub struct OpenWhatsNew;
+impl EventEmitter<OpenWhatsNew> for SettingsScreen {}
+
 pub struct SettingsScreen {
     studio: Arc<Studio<BackendClient>>,
     backend: tokio::sync::watch::Receiver<videorc_app_core::supervisor::BackendState>,
@@ -182,7 +188,6 @@ pub struct SettingsScreen {
     shortcut: shortcuts::Recorder,
     applied_shortcuts: Option<Value>,
     setup: setup::Replay,
-    changelog: changelog::Changelog,
     account: Option<videorc_app_core::protocol::VideorcAccountSnapshot>,
     /// Connect an agent… (P1424, P1425), made on first use.
     connect_agent: Option<gpui::Entity<connect_agent::ConnectAgentDialog>>,
@@ -392,7 +397,6 @@ impl SettingsScreen {
             shortcut: Default::default(),
             applied_shortcuts: None,
             setup: Default::default(),
-            changelog: Default::default(),
             account: None,
             connect_agent: None,
         };
@@ -670,9 +674,8 @@ impl Render for SettingsScreen {
             .child(self.rename_dialog(cx))
             .child(self.pair_dialog(window, cx))
             .children(self.connect_agent.clone())
-            .child(self.obs_dialog(cx))
+            .child(self.obs_dialog(window, cx))
             .child(self.setup_dialog(window, cx))
-            .child(self.changelog_dialog(cx))
     }
 }
 

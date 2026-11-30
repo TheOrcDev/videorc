@@ -42,7 +42,7 @@ use crate::screens::guests::GuestsPanel;
 use crate::screens::images_sounds::{ImagesPanel, SoundsPanel};
 use crate::screens::output::OutputPanel;
 use crate::screens::scene::{SceneNavigate, ScenePage};
-use crate::screens::settings::OpenSetup;
+use crate::screens::settings::{OpenSetup, OpenWhatsNew};
 use crate::screens::sidekick::{OpenLibrarySession, SidekickScreen};
 use crate::screens::sources::SourcesPanel;
 use crate::screens::studio::{StudioPage, transport::OpenPage};
@@ -485,6 +485,15 @@ impl Shell {
                 .update(cx, |setup, cx| setup.open_replay(return_to, cx));
         })
         .detach();
+        cx.subscribe_in(
+            &settings,
+            window,
+            |this, _, _: &OpenWhatsNew, window, cx| {
+                this.dialogs
+                    .update(cx, |dialogs, cx| dialogs.open_whats_new(window, cx));
+            },
+        )
+        .detach();
         cx.observe(&first_run, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &first_run,
@@ -776,6 +785,454 @@ impl Shell {
     ) -> Result<serde_json::Value, String> {
         self.scene
             .update(cx, |scene, cx| scene.smoke_select_stage(stage_id, cx))
+    }
+
+    /// Debug-only parity seed (`shell-dialogs-parity-seed`) for global dialogs
+    /// and shell error panels (P1433-P1452).
+    #[cfg(debug_assertions)]
+    pub fn smoke_dialogs_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::settings_page::{
+            about::{ChangelogEntry, WhatsNew},
+            obs_import::{
+                DiscoveryState, ObsDiscovery, ObsScene, ObsSceneItem, ObsSetup, ObsSource,
+                ObsStreamService, ReadState,
+            },
+        };
+        use videorc_app_core::studio::session::{StopConfirmation, StopOrigin};
+
+        if params.get("reset") == Some(&Value::Bool(true)) {
+            self.errors.update(cx, |errors, cx| errors.clear(cx));
+            self.dialogs.update(cx, |dialogs, cx| {
+                dialogs.smoke_seed_whats_new(None, false, window, cx);
+                dialogs.smoke_seed_end_livestream(None, window, cx);
+                dialogs.finish_confirm(window, cx);
+            });
+            self.sidekick.update(cx, |sidekick, cx| {
+                sidekick.smoke_set_consent_open(false, window, cx)
+            });
+            self.destinations.update(cx, |destinations, cx| {
+                destinations.close_youtube_consent(window, cx)
+            });
+            self.settings.update(cx, |settings, cx| {
+                settings.smoke_seed_obs(
+                    crate::screens::settings::SmokeObsSeed {
+                        discovery: DiscoveryState::Looking,
+                        read: ReadState::Idle,
+                        collection: None,
+                        profile: None,
+                        open: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            self.notice_hub
+                .update(cx, |hub, cx| hub.smoke_clear_agent_notices(cx));
+        }
+
+        if let Some(whats_new_val) = params.get("whatsNew") {
+            match whats_new_val {
+                Value::Null => {
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_whats_new(None, false, window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let version = map
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.39.0-beta.1")
+                        .to_string();
+                    let summary = map
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or(
+                            "Faster studio switching, sharper notes, and cleaner global dialogs.",
+                        )
+                        .to_string();
+                    let highlights = map
+                        .get("highlights")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![
+                                "Notes window now flushes edits on close and reports load errors cleanly."
+                                    .to_string(),
+                                "Global dialogs share consistent keyboard traps and focus order."
+                                    .to_string(),
+                            ]
+                        });
+                    let skipped = map
+                        .get("skipped")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let open_now = map.get("openNow").and_then(Value::as_bool).unwrap_or(true);
+                    let wn = WhatsNew {
+                        entry: ChangelogEntry {
+                            version: version.clone(),
+                            date: "2026-11-30".into(),
+                            channel: "beta".into(),
+                            title: format!("Videorc {version}"),
+                            summary,
+                            highlights,
+                            platforms: vec!["macos".into()],
+                        },
+                        skipped,
+                    };
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_whats_new(Some(wn), open_now, window, cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: whatsNew must be an object or null.".into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(end_val) = params.get("endLivestream") {
+            match end_val {
+                Value::Null => {
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_end_livestream(None, window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let origin = match map
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("button")
+                    {
+                        "quit" => StopOrigin::Quit,
+                        "close" => StopOrigin::CloseWindow,
+                        "button" => StopOrigin::Button,
+                        other => {
+                            return Err(format!(
+                                "shell-dialogs-parity-seed: unknown endLivestream origin {other:?}."
+                            ));
+                        }
+                    };
+                    let hand_off = map.get("handOff").and_then(Value::as_bool).unwrap_or(false);
+                    let also_records = map
+                        .get("alsoRecords")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let platforms = map
+                        .get("platforms")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["YouTube".into(), "Twitch".into()]);
+                    let question = StopConfirmation {
+                        origin,
+                        session_id: Some("smoke-live-session".into()),
+                        platforms,
+                        also_records,
+                    };
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_end_livestream(Some((question, hand_off)), window, cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: endLivestream must be an object or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(confirm_val) = params.get("confirm") {
+            match confirm_val {
+                Value::Null => {
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.finish_confirm(window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let title = map
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Delete scene?")
+                        .to_string();
+                    let description = map
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or(
+                            "This removes the scene from your studio. You can recreate it later.",
+                        )
+                        .to_string();
+                    let cancel_label = map
+                        .get("cancelLabel")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Cancel")
+                        .to_string();
+                    let confirm_label = map
+                        .get("confirmLabel")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Delete")
+                        .to_string();
+                    let confirm_variant = if map
+                        .get("destructive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                    {
+                        crate::screens::dialogs::ConfirmVariant::Destructive
+                    } else {
+                        crate::screens::dialogs::ConfirmVariant::Default
+                    };
+                    let request = crate::screens::dialogs::ConfirmRequest {
+                        title,
+                        description,
+                        cancel_label,
+                        confirm_label,
+                        confirm_variant,
+                        pending_label: None,
+                    };
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.ask_confirm(request, |_, _, _| {}, window, cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: confirm must be an object or null.".into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(error_val) = params.get("errorPanel") {
+            match error_val {
+                Value::Null => self.errors.update(cx, |errors, cx| errors.clear(cx)),
+                Value::String(kind) if kind == "root" => {
+                    self.errors.update(cx, |errors, cx| {
+                        errors.show_root("Smoke diagnostic: root render fault", false, cx);
+                    });
+                }
+                Value::String(kind) if kind == "root-bundle" => {
+                    self.errors.update(cx, |errors, cx| {
+                        errors.show_root("Smoke diagnostic: root render fault", true, cx);
+                    });
+                }
+                Value::String(kind) if kind == "page" => {
+                    self.errors.update(cx, |errors, cx| {
+                        errors.show_page("Smoke diagnostic: page render fault", cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: errorPanel must be \"root\", \"root-bundle\", \"page\", or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(sidekick_val) = params.get("sidekickConsent") {
+            let Some(open) = sidekick_val.as_bool() else {
+                return Err("shell-dialogs-parity-seed: sidekickConsent must be a bool.".into());
+            };
+            self.sidekick.update(cx, |sidekick, cx| {
+                sidekick.smoke_set_consent_open(open, window, cx)
+            });
+        }
+
+        if let Some(yt_val) = params.get("youtubeConsent") {
+            let Some(open) = yt_val.as_bool() else {
+                return Err("shell-dialogs-parity-seed: youtubeConsent must be a bool.".into());
+            };
+            self.destinations.update(cx, |destinations, cx| {
+                if open {
+                    destinations.open_youtube_consent(window, cx);
+                } else {
+                    destinations.close_youtube_consent(window, cx);
+                }
+            });
+        }
+
+        if let Some(obs_val) = params.get("obsImport") {
+            match obs_val {
+                Value::Null => {
+                    self.settings.update(cx, |settings, cx| {
+                        settings.smoke_seed_obs(
+                            crate::screens::settings::SmokeObsSeed {
+                                discovery: DiscoveryState::Looking,
+                                read: ReadState::Idle,
+                                collection: None,
+                                profile: None,
+                                open: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Value::String(mode) if mode == "found" => {
+                    let discovery = ObsDiscovery {
+                        available: true,
+                        collections: vec!["Main Show".into(), "Podcast".into()],
+                        profiles: vec!["1080p60".into(), "720p30".into()],
+                        current_collection: Some("Main Show".into()),
+                        current_profile: Some("1080p60".into()),
+                    };
+                    let setup = ObsSetup {
+                        collection_name: "Main Show".into(),
+                        canvas_width: 1920.,
+                        canvas_height: 1080.,
+                        output_width: 1920.,
+                        output_height: 1080.,
+                        fps: 60.,
+                        recording_path: None,
+                        recording_directory: None,
+                        sources: vec![
+                            ObsSource {
+                                name: "Studio Mic".into(),
+                                kind: "audio_input".into(),
+                                obs_kind: "coreaudio_input_capture".into(),
+                                device_name: Some("USB Podcast Mic".into()),
+                                ..ObsSource::default()
+                            },
+                            ObsSource {
+                                name: "Alert Overlay".into(),
+                                kind: "browser".into(),
+                                obs_kind: "browser_source".into(),
+                                ..ObsSource::default()
+                            },
+                        ],
+                        scenes: vec![ObsScene {
+                            name: "Live".into(),
+                            current: true,
+                            items: vec![
+                                ObsSceneItem {
+                                    source_name: "Studio Mic".into(),
+                                    visible: true,
+                                    ..ObsSceneItem::default()
+                                },
+                                ObsSceneItem {
+                                    source_name: "Alert Overlay".into(),
+                                    visible: true,
+                                    ..ObsSceneItem::default()
+                                },
+                            ],
+                        }],
+                        global_mic_device_name: Some("USB Podcast Mic".into()),
+                        has_desktop_audio: true,
+                        service: Some(ObsStreamService {
+                            kind: "rtmp_common".into(),
+                            service: Some("Twitch".into()),
+                            server: Some("rtmp://live.twitch.tv/app".into()),
+                            has_key: true,
+                        }),
+                    };
+                    self.settings.update(cx, |settings, cx| {
+                        settings.smoke_seed_obs(
+                            crate::screens::settings::SmokeObsSeed {
+                                discovery: DiscoveryState::Found(discovery),
+                                read: ReadState::Read(Box::new(setup)),
+                                collection: Some("Main Show".into()),
+                                profile: Some("1080p60".into()),
+                                open: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Value::String(mode) if mode == "not-found" => {
+                    self.settings.update(cx, |settings, cx| {
+                        settings.smoke_seed_obs(
+                            crate::screens::settings::SmokeObsSeed {
+                                discovery: DiscoveryState::Found(ObsDiscovery::default()),
+                                read: ReadState::Idle,
+                                collection: None,
+                                profile: None,
+                                open: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                Value::String(mode) if mode == "error" => {
+                    self.settings.update(cx, |settings, cx| {
+                        settings.smoke_seed_obs(
+                            crate::screens::settings::SmokeObsSeed {
+                                discovery: DiscoveryState::Failed(
+                                    "Couldn't read OBS Studio files on this device.".into(),
+                                ),
+                                read: ReadState::Idle,
+                                collection: None,
+                                profile: None,
+                                open: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: obsImport must be \"found\", \"not-found\", \"error\", or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(agent_val) = params.get("agentActivity") {
+            match agent_val {
+                Value::Null => {
+                    self.notice_hub
+                        .update(cx, |hub, cx| hub.smoke_clear_agent_notices(cx));
+                }
+                Value::Object(map) => {
+                    let id = map
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("smoke-agent-1")
+                        .to_string();
+                    let notice = map
+                        .get("notice")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Claude Desktop switched to Scene 2.")
+                        .to_string();
+                    self.notice_hub.update(cx, |hub, cx| {
+                        hub.smoke_emit_agent_activity(id, notice, cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "shell-dialogs-parity-seed: agentActivity must be an object or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        cx.notify();
+        Ok(serde_json::json!({ "ok": true }))
     }
 
     /// `room-switch-set`: the Studio's room switches.
@@ -1319,6 +1776,7 @@ impl Render for Shell {
         if root_error {
             return div()
                 .size_full()
+                .tab_root(cx)
                 .font_family(FONT)
                 .bg(hsla(t.glass_solid))
                 .text_color(hsla(t.foreground))

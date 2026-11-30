@@ -14,6 +14,7 @@ use videorc_app_core::notes::{
 use videorc_kit::{
     alert::{Alert, AlertVariant},
     button::{Button, ButtonSize, ButtonVariant},
+    icon::{IconName, icon},
     label::static_text,
     pin_window_button::PinWindowButton,
     segmented_control::{Segment, SegmentedControl},
@@ -35,6 +36,10 @@ struct Open {
     app_id: &'static str,
     window: Option<WindowHandle<Notes>>,
     quitting: bool,
+    #[cfg(debug_assertions)]
+    last_flushed_text: Option<String>,
+    #[cfg(debug_assertions)]
+    flush_count: u64,
 }
 
 impl Global for Open {}
@@ -48,6 +53,10 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         app_id,
         window: None,
         quitting: false,
+        #[cfg(debug_assertions)]
+        last_flushed_text: None,
+        #[cfg(debug_assertions)]
+        flush_count: 0,
     });
     cx.on_action(|_: &ToggleNotes, cx| toggle(cx));
     cx.on_window_closed(|cx, id| {
@@ -59,16 +68,45 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
     })
     .detach();
     cx.on_app_quit(|cx| {
-        let open = cx.global_mut::<Open>();
-        if open.window.is_some() && !open.quitting {
-            open.quitting = true;
-            open.frame.closed(true);
+        let window = {
+            let open = cx.global_mut::<Open>();
+            if open.window.is_some() && !open.quitting {
+                open.quitting = true;
+                open.frame.closed(true);
+                open.window
+            } else {
+                None
+            }
+        };
+        if let Some(window) = window {
+            let _ = window.update(cx, |this, _, cx| this.flush_save(cx));
         }
         async {}
     })
     .detach();
     if reopens {
         show(cx);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_flush_state(cx: &App) -> serde_json::Value {
+    let (last_flushed_text, flush_count) = cx
+        .try_global::<Open>()
+        .map(|open| (open.last_flushed_text.clone(), open.flush_count))
+        .unwrap_or((None, 0));
+    serde_json::json!({
+        "lastFlushedText": last_flushed_text,
+        "flushCount": flush_count,
+    })
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_reset_flush_state(cx: &mut App) {
+    if cx.has_global::<Open>() {
+        let open = cx.global_mut::<Open>();
+        open.last_flushed_text = None;
+        open.flush_count = 0;
     }
 }
 
@@ -136,6 +174,8 @@ pub struct Notes {
     capture_protected: bool,
     pinned: bool,
     pin_error: Option<PinError>,
+    #[cfg(debug_assertions)]
+    smoke_force_save_failure: bool,
     focus: FocusHandle,
     _tab_focus: Subscription,
     _bounds: Subscription,
@@ -145,9 +185,10 @@ pub struct Notes {
 impl Notes {
     fn new(frame: NotesFrame, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = frame.prefs();
-        let (loaded_text, scale) =
-            notes::load(&prefs).unwrap_or_else(|_| (String::new(), FontScale::default()));
-        let load_failed = false;
+        let (loaded_text, scale, load_failed) = match notes::load(&prefs) {
+            Ok((text, scale)) => (text, scale, false),
+            Err(_) => (String::new(), FontScale::default(), true),
+        };
         let pinned = frame.always_on_top();
         let pin_error = match platform::current().set_keep_on_top(window, pinned) {
             Ok(()) => None,
@@ -155,9 +196,13 @@ impl Notes {
             Err(_) => None,
         };
         let text = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .placeholder(PLACEHOLDER)
-                .default_value(loaded_text)
+                .default_value(loaded_text);
+            if load_failed {
+                state.set_disabled(true, cx);
+            }
+            state
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -165,6 +210,11 @@ impl Notes {
         let bounds = cx.observe_window_bounds(window, {
             let frame = frame.clone();
             move |_, window, _| frame.moved(window)
+        });
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = this.update(cx, |notes, cx| notes.flush_save(cx));
+            true
         });
         let text_sub = cx.subscribe(&text, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -185,11 +235,17 @@ impl Notes {
             frame,
             text,
             scale,
-            save: SaveState::Saved,
+            save: if load_failed {
+                SaveState::Failed
+            } else {
+                SaveState::Saved
+            },
             load_failed,
             capture_protected,
             pinned,
             pin_error,
+            #[cfg(debug_assertions)]
+            smoke_force_save_failure: false,
             focus,
             _bounds: bounds,
             _text: text_sub,
@@ -198,6 +254,12 @@ impl Notes {
 
     fn queue_save(&mut self, value: String, cx: &mut Context<Self>) {
         if self.load_failed {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.smoke_force_save_failure {
+            self.save = SaveState::Failed;
+            cx.notify();
             return;
         }
         let value = notes::clamp_text(&value);
@@ -215,6 +277,12 @@ impl Notes {
             return;
         }
         let value = notes::clamp_text(&self.text.read(cx).value());
+        #[cfg(debug_assertions)]
+        if cx.has_global::<Open>() {
+            let open = cx.global_mut::<Open>();
+            open.last_flushed_text = Some(value.clone());
+            open.flush_count = open.flush_count.saturating_add(1);
+        }
         self.queue_save(value, cx);
     }
 
@@ -250,14 +318,79 @@ impl Notes {
         cx.notify();
     }
 
-    fn retry_save(&mut self, cx: &mut Context<Self>) {
+    fn retry_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_save(cx);
+        if self.save != SaveState::Failed {
+            self.text.read(cx).focus_handle(cx).focus(window, cx);
+        }
     }
 
     fn set_scale(&mut self, scale: FontScale, cx: &mut Context<Self>) {
         self.scale = scale;
         let value = notes::clamp_text(&self.text.read(cx).value());
         self.queue_save(value, cx);
+    }
+
+    /// `notes-window-parity-seed` (debug builds only): seeds unreachable Notes
+    /// UI states (capture-exposed alert, load/save failure bars, pin errors)
+    /// without altering OS capture protection.
+    #[cfg(debug_assertions)]
+    pub fn smoke_seed_parity(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if params.get("reset") == Some(&serde_json::Value::Bool(true)) {
+            self.capture_protected = true;
+            self.load_failed = false;
+            self.save = SaveState::Saved;
+            self.pin_error = None;
+            self.smoke_force_save_failure = false;
+            self.text
+                .update(cx, |state, cx| state.set_disabled(false, cx));
+        }
+        if let Some(value) = params.get("captureProtected") {
+            let Some(protected) = value.as_bool() else {
+                return Err("notes-window-parity-seed: captureProtected must be a bool.".into());
+            };
+            self.capture_protected = protected;
+        }
+        if let Some(value) = params.get("loadFailed") {
+            let Some(failed) = value.as_bool() else {
+                return Err("notes-window-parity-seed: loadFailed must be a bool.".into());
+            };
+            self.load_failed = failed;
+            self.text
+                .update(cx, |state, cx| state.set_disabled(failed, cx));
+        }
+        if let Some(value) = params.get("saveFailed") {
+            let Some(failed) = value.as_bool() else {
+                return Err("notes-window-parity-seed: saveFailed must be a bool.".into());
+            };
+            self.smoke_force_save_failure = failed;
+            self.save = if failed {
+                SaveState::Failed
+            } else {
+                SaveState::Saved
+            };
+        }
+        if let Some(value) = params.get("pinError") {
+            self.pin_error = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(kind) if kind == "failed" => Some(PinError::Failed),
+                serde_json::Value::String(kind) if kind == "unavailable" => {
+                    Some(PinError::Unavailable)
+                }
+                _ => {
+                    return Err(
+                        "notes-window-parity-seed: pinError must be \"failed\", \"unavailable\", or null."
+                            .into(),
+                    );
+                }
+            };
+        }
+        cx.notify();
+        Ok(())
     }
 
     /// `notes-window-state`'s view half (Electron's `notesWindowState`).
@@ -420,8 +553,14 @@ impl Render for Notes {
                     .gap(px(6.))
                     .children(pin_error.map(|error| {
                         div()
+                            .id("notes-pin-error")
+                            .role(Role::Status)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
                             .text_size(px(11.))
                             .text_color(hsla(t.foreground))
+                            .child(icon(IconName::XCircleFill, 12., hsla(t.destructive)))
                             .child(static_text(error.words()))
                     }))
                     .child(
@@ -477,13 +616,15 @@ impl Render for Notes {
                         Alert::new("notes-capture-exposed")
                             .variant(AlertVariant::Destructive)
                             .title(CAPTURE_EXPOSED_TITLE)
-                            .description(CAPTURE_EXPOSED_BODY),
+                            .description(static_text(CAPTURE_EXPOSED_BODY)),
                     ),
             );
         }
         if self.load_failed {
             root = root.child(
                 div()
+                    .id("notes-load-error")
+                    .role(Role::Status)
                     .flex_none()
                     .w_full()
                     .px(px(12.))
@@ -493,6 +634,7 @@ impl Render for Notes {
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(hsla(t.border))
+                    .child(icon(IconName::XCircleFill, 14., hsla(t.destructive)))
                     .child(
                         div()
                             .flex_1()
@@ -514,6 +656,8 @@ impl Render for Notes {
         if self.save == SaveState::Failed && !self.load_failed {
             root = root.child(
                 div()
+                    .id("notes-save-error")
+                    .role(Role::Status)
                     .flex_none()
                     .w_full()
                     .px(px(12.))
@@ -523,6 +667,7 @@ impl Render for Notes {
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(hsla(t.border))
+                    .child(icon(IconName::XCircleFill, 14., hsla(t.destructive)))
                     .child(
                         div()
                             .flex_1()
@@ -535,7 +680,9 @@ impl Render for Notes {
                             .label(RETRY)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_save(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.retry_save(window, cx)),
+                            ),
                     ),
             );
         }

@@ -220,6 +220,19 @@ impl ShellSmoke for ShellWindows {
             .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())
     }
 
+    #[cfg(debug_assertions)]
+    fn dialogs_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String> {
+        self.main
+            .update(cx, |shell, window, cx| {
+                shell.smoke_dialogs_parity_seed(params, window, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())?
+    }
+
     fn room_switch(&self, switch: &str, enabled: bool, cx: &mut App) -> Result<Value, String> {
         self.main
             .update(cx, |shell, _, cx| {

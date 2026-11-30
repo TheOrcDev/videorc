@@ -4,10 +4,11 @@
 //! draw failure. A true panic boundary waits on GPUI's own catch story —
 //! these panels are the words and actions once something is known broken.
 
-use gpui::{ClipboardItem, Context, IntoElement, Window, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, FocusHandle, IntoElement, Window, div, prelude::*, px};
 use videorc_kit::{
     button::{Button, ButtonVariant},
     empty::Empty,
+    label::static_text,
     theme::{self, FONT, TypeScale, hsla},
     tokens::{radius, text},
     window_frame::WindowHeader,
@@ -59,13 +60,17 @@ enum Kind {
 pub struct ErrorPanels {
     kind: Option<Kind>,
     copy: CopyState,
+    focus: FocusHandle,
+    needs_focus: bool,
 }
 
 impl ErrorPanels {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             kind: None,
             copy: CopyState::Idle,
+            focus: cx.focus_handle(),
+            needs_focus: false,
         }
     }
 
@@ -85,6 +90,7 @@ impl ErrorPanels {
             support_bundle,
         });
         self.copy = CopyState::Idle;
+        self.needs_focus = true;
         cx.notify();
     }
 
@@ -98,12 +104,14 @@ impl ErrorPanels {
             details: details.into(),
         });
         self.copy = CopyState::Idle;
+        self.needs_focus = true;
         cx.notify();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.kind = None;
         self.copy = CopyState::Idle;
+        self.needs_focus = false;
         cx.notify();
     }
 
@@ -148,6 +156,10 @@ impl Render for ErrorPanels {
         let Some(kind) = self.kind.clone() else {
             return div().into_any_element();
         };
+        if self.needs_focus {
+            self.needs_focus = false;
+            window.focus(&self.focus, cx);
+        }
         let copy_label = self.copy_label();
         let entity = cx.entity();
         match kind {
@@ -164,6 +176,8 @@ impl Render for ErrorPanels {
                 div()
                     .id("app-error")
                     .role(gpui::Role::Alert)
+                    .aria_label(ROOT_TITLE)
+                    .track_focus(&self.focus)
                     .size_full()
                     .flex()
                     .flex_col()
@@ -193,13 +207,13 @@ impl Render for ErrorPanels {
                                         div()
                                             .text_size(px(14.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(ROOT_TITLE),
+                                            .child(static_text(ROOT_TITLE)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(13.))
                                             .text_color(hsla(t.muted_foreground))
-                                            .child(body),
+                                            .child(static_text(body)),
                                     )
                                     .child(
                                         div()
@@ -253,6 +267,7 @@ impl Render for ErrorPanels {
                 let details_for_copy = details;
                 div()
                     .id("page-error-host")
+                    .track_focus(&self.focus)
                     .size_full()
                     .flex()
                     .flex_col()
@@ -265,6 +280,8 @@ impl Render for ErrorPanels {
                             div()
                                 .id("page-error")
                                 .role(gpui::Role::Alert)
+                                .aria_label(PAGE_TITLE)
+                                .aria_description(PAGE_BODY)
                                 .flex()
                                 .gap(px(8.))
                                 .child(

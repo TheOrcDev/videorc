@@ -119,8 +119,7 @@ impl SettingsScreen {
                 Button::new("whats-new")
                     .label(a::copy::WHATS_NEW_BUTTON)
                     .variant(ButtonVariant::Outline)
-                    .disabled(self.changelog.loading)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_changelog(window, cx))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenWhatsNew))),
             );
         let about = PanelSection::new(a::copy::ABOUT_AND_UPDATES)
             .title(a::copy::ABOUT_AND_UPDATES)

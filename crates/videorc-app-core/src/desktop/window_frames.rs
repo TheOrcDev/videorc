@@ -298,17 +298,26 @@ impl WindowPrefsFile {
     /// The file's object; missing, unreadable or not an object reads as
     /// empty (`loadPreviewWindowPrefs`'s catch).
     pub fn load(&self) -> Map<String, Value> {
+        self.try_load().unwrap_or_default()
+    }
+
+    /// Reads the file's JSON object, returning an error when an existing file
+    /// cannot be read or parsed as a JSON object. A disabled or absent file
+    /// returns an empty map.
+    pub fn try_load(&self) -> Result<Map<String, Value>, String> {
         if !self.enabled {
-            return Map::new();
+            return Ok(Map::new());
         }
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| match value {
-                Value::Object(map) => Some(map),
-                _ => None,
-            })
-            .unwrap_or_default()
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let value = serde_json::from_str::<Value>(&text).map_err(|error| error.to_string())?;
+        match value {
+            Value::Object(map) => Ok(map),
+            _ => Err("window prefs root is not a JSON object".to_string()),
+        }
     }
 
     /// `{ ...load(), ...patch }`, written whole. Keys this app does not know

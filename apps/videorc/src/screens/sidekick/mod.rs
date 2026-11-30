@@ -1085,6 +1085,25 @@ impl SidekickScreen {
         .detach();
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_consent_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            self.pending_on = true;
+            self.consent.open(window, cx);
+        } else {
+            self.pending_on = false;
+            if self.consent.is_open() {
+                self.consent.close(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if on && !self.consented {
             self.pending_on = true;
@@ -1478,7 +1497,7 @@ impl Render for SidekickScreen {
                 entity.update(cx, |screen, cx| screen.select_tab(index, cx));
             });
 
-        let consent = overview::consent_dialog(&self.consent, cx);
+        let consent = overview::consent_dialog(&self.consent, window, cx);
 
         div()
             .id("sidekick-screen")

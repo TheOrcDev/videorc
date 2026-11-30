@@ -181,6 +181,15 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // screencapture). Compiled out of release builds: no handler, no name; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
+    // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
+    // Debug-only parity seed for Global Dialogs (What's New, End livestream, ConfirmDialog, Root/Page error panels,
+    // Sidekick/YouTube consent, OBS import, AgentsWatcher notice). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "shell-dialogs-parity-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

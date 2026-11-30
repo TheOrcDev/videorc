@@ -192,6 +192,41 @@ impl Hub {
             cx.notify();
         }
     }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_emit_agent_activity(
+        &mut self,
+        id: String,
+        notice: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.event(
+            BackendEvent::Untyped {
+                event: sources::app::AGENTS_ACTIVITY_EVENT.to_string(),
+                payload: serde_json::json!({
+                    "id": id,
+                    "notice": notice,
+                }),
+            },
+            cx,
+        );
+        self.flush(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_clear_agent_notices(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .store
+            .snapshot()
+            .iter()
+            .filter(|entry| entry.key.starts_with("agent:"))
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in keys {
+            self.store.clear(&key, now());
+        }
+        self.flush(cx);
+    }
     /// P1536: the global shortcuts' registration, behind the bell
     /// (Electron's `publishGlobalShortcutsProblem` / `resolveGlobalShortcuts`
     /// / `withdrawGlobalShortcuts`): a key another app holds, or no keys at

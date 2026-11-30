@@ -44,6 +44,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "main-window-set-bounds",
     "notes-window-close",
     "notes-window-open",
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
@@ -137,6 +139,35 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
             })
             .map_err(|_| NOTES_CLOSED.to_string())??;
             Ok(notes_state(None, cx))
+        }
+        #[cfg(debug_assertions)]
+        "notes-window-parity-seed" => {
+            if params.get("resetFlush") == Some(&Value::Bool(true)) {
+                notes::window::smoke_reset_flush_state(cx);
+            }
+            let has_window_seed = params.contains_key("reset")
+                || params.contains_key("captureProtected")
+                || params.contains_key("loadFailed")
+                || params.contains_key("saveFailed")
+                || params.contains_key("pinError");
+            if has_window_seed {
+                let view = notes::window::view(cx).ok_or(NOTES_CLOSED)?;
+                view.update(cx, |notes, _, cx| notes.smoke_seed_parity(params, cx))
+                    .map_err(|_| NOTES_CLOSED.to_string())??;
+            }
+            let flush = notes::window::smoke_flush_state(cx);
+            if let Some(expected) = params.get("expectFlushedText").and_then(Value::as_str) {
+                let actual = flush.get("lastFlushedText").and_then(Value::as_str);
+                let count = flush.get("flushCount").and_then(Value::as_u64).unwrap_or(0);
+                if count == 0 || actual != Some(expected) {
+                    return Err(format!(
+                        "notes-window-parity-seed: expected flushed text {expected:?}, got {actual:?} (flushCount={count})."
+                    ));
+                }
+            }
+            let mut answer = notes_state(None, cx);
+            answer["flush"] = flush;
+            Ok(answer)
         }
         "notes-window-save-document" => {
             let text = match params.get("text") {
