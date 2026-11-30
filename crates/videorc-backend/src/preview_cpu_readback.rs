@@ -77,9 +77,13 @@ pub(crate) struct ReadbackDemand {
 
 impl Drop for ReadbackDemand {
     fn drop(&mut self) {
+        // The waker's lock spans the count's change, here and in `hold`: a
+        // ring opening while the last one closes either sees its waker
+        // cleared before it stores its own, or keeps it.
+        let mut waker = lock(&self.readback.waker);
         if self.readback.demand.fetch_sub(1, Ordering::AcqRel) == 1 {
             *lock(&self.readback.latest) = None;
-            *lock(&self.readback.waker) = None;
+            *waker = None;
         }
     }
 }
@@ -98,8 +102,10 @@ impl CpuPreviewReadback {
 
     /// Asks for read-back frames; `waker` is called after each publish.
     pub(crate) fn hold(self: &Arc<Self>, waker: ReadbackWaker) -> ReadbackDemand {
-        *lock(&self.waker) = Some(waker);
+        let mut slot = lock(&self.waker);
+        *slot = Some(waker);
         self.demand.fetch_add(1, Ordering::AcqRel);
+        drop(slot);
         ReadbackDemand {
             readback: self.clone(),
         }

@@ -247,13 +247,20 @@ pub fn follow_scene_without_preview(
 /// Electron's `refreshPreview` at launch where the preview element commits
 /// the scene (every platform): the element's feed only commits it
 /// (`scene.load_from_capture_config` starts no capture), so the scene's
-/// camera and screen start here, once, as soon as the Studio has a scene
-/// and first-run setup (`setup_open`) is closed. Without it the camera never
+/// camera and screen start here, once, as soon as the Studio has a scene,
+/// `devices.list` has answered, and first-run setup (`setup_open`) is closed. Without it the camera never
 /// opened at launch: the Clips ring refused (`replay-sources-not-ready`), a
 /// camera scene's Record was refused for a camera with no frames, and its
 /// Preview waited for one, until a Camera pick. B1 gave Windows its element,
 /// so Windows' follower, which starts them where no element does, no longer
 /// runs there either.
+/// Whether the launch start may run. The camera starts only when the device
+/// list names it available, so a start before `devices.list` answered would
+/// skip it and the Preview would wait for a Camera pick.
+fn launch_captures_ready(has_scene: bool, devices_known: bool, setup_open: bool) -> bool {
+    has_scene && devices_known && !setup_open
+}
+
 pub fn start_scene_captures_at_launch(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
@@ -265,8 +272,15 @@ pub fn start_scene_captures_at_launch(
     runtime.spawn(async move {
         let mut snapshots = studio.watch();
         loop {
-            let has_scene = preview_scene_request(&snapshots.borrow_and_update(), false).is_some();
-            if has_scene && !*setup_open.borrow_and_update() {
+            let ready = {
+                let snapshot = snapshots.borrow_and_update();
+                launch_captures_ready(
+                    preview_scene_request(&snapshot, false).is_some(),
+                    snapshot.sources.devices_known,
+                    *setup_open.borrow_and_update(),
+                )
+            };
+            if ready {
                 studio.start_scene_captures().await;
                 return;
             }
@@ -1882,6 +1896,16 @@ mod tests {
 #[cfg(test)]
 mod scene_committer_tests {
     use super::{PreviewLife, SceneCommitter, scene_committer};
+
+    #[test]
+    fn the_launch_start_waits_for_the_scene_the_device_list_and_setup() {
+        // CodeRabbit on #2734: a scene before `devices.list` answered started
+        // the screen and skipped the camera for good.
+        assert!(!super::launch_captures_ready(true, false, false));
+        assert!(!super::launch_captures_ready(false, true, false));
+        assert!(!super::launch_captures_ready(true, true, true));
+        assert!(super::launch_captures_ready(true, true, false));
+    }
 
     #[test]
     fn a_started_element_commits_the_scene_and_the_follower_stays_off() {

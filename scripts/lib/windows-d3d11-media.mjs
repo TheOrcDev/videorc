@@ -168,6 +168,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   ]),
   preview: Object.freeze([
     'windows_d3d11_cpu_readback::tests::a_frame_comes_back_one_step_later_as_tight_bgra_rows',
+    'windows_d3d11_cpu_readback::tests::a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one',
     'windows_d3d11_cpu_readback::tests::copies_are_paced_to_the_previews_rate',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_extended_style_contains_click_through_noactivate_triple',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_swapchain_is_flip_model_bgra_and_double_buffered',

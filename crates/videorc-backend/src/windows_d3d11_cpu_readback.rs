@@ -2,11 +2,13 @@
 //! session's Preview texture, read back for the CPU preview ring. Everything
 //! here runs on the D3D11 media thread, which owns the immediate context.
 //!
-//! Two staging textures take turns: each Preview frame is copied into one,
-//! and the other, copied a frame earlier, is mapped with
-//! `D3D11_MAP_FLAG_DO_NOT_WAIT`. A copy the GPU has not finished is skipped
-//! (`DXGI_ERROR_WAS_STILL_DRAWING`), never waited for, so the session's
-//! encoders never queue behind the Preview.
+//! Two staging textures take turns: a due Preview frame is copied into a
+//! free one, and each step maps the copies already made, newest first, with
+//! `D3D11_MAP_FLAG_DO_NOT_WAIT`. A copy the GPU has not finished stays
+//! pending (`DXGI_ERROR_WAS_STILL_DRAWING`), never waited for, so the
+//! session's encoders never queue behind the Preview. A copy is never made
+//! over one still unread: while both are in flight, copies wait, so a GPU
+//! slower than the Preview's rate still returns every copy it finishes.
 
 use std::time::Instant;
 
@@ -21,6 +23,8 @@ use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame};
 
 /// What a copy in a staging texture is of.
 struct Pending {
+    /// Rises with each copy: which of the two is newer.
+    copy: u64,
     sequence: u64,
     width: u32,
     height: u32,
@@ -34,9 +38,25 @@ pub(crate) struct WindowsD3d11CpuReadback {
     height: u32,
     staging: [ID3D11Texture2D; 2],
     pending: [Option<Pending>; 2],
-    /// The texture the next copy goes into.
+    /// The texture the next copy goes into when both are free.
     next: usize,
+    copies: u64,
     last_copy: Option<Instant>,
+}
+
+/// The pending slots to map, newest copy first (the `copy` of each slot).
+fn map_order(pending: [Option<u64>; 2]) -> Vec<usize> {
+    let mut slots: Vec<usize> = (0..2).filter(|&slot| pending[slot].is_some()).collect();
+    slots.sort_by_key(|&slot| std::cmp::Reverse(pending[slot]));
+    slots
+}
+
+/// The slot a copy goes into: a free one, `next` first. `None` while both
+/// hold copies not yet read: one finishes before the next copy is made.
+fn free_slot(pending: [Option<u64>; 2], next: usize) -> Option<usize> {
+    [next, 1 - next]
+        .into_iter()
+        .find(|&slot| pending[slot].is_none())
 }
 
 /// A BGRA texture's size, or `None` for any other format.
@@ -78,6 +98,7 @@ impl WindowsD3d11CpuReadback {
             staging: [make()?, make()?],
             pending: [None, None],
             next: 0,
+            copies: 0,
             last_copy: None,
         })
     }
@@ -88,9 +109,10 @@ impl WindowsD3d11CpuReadback {
     }
 
     /// One Preview frame (`width`×`height` of `texture` are the program):
-    /// maps the previous copy if the GPU has finished it, and copies this
-    /// frame when one is due. Returns the mapped frame (`id` 0: the
-    /// hand-off assigns it).
+    /// maps the newest copy the GPU has finished (an older one is then
+    /// stale and dropped), and copies this frame into a free texture when
+    /// one is due. Returns the mapped frame (`id` 0: the hand-off assigns
+    /// it).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
@@ -102,26 +124,40 @@ impl WindowsD3d11CpuReadback {
         scene_revision: Option<u64>,
         captured_at: Instant,
     ) -> windows::core::Result<Option<ReadbackFrame>> {
-        let previous = 1 - self.next;
-        let mapped = if self.pending[previous].is_some() {
-            self.map(context, previous)?
-        } else {
-            None
-        };
+        let mut mapped = None;
+        for slot in map_order(self.copy_numbers()) {
+            let copy = self.pending[slot].as_ref().map(|pending| pending.copy);
+            if let Some(frame) = self.map(context, slot)? {
+                // The GPU finishes copies in order: an older one is done and
+                // superseded.
+                let other = 1 - slot;
+                if self.pending[other]
+                    .as_ref()
+                    .is_some_and(|pending| Some(pending.copy) < copy)
+                {
+                    self.pending[other] = None;
+                }
+                mapped = Some(frame);
+                break;
+            }
+        }
         let due = self
             .last_copy
             .is_none_or(|at| at.elapsed() >= READBACK_INTERVAL);
-        if due {
+        let slot = free_slot(self.copy_numbers(), self.next);
+        if let (true, Some(slot)) = (due, slot) {
             // SAFETY: same-device textures of one size and format (`fits`),
             // on the thread that owns the immediate context. The flush hands
             // the copy to the GPU now: left in the context's command buffer,
             // the next step's non-blocking map would find it still pending
             // until some other work flushed it (about 4 fps, measured).
             unsafe {
-                context.CopyResource(&self.staging[self.next], texture);
+                context.CopyResource(&self.staging[slot], texture);
                 context.Flush();
             }
-            self.pending[self.next] = Some(Pending {
+            self.copies += 1;
+            self.pending[slot] = Some(Pending {
+                copy: self.copies,
                 sequence,
                 width: width.min(self.width),
                 height: height.min(self.height),
@@ -129,9 +165,13 @@ impl WindowsD3d11CpuReadback {
                 captured_at,
             });
             self.last_copy = Some(Instant::now());
-            self.next = previous;
+            self.next = 1 - slot;
         }
         Ok(mapped)
+    }
+
+    fn copy_numbers(&self) -> [Option<u64>; 2] {
+        [0, 1].map(|slot| self.pending[slot].as_ref().map(|pending| pending.copy))
     }
 
     /// The copy in `slot` as tight BGRA rows, or `None` while the GPU is
@@ -200,6 +240,22 @@ impl WindowsD3d11CpuReadback {
 mod tests {
     //! On a real (or WARP) device: a frame drawn red comes back red after
     //! one more step, and a still-drawing copy is never waited for.
+
+    #[test]
+    fn a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one() {
+        // CodeRabbit on #2734: with copies slower than the Preview's rate,
+        // the old ping-pong mapped only the slot it had just copied into and
+        // overwrote the other unread, so nothing ever mapped.
+        assert_eq!(map_order([None, None]), Vec::<usize>::new());
+        assert_eq!(map_order([Some(4), None]), [0]);
+        assert_eq!(map_order([Some(4), Some(5)]), [1, 0]);
+        assert_eq!(map_order([Some(7), Some(6)]), [0, 1]);
+        // Both in flight: no copy until one is read.
+        assert_eq!(free_slot([Some(4), Some(5)], 0), None);
+        assert_eq!(free_slot([Some(4), None], 0), Some(1));
+        assert_eq!(free_slot([None, Some(5)], 0), Some(0));
+        assert_eq!(free_slot([None, None], 1), Some(1));
+    }
     use super::*;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};

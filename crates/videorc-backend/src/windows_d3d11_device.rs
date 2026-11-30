@@ -4728,6 +4728,14 @@ mod runtime {
                     media_count += 1;
                 }
             }
+            // The Preview's ring closed: its staging textures go now, not
+            // with a next Preview frame, which a session with no presenter
+            // or hand-over stops composing once nothing wants the read-back.
+            if media_runtime.cpu_readback.is_some()
+                && !crate::preview_cpu_readback::readback().wanted()
+            {
+                media_runtime.cpu_readback = None;
+            }
             breakdown.total_micros = micros_since(iteration_started_at);
             // An idle wake-up (no command, no present, a capture poll that
             // found nothing) is not a busy-loop sample.
