@@ -167,6 +167,8 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_media_foundation_encoder::tests::windows_d3d11_encoder_tracked_callback_keys_and_roles_are_unambiguous'
   ]),
   preview: Object.freeze([
+    'windows_d3d11_cpu_readback::tests::a_frame_comes_back_one_step_later_as_tight_bgra_rows',
+    'windows_d3d11_cpu_readback::tests::copies_are_paced_to_the_previews_rate',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_extended_style_contains_click_through_noactivate_triple',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_swapchain_is_flip_model_bgra_and_double_buffered',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_wndproc_is_transparent_and_never_activates',
