@@ -329,8 +329,10 @@ mod tests {
             .unwrap();
         assert!(first.is_none(), "nothing copied before the first step");
 
-        // The next step maps the first copy; WARP may still be drawing it,
-        // so step until it lands (each step is non-blocking).
+        // A later step maps a copy; WARP may still be drawing it, so step
+        // until one lands (each step is non-blocking). Newest first: when a
+        // green copy made meanwhile finishes before the red one is read, the
+        // green one comes back and the red one is dropped.
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let frame = loop {
             std::thread::sleep(READBACK_INTERVAL);
@@ -343,12 +345,17 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "no frame within 5 s");
         };
-        assert_eq!(frame.sequence, 1, "the first copy, one step late");
-        assert_eq!(frame.scene_revision, Some(9));
+        // Each copy comes back with its own pixels and scene.
+        let (pixel, scene_revision) = match frame.sequence {
+            1 => ([0, 0, 255, 255], Some(9)), // BGRA red
+            2 => ([0, 255, 0, 255], None),    // BGRA green
+            other => panic!("no copy has sequence {other}"),
+        };
+        assert_eq!(frame.scene_revision, scene_revision);
         assert_eq!((frame.width, frame.height), (64, 36));
         assert_eq!(frame.bgra.len(), 64 * 36 * 4);
-        assert_eq!(&frame.bgra[..4], &[0, 0, 255, 255], "BGRA red");
-        assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[0, 0, 255, 255]);
+        assert_eq!(&frame.bgra[..4], &pixel);
+        assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &pixel);
     }
 
     #[test]
