@@ -28,7 +28,15 @@
 // app-run lock is held only while an app runs.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -63,14 +71,17 @@ const bins = {
 }
 for (const [name, path] of Object.entries(bins)) {
   if (!existsSync(path)) {
-    throw new Error(`Build the GPUI ${name} first (cargo build -p videorc-app): ${path} is missing.`)
+    throw new Error(
+      `Build the GPUI ${name} first (cargo build -p videorc-app): ${path} is missing.`
+    )
   }
 }
 const outputRoot = resolve(process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? tmpdir())
 mkdirSync(outputRoot, { recursive: true })
 const output = mkdtempSync(join(outputRoot, 'videorc-first-run-gpui-'))
 const report = { app: 'gpui', limits: FIRST_RUN_SMOKE_LIMITS, output, steps: [], skips: [] }
-const save = () => writeFileSync(join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+const save = () =>
+  writeFileSync(join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
 const seenSkips = new Set()
 const skip = (name, reason) => {
   if (seenSkips.has(name)) return
@@ -325,6 +336,11 @@ async function startApp(name, { raiseWindow = true } = {}) {
   profileName = name
   const profile = join(output, name)
   mkdirSync(profile, { recursive: true })
+  const preMigratedUserData = process.env.VIDEORC_SMOKE_PRE_MIGRATED_USER_DATA
+  const profileUserData = join(profile, 'user-data')
+  if (preMigratedUserData && name === 'returning' && !existsSync(profileUserData)) {
+    cpSync(preMigratedUserData, profileUserData, { recursive: true })
+  }
   lock = await requireAppRunLock({ lane: 'first-run-gpui' })
   appLines = []
   seenToasts = []
@@ -463,7 +479,8 @@ async function advance(step) {
   await press((await frState()).primary)
   return waitFor(
     step,
-    (s) => s.cardStep === step && s.setup === 'open' && (s.record?.step === step || s.mode === 'replay')
+    (s) =>
+      s.cardStep === step && s.setup === 'open' && (s.record?.step === step || s.mode === 'replay')
   )
 }
 
@@ -552,7 +569,10 @@ async function chooseLook(backgroundName = 'Silk') {
   await command('enable-synthetic-source', { settleMs: 600 })
   const initial = await waitFor(
     'look options',
-    (s) => s.cardStep === 'look' && s.layoutOptions.length >= 4 && s.layoutOptions.some((o) => !o.disabled),
+    (s) =>
+      s.cardStep === 'look' &&
+      s.layoutOptions.length >= 4 &&
+      s.layoutOptions.some((o) => !o.disabled),
     15_000
   )
   const available = initial.layoutOptions.filter((option) => !option.disabled)
@@ -562,11 +582,7 @@ async function chooseLook(backgroundName = 'Silk') {
   if (picked) {
     const label = (await frState()).layoutOptions.find((o) => o.preset === picked.preset).label
     await press(label)
-    await waitFor(
-      'look layout committed',
-      (s) => s.layout === picked.preset,
-      10_000
-    )
+    await waitFor('look layout committed', (s) => s.layout === picked.preset, 10_000)
   }
   await press(backgroundName)
   const wantedBackground = BACKGROUND_IDS[backgroundName]
@@ -691,7 +707,11 @@ async function beginGuard(startMs, allowExistingSources = false, label = profile
   })
 }
 
-async function finishGuard({ previewBeforeLeave = null, closedObserved = true, boundary = 'leave' } = {}) {
+async function finishGuard({
+  previewBeforeLeave = null,
+  closedObserved = true,
+  boundary = 'leave'
+} = {}) {
   const active = guard
   guard = null
   const endMs = Date.now()
@@ -735,7 +755,11 @@ async function replay() {
     }
   }
   await check('replay-open', {
-    ...(await waitFor('replay permissions', (s) => s.mode === 'replay' && s.rows.length === 4 && !s.loading, 30_000)),
+    ...(await waitFor(
+      'replay permissions',
+      (s) => s.mode === 'replay' && s.rows.length === 4 && !s.loading,
+      30_000
+    )),
     beforeRecordRaw: before.recordRaw
   })
   const visitedSteps = ['permissions']
@@ -754,7 +778,8 @@ async function replay() {
   const pressedPrimary = (await frState()).primary
   await leave(pressedPrimary)
   const returned = await waitFor('return to Settings', (s) => s.setup === null)
-  const settingsGeneral = /^Settings\b/.test(await windowTitle()) && (await presentId('replay-setup'))
+  const settingsGeneral =
+    /^Settings\b/.test(await windowTitle()) && (await presentId('replay-setup'))
   await check('replay-return', {
     ...returned,
     beforeRecordRaw: before.recordRaw,
@@ -770,15 +795,39 @@ async function replay() {
 // the bell. Electron's synthetic owner/idle report injection has no GPUI hook
 // and is reported as a named SKIP right alongside this passive check.
 async function launchQuietPassive() {
+  const preMigrated = Boolean(process.env.VIDEORC_SMOKE_PRE_MIGRATED_USER_DATA)
   await startApp('returning')
-  const done = {
-    version: 2,
-    status: 'done',
-    step: 'destinations',
-    goal: 'both',
-    updatedAt: new Date().toISOString()
+  if (preMigrated) {
+    const snap = await rpc('ui.settings.get', {})
+    const values = snap?.values ?? snap?.entries ?? {}
+    if (snap?.localStorageMigrated !== true) {
+      throw new Error(
+        `pre-migrated profile missing localStorageMigrated=true: ${JSON.stringify(snap)}`
+      )
+    }
+    if (values['videorc.whatsNewLastSeenVersion'] !== '0.37.0') {
+      throw new Error(
+        `pre-migrated profile lost 0.37.0 version marker: ${JSON.stringify(values['videorc.whatsNewLastSeenVersion'])}`
+      )
+    }
+    report.migratedProfile = {
+      keyCount: Object.keys(values).length,
+      localStorageMigrated: snap.localStorageMigrated,
+      whatsNewLastSeenVersion: values['videorc.whatsNewLastSeenVersion'],
+      theme: values['videorc.theme'] ?? null,
+      firstRunRaw: values['videorc.firstRun'] ?? null,
+      hasScenesV2: typeof values['videorc.scenes.v2'] === 'string'
+    }
+  } else {
+    const done = {
+      version: 2,
+      status: 'done',
+      step: 'destinations',
+      goal: 'both',
+      updatedAt: new Date().toISOString()
+    }
+    await relaunchWith({ 'videorc.firstRun': done })
   }
-  await relaunchWith({ 'videorc.firstRun': done })
   await waitFor('returning workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
   const watchStart = Date.now()
   await delay(GPUI_LAUNCH_QUIET_PASSIVE_WATCH_MS + 100)
@@ -819,7 +868,10 @@ async function setupProfiles() {
   await shotStep('dark')
   await check('motion', await motionSample())
   await appearance({ reduceMotion: true })
-  await check('reduced-motion', await waitFor('reduced motion still', (s) => s.backdrop === 'still'))
+  await check(
+    'reduced-motion',
+    await waitFor('reduced motion still', (s) => s.backdrop === 'still')
+  )
   await capture('reduced-motion')
   await appearance({ reduceMotion: null })
   await check(
@@ -922,7 +974,10 @@ async function setupProfiles() {
   })
 
   // An old What's New marker alone migrates an existing install.
-  await relaunchWith({ 'videorc.whatsNewLastSeenVersion': '999.0.0' }, { dropKeys: ['videorc.firstRun'] })
+  await relaunchWith(
+    { 'videorc.whatsNewLastSeenVersion': '999.0.0' },
+    { dropKeys: ['videorc.firstRun'] }
+  )
   await check('existing-install', await waitFor('existing install', (s) => s.recordRaw !== null))
   const resumeRecord = {
     version: 1,
@@ -937,7 +992,14 @@ async function setupProfiles() {
     { dropKeys: ['videorc.whatsNewLastSeenVersion'] }
   )
   await beginGuard(legacyStartMs, false, 'recordings-legacy-resume')
-  await check('resume', await waitFor('legacy resumed rows', (s) => s.setup === 'open' && s.rows.length === 4 && !s.loading, 30_000))
+  await check(
+    'resume',
+    await waitFor(
+      'legacy resumed rows',
+      (s) => s.setup === 'open' && s.rows.length === 4 && !s.loading,
+      30_000
+    )
+  )
   await waitFor('legacy resumed motion', (s) => s.backdrop === 'moving')
   await leave('Skip setup')
   await check('finish', { ...(await state()), pressedPrimary: 'Skip setup' })

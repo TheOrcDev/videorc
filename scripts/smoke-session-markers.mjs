@@ -218,21 +218,46 @@ try {
   const manual = typed.markers[0]
   assert.equal(manual.source, 'manual')
   assert.ok(manual.atSeconds >= 0)
-  const capture = await command('comments-window-capture-page', {
-    name: 'marker-created-320',
-    width: 320,
-    height: 640
-  })
-  assert.equal(capture.size.width, 320)
-  console.log(`session markers: composer capture ${capture.file}`)
-  await command('eval-js', { code: "await window.videorc.setNativeTheme('light'); return true" })
-  const lightCapture = await command('comments-window-capture-page', {
-    name: 'marker-created-light-320',
-    width: 320,
-    height: 640
-  })
-  console.log(`session markers: light composer capture ${lightCapture.file}`)
-  await command('eval-js', { code: "await window.videorc.setNativeTheme('dark'); return true" })
+  if (gpuiApp) {
+    await command('comments-window-set-bounds', { x: 100, y: 80, width: 380, height: 640 })
+    await pause(300)
+    await command('ui-appearance', { theme: 'dark' })
+    await pause(300)
+    const capture = await command('capture-page', {
+      name: 'marker-created-dark',
+      window: 'stream-manager'
+    })
+    assert.ok(capture?.file, `GPUI dark composer capture missing file: ${JSON.stringify(capture)}`)
+    console.log(`session markers: composer capture ${capture.file}`)
+    await command('ui-appearance', { theme: 'light' })
+    await pause(300)
+    const lightCapture = await command('capture-page', {
+      name: 'marker-created-light',
+      window: 'stream-manager'
+    })
+    assert.ok(
+      lightCapture?.file,
+      `GPUI light composer capture missing file: ${JSON.stringify(lightCapture)}`
+    )
+    console.log(`session markers: light composer capture ${lightCapture.file}`)
+    await command('ui-appearance', { theme: 'dark' })
+  } else {
+    const capture = await command('comments-window-capture-page', {
+      name: 'marker-created-320',
+      width: 320,
+      height: 640
+    })
+    assert.equal(capture.size.width, 320)
+    console.log(`session markers: composer capture ${capture.file}`)
+    await command('eval-js', { code: "await window.videorc.setNativeTheme('light'); return true" })
+    const lightCapture = await command('comments-window-capture-page', {
+      name: 'marker-created-light-320',
+      width: 320,
+      height: 640
+    })
+    console.log(`session markers: light composer capture ${lightCapture.file}`)
+    await command('eval-js', { code: "await window.videorc.setNativeTheme('dark'); return true" })
+  }
   await command('comments-window-submit-message', { text: '/unknown' })
   await command('comments-window-submit-message', { text: '/help' })
   assert.equal((await ask('session.markers.list', { sessionId })).markers.length, 1)
@@ -371,8 +396,48 @@ try {
   assert.equal((await ask('session.markers.list', { sessionId })).markers.length, 2)
   const selected = spoken.markers.find((marker) => marker.label === 'Voice Shadcn New Library')
   assert.ok(selected)
-  await command('eval-js', {
-    code: `
+  if (gpuiApp) {
+    await command('open-tab', { tab: 'library' })
+    await pause(500)
+    await command('ui-click', {
+      role: 'button',
+      label: 'Session actions',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(300)
+    await command('ui-click', {
+      role: 'menu-item',
+      label: 'Markers',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(500)
+    await command('ui-click', {
+      role: 'button',
+      label: 'Rename Voice Shadcn New Library',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(300)
+    await command('ui-set-value', {
+      role: 'text-input',
+      label: 'Marker title',
+      value: 'Edited in Library',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(200)
+    await command('ui-key', { key: 'Enter', window: 'main' })
+    await waitFor(
+      () => ask('session.marker.get', { sessionId, markerId: selected.id }),
+      (result) => result?.marker?.label === 'Edited in Library',
+      'GPUI Library marker rename did not save'
+    )
+    await command('ui-key', { key: 'Escape', window: 'main' })
+  } else {
+    await command('eval-js', {
+      code: `
       const until = async (read) => { const deadline = Date.now() + 8000; while (Date.now() < deadline) { const value = read(); if (value) return value; await sleep(50); } throw new Error('Marker viewer did not reach the expected state'); };
       await openTab('library');
       const row = await until(() => document.querySelector('[data-videorc-library-row="${sessionId}"]'));
@@ -397,7 +462,8 @@ try {
       dialog.querySelector('[data-slot="dialog-close"]')?.click();
       return { repeatedSeek: video.currentTime };
     `
-  })
+    })
+  }
   const edited = await ask('session.marker.get', { sessionId, markerId: selected.id })
   assert.equal(edited.marker.label, 'Edited in Library')
   assert.equal(edited.marker.atSeconds, selected.atSeconds)
@@ -441,11 +507,22 @@ try {
   captureSessionId = streamId
   assert.ok(streamId)
   assert.equal(streaming.outputPath, undefined)
-  await waitFor(
-    () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
-    (view) => view?.result?.available && view.result.sessionId === streamId,
-    'Stream-only marker context did not become available'
-  )
+  if (gpuiApp) {
+    await waitFor(
+      () => command('studio-state'),
+      (state) =>
+        state?.status?.sessionId === streamId &&
+        ['live', 'streaming', 'recording'].includes(state?.status?.state ?? state?.phase),
+      'GPUI Studio did not reflect stream-only session before /marker'
+    )
+    await pause(350)
+  } else {
+    await waitFor(
+      () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
+      (view) => view?.result?.available && view.result.sessionId === streamId,
+      'Stream-only marker context did not become available'
+    )
+  }
   await waitFor(
     () => command('comments-window-reader-state'),
     (view) => view.composerCount === 1,
