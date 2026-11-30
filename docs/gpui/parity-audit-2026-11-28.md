@@ -98,13 +98,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 | # | Control | Status | In GPUI | What is missing |
 | --- | --- | --- | --- | --- |
-| P1562 | Category select in Go Live and Schedule dialogs (X) | missing | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | X category select is drawn on Destinations (x_details.rs) but not wired into Go Live or Schedule dialogs yet (#2651). |
-
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - stats bar (stats-bar.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P946 | Watchdog alert chip + hover card (fix relayed to Studio) | partial | apps/videorc/src/screens/stream_manager/stats.rs:344-410 | Watchdog alert chip and hover card added in #2743, but the fix action is not relayed to Studio yet. |
+| P1562 | Category select in Go Live and Schedule dialogs (X) | partial | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | Go Live X Category select is wired and proven on macOS; Schedule dialog X Category in schedule.rs remains for #2651. |
 
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - panes and shortcuts (stream-manager.tsx)
 
@@ -147,7 +141,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 | # | Control | Status | In GPUI | What is missing |
 | --- | --- | --- | --- | --- |
-| P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | partial | apps/videorc/src/screens/stream_manager/activity.rs:320-395 | Menu added in #2743 with Copy and Reconnect Twitch wired; Show on stream and Thank in chat remain no-ops. |
+| P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | partial | apps/videorc/src/screens/stream_manager/activity.rs; crates/videorc-app-core/src/stream_manager/activity.rs | Show on stream/Take off stream (with On stream badge), Reconnect Twitch, Copy, icons, thank_you_draft, and ActivityEvent::PrefillChat are wired and proven; subscribing ActivityEvent::PrefillChat into ChatPane composer in stream_manager/window.rs remains for #2647. |
 
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sidekick pane and cards
 
@@ -195,7 +189,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 ## Lines added by S5.0 (P1560 to P1566)
 
-X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category") and `screens/destinations/x_live.rs` ("Update X") over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. `P1560`, `P1561`, `P1563`, `P1564`, `P1565`, and `P1566` are built and proven on macOS; `P1562` (Go Live and Schedule dialogs) is listed as `missing` above (#2651).
+X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category"), `screens/destinations/x_live.rs` ("Update X"), and `screens/go_live/mod.rs` (Go Live X Category select) over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. `P1560`, `P1561`, `P1563`, `P1564`, `P1565`, and `P1566` are built and proven on macOS; `P1562` is narrowed to `partial` above (Go Live half proven; Schedule dialog half in `schedule.rs` remains for #2651).
 
 ## Re-audited on 2026-11-29 (partial to present)
 
@@ -218,6 +212,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Added three unticked genuine gaps exposed during live sweeps: `P1551` (`partial`), `P1559` (`partial`), and `P1562` (`missing`).
 - Co-host live sweep (`P1256` to `P1280`): proved 21 rows on macOS and exposed four `#2647`-owned `cohost.rs` / `cohost_list.rs` gaps (`P1259`, `P1261`, `P1262`, `P1268`), now listed as `partial` above.
 - Stream Manager Sounds popover (`P1023`, `P1024`, `P1025`) moved from `partial` to `present` and proven on macOS alongside Studio Soundboard (`P341` to `P346`, completing `Studio ⌘1 and Sources ⌘2` at 303/303) and `#2651` `DropdownMenu` per-item focus (`videorc-ui#119`, `videorc-ui#123`).
+- Go Live X Category (`P1562` Go Live half), Stream Manager `stats.rs` (`P946`, `P949`, plus `P945` ON AIR/Recording and `StatsView::apply_history`), and `activity.rs` (`P988` Show on stream/Take off stream + `thank_you_draft` + `ActivityEvent::PrefillChat`, `P985` narrow trigger polish): `P946` and `P949` are proven `[x]` on macOS and removed from the gaps table; `P1562` narrowed from `missing` to `partial` (Schedule dialog half remains in `schedule.rs` for `#2651`); `P988` narrowed to its 2-line `ActivityEvent::PrefillChat` subscription in `stream_manager/window.rs` (`#2647`).
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 
