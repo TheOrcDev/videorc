@@ -205,6 +205,13 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "os-integration-parity-seed",
+    // Debug-only parity seed for macOS OS integration part 2 (permissions/relaunch
+    // override, capture/cloud-room sleep guard override, synthetic camera extension
+    // phase report, window protection inspection, updater & watchdog notification
+    // capture/status override). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-2-parity-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

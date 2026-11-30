@@ -329,7 +329,15 @@ impl WindowPrefsFile {
         let mut merged = self.load();
         merged.extend(patch);
         let text = serde_json::to_string(&Value::Object(merged)).map_err(std::io::Error::other)?;
-        std::fs::write(&self.path, text)
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

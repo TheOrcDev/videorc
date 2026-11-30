@@ -175,18 +175,20 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
     }
 }
 
-/// Pure coordinate pointer commands act directly on window points and never
-/// inspect the accessibility tree, so they do not wait for a non-empty tree.
+/// Pure coordinate pointer commands and selector-less key dispatches act
+/// directly on the target window without consulting its accessibility tree.
 fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
     !matches!(
         request,
-        UiDriverRequest::Click { point: Some(_), .. } | UiDriverRequest::Drag { .. }
+        UiDriverRequest::Click { point: Some(_), .. }
+            | UiDriverRequest::Drag { .. }
+            | UiDriverRequest::Key { selector: None, .. }
     )
 }
 
-/// Dispatches pure coordinate pointer commands (`ui-click` with a point,
-/// `ui-drag`) directly on the window without consulting the accessibility tree.
-fn dispatch_coordinate_pointer(
+/// Dispatches requests that act directly on `window` without needing an
+/// accessibility tree (`ui-click` with a point, `ui-drag`, selector-less `ui-key`).
+fn dispatch_without_tree(
     request: &UiDriverRequest,
     window: &mut Window,
     cx: &mut App,
@@ -226,6 +228,19 @@ fn dispatch_coordinate_pointer(
                 "steps": steps,
             }))
         }
+        UiDriverRequest::Key {
+            selector: None,
+            key,
+            modifiers,
+            ..
+        } => {
+            let ks = keystroke(*key, modifiers);
+            let handled = window.dispatch_keystroke(ks, cx);
+            Some(json!({
+                "pressed": key_label(*key, modifiers),
+                "handled": handled,
+            }))
+        }
         _ => None,
     }
 }
@@ -252,8 +267,8 @@ fn attempt(request: &UiDriverRequest, cx: &mut App) -> Result<Attempt, String> {
     let outcome = handle
         .update(cx, |_, window, cx| {
             if !needs_accessibility_tree(request) {
-                let done = dispatch_coordinate_pointer(request, window, cx)
-                    .expect("validated: coordinate pointer request");
+                let done = dispatch_without_tree(request, window, cx)
+                    .expect("validated: direct window request");
                 return Ok(Attempt::Done(done));
             }
             if !window.is_a11y_enabled() {
@@ -311,7 +326,7 @@ fn look(
             tree.visible_text(SHOWN_TEXT_LIMIT)
         ))
     };
-    if let Some(done) = dispatch_coordinate_pointer(request, window, cx) {
+    if let Some(done) = dispatch_without_tree(request, window, cx) {
         return Ok(Attempt::Done(done));
     }
     // The window's node alone: the tree is activating but the frame that

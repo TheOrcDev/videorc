@@ -212,6 +212,7 @@ impl Hub {
             || id == n::ids::CLIP_MARKED
             || id == "account-callback-retry"
             || id == "global-shortcut-system-audio"
+            || id == "permission-relaunch-refused"
             || refused_layout_answer(id)
             || account_connect_answer(id)
         {

@@ -296,6 +296,18 @@ pub fn is_window_miniaturized(window: &Window) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns the live macOS `NSWindow.sharingType` (`"none"`, `"read-only"`, or
+/// `"read-write"`) for capture-protection verification (`P1547`, `P1548`).
+#[cfg(debug_assertions)]
+pub fn window_sharing_type(window: &Window) -> Option<&'static str> {
+    let window = ns_window(window).ok()?;
+    Some(match window.sharingType() {
+        NSWindowSharingType::None => "none",
+        NSWindowSharingType::ReadOnly => "read-only",
+        _ => "read-write",
+    })
+}
+
 pub struct MacOs;
 
 impl Platform for MacOs {

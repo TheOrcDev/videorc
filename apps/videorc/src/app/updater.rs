@@ -25,6 +25,114 @@ use videorc_app_core::{BackendClient, BackendState, Studio};
 /// The update-ready notice's tag: a newer one replaces it.
 const UPDATE_READY_TAG: &str = "videorc-update-ready";
 
+/// Debug-only system notification capture so `P1554` (update-ready banner) and
+/// `P1558` (watchdog alert banner) can be verified without popping host banners.
+#[cfg(debug_assertions)]
+#[derive(Default, Clone)]
+pub struct CapturedSystemNotification {
+    pub tag: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct SmokeSystemNotifications {
+    intercept: bool,
+    captured: Vec<CapturedSystemNotification>,
+}
+
+#[cfg(debug_assertions)]
+fn smoke_notif_slot() -> &'static std::sync::Mutex<SmokeSystemNotifications> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<SmokeSystemNotifications>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(SmokeSystemNotifications::default()))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_intercept_notifications(intercept: bool) {
+    let mut slot = smoke_notif_slot().lock().unwrap_or_else(|p| p.into_inner());
+    slot.intercept = intercept;
+    if intercept {
+        slot.captured.clear();
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_captured_notifications() -> Vec<CapturedSystemNotification> {
+    smoke_notif_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .captured
+        .clone()
+}
+
+/// Posts a system notification through GPUI, or records it when debug
+/// notification interception is armed.
+pub fn show_system_notification_or_capture(notification: SystemNotification, cx: &mut App) {
+    #[cfg(debug_assertions)]
+    {
+        let mut slot = smoke_notif_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if slot.intercept {
+            slot.captured.push(CapturedSystemNotification {
+                tag: notification.tag.to_string(),
+                title: notification.title.to_string(),
+                body: notification.body.to_string(),
+            });
+            return;
+        }
+    }
+    cx.show_system_notification(notification);
+}
+
+#[cfg(debug_assertions)]
+fn smoke_status_slot() -> &'static std::sync::Mutex<Option<UpdateStatus>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<UpdateStatus>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(debug_assertions)]
+fn smoke_install_attempts_slot() -> &'static std::sync::Mutex<Vec<bool>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Vec<bool>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_status(next: Option<UpdateStatus>, cx: &mut App) {
+    *smoke_status_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = next.clone();
+    if next.is_none() {
+        smoke_install_attempts_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+    if let Some(UpdateStatus::Downloaded { version }) = &next
+        && let Some(notice) = update_ready_notification(version, capture_active(cx))
+    {
+        show_system_notification_or_capture(
+            SystemNotification {
+                tag: UPDATE_READY_TAG.into(),
+                title: notice.title.into(),
+                body: notice.body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
+    }
+    cx.refresh_windows();
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_install_attempts() -> Vec<bool> {
+    smoke_install_attempts_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
 /// What the chip and the row reach the updater through.
 #[derive(Clone)]
 pub struct Shared {
@@ -78,12 +186,15 @@ pub fn install(cx: &mut App, updater: Arc<Updater>, studio: Arc<Studio<BackendCl
                 {
                     announced = Some(version.clone());
                     if let Some(notice) = update_ready_notification(version, capture_active(cx)) {
-                        cx.show_system_notification(SystemNotification {
-                            tag: UPDATE_READY_TAG.into(),
-                            title: notice.title.into(),
-                            body: notice.body.into(),
-                            actions: Vec::new(),
-                        });
+                        show_system_notification_or_capture(
+                            SystemNotification {
+                                tag: UPDATE_READY_TAG.into(),
+                                title: notice.title.into(),
+                                body: notice.body.into(),
+                                actions: Vec::new(),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.refresh_windows();
@@ -95,6 +206,14 @@ pub fn install(cx: &mut App, updater: Arc<Updater>, studio: Arc<Studio<BackendCl
 
 /// The status now; unsupported before the updater is installed.
 pub fn status(cx: &App) -> UpdateStatus {
+    #[cfg(debug_assertions)]
+    if let Some(overridden) = smoke_status_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return overridden;
+    }
     cx.try_global::<Shared>()
         .map(|shared| shared.updater.status())
         .unwrap_or(UpdateStatus::Unsupported { reason: None })
@@ -117,6 +236,19 @@ pub fn check(cx: &mut App) {
 /// Restart & install, and the chip's Restart to update.
 pub fn install_update(cx: &mut App) {
     let capture = capture_active(cx);
+    #[cfg(debug_assertions)]
+    if smoke_status_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+    {
+        let allowed = videorc_app_core::updater::is_update_installable(&status(cx), capture);
+        smoke_install_attempts_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(allowed);
+        return;
+    }
     if let Some(shared) = cx.try_global::<Shared>() {
         shared.updater.install(capture);
     }

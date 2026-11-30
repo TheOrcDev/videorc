@@ -846,11 +846,7 @@ impl Shell {
         }
 
         if params.get("clear") == Some(&Value::Bool(true)) {
-            if cx.has_global::<crate::app::menus::SmokeOpenedUrls>() {
-                let urls = cx.global_mut::<crate::app::menus::SmokeOpenedUrls>();
-                urls.intercept = false;
-                urls.urls.clear();
-            }
+            crate::app::menus::smoke_set_intercept_urls(false);
             crate::app::exit::ExitGuard::smoke_set_livestream_on_air(false, cx);
             self.studio
                 .read(cx)
@@ -870,14 +866,7 @@ impl Shell {
             let intercept = val
                 .as_bool()
                 .ok_or("os-integration-parity-seed: interceptUrls must be a bool.")?;
-            if !cx.has_global::<crate::app::menus::SmokeOpenedUrls>() {
-                cx.set_global(crate::app::menus::SmokeOpenedUrls::default());
-            }
-            let urls = cx.global_mut::<crate::app::menus::SmokeOpenedUrls>();
-            urls.intercept = intercept;
-            if intercept {
-                urls.urls.clear();
-            }
+            crate::app::menus::smoke_set_intercept_urls(intercept);
         }
 
         if let Some(val) = params.get("livestreamOnAir") {
@@ -966,13 +955,317 @@ impl Shell {
             }
         }
 
-        let opened_urls = cx
-            .try_global::<crate::app::menus::SmokeOpenedUrls>()
-            .map(|u| u.urls.clone())
-            .unwrap_or_default();
+        let opened_urls = crate::app::menus::smoke_opened_urls();
         Ok(serde_json::json!({
             "ok": true,
             "openedUrls": opened_urls,
+        }))
+    }
+
+    /// Debug-only parity seed (`os-integration-2-parity-seed`) for macOS OS
+    /// integration part 2 (`P1538`-`P1559`: permissions/relaunch override,
+    /// capture/cloud-room sleep guard, OS release override, updater status,
+    /// and system notification capture/click).
+    #[cfg(debug_assertions)]
+    pub fn smoke_os_integration_2_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::desktop::capture_state::{CloudRoomActivity, MainCaptureState};
+        use videorc_app_core::desktop::permissions::MediaAccessStatus;
+        use videorc_app_core::livestream::watchdog::WatchdogAlert;
+        use videorc_app_core::updater::UpdateStatus;
+
+        for key in params.keys() {
+            if !matches!(
+                key.as_str(),
+                "clear"
+                    | "permissionsOverride"
+                    | "captureState"
+                    | "cloudRoom"
+                    | "osRelease"
+                    | "interceptUrls"
+                    | "interceptNotifications"
+                    | "updaterStatus"
+                    | "triggerInstallUpdate"
+                    | "watchdogNotification"
+                    | "clickWatchdogNotification"
+            ) {
+                return Err(format!(
+                    "os-integration-2-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+
+        let parse_access = |v: &Value| -> Result<Option<MediaAccessStatus>, String> {
+            match v {
+                Value::Null => Ok(None),
+                Value::String(s) => match s.as_str() {
+                    "granted" => Ok(Some(MediaAccessStatus::Granted)),
+                    "denied" => Ok(Some(MediaAccessStatus::Denied)),
+                    "restricted" => Ok(Some(MediaAccessStatus::Restricted)),
+                    "not-determined" => Ok(Some(MediaAccessStatus::NotDetermined)),
+                    "unknown" => Ok(Some(MediaAccessStatus::Unknown)),
+                    other => Err(format!("unknown MediaAccessStatus {other:?}")),
+                },
+                _ => Err("MediaAccessStatus must be string or null".into()),
+            }
+        };
+
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            if let Some(perms) = cx.try_global::<crate::app::permissions::PermissionsGlobal>() {
+                perms.0.smoke_update_override(|ov| *ov = Default::default());
+            }
+            crate::app::capture::smoke_set_override(None);
+            crate::app::capture::smoke_set_cloud_room(None);
+            crate::app::menus::smoke_set_os_release_override(None);
+            crate::app::menus::smoke_set_intercept_urls(false);
+            crate::app::updater::smoke_set_intercept_notifications(false);
+            crate::app::updater::smoke_set_status(None, cx);
+            self.studio
+                .read(cx)
+                .smoke_set_live_session_for_stop_test(false, cx);
+        }
+
+        if let Some(val) = params.get("permissionsOverride") {
+            let map = val
+                .as_object()
+                .ok_or("os-integration-2-parity-seed: permissionsOverride must be an object.")?;
+            let perms = cx
+                .try_global::<crate::app::permissions::PermissionsGlobal>()
+                .ok_or("Permissions are not installed.")?
+                .0
+                .clone();
+            let screen = map.get("screen").map(parse_access).transpose()?;
+            let camera = map.get("camera").map(parse_access).transpose()?;
+            let microphone = map.get("microphone").map(parse_access).transpose()?;
+            let prompt_result = match map.get("promptResult") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::Bool(b)) => Some(Some(*b)),
+                Some(_) => return Err("promptResult must be bool or null.".into()),
+            };
+            let intercept_relaunch = map.get("interceptRelaunch").and_then(Value::as_bool);
+            perms.smoke_update_override(|ov| {
+                if let Some(s) = screen {
+                    ov.screen = s;
+                }
+                if let Some(c) = camera {
+                    ov.camera = c;
+                }
+                if let Some(m) = microphone {
+                    ov.microphone = m;
+                }
+                if let Some(p) = prompt_result {
+                    ov.prompt_result = p;
+                }
+                if let Some(r) = intercept_relaunch {
+                    ov.intercept_relaunch = r;
+                }
+            });
+        }
+
+        if let Some(val) = params.get("captureState") {
+            let next = match val {
+                Value::Null => None,
+                Value::String(s) => Some(match s.as_str() {
+                    "idle" => MainCaptureState::Idle,
+                    "recording" => MainCaptureState::Recording,
+                    "streaming" => MainCaptureState::Streaming,
+                    "replay-only" => {
+                        MainCaptureState::from_status(&videorc_protocol::RecordingStatus {
+                            state: videorc_protocol::RecordingState::Recording,
+                            session_id: Some("smoke-replay".to_string()),
+                            output_path: None,
+                            stream_url: None,
+                            started_at: None,
+                            audio_tracks: Vec::new(),
+                            pipeline: None,
+                            duration_ms: None,
+                            message: None,
+                            replay_only: true,
+                            accepts_live_scene_edits: None,
+                        })
+                    }
+                    "unknown" => MainCaptureState::Unknown,
+                    other => return Err(format!("unknown captureState {other:?}")),
+                }),
+                _ => return Err("captureState must be string or null.".into()),
+            };
+            crate::app::capture::smoke_set_override(next);
+        }
+
+        if let Some(val) = params.get("cloudRoom") {
+            let next = match val {
+                Value::Null => None,
+                Value::String(s) => Some(match s.as_str() {
+                    "live" => CloudRoomActivity::Live,
+                    "recording" => CloudRoomActivity::Recording,
+                    other => return Err(format!("unknown cloudRoom {other:?}")),
+                }),
+                _ => return Err("cloudRoom must be string or null.".into()),
+            };
+            crate::app::capture::smoke_set_cloud_room(next);
+        }
+
+        if let Some(val) = params.get("osRelease") {
+            match val {
+                Value::Null => crate::app::menus::smoke_set_os_release_override(None),
+                Value::String(s) => {
+                    crate::app::menus::smoke_set_os_release_override(Some(s.clone()))
+                }
+                _ => return Err("osRelease must be string or null.".into()),
+            }
+        }
+
+        if let Some(val) = params.get("interceptUrls") {
+            let intercept = val
+                .as_bool()
+                .ok_or("os-integration-2-parity-seed: interceptUrls must be bool.")?;
+            crate::app::menus::smoke_set_intercept_urls(intercept);
+        }
+
+        if let Some(val) = params.get("interceptNotifications") {
+            let intercept = val
+                .as_bool()
+                .ok_or("os-integration-2-parity-seed: interceptNotifications must be bool.")?;
+            crate::app::updater::smoke_set_intercept_notifications(intercept);
+        }
+
+        if let Some(val) = params.get("updaterStatus") {
+            let status = match val {
+                Value::Null => None,
+                Value::Object(map) => {
+                    let kind = map
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .ok_or("updaterStatus.kind must be a string.")?;
+                    let version = map
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.99.0")
+                        .to_string();
+                    let message = map
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Could not reach update feed.")
+                        .to_string();
+                    let percent = map.get("percent").and_then(Value::as_f64).unwrap_or(42.0);
+                    Some(match kind {
+                        "idle" => UpdateStatus::Idle,
+                        "checking" => UpdateStatus::Checking,
+                        "not-available" => UpdateStatus::NotAvailable {
+                            current_version: crate::APP_VERSION.to_string(),
+                        },
+                        "available" => UpdateStatus::Available { version },
+                        "downloading" => UpdateStatus::Downloading {
+                            version: Some(version),
+                            percent: percent as u8,
+                        },
+                        "downloaded" => UpdateStatus::Downloaded { version },
+                        "error" => UpdateStatus::Error { message },
+                        "unsupported" => UpdateStatus::Unsupported { reason: None },
+                        other => return Err(format!("unknown updaterStatus.kind {other:?}")),
+                    })
+                }
+                _ => return Err("updaterStatus must be object or null.".into()),
+            };
+            crate::app::updater::smoke_set_status(status, cx);
+        }
+
+        if params.get("triggerInstallUpdate") == Some(&Value::Bool(true)) {
+            crate::app::updater::install_update(cx);
+        }
+
+        let mut watchdog_fired = None;
+        if let Some(val) = params.get("watchdogNotification") {
+            let map = val
+                .as_object()
+                .ok_or("watchdogNotification must be an object.")?;
+            let id = map
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("smoke-alert-1")
+                .to_string();
+            let check = map
+                .get("check")
+                .and_then(Value::as_str)
+                .unwrap_or("destination_down")
+                .to_string();
+            let severity = map
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("critical")
+                .to_string();
+            let title = map
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("YouTube dropped the stream")
+                .to_string();
+            let message = map
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Stream stopped receiving data.")
+                .to_string();
+            let main_focused = map
+                .get("mainFocused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let alert = WatchdogAlert {
+                id,
+                check,
+                target_id: None,
+                severity,
+                state: "open".to_string(),
+                since: chrono::Utc::now().to_rfc3339(),
+                last_repeat_at: None,
+                title,
+                detail: message,
+                source: "desktop".to_string(),
+                platform: None,
+                fixes: Vec::new(),
+                snoozed_until: None,
+                meant_to: None,
+            };
+            let fired = self.notices.update(cx, |centre, cx| {
+                centre.smoke_fire_watchdog_notification(&alert, main_focused, cx)
+            });
+            watchdog_fired = Some(fired);
+        }
+
+        let mut watchdog_clicked = None;
+        if let Some(tag) = params
+            .get("clickWatchdogNotification")
+            .and_then(Value::as_str)
+        {
+            let tag = tag.to_string();
+            let clicked = self.notices.update(cx, |centre, cx| {
+                centre.smoke_click_watchdog_notification(&tag, cx)
+            });
+            watchdog_clicked = Some(clicked);
+        }
+
+        let captured_notifs: Vec<Value> = crate::app::updater::smoke_captured_notifications()
+            .into_iter()
+            .map(|n| {
+                serde_json::json!({
+                    "tag": n.tag,
+                    "title": n.title,
+                    "body": n.body,
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "openedUrls": crate::app::menus::smoke_opened_urls(),
+            "capturedNotifications": captured_notifs,
+            "installAttempts": crate::app::updater::smoke_install_attempts(),
+            "watchdogFired": watchdog_fired,
+            "watchdogClicked": watchdog_clicked,
         }))
     }
 

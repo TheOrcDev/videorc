@@ -216,6 +216,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "open-layout-tab",
     "open-tab",
     #[cfg(debug_assertions)]
+    "os-integration-2-parity-seed",
+    #[cfg(debug_assertions)]
     "os-integration-parity-seed",
     "permissions-recheck",
     "permissions-relaunch",
@@ -1115,6 +1117,24 @@ mod tests {
     #[test]
     fn release_build_has_no_os_integration_parity_seed_command() {
         let name = "os-integration-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn os_integration_2_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "os-integration-2-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_os_integration_2_parity_seed_command() {
+        let name = "os-integration-2-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

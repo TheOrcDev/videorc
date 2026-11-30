@@ -136,6 +136,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only parity seed (`os-integration-2-parity-seed`) for macOS OS
+    /// integration part 2 parity verification (`P1538`-`P1559`).
+    #[cfg(debug_assertions)]
+    fn os_integration_2_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -246,6 +254,11 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "deep-link-apple-event"
             || command == "deep-links-state"
             || command == "global-shortcuts-fire"
+            || command == "permissions-state"
+            || command == "permissions-request"
+            || command == "permissions-recheck"
+            || command == "permissions-relaunch"
+            || command == "camera-extension-request"
             || command == "studio-reveal-vertical-stream"
             || command == "scene-stage-state"
             || command == "scene-stage-gesture"
@@ -253,6 +266,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
+            || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -347,6 +361,174 @@ impl SmokeCommandHandler for ShellCommands {
                     .ui
                     .run(move |cx| shell(cx)?.os_integration_parity_seed(&params, cx))
                     .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "os-integration-2-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            if command == "permissions-state" {
+                return self
+                    .ui
+                    .run(|cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let snap = perms.snapshot();
+                        #[cfg(debug_assertions)]
+                        let (deferred, ov_counts) = {
+                            let ov = perms.smoke_override_snapshot();
+                            (
+                                perms.smoke_deferred_reason(),
+                                serde_json::json!({
+                                    "screenRequestCount": ov.screen_request_count,
+                                    "promptRequestCount": ov.prompt_request_count,
+                                    "relaunchInterceptedCount": ov.relaunch_intercepted_count,
+                                }),
+                            )
+                        };
+                        #[cfg(not(debug_assertions))]
+                        let (deferred, ov_counts): (Option<String>, Value) =
+                            (None, serde_json::Value::Null);
+                        Ok(serde_json::json!({
+                            "screen": snap.screen.as_str(),
+                            "camera": snap.camera.as_str(),
+                            "microphone": snap.microphone.as_str(),
+                            "deferredReason": deferred,
+                            "smoke": ov_counts,
+                        }))
+                    })
+                    .await?;
+            }
+            if command == "permissions-recheck" {
+                return self
+                    .ui
+                    .run(|cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        perms.recheck();
+                        Ok(serde_json::json!({ "rechecked": true }))
+                    })
+                    .await?;
+            }
+            if command == "permissions-request" {
+                use videorc_app_core::desktop::permissions::SystemPermissionPane;
+                let pane_name = params
+                    .get("pane")
+                    .and_then(Value::as_str)
+                    .ok_or("permissions-request needs pane.")?
+                    .to_string();
+                let pane = match pane_name.as_str() {
+                    "camera" => SystemPermissionPane::Camera,
+                    "microphone" => SystemPermissionPane::Microphone,
+                    "screen" | "screen-recording" => SystemPermissionPane::ScreenRecording,
+                    "privacy" | "accessibility" => SystemPermissionPane::Privacy,
+                    other => return Err(format!("permissions-request: unknown pane {other:?}.")),
+                };
+                let open_settings = params.get("openSettings") == Some(&Value::Bool(true));
+                if open_settings {
+                    return self
+                        .ui
+                        .run(move |cx| {
+                            let perms = cx
+                                .try_global::<crate::app::permissions::PermissionsGlobal>()
+                                .ok_or("Permissions are not installed.")?
+                                .0
+                                .clone();
+                            perms.open_settings(cx, pane)?;
+                            Ok(serde_json::json!({ "openedSettings": true, "pane": pane_name }))
+                        })
+                        .await?;
+                }
+                let (tx, rx) = oneshot::channel::<Result<bool, String>>();
+                self.ui
+                    .run(move |cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let task = perms.request(cx, pane);
+                        cx.spawn(async move |_| {
+                            let _ = tx.send(task.await);
+                        })
+                        .detach();
+                        Ok::<(), String>(())
+                    })
+                    .await??;
+                let granted = rx
+                    .await
+                    .map_err(|_| "permissions-request task dropped.".to_string())??;
+                return Ok(serde_json::json!({ "pane": pane_name, "granted": granted }));
+            }
+            if command == "permissions-relaunch" {
+                let (tx, rx) = oneshot::channel::<Result<bool, String>>();
+                self.ui
+                    .run(move |cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let task = perms.relaunch(cx);
+                        cx.spawn(async move |_| {
+                            let _ = tx.send(task.await);
+                        })
+                        .detach();
+                        Ok::<(), String>(())
+                    })
+                    .await??;
+                let relaunched = rx
+                    .await
+                    .map_err(|_| "permissions-relaunch task dropped.".to_string())??;
+                return Ok(serde_json::json!({ "relaunched": relaunched }));
+            }
+            if command == "camera-extension-request" {
+                let camera = self
+                    .ui
+                    .run(|cx| {
+                        cx.try_global::<crate::app::camera::CameraGlobal>()
+                            .map(|g| g.0.clone())
+                            .ok_or_else(|| "Camera controller is not installed.".to_string())
+                    })
+                    .await??;
+                #[cfg(debug_assertions)]
+                if let Some(phase_name) = params.get("phase").and_then(Value::as_str) {
+                    use videorc_app_core::desktop::camera_extension::CameraExtensionPhase;
+                    let phase = match phase_name {
+                        "idle" => CameraExtensionPhase::Idle,
+                        "activating" => CameraExtensionPhase::Activating,
+                        "needs-approval" => CameraExtensionPhase::NeedsApproval,
+                        "replacing" => CameraExtensionPhase::Replacing,
+                        "active" => CameraExtensionPhase::Active,
+                        "reboot-required" => CameraExtensionPhase::RebootRequired,
+                        "deactivating" => CameraExtensionPhase::Deactivating,
+                        "removed" => CameraExtensionPhase::Removed,
+                        "failed" => CameraExtensionPhase::Failed,
+                        "unavailable" => CameraExtensionPhase::Unavailable,
+                        other => {
+                            return Err(format!(
+                                "camera-extension-request: unknown phase {other:?}."
+                            ));
+                        }
+                    };
+                    let detail = params
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let report = camera.smoke_report_phase(phase, detail).await?;
+                    return Ok(serde_json::json!({ "reported": report }));
+                }
+                let state = camera.state();
+                return serde_json::to_value(&state)
+                    .map_err(|error| format!("camera-extension-request serialize: {error}"));
             }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;

@@ -107,6 +107,33 @@ impl GrantCache {
     }
 }
 
+/// Debug-only smoke override so `P1538`-`P1542` can exercise the real
+/// `GrantWatcher`, `PermissionRestarts`, and `relaunch` flows without ever
+/// showing a real macOS TCC dialog or killing the smoke process.
+#[cfg(debug_assertions)]
+#[derive(Default, Clone)]
+pub struct SmokePermissionsOverride {
+    pub screen: Option<MediaAccessStatus>,
+    pub camera: Option<MediaAccessStatus>,
+    pub microphone: Option<MediaAccessStatus>,
+    pub prompt_result: Option<bool>,
+    pub screen_request_count: u32,
+    pub prompt_request_count: u32,
+    pub intercept_relaunch: bool,
+    pub relaunch_intercepted_count: u32,
+}
+
+#[cfg(debug_assertions)]
+impl SmokePermissionsOverride {
+    fn status(&self, permission: MediaAccessPermission) -> Option<MediaAccessStatus> {
+        match permission {
+            MediaAccessPermission::Screen => self.screen,
+            MediaAccessPermission::Camera => self.camera,
+            MediaAccessPermission::Microphone => self.microphone,
+        }
+    }
+}
+
 /// The grants, the watcher, the deferred restart and Reopen Videorc.
 pub struct Permissions {
     /// The grants the pages read ([`Self::snapshot`]), refreshed off the
@@ -119,6 +146,8 @@ pub struct Permissions {
     logger: Logger,
     /// Reopen Videorc was admitted: the app starts again after the shutdown.
     relaunch: AtomicBool,
+    #[cfg(debug_assertions)]
+    smoke: Arc<Mutex<SmokePermissionsOverride>>,
 }
 
 impl Permissions {
@@ -141,10 +170,22 @@ impl Permissions {
             }),
             log.clone(),
         ));
+        #[cfg(debug_assertions)]
+        let smoke = Arc::new(Mutex::new(SmokePermissionsOverride::default()));
         let watcher = {
             let restarts = restarts.clone();
+            #[cfg(debug_assertions)]
+            let smoke_for_watch = smoke.clone();
             GrantWatcher::new(
-                Arc::new(|permission: MediaAccessPermission| {
+                Arc::new(move |permission: MediaAccessPermission| {
+                    #[cfg(debug_assertions)]
+                    if let Some(status) = smoke_for_watch
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .status(permission)
+                    {
+                        return Ok(status);
+                    }
                     platform::current().media_access(permission)
                 }),
                 Arc::new(move |reason| {
@@ -165,6 +206,8 @@ impl Permissions {
             runtime: runtime.clone(),
             logger,
             relaunch: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            smoke,
         });
         permissions.log_launch_grant();
 
@@ -221,9 +264,55 @@ impl Permissions {
         }
         let permissions = self.clone();
         self.runtime.spawn_blocking(move || {
-            let snapshot = read_grants(&permissions.logger);
+            #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+            let mut snapshot = read_grants(&permissions.logger);
+            #[cfg(debug_assertions)]
+            {
+                let ov = permissions.smoke.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(screen) = ov.screen {
+                    snapshot.screen = screen;
+                }
+                if let Some(camera) = ov.camera {
+                    snapshot.camera = camera;
+                }
+                if let Some(microphone) = ov.microphone {
+                    snapshot.microphone = microphone;
+                }
+            }
             permissions.grants.finish_read(snapshot);
         });
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_update_override(&self, f: impl FnOnce(&mut SmokePermissionsOverride)) {
+        {
+            let mut ov = self.smoke.lock().unwrap_or_else(|p| p.into_inner());
+            f(&mut ov);
+        }
+        let mut snapshot = self.grants.get();
+        {
+            let ov = self.smoke.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(screen) = ov.screen {
+                snapshot.screen = screen;
+            }
+            if let Some(camera) = ov.camera {
+                snapshot.camera = camera;
+            }
+            if let Some(microphone) = ov.microphone {
+                snapshot.microphone = microphone;
+            }
+        }
+        self.grants.finish_read(snapshot);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_override_snapshot(&self) -> SmokePermissionsOverride {
+        self.smoke.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_deferred_reason(&self) -> Option<String> {
+        self.restarts.pending_reason()
     }
 
     /// `primeScreenCapturePermission`: launch only logs the screen grant.
@@ -304,7 +393,7 @@ impl Permissions {
             let _runtime = self.runtime.enter();
             self.watcher.watch(pane, &pane_restart_reason(pane));
         }
-        cx.open_url(permission_url_for_pane(pane, self.platform));
+        crate::app::menus::open_url_or_capture(permission_url_for_pane(pane, self.platform), cx);
         Ok(())
     }
 
@@ -324,6 +413,8 @@ impl Permissions {
     /// True when the quit is under way.
     pub fn relaunch(self: &Arc<Self>, cx: &App) -> Task<Result<bool, String>> {
         let permissions = self.clone();
+        #[cfg(debug_assertions)]
+        let smoke = self.smoke.clone();
         let job = self.runtime.spawn(async move {
             let flag = &permissions.relaunch;
             permissions
@@ -335,21 +426,49 @@ impl Permissions {
         cx.spawn(async move |cx| {
             let result = job.await.map_err(|error| error.to_string())??;
             if result.relaunched {
+                #[cfg(debug_assertions)]
+                {
+                    let mut ov = smoke.lock().unwrap_or_else(|p| p.into_inner());
+                    if ov.intercept_relaunch {
+                        ov.relaunch_intercepted_count += 1;
+                        return Ok(true);
+                    }
+                }
                 eprintln!("[videorc-app] reopening Videorc after a permission grant");
                 // Refused while capturing; never the person's quit.
                 cx.update(super::exit::ExitGuard::quit_unasked);
                 return Ok(true);
             }
-            // The toast lands with the toast layer; its words are logged now.
+            let description = if result.reason == Some(RelaunchRefusal::BackendBusy) {
+                copy::RELAUNCH_REFUSED_BUSY
+            } else {
+                copy::RELAUNCH_REFUSED_CAPTURE_ACTIVE
+            };
             logger.warn(format!(
                 "[permissions] {}: {}",
                 copy::RELAUNCH_REFUSED_TITLE,
-                if result.reason == Some(RelaunchRefusal::BackendBusy) {
-                    copy::RELAUNCH_REFUSED_BUSY
-                } else {
-                    copy::RELAUNCH_REFUSED_CAPTURE_ACTIVE
-                }
+                description
             ));
+            cx.update(|cx| {
+                if let Some(shared) = cx.try_global::<crate::app::updater::Shared>() {
+                    shared.studio.post_notices(vec![
+                        videorc_app_core::notices::NoticeCommand::Show(
+                            videorc_app_core::notices::Notice {
+                                id: Some("permission-relaunch-refused".to_string()),
+                                kind: videorc_app_core::notices::NoticeKind::Warning,
+                                title: copy::RELAUNCH_REFUSED_TITLE.to_string(),
+                                description: Some(description.to_string()),
+                                action: None,
+                                cancel: None,
+                                lifetime: videorc_app_core::notices::NoticeLifetime::For(
+                                    Duration::from_secs(6),
+                                ),
+                                on_close: None,
+                            },
+                        ),
+                    ]);
+                }
+            });
             Ok(false)
         })
     }
@@ -388,14 +507,51 @@ impl Permissions {
 /// the watcher, and the restart.
 impl MediaAccessDeps for Permissions {
     fn get_status(&self, permission: MediaAccessPermission) -> Result<MediaAccessStatus, String> {
+        #[cfg(debug_assertions)]
+        if let Some(status) = self
+            .smoke
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .status(permission)
+        {
+            return Ok(status);
+        }
         platform::current().media_access(permission)
     }
 
     fn ask_for_access(&self, pane: MediaPane) -> PermissionFuture<'_, Result<bool, String>> {
+        #[cfg(debug_assertions)]
+        {
+            let mut ov = self.smoke.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(granted) = ov.prompt_result {
+                ov.prompt_request_count += 1;
+                let next = if granted {
+                    MediaAccessStatus::Granted
+                } else {
+                    MediaAccessStatus::Denied
+                };
+                match pane {
+                    MediaPane::Camera => ov.camera = Some(next),
+                    MediaPane::Microphone => ov.microphone = Some(next),
+                }
+                return Box::pin(async move { Ok(granted) });
+            }
+        }
         platform::current().ask_media_access(pane)
     }
 
     fn request_screen_access(&self) -> PermissionFuture<'_, Result<(), String>> {
+        #[cfg(debug_assertions)]
+        {
+            let mut ov = self.smoke.lock().unwrap_or_else(|p| p.into_inner());
+            if ov.screen.is_some() {
+                ov.screen_request_count += 1;
+                if ov.screen == Some(MediaAccessStatus::NotDetermined) {
+                    ov.screen = Some(MediaAccessStatus::Denied);
+                }
+                return Box::pin(async { Ok(()) });
+            }
+        }
         let requested = platform::current().request_screen_access();
         Box::pin(async move { requested })
     }

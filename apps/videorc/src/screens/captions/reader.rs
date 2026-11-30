@@ -257,6 +257,7 @@ pub fn show(cx: &mut App) {
 }
 
 pub struct CaptionsReader {
+    focus: gpui::FocusHandle,
     frame: CaptionsFrame,
     feed: Entity<CaptionsFeed>,
     pinned: bool,
@@ -274,6 +275,8 @@ impl CaptionsReader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let pinned =
             frame.always_on_top() && platform::current().set_keep_on_top(window, true).is_ok();
         frame.moved(window);
@@ -285,6 +288,7 @@ impl CaptionsReader {
         // Part of the show: the stream may capture it.
         let _ = HideFromStream::apply(window, WindowRole::Captions, false, cx);
         Self {
+            focus,
             _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             feed,
@@ -457,6 +461,7 @@ impl Render for CaptionsReader {
             }));
         div()
             .size_full()
+            .track_focus(&self.focus)
             .tab_root(cx)
             .child(WindowFrame::new().child(root))
     }

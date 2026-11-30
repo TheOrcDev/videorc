@@ -215,6 +215,7 @@ impl SettingsScreen {
                     state.settings.revision,
                     state.sources.devices_revision,
                     state.session.phase,
+                    videorc_app_core::studio::scenes_section::session_active(state),
                     state.connection_generation,
                     state.bootstrapped,
                     state
@@ -234,7 +235,7 @@ impl SettingsScreen {
                 // A new connection (or the first bootstrap) reads the
                 // backend's settings again: a read before it answers
                 // "not connected" (the overnight diagnostic, 11-26).
-                let connected_again = (next.6, next.7) != (previous.6, previous.7);
+                let connected_again = (next.7, next.8) != (previous.7, previous.8);
                 previous = next;
                 if entity
                     .update(cx, |this, cx| {
