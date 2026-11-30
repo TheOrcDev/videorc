@@ -1,11 +1,13 @@
 //! Images ⇧⌘G: Backgrounds, Banners and Takeovers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, ImageSource, ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Context, DragMoveEvent, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent, ObjectFit,
+    PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use serde::Deserialize;
@@ -58,6 +60,46 @@ use super::backgrounds::{
 use crate::app::shell::Shell;
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
+const BANNER_NAME_MAX_CHARS: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropEdge {
+    Before,
+    After,
+}
+
+#[derive(Clone)]
+struct BannerDrag {
+    id: String,
+    index: usize,
+    name: SharedString,
+}
+
+impl Render for BannerDrag {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(radius::CHIP))
+            .border_1()
+            .border_color(hsla(t.glass_float_rim))
+            .bg(hsla(t.glass_float))
+            .text_color(hsla(t.foreground))
+            .type_scale(text::META)
+            .child(self.name.clone())
+    }
+}
+
+struct InlineBannerRename {
+    id: String,
+    original_name: String,
+    input: Entity<InputState>,
+    ready: bool,
+    canceled: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadState {
@@ -128,6 +170,9 @@ pub struct ImagesPanel {
     rename_kind: RenameKind,
     rename_id: Option<String>,
     rename_input: Option<Entity<InputState>>,
+    inline_banner_rename: Option<InlineBannerRename>,
+    banner_focus: HashMap<String, FocusHandle>,
+    banner_drag: Option<(usize, usize)>,
     delete: DialogHandle,
     pending_delete: Option<PendingDelete>,
     deleting_banner: bool,
@@ -206,6 +251,9 @@ impl ImagesPanel {
             rename_kind: RenameKind::Banner,
             rename_id: None,
             rename_input: None,
+            inline_banner_rename: None,
+            banner_focus: HashMap::new(),
+            banner_drag: None,
             delete: DialogHandle::new(false),
             pending_delete: None,
             deleting_banner: false,
@@ -296,14 +344,18 @@ impl ImagesPanel {
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.connected {
             return;
         }
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
-        self.banners_state = LoadState::Loading;
-        self.takeovers_state = LoadState::Loading;
+        if self.banners_state != LoadState::Ready {
+            self.banners_state = LoadState::Loading;
+        }
+        if self.takeovers_state != LoadState::Ready {
+            self.takeovers_state = LoadState::Loading;
+        }
         cx.notify();
 
         let studio = self.studio.clone();
@@ -390,21 +442,37 @@ impl ImagesPanel {
         }
     }
 
+    fn banner_focus_handle(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.banner_focus
+            .entry(id.to_string())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn move_banner_to(&mut self, id: String, to: usize, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.banners.iter().map(|b| b.id.clone()).collect();
+        let Some(next_ids) = reorder_banner_ids(&ids, &id, to) else {
+            return;
+        };
+        if let Some(from) = self.banners.iter().position(|b| b.id == id) {
+            let clamped = to.min(self.banners.len().saturating_sub(1));
+            let moved = self.banners.remove(from);
+            self.banners.insert(clamped, moved);
+            cx.notify();
+        }
+        self.banner_request("banners.reorder", json!({ "ids": next_ids }), cx);
+    }
+
     fn move_banner(&mut self, id: String, earlier: bool, cx: &mut Context<Self>) {
-        let mut ids: Vec<String> = self.banners.iter().map(|b| b.id.clone()).collect();
-        let Some(from) = ids.iter().position(|entry| entry == &id) else {
+        let Some(from) = self.banners.iter().position(|entry| entry.id == id) else {
             return;
         };
         let to = if earlier {
             from.saturating_sub(1)
         } else {
-            (from + 1).min(ids.len().saturating_sub(1))
+            (from + 1).min(self.banners.len().saturating_sub(1))
         };
-        if from == to {
-            return;
-        }
-        ids.swap(from, to);
-        self.banner_request("banners.reorder", json!({ "ids": ids }), cx);
+        self.move_banner_to(id, to, cx);
     }
 
     fn move_takeover(&mut self, id: String, earlier: bool, cx: &mut Context<Self>) {
@@ -424,14 +492,113 @@ impl ImagesPanel {
         self.screens_request("screens.reorder", json!({ "screenIds": ids }), cx);
     }
 
-    fn open_rename_banner(&mut self, banner: &Banner, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_kind = RenameKind::Banner;
-        self.rename_id = Some(banner.id.clone());
-        let input = self.rename_input(window, cx);
-        input.update(cx, |input, cx| {
-            input.set_value(banner.name.clone(), window, cx);
+    /// Inline banner rename (`banners-section.tsx:381-405`, P613): Enter or
+    /// blur commits (trimmed, 1..=40 chars, unchanged ignored); Escape cancels.
+    fn start_inline_banner_rename(
+        &mut self,
+        banner: &Banner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let banner_id = banner.id.clone();
+        let original_name = banner.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(original_name.clone(), window, cx);
         });
-        self.rename.open(window, cx);
+        cx.subscribe_in(
+            &input,
+            window,
+            move |panel, input_entity, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let current = input_entity.read(cx).value().to_string();
+                    if current.chars().count() > BANNER_NAME_MAX_CHARS {
+                        let clamped: String = current.chars().take(BANNER_NAME_MAX_CHARS).collect();
+                        input_entity.update(cx, |state, cx| {
+                            state.set_value(clamped, window, cx);
+                        });
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    panel.commit_inline_banner_rename(true, window, cx);
+                }
+                InputEvent::Blur => {
+                    let should_commit = panel
+                        .inline_banner_rename
+                        .as_ref()
+                        .is_some_and(|r| r.id == banner_id && r.ready && !r.canceled);
+                    if should_commit {
+                        panel.commit_inline_banner_rename(false, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        self.banner_drag = None;
+        self.inline_banner_rename = Some(InlineBannerRename {
+            id: banner.id.clone(),
+            original_name,
+            input: input.clone(),
+            ready: false,
+            canceled: false,
+        });
+        let entity = cx.entity().downgrade();
+        let focus_id = banner.id.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |panel, cx| {
+                if let Some(inline) = panel.inline_banner_rename.as_mut()
+                    && inline.id == focus_id
+                {
+                    inline.ready = true;
+                    inline.input.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn commit_inline_banner_rename(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inline) = self.inline_banner_rename.take() else {
+            return;
+        };
+        if inline.canceled {
+            if restore_focus {
+                self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let draft = inline.input.read(cx).value().to_string();
+        if let Some(next) = normalize_banner_rename(&draft, &inline.original_name) {
+            if let Some(banner) = self.banners.iter_mut().find(|b| b.id == inline.id) {
+                banner.name = next.clone();
+            }
+            self.banner_request(
+                "banners.update",
+                json!({ "id": inline.id, "name": next }),
+                cx,
+            );
+        }
+        if restore_focus {
+            self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_inline_banner_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(inline) = self.inline_banner_rename.as_mut() {
+            inline.canceled = true;
+        }
+        if let Some(inline) = self.inline_banner_rename.take() {
+            self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_rename_takeover(
@@ -1565,15 +1732,15 @@ impl Render for ImagesPanel {
             .description_text(assets::BANNERS_DESCRIPTION)
             .action(banner_actions);
         #[cfg(debug_assertions)]
-        let (banners_for_view, banners_state_for_view): (&[Banner], LoadState) =
+        let (banners_for_view, banners_state_for_view): (Vec<Banner>, LoadState) =
             match smoke_seed.as_ref().and_then(|s| s.banners_mode.as_deref()) {
-                Some("loading") => (&[], LoadState::Loading),
-                Some("empty") => (&[], LoadState::Ready),
-                _ => (&self.banners, self.banners_state),
+                Some("loading") => (Vec::new(), LoadState::Loading),
+                Some("empty") => (Vec::new(), LoadState::Ready),
+                _ => (self.banners.clone(), self.banners_state),
             };
         #[cfg(not(debug_assertions))]
-        let (banners_for_view, banners_state_for_view): (&[Banner], LoadState) =
-            (&self.banners, self.banners_state);
+        let (banners_for_view, banners_state_for_view): (Vec<Banner>, LoadState) =
+            (self.banners.clone(), self.banners_state);
         if offline {
             // Alert already shown above.
         } else if !banners_for_view.is_empty() {
@@ -1581,114 +1748,244 @@ impl Render for ImagesPanel {
                 .iter()
                 .filter(|banner| banner.shown)
                 .count();
-            // Electron names the list for assistive tech only.
+            let total_banners = banners_for_view.len();
+            let ring = hsla(t.ring);
             let mut list = GroupedList::new();
             for (index, banner) in banners_for_view.iter().enumerate() {
                 let id = banner.id.clone();
                 let shown = banner.shown;
                 let first = index == 0;
-                let last = index + 1 == banners_for_view.len();
+                let last = index + 1 == total_banners;
                 let show_blocked = !shown && shown_count >= assets::BANNER_MAX_SHOWN;
+                let focus = self.banner_focus_handle(&id, cx);
+                let inline_input = self
+                    .inline_banner_rename
+                    .as_ref()
+                    .filter(|r| r.id == id)
+                    .map(|r| r.input.clone());
+                let is_renaming = inline_input.is_some();
+                let is_dragging = self.banner_drag.is_some_and(|(from, _)| from == index);
+                let drop_edge = self
+                    .banner_drag
+                    .and_then(|(from, to)| drop_edge_for(from, to, index));
 
-                // `BannerTile`'s menu: Show or Hide and Place on Scene, then
-                // Rename…, then the order, then Delete….
-                let mut show =
-                    KebabMenuItem::new("show", if shown { assets::HIDE } else { assets::SHOW }, {
+                let content: gpui::AnyElement = if let Some(input_state) = inline_input {
+                    let cancel_entity = entity.clone();
+                    let mut inline_row = div()
+                        .id(SharedString::from(format!("banner-inline-rename-{id}")))
+                        .flex()
+                        .w_full()
+                        .min_h(px(44.))
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        cancel_entity.update(cx, |panel, cx| {
+                                            panel.cancel_inline_banner_rename(window, cx);
+                                        });
+                                    }
+                                })
+                                .child(
+                                    Input::new(
+                                        SharedString::from(format!("banner-rename-input-{id}")),
+                                        &input_state,
+                                    )
+                                    .accessibility_label(format!("Rename {}", banner.name)),
+                                ),
+                        );
+                    if banner.kind == videorc_app_core::protocol::BannerKind::Html {
+                        inline_row = inline_row
+                            .child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    }
+                    if shown {
+                        inline_row = inline_row.child(Badge::new(assets::SHOWING));
+                    }
+                    inline_row.into_any_element()
+                } else {
+                    // `BannerTile`'s menu: Show or Hide and Place on Scene, then
+                    // Rename…, then the order, then Delete….
+                    let mut show = KebabMenuItem::new(
+                        "show",
+                        if shown { assets::HIDE } else { assets::SHOW },
+                        {
+                            let entity = entity.clone();
+                            let id = id.clone();
+                            move |_, cx| {
+                                entity.update(cx, |panel, cx| {
+                                    panel.toggle_banner(id.clone(), shown, cx)
+                                })
+                            }
+                        },
+                    )
+                    .group("use");
+                    if show_blocked {
+                        show = show
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_SHOWN_LIMIT_REASON);
+                    }
+                    let place = KebabMenuItem::new("place", assets::PLACE_ON_SCENE, {
                         let entity = entity.clone();
-                        let id = id.clone();
-                        move |_, cx| {
-                            entity
-                                .update(cx, |panel, cx| panel.toggle_banner(id.clone(), shown, cx))
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| panel.place_on_scene(window, cx))
                         }
                     })
                     .group("use");
-                if show_blocked {
-                    show = show
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_SHOWN_LIMIT_REASON);
-                }
-                let place = KebabMenuItem::new("place", assets::PLACE_ON_SCENE, {
-                    let entity = entity.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| panel.place_on_scene(window, cx))
+                    let rename = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
+                        let entity = entity.clone();
+                        let banner = banner.clone();
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| {
+                                panel.start_inline_banner_rename(&banner, window, cx)
+                            })
+                        }
+                    })
+                    .group("edit");
+                    let mut earlier = KebabMenuItem::new("move-earlier", assets::MOVE_EARLIER, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, cx| {
+                            entity.update(cx, |panel, cx| panel.move_banner(id.clone(), true, cx))
+                        }
+                    })
+                    .shortcut(MenuShortcut::Keys("alt-left"))
+                    .group("order");
+                    if first {
+                        earlier = earlier
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_ALREADY_FIRST);
                     }
-                })
-                .group("use");
-                let rename = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
-                    let entity = entity.clone();
-                    let banner = banner.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.open_rename_banner(&banner, window, cx)
-                        })
+                    let mut later = KebabMenuItem::new("move-later", assets::MOVE_LATER, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, cx| {
+                            entity.update(cx, |panel, cx| panel.move_banner(id.clone(), false, cx))
+                        }
+                    })
+                    .shortcut(MenuShortcut::Keys("alt-right"))
+                    .group("order");
+                    if last {
+                        later = later
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_ALREADY_LAST);
                     }
-                })
-                .group("edit");
-                let mut earlier = KebabMenuItem::new("move-earlier", assets::MOVE_EARLIER, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, cx| {
-                        entity.update(cx, |panel, cx| panel.move_banner(id.clone(), true, cx))
-                    }
-                })
-                .shortcut(MenuShortcut::Keys("alt-left"))
-                .group("order");
-                if first {
-                    earlier = earlier
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_ALREADY_FIRST);
-                }
-                let mut later = KebabMenuItem::new("move-later", assets::MOVE_LATER, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, cx| {
-                        entity.update(cx, |panel, cx| panel.move_banner(id.clone(), false, cx))
-                    }
-                })
-                .shortcut(MenuShortcut::Keys("alt-right"))
-                .group("order");
-                if last {
-                    later = later
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_ALREADY_LAST);
-                }
-                let delete = KebabMenuItem::new("delete", assets::DELETE_ELLIPSIS, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.ask_delete_banner(id.clone(), window, cx)
-                        })
-                    }
-                })
-                .destructive(true)
-                .group("delete");
+                    let delete = KebabMenuItem::new("delete", assets::DELETE_ELLIPSIS, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| {
+                                panel.ask_delete_banner(id.clone(), window, cx)
+                            })
+                        }
+                    })
+                    .destructive(true)
+                    .group("delete");
 
-                let mut row = ListRow::new(format!("banner-{}", banner.id), banner.name.clone())
-                    .grouped()
-                    .context(format!("{} × {}", banner.width, banner.height));
-                if banner.kind == videorc_app_core::protocol::BannerKind::Html {
-                    row = row.child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    let mut row =
+                        ListRow::new(format!("banner-{}", banner.id), banner.name.clone())
+                            .grouped()
+                            .context(format!("{} × {}", banner.width, banner.height));
+                    if banner.kind == videorc_app_core::protocol::BannerKind::Html {
+                        row = row
+                            .child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    }
+                    if shown {
+                        // `InUseChip label="Showing"`: the default Badge.
+                        row = row.child(Badge::new(assets::SHOWING));
+                    }
+                    row = row.child(
+                        KebabMenu::new(
+                            SharedString::from(format!("banner-actions-{id}")),
+                            vec![show, place, rename, earlier, later, delete],
+                        )
+                        .label(format!("Actions for {}", banner.name))
+                        .disabled(offline)
+                        .reveal(KebabReveal::Hover),
+                    );
+                    row.into_any_element()
+                };
+
+                let mut host = div()
+                    .id(SharedString::from(format!("banner-host-{id}")))
+                    .role(Role::ListItem)
+                    .aria_label(banner.name.clone())
+                    .relative()
+                    .group(KEBAB_HOST)
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .when(focus.is_focused(window) && !is_renaming, |el| {
+                        el.rounded(px(radius::ROW)).border_1().border_color(ring)
+                    })
+                    .when(is_dragging, |el| el.opacity(0.45))
+                    .child(content)
+                    .children(drop_edge.map(|edge| {
+                        let bar = div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(ring);
+                        match edge {
+                            DropEdge::Before => bar.top(px(-1.)),
+                            DropEdge::After => bar.bottom(px(-1.)),
+                        }
+                    }));
+
+                if !offline && !is_renaming {
+                    let drop_id = id.clone();
+                    let moved_id = id.clone();
+                    host = host
+                        .cursor_grab()
+                        .on_drag(
+                            BannerDrag {
+                                id: id.clone(),
+                                index,
+                                name: banner.name.clone().into(),
+                            },
+                            |drag: &BannerDrag, _, _, cx| cx.new(|_| drag.clone()),
+                        )
+                        .on_drag_move(cx.listener(
+                            move |panel, event: &DragMoveEvent<BannerDrag>, _, cx| {
+                                if event.bounds.contains(&event.event.position) {
+                                    let from = event.drag(cx).index;
+                                    if panel.banner_drag != Some((from, index)) {
+                                        panel.banner_drag = Some((from, index));
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(move |panel, drag: &BannerDrag, _, cx| {
+                            panel.banner_drag = None;
+                            cx.notify();
+                            if drag.id != drop_id {
+                                panel.move_banner_to(drag.id.clone(), index, cx);
+                            }
+                        }))
+                        .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, _, cx| {
+                            if panel.inline_banner_rename.is_some() {
+                                return;
+                            }
+                            let Some(step) = banner_move_step(event) else {
+                                return;
+                            };
+                            let target = index as isize + step;
+                            if target < 0 || target as usize >= total_banners {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            panel.move_banner_to(moved_id.clone(), target as usize, cx);
+                        }));
                 }
-                if shown {
-                    // `InUseChip label="Showing"`: the default Badge.
-                    row = row.child(Badge::new(assets::SHOWING));
-                }
-                row = row.child(
-                    KebabMenu::new(
-                        SharedString::from(format!("banner-actions-{id}")),
-                        vec![show, place, rename, earlier, later, delete],
-                    )
-                    .label(format!("Actions for {}", banner.name))
-                    .disabled(offline)
-                    .reveal(KebabReveal::Hover),
-                );
-                list = list.item(
-                    div()
-                        .id(SharedString::from(format!("banner-host-{id}")))
-                        .group(KEBAB_HOST)
-                        .child(row),
-                );
+
+                list = list.item(host);
             }
             // An HTML banner has no page host in this app yet: say so, never
             // a banner that shows and draws nothing.
@@ -2022,6 +2319,12 @@ impl Render for ImagesPanel {
 
         div()
             .id("images-page")
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && panel.inline_banner_rename.is_some() {
+                    cx.stop_propagation();
+                    panel.cancel_inline_banner_rename(window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -2059,5 +2362,99 @@ impl Render for ImagesPanel {
             .child(rename_dialog)
             .child(delete_dialog)
             .child(replace_dialog)
+    }
+}
+
+/// Computes the reordered banner id list when moving `id` to target index `to`
+/// (matching Electron's `moveTo` splice reorder). Returns `None` if `id` is
+/// missing or already at `to`.
+fn reorder_banner_ids(ids: &[String], id: &str, to: usize) -> Option<Vec<String>> {
+    let from = ids.iter().position(|entry| entry == id)?;
+    let target = to.min(ids.len().saturating_sub(1));
+    if from == target {
+        return None;
+    }
+    let mut next = ids.to_vec();
+    let moved = next.remove(from);
+    next.insert(target, moved);
+    Some(next)
+}
+
+/// Normalizes an inline banner rename draft: trims, clamps to
+/// `BANNER_NAME_MAX_CHARS`, and returns `None` when empty or unchanged.
+fn normalize_banner_rename(draft: &str, original: &str) -> Option<String> {
+    let trimmed: String = draft.trim().chars().take(BANNER_NAME_MAX_CHARS).collect();
+    if trimmed.is_empty() || trimmed == original {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Returns the drop-indicator edge on `index` when dragging from `from` over `to`.
+fn drop_edge_for(from: usize, to: usize, index: usize) -> Option<DropEdge> {
+    if from == to || index != to {
+        return None;
+    }
+    Some(if from < to {
+        DropEdge::After
+    } else {
+        DropEdge::Before
+    })
+}
+
+/// `⌥←` / `⌥→` (`Alt+Left` / `Alt+Right`) keyboard reorder step on banner rows.
+fn banner_move_step(event: &KeyDownEvent) -> Option<isize> {
+    let mods = event.keystroke.modifiers;
+    if !mods.alt || mods.control || mods.platform || mods.shift {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "left" => Some(-1),
+        "right" => Some(1),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_banner_ids_moves_forward_and_backward() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            reorder_banner_ids(&ids, "a", 2),
+            Some(vec!["b".into(), "c".into(), "a".into(), "d".into()])
+        );
+        assert_eq!(
+            reorder_banner_ids(&ids, "d", 1),
+            Some(vec!["a".into(), "d".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(reorder_banner_ids(&ids, "b", 1), None);
+        assert_eq!(reorder_banner_ids(&ids, "missing", 0), None);
+    }
+
+    #[test]
+    fn normalize_banner_rename_trims_rejects_empty_unchanged_and_clamps() {
+        assert_eq!(normalize_banner_rename("   ", "Banner 1"), None);
+        assert_eq!(normalize_banner_rename("  Banner 1  ", "Banner 1"), None);
+        assert_eq!(
+            normalize_banner_rename("  Lower Third  ", "Banner 1"),
+            Some("Lower Third".into())
+        );
+        let long = "x".repeat(60);
+        assert_eq!(
+            normalize_banner_rename(&long, "Banner 1"),
+            Some("x".repeat(BANNER_NAME_MAX_CHARS))
+        );
+    }
+
+    #[test]
+    fn drop_edge_places_bar_before_or_after_target_row() {
+        assert_eq!(drop_edge_for(0, 2, 2), Some(DropEdge::After));
+        assert_eq!(drop_edge_for(2, 0, 0), Some(DropEdge::Before));
+        assert_eq!(drop_edge_for(1, 1, 1), None);
+        assert_eq!(drop_edge_for(0, 2, 1), None);
     }
 }
