@@ -65,8 +65,14 @@ function centre(box) {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
 }
 
-function seHandle(box) {
-  return { x: box.x + box.width, y: box.y + box.height }
+/** Matches `crates/videorc-app-core/src/editor/stage.rs` `stage_handle_offset`. */
+export function stageHandleOffset(box) {
+  return box.width < 24 || box.height < 24 ? 12 : 0
+}
+
+export function seHandle(box) {
+  const offset = stageHandleOffset(box)
+  return { x: box.x + box.width + offset, y: box.y + box.height + offset }
 }
 
 /** CDP mouse modifier bit → ui-driver modifiers list. */
@@ -131,9 +137,17 @@ export async function runGpuiFreeformEditor({
       height: around.height - STAGE_GUTTER_PX * 2
     }
   }
-  const measureCanvas = async () => {
-    for (let attempt = 0; attempt < 4; attempt++) {
+  const measureCanvas = async (expectedOrientation) => {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const box = await readCanvas()
+      if (expectedOrientation === 'portrait' && !(box.height > box.width)) {
+        await sleep(150)
+        continue
+      }
+      if (expectedOrientation === 'landscape' && !(box.width > box.height)) {
+        await sleep(150)
+        continue
+      }
       const bounds = (await command('main-window-id')).bounds
       const viewport = bounds && { y: 40, height: bounds.height - 80 }
       assert.ok(viewport, 'Scene viewport has no bounds')
@@ -147,7 +161,7 @@ export async function runGpuiFreeformEditor({
     }
     throw new Error('Freeform canvas did not scroll fully into the Scene viewport')
   }
-  let canvas = await measureCanvas()
+  let canvas = await measureCanvas('landscape')
   assert.ok(canvas.width > 40 && canvas.height > 40, `canvas too small: ${JSON.stringify(canvas)}`)
 
   report.display = { width: stageBounds.width, height: stageBounds.height, dpr: 1, app: 'gpui' }
@@ -178,7 +192,7 @@ export async function runGpuiFreeformEditor({
     await sleep(300)
     await patchSourceTransform(backend, timeoutMs, BASE_SOURCE_ID, seedTransform, setScene)
     await sleep(200)
-    canvas = await measureCanvas()
+    canvas = await measureCanvas(orientation)
     report.gpui[orientation] = {
       canvas,
       working: (await command('studio-scenes-state')).working
@@ -186,6 +200,7 @@ export async function runGpuiFreeformEditor({
 
     for (let index = 0; index < 4; index++) {
       await gpuiGesture({
+        command,
         ui,
         backend,
         timeoutMs,
@@ -197,6 +212,7 @@ export async function runGpuiFreeformEditor({
         delayMs: index % 2 ? 50 : 250
       })
       await gpuiGesture({
+        command,
         ui,
         backend,
         timeoutMs,
@@ -209,6 +225,7 @@ export async function runGpuiFreeformEditor({
       })
     }
     await gpuiGesture({
+      command,
       ui,
       backend,
       timeoutMs,
@@ -221,6 +238,7 @@ export async function runGpuiFreeformEditor({
       cancellation: 'escape'
     })
     await gpuiGesture({
+      command,
       ui,
       backend,
       timeoutMs,
@@ -233,6 +251,7 @@ export async function runGpuiFreeformEditor({
       noop: true
     })
     await gpuiGesture({
+      command,
       ui,
       backend,
       timeoutMs,
@@ -277,7 +296,19 @@ async function patchSourceTransform(backend, timeoutMs, sourceId, transform, set
   await setScene({ ...scene, sources })
 }
 
+async function waitStageReady(command, timeoutMs = 3000) {
+  if (!command) return
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const stageState = await command('scene-stage-state')
+    const entry = stageState?.entries?.find((candidate) => candidate.id === BASE_SOURCE_ID)
+    if (stageState?.phase === 'idle' && (!entry || entry.editable === true)) return
+    await sleep(50)
+  }
+}
+
 async function gpuiGesture({
+  command,
   ui,
   backend,
   timeoutMs,
@@ -291,6 +322,7 @@ async function gpuiGesture({
   noop = false,
   modifiers = 0
 }) {
+  await waitStageReady(command)
   const scene = await request(backend, timeoutMs, 'scene.get')
   const source = scene.sources.find((candidate) => candidate.id === BASE_SOURCE_ID)
   assert.ok(source, `Missing ${BASE_SOURCE_ID}`)
@@ -323,15 +355,42 @@ async function gpuiGesture({
   }
 
   await sleep(delayMs + 200)
+  // Wait for any in-flight StageEdits commit (including an already-spawned
+  // commit_source_transform whose draft was invalidated by a trailing layout
+  // flush) to land in backend `scene.get` + `compositor.status` before
+  // evaluating. A genuinely dropped/missed gesture still times out and fails.
+  const readAccepted = async () => {
+    const [accepted, status] = await Promise.all([
+      request(backend, timeoutMs, 'scene.get'),
+      request(backend, timeoutMs, 'compositor.status')
+    ])
+    const transform = accepted.sources.find(
+      (candidate) => candidate.id === BASE_SOURCE_ID
+    )?.transform
+    const acceptedRect = transform && {
+      x: canvas.x + transform.x * canvas.width,
+      y: canvas.y + transform.y * canvas.height,
+      width: transform.width * canvas.width,
+      height: transform.height * canvas.height
+    }
+    return { status, acceptedRect }
+  }
 
-  const accepted = await request(backend, timeoutMs, 'scene.get')
-  const status = await request(backend, timeoutMs, 'compositor.status')
-  const transform = accepted.sources.find((candidate) => candidate.id === BASE_SOURCE_ID)?.transform
-  const acceptedRect = transform && {
-    x: canvas.x + transform.x * canvas.width,
-    y: canvas.y + transform.y * canvas.height,
-    width: transform.width * canvas.width,
-    height: transform.height * canvas.height
+  let { status, acceptedRect } = await readAccepted()
+  if (!cancellation && !noop) {
+    const settleDeadline = Date.now() + 2500
+    while (
+      Date.now() < settleDeadline &&
+      !(
+        status.sceneRevision > before.sceneRevision &&
+        validBox(acceptedRect) &&
+        rectError(acceptedRect, beforeRect) >= 0.5
+      )
+    ) {
+      await sleep(50)
+      ;({ status, acceptedRect } = await readAccepted())
+    }
+    await waitStageReady(command)
   }
   const data = {
     orientation,
