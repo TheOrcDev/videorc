@@ -9,6 +9,7 @@ use videorc_kit::{
     empty::Empty,
     input::Input,
     kebab_menu::{KebabMenuItem, kebab_menu},
+    label::static_text_with_id,
     list_row::{GroupedList, ListRow},
     slider::Slider,
     theme::{self, TypeScale, hsla},
@@ -102,10 +103,17 @@ impl Player {
             self.status.duration_ms as f64,
         ) {
             self.seek(ms);
+            cx.notify();
         } else {
             match action {
-                p::PlayerKeyAction::Toggle => self.toggle(),
-                p::PlayerKeyAction::Mute => self.mute(),
+                p::PlayerKeyAction::Toggle => {
+                    self.toggle();
+                    cx.notify();
+                }
+                p::PlayerKeyAction::Mute => {
+                    self.mute();
+                    cx.notify();
+                }
                 _ => {}
             }
         }
@@ -222,9 +230,15 @@ impl Render for Player {
                     } else {
                         p::LOADING_RECORDING
                     })
-                    .on_click(cx.listener(|this, _, _, _| this.toggle())),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle();
+                        cx.notify();
+                    })),
             )
-            .child(view.position_text)
+            .child(static_text_with_id(
+                "player-position-time",
+                view.position_text,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -242,12 +256,18 @@ impl Render for Player {
                     )
                     .child(self.pins(view.pins, cx, t.foreground)),
             )
-            .child(view.duration_text)
+            .child(static_text_with_id(
+                "player-duration-time",
+                view.duration_text,
+            ))
             .child(
                 Button::new("player-mute")
                     .label(view.mute_label)
                     .disabled(!view.ready)
-                    .on_click(cx.listener(|this, _, _, _| this.mute())),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mute();
+                        cx.notify();
+                    })),
             );
         if view.retry {
             controls = controls.child(
@@ -276,20 +296,43 @@ impl Render for Player {
                 if row.editing {
                     line = line
                         .child(
-                            Input::new("marker-title", &self.input)
-                                .accessibility_label(copy::MARKER_TITLE_LABEL),
+                            div()
+                                .w(px(180.))
+                                .on_action(cx.listener(
+                                    |this, _: &gpui_base::actions::Confirm, window, cx| {
+                                        this.rename_marker(window, cx);
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                                .on_action(cx.listener(
+                                    |this, _: &gpui_base::actions::Cancel, window, cx| {
+                                        if let Some(markers) = this.markers.as_mut() {
+                                            markers.editing = None;
+                                        }
+                                        this.focus.focus(window, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(
+                                    Input::new("marker-title", &self.input)
+                                        .accessibility_label(copy::MARKER_TITLE_LABEL),
+                                ),
                         )
                         .child(
                             Button::new("marker-save")
                                 .label(copy::SAVE)
                                 .disabled(!view.save_enabled)
-                                .on_click(cx.listener(|this, _, _, cx| this.rename_marker(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.rename_marker(window, cx)
+                                })),
                         )
                         .child(Button::new("marker-cancel").label(copy::CANCEL).on_click(
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 if let Some(markers) = this.markers.as_mut() {
                                     markers.editing = None;
                                 }
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }),
                         ));
@@ -312,8 +355,8 @@ impl Render for Player {
                                 .label(copy::DELETE)
                                 .accessibility_label(row.delete_label)
                                 .disabled(!view.actions_enabled || deleting)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_marker(&delete, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_marker(&delete, window, cx)
                                 })),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| this.select_marker(&id, cx)));
@@ -329,9 +372,15 @@ impl Render for Player {
             }
             if view.empty {
                 body = body.child(
-                    Empty::new()
-                        .title(copy::NO_MARKERS_TITLE)
-                        .description(copy::NO_MARKERS_DESCRIPTION),
+                    div()
+                        .id("markers-empty")
+                        .role(gpui::Role::Group)
+                        .aria_label(copy::NO_MARKERS_TITLE)
+                        .child(
+                            Empty::new()
+                                .title(copy::NO_MARKERS_TITLE)
+                                .description(copy::NO_MARKERS_DESCRIPTION),
+                        ),
                 );
             }
             if let Some((title, detail)) = view.failure {

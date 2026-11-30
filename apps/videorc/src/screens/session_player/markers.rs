@@ -8,6 +8,34 @@ impl Player {
         let Some(markers) = self.markers.as_mut() else {
             return;
         };
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self.smoke_seed.as_ref() {
+            markers.loading = false;
+            markers.failure = None;
+            if more {
+                if markers.cursor.is_some() {
+                    markers.cursor = None;
+                    if !markers.markers.iter().any(|row| row.id == "smoke-m-more") {
+                        markers.markers.push(SessionMarker {
+                            id: "smoke-m-more".into(),
+                            session_id: markers.session_id.clone(),
+                            at_seconds: 95.0,
+                            label: Some("Outro".into()),
+                            source: "manual".into(),
+                            created_at: String::new(),
+                            revision: 1,
+                        });
+                    }
+                }
+            } else if !seed.markers_empty
+                && let Some(rows) = &seed.markers
+            {
+                markers.markers = rows.clone();
+                markers.cursor = seed.markers_has_more.then(|| "smoke-next".into());
+            }
+            cx.notify();
+            return;
+        }
         if more && markers.loading {
             return;
         }
@@ -64,7 +92,7 @@ impl Player {
         });
         cx.notify();
     }
-    pub(super) fn rename_marker(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rename_marker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(markers) = self.markers.as_mut() else {
             return;
         };
@@ -74,8 +102,18 @@ impl Player {
         let Some(id) = markers.editing.clone() else {
             return;
         };
-        let session = markers.session_id.clone();
         let draft = markers.draft.trim().to_owned();
+        #[cfg(debug_assertions)]
+        if self.smoke_seed.is_some() {
+            if let Some(row) = markers.markers.iter_mut().find(|row| row.id == id) {
+                row.label = (!draft.is_empty()).then_some(draft);
+            }
+            markers.editing = None;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let session = markers.session_id.clone();
         let core = self.core.clone();
         let epoch = self.marker_epoch;
         markers.pending = true;
@@ -83,16 +121,19 @@ impl Player {
             core.rename_marker(&session, &id, (!draft.is_empty()).then_some(draft.as_str()))
                 .await
         });
-        cx.spawn(async move |entity, cx| {
+        cx.spawn_in(window, async move |entity, cx| {
             let result = job.await;
-            let _ = entity.update(cx, |this, cx| {
+            let _ = entity.update_in(cx, |this, window, cx| {
                 if epoch != this.marker_epoch {
                     return;
                 }
                 if let Some(markers) = this.markers.as_mut() {
                     markers.pending = false;
                     match result {
-                        Ok(Ok(())) => markers.editing = None,
+                        Ok(Ok(())) => {
+                            markers.editing = None;
+                            this.focus.focus(window, cx);
+                        }
                         Ok(Err(error)) => {
                             this.error = Some(format!(
                                 "{}: {}",
@@ -109,7 +150,7 @@ impl Player {
         })
         .detach();
     }
-    pub(super) fn remove_marker(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn remove_marker(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(markers) = self.markers.as_mut() else {
             return;
         };
@@ -119,6 +160,7 @@ impl Player {
         let Some(marker) = markers.hide(id) else {
             return;
         };
+        self.focus.focus(window, cx);
         let session = markers.session_id.clone();
         let epoch = self.marker_epoch;
         let gate = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -161,8 +203,23 @@ impl Player {
         )));
         let core = self.core.clone();
         let runtime = self.runtime.clone();
+        #[cfg(debug_assertions)]
+        let seeded = self.smoke_seed.is_some();
         let flush: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |cx| {
             if gate.replace(true) {
+                return;
+            }
+            #[cfg(debug_assertions)]
+            if seeded {
+                let id = marker.id.clone();
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.deleting.remove(&id);
+                        this.delete_flushes.remove(&id);
+                        cx.notify();
+                    });
+                });
                 return;
             }
             let target = marker.id.clone();

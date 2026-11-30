@@ -42,6 +42,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::field::{Field, FieldError, FieldGroup};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
@@ -336,6 +337,8 @@ pub struct OutputPanel {
     #[allow(dead_code)]
     shell: Option<WeakEntity<Shell>>,
     facts_ticket: u64,
+    #[cfg(debug_assertions)]
+    smoke_cloud_clips: Option<cloud_clips::SmokeCloudClipsSeed>,
 }
 
 /// The open room's show: cloud Clips replaces the native section while it
@@ -410,6 +413,30 @@ impl OutputPanel {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        {
+            let mut seed_rx = studio.smoke_library_cloud();
+            cx.spawn(async move |this, cx| {
+                while seed_rx.changed().await.is_ok() {
+                    let seed = seed_rx
+                        .borrow_and_update()
+                        .as_ref()
+                        .and_then(|s| s.cloud_clips.clone());
+                    if this
+                        .update(cx, |panel, cx| {
+                            panel.apply_smoke_cloud_clips(seed, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_cloud_clips =
+            studio.smoke_library_cloud_now().and_then(|s| s.cloud_clips);
         let mut panel = Self {
             studio,
             runtime,
@@ -429,7 +456,13 @@ impl OutputPanel {
             check_error: None,
             shell: None,
             facts_ticket: 0,
+            #[cfg(debug_assertions)]
+            smoke_cloud_clips: None,
         };
+        #[cfg(debug_assertions)]
+        if initial_smoke_cloud_clips.is_some() {
+            panel.apply_smoke_cloud_clips(initial_smoke_cloud_clips, cx);
+        }
         panel.refresh_encoder(cx);
         panel
     }
@@ -513,11 +546,40 @@ impl OutputPanel {
         .detach();
     }
 
+    #[cfg(debug_assertions)]
+    fn apply_smoke_cloud_clips(
+        &mut self,
+        seed: Option<cloud_clips::SmokeCloudClipsSeed>,
+        cx: &mut Context<Self>,
+    ) {
+        self.smoke_cloud_clips = seed.clone();
+        if let Some(seed) = seed {
+            self.cloud = CloudClips {
+                show_id: Some(seed.show_id),
+                status: seed.status,
+                jobs: seed.jobs,
+                orientation: self.cloud.orientation,
+                busy: false,
+                error: seed.error,
+                reading: false,
+            };
+            cx.notify();
+        } else {
+            self.cloud = CloudClips::default();
+            self.follow_room(cx);
+            cx.notify();
+        }
+    }
+
     // ── Cloud Clips (P666–P668) ──────────────────────────────────────────
 
     /// A new room (or none) starts the section over, as Electron keys it
     /// by the show.
     fn follow_room(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_cloud_clips.is_some() {
+            return;
+        }
         let show = open_room_show(&self.studio);
         if show != self.cloud.show_id {
             self.cloud = CloudClips {
@@ -530,6 +592,10 @@ impl OutputPanel {
     }
 
     fn read_cloud_clips(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_cloud_clips.is_some() {
+            return;
+        }
         let Some(show_id) = self.cloud.show_id.clone() else {
             return;
         };
@@ -605,6 +671,26 @@ impl OutputPanel {
     }
 
     fn enable_cloud_clips(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_cloud_clips.is_some() {
+            self.cloud.error = None;
+            self.cloud.status = Some(CloudClipsStatus {
+                available: true,
+                enabled: true,
+                generation: Some("smoke-gen-1".into()),
+                state: "ready".into(),
+                reason: format!(
+                    "Cloud Clips active ({}).",
+                    if self.cloud.orientation == Orientation::Vertical {
+                        cloud_clips::copy::VERTICAL
+                    } else {
+                        cloud_clips::copy::HORIZONTAL
+                    }
+                ),
+            });
+            cx.notify();
+            return;
+        }
         let orientation = self.cloud.orientation;
         self.cloud_act(
             move |studio, show| async move {
@@ -618,6 +704,19 @@ impl OutputPanel {
     }
 
     fn disable_cloud_clips(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_cloud_clips.is_some() {
+            self.cloud.error = None;
+            self.cloud.status = Some(CloudClipsStatus {
+                available: true,
+                enabled: false,
+                generation: None,
+                state: "off".into(),
+                reason: "Cloud Clips is ready to enable for this room.".into(),
+            });
+            cx.notify();
+            return;
+        }
         let Some(generation) =
             cloud_clips::disable_generation(self.cloud.status.as_ref()).map(str::to_string)
         else {
@@ -641,6 +740,29 @@ impl OutputPanel {
         marker_id: String,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(debug_assertions)]
+        if self.smoke_cloud_clips.is_some() {
+            self.cloud.error = None;
+            match action {
+                JobAction::Cancel => {
+                    if let Some(job) = self.cloud.jobs.iter_mut().find(|job| job.id == job_id) {
+                        job.state = "cancelled".into();
+                        job.reason = "Clip cancelled.".into();
+                    }
+                }
+                JobAction::Retry => {
+                    if let Some(job) = self.cloud.jobs.iter_mut().find(|job| job.id == job_id) {
+                        job.state = "downloading".into();
+                        job.reason = "Retrying clip save.".into();
+                    }
+                }
+                JobAction::Discard => {
+                    self.cloud.jobs.retain(|job| job.id != job_id);
+                }
+            }
+            cx.notify();
+            return;
+        }
         let generation = self
             .cloud
             .status
@@ -1608,12 +1730,12 @@ impl OutputPanel {
         let status = state.status.as_ref();
         let connected = self.model.connected;
         // `text-sm` (14 / 20) body copy; the costs line is `text-xs`.
-        let body_text = |words: String, color: videorc_kit::tokens::Color| {
+        let body_text = |id: &'static str, words: String, color: videorc_kit::tokens::Color| {
             div()
                 .text_size(px(14.))
                 .line_height(px(20.))
                 .text_color(hsla(color))
-                .child(words)
+                .child(static_text_with_id(id, words))
         };
         let entity = cx.entity();
         let orientation = ToggleGroup::new("output-cloud-clips-orientation")
@@ -1658,6 +1780,7 @@ impl OutputPanel {
         // The section's own children, 12 px apart (`PanelSection`'s content).
         let mut body: Vec<AnyElement> = vec![
             body_text(
+                "output-cloud-clips-status",
                 cloud_clips::status_line(status).to_string(),
                 t.muted_foreground,
             )
@@ -1665,11 +1788,16 @@ impl OutputPanel {
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(copy::COSTS)
+                .child(static_text_with_id("output-cloud-clips-costs", copy::COSTS))
                 .into_any_element(),
             orientation.into_any_element(),
             buttons.into_any_element(),
-            body_text(copy::HOW_TO_SAVE.to_string(), t.muted_foreground).into_any_element(),
+            body_text(
+                "output-cloud-clips-how",
+                copy::HOW_TO_SAVE.to_string(),
+                t.muted_foreground,
+            )
+            .into_any_element(),
         ];
         if let Some(error) = &state.error {
             body.push(
@@ -1702,13 +1830,13 @@ impl OutputPanel {
                 );
             }
             body.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(body_text(row.text, t.foreground))
-                    .child(actions)
-                    .into_any_element(),
+                Alert::new(SharedString::from(format!(
+                    "output-cloud-clip-alert-{}",
+                    row.id
+                )))
+                .title(row.text)
+                .action(actions)
+                .into_any_element(),
             );
         }
         PanelSection::new("output-cloud-clips")

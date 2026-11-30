@@ -17,6 +17,7 @@ use videorc_kit::{
     alert::{Alert, AlertVariant},
     button::{Button, ButtonSize, ButtonVariant},
     dialog::{Dialog, DialogSize},
+    label::static_text_with_id,
     list_row::{GroupedList, ListRow},
 };
 
@@ -63,6 +64,20 @@ impl LibraryScreen {
     /// The show's Clips status and its marks, together (`useEffect` on
     /// `refresh`).
     fn read_markers(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self
+            .smoke_cloud_seed
+            .as_ref()
+            .and_then(|s| s.cloud_markers.clone())
+            && let Some(state) = self.markers.as_mut()
+        {
+            state.clips = seed.clips;
+            state.marks = seed.marks;
+            state.failure = seed.failure;
+            state.pending = false;
+            cx.notify();
+            return;
+        }
         let online = self.core.data().online;
         let Some(state) = self.markers.as_mut() else {
             return;
@@ -150,6 +165,23 @@ impl LibraryScreen {
         else {
             return;
         };
+        #[cfg(debug_assertions)]
+        if self
+            .smoke_cloud_seed
+            .as_ref()
+            .and_then(|s| s.cloud_markers.as_ref())
+            .is_some()
+        {
+            state.failure = None;
+            if let Some(marks) = state.marks.as_mut()
+                && let Some(mark) = marks.iter_mut().find(|mark| mark.id == marker_id)
+                && mark.target.take_ids.is_empty()
+            {
+                mark.target.take_ids.push("saved-clip".into());
+            }
+            cx.notify();
+            return;
+        }
         state.pending = true;
         state.failure = None;
         let show = state.show_id.clone();
@@ -180,6 +212,22 @@ impl LibraryScreen {
             return;
         };
         if state.pending {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self
+            .smoke_cloud_seed
+            .as_mut()
+            .and_then(|s| s.cloud_markers.as_mut())
+        {
+            if let Some(marks) = seed.marks.as_mut() {
+                marks.retain(|mark| mark.id != marker_id);
+            }
+            if let Some(marks) = state.marks.as_mut() {
+                marks.retain(|mark| mark.id != marker_id);
+            }
+            state.failure = None;
+            cx.notify();
             return;
         }
         state.pending = true;
@@ -215,7 +263,7 @@ impl LibraryScreen {
             );
         }
         body = body.child(
-            div().child(
+            div().flex().justify_start().child(
                 Button::new("cloud-markers-refresh")
                     .label(REFRESH)
                     .variant(ButtonVariant::Outline)
@@ -225,8 +273,10 @@ impl LibraryScreen {
         );
         let save_ready = m::save_generation(state.pending, state.clips.as_ref()).is_some();
         body = match &state.marks {
-            None => body.child(LOADING),
-            Some(marks) if marks.is_empty() => body.child(EMPTY),
+            None => body.child(static_text_with_id("cloud-markers-loading", LOADING)),
+            Some(marks) if marks.is_empty() => {
+                body.child(static_text_with_id("cloud-markers-empty", EMPTY))
+            }
             Some(marks) => {
                 let mut list = GroupedList::new().label(LIST_LABEL);
                 for mark in marks {

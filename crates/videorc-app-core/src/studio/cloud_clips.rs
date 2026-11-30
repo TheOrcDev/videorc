@@ -309,6 +309,141 @@ impl<B: StudioBackend> Studio<B> {
             .await
             .map(drop)
     }
+
+    /// Debug-only watch channel for Library player/Cloud/Cloud Clips parity proofs
+    /// (`studio-library-cloud-parity-seed`, `P1352`-`P1377`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_library_cloud(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<SmokeLibraryCloudSeed>> {
+        self.smoke_library_cloud_tx.subscribe()
+    }
+
+    /// Debug-only current parity seed snapshot.
+    #[cfg(debug_assertions)]
+    pub fn smoke_library_cloud_now(&self) -> Option<SmokeLibraryCloudSeed> {
+        self.smoke_library_cloud_tx.borrow().clone()
+    }
+
+    /// Debug-only seam (`studio-library-cloud-parity-seed`): seeds or clears
+    /// Library player, Library Cloud (recordings/markers/ISO/archive), and
+    /// Output Cloud Clips state locally without real cloud traffic.
+    #[cfg(debug_assertions)]
+    pub fn seed_library_cloud_for_smoke(&self, seed: SmokeLibraryCloudSeed) {
+        if seed.clear {
+            self.smoke_library_cloud_tx.send_replace(None);
+        } else {
+            self.smoke_library_cloud_tx.send_replace(Some(seed));
+        }
+    }
+}
+
+/// Debug-only player seed for `P1352`-`P1361`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokePlayerSeed {
+    pub ready: Option<bool>,
+    pub duration_ms: Option<u64>,
+    pub position_ms: Option<u64>,
+    pub playing: Option<bool>,
+    pub muted: Option<bool>,
+    pub error: Option<String>,
+    pub markers: Option<Vec<crate::library::markers::SessionMarker>>,
+    pub markers_has_more: bool,
+    pub markers_error: Option<String>,
+    pub markers_empty: bool,
+}
+
+/// Debug-only Cloud markers seed for `P1362`-`P1363`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeCloudMarkersSeed {
+    pub show_id: String,
+    pub marks: Option<Vec<crate::library::cloud_markers::CloudMarker>>,
+    pub clips: Option<CloudClipsStatus>,
+    pub failure: Option<String>,
+}
+
+/// Debug-only per-file ISO row seed for `P1371`-`P1372`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeIsoFileSeed {
+    pub entry_id: String,
+    pub title: String,
+    pub context: String,
+    pub bytes: Option<f64>,
+    pub partial: bool,
+    pub overlap: bool,
+    pub layout_unknown: bool,
+    pub status_label: Option<String>,
+    pub status_tone: Option<String>,
+    pub local_session_id: Option<String>,
+    pub unavailable: Option<String>,
+}
+
+/// Debug-only ISO take seed for `P1371`-`P1372`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeIsoTakeSeed {
+    pub take_id: String,
+    pub running: bool,
+    pub job_id: Option<String>,
+    pub action_label: Option<String>,
+    pub rows: Option<Vec<SmokeIsoFileSeed>>,
+}
+
+/// Debug-only Local program archive seed for `P1373`-`P1374`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeArchiveSeed {
+    pub show_id: String,
+    pub available: bool,
+    pub reason: String,
+    pub jobs: Vec<crate::library::cloud_archive::CloudArchiveView>,
+    pub error: Option<String>,
+}
+
+/// Debug-only Library Cloud tab seed for `P1362`-`P1374`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeCloudLibrarySeed {
+    pub signed_in: Option<bool>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub recordings: Option<Vec<crate::library::cloud::CloudRecordingItem>>,
+    pub downloads: Vec<crate::library::cloud::CloudRecordingDownloadEvent>,
+    pub active_show_id: Option<String>,
+    pub cloud_markers: Option<SmokeCloudMarkersSeed>,
+    pub iso_takes: Vec<SmokeIsoTakeSeed>,
+    pub archive: Option<SmokeArchiveSeed>,
+}
+
+/// Debug-only Output Cloud Clips seed for `P1375`-`P1377`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeCloudClipsSeed {
+    pub show_id: String,
+    pub status: Option<CloudClipsStatus>,
+    pub jobs: Vec<CloudClipJob>,
+    pub error: Option<String>,
+}
+
+/// Debug-only parity seed (`studio-library-cloud-parity-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeLibraryCloudSeed {
+    pub clear: bool,
+    pub player: Option<SmokePlayerSeed>,
+    pub cloud: Option<SmokeCloudLibrarySeed>,
+    pub cloud_clips: Option<SmokeCloudClipsSeed>,
 }
 
 #[cfg(test)]
