@@ -353,6 +353,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-library-cloud-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Avatar onboarding (`P1077`-`P1093`)
+    // and Alive creator (`P1133`-`P1149`) states with zero cloud AI spend. Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

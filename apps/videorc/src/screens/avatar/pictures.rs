@@ -14,6 +14,11 @@ const ASSET_PREFIX: &str = "videorc-asset://buddy/";
 
 const GOLEM: &[u8] =
     include_bytes!("../../../../desktop/src/renderer/src/assets/buddy/default/idle.webp");
+
+#[cfg(debug_assertions)]
+pub(super) fn default_idle_bytes() -> &'static [u8] {
+    GOLEM
+}
 const ORC: &[u8] =
     include_bytes!("../../../../desktop/src/renderer/src/assets/buddy/official/orc/idle.webp");
 const GOBLIN: &[u8] =

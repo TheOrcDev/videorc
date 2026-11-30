@@ -149,8 +149,8 @@ pub(super) struct LookUi {
     /// The elapsed clock runs while a look is drawn.
     clock: bool,
     /// The draft's pictures, read again when one is redrawn.
-    draft_pictures: BTreeMap<String, Arc<Image>>,
-    draft_key: Option<String>,
+    pub(super) draft_pictures: BTreeMap<String, Arc<Image>>,
+    pub(super) draft_key: Option<String>,
     remove: Option<PackRow>,
     remove_handle: DialogHandle,
     remove_want_open: bool,
@@ -207,6 +207,10 @@ impl AvatarScreen {
 
     /// `cohost.avatar.draft.get`: a fresh window picks up a draft or a job.
     pub(super) fn refresh_look(&self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            return;
+        }
         let backend = self.studio.backend().clone();
         let read = self.runtime.spawn(async move {
             backend

@@ -513,6 +513,21 @@ pub struct CaptureExclusionAnswer {
     pub message: Option<String>,
 }
 
+/// Debug-only parity seed (`studio-avatar-parity-seed`) for Avatar onboarding
+/// (`P1077`-`P1093`) and Alive creator (`P1133`-`P1149`) with zero AI spend.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeAvatarParitySeed {
+    pub clear: bool,
+    pub signed_in: Option<bool>,
+    pub entitled: Option<bool>,
+    pub consented: Option<bool>,
+    pub capabilities: Option<Value>,
+    pub onboarding: Option<Value>,
+    pub creator: Option<Value>,
+}
+
 /// Everything the Studio knows, as one value. The other areas add their
 /// state as they land (S1.6b to S1.6e).
 #[derive(Debug, Clone)]
@@ -1089,6 +1104,8 @@ pub struct Studio<B: StudioBackend> {
     smoke_chat_highlight_tx: watch::Sender<Option<live_chat::SmokeChatHighlightSeed>>,
     #[cfg(debug_assertions)]
     smoke_library_cloud_tx: watch::Sender<Option<cloud_clips::SmokeLibraryCloudSeed>>,
+    #[cfg(debug_assertions)]
+    smoke_avatar_parity_tx: watch::Sender<Option<SmokeAvatarParitySeed>>,
     /// Chat removals (`liveChat.moderationOperation` ledger).
     moderation_tx: watch::Sender<Vec<crate::stream_manager::removal::ModerationOperation>>,
     /// The remote-control surface's publisher and the intents waiting
@@ -1219,6 +1236,8 @@ impl<B: StudioBackend> Studio<B> {
         let (smoke_chat_highlight_tx, _) = watch::channel(None);
         #[cfg(debug_assertions)]
         let (smoke_library_cloud_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_avatar_parity_tx, _) = watch::channel(None);
         let (moderation_tx, _) = watch::channel(Vec::new());
         Self {
             backend,
@@ -1261,6 +1280,8 @@ impl<B: StudioBackend> Studio<B> {
             smoke_chat_highlight_tx,
             #[cfg(debug_assertions)]
             smoke_library_cloud_tx,
+            #[cfg(debug_assertions)]
+            smoke_avatar_parity_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
             remote_publish_kick: Notify::new(),
@@ -1281,6 +1302,31 @@ impl<B: StudioBackend> Studio<B> {
     /// The state, as it changes.
     pub fn watch(&self) -> watch::Receiver<StudioSnapshot> {
         self.snapshot.subscribe()
+    }
+
+    /// Debug-only watch channel for Avatar onboarding and Alive creator
+    /// parity proofs (`studio-avatar-parity-seed`, `P1077`-`P1093`,
+    /// `P1133`-`P1149`). Never triggers real cloud AI calls.
+    #[cfg(debug_assertions)]
+    pub fn smoke_avatar_parity(&self) -> watch::Receiver<Option<SmokeAvatarParitySeed>> {
+        self.smoke_avatar_parity_tx.subscribe()
+    }
+
+    /// Debug-only current Avatar parity seed snapshot.
+    #[cfg(debug_assertions)]
+    pub fn smoke_avatar_parity_now(&self) -> Option<SmokeAvatarParitySeed> {
+        self.smoke_avatar_parity_tx.borrow().clone()
+    }
+
+    /// Debug-only seam (`studio-avatar-parity-seed`): seeds or clears Avatar
+    /// onboarding and Alive creator states locally with zero AI spend.
+    #[cfg(debug_assertions)]
+    pub fn seed_avatar_parity_for_smoke(&self, seed: SmokeAvatarParitySeed) {
+        if seed.clear {
+            self.smoke_avatar_parity_tx.send_replace(None);
+        } else {
+            self.smoke_avatar_parity_tx.send_replace(Some(seed));
+        }
     }
 
     pub fn snapshot(&self) -> StudioSnapshot {

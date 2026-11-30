@@ -1641,23 +1641,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1077 | Dialog title per step ("Meet your avatar", "Describe it", "Give it a personality", "Create your avatar") | Four-step wizard for creating an avatar | `renderer/components/buddy-onboarding.tsx:376` | [ ] | [ ] | [ ] |
-| P1078 | Step 1 gallery card "Use this one" | Uses an official avatar | `renderer/components/buddy-onboarding.tsx:712` | [ ] | [ ] | [ ] |
-| P1079 | Step 1 "Create my own" (⌘/Ctrl+Enter) | Moves on to describing a custom avatar | `renderer/components/buddy-onboarding.tsx:529` | [ ] | [ ] | [ ] |
-| P1080 | Step 2 "What does it look like?" textarea + example chips | Describes the avatar | `renderer/components/buddy-onboarding.tsx:790` | [ ] | [ ] | [ ] |
-| P1081 | Step 2 "Choose a picture" / "Remove" | Adds or removes an optional inspiration picture | `renderer/components/buddy-onboarding.tsx:849` | [ ] | [ ] | [ ] |
-| P1082 | Step 3 "Name" (Enter advances), "Personality", "About you (optional)" | Sets the avatar's name, personality and context | `renderer/components/buddy-onboarding.tsx:909` | [ ] | [ ] | [ ] |
-| P1083 | "Back" | Goes to the previous step | `renderer/components/buddy-onboarding.tsx:474` | [ ] | [ ] | [ ] |
-| P1084 | "Skip for now" | Skips an optional step | `renderer/components/buddy-onboarding.tsx:567` | [ ] | [ ] | [ ] |
-| P1085 | "Next" (⌘/Ctrl+Enter) | Goes to the next step | `renderer/components/buddy-onboarding.tsx:577` | [ ] | [ ] | [ ] |
-| P1086 | Step 4 summary (Look / Name / Personality / About you) | Reviews the answers before creating | `renderer/components/buddy-onboarding.tsx:1049` | [ ] | [ ] | [ ] |
-| P1087 | "Create my avatar" (⌘/Ctrl+Enter) | Starts AI drawing (1–3 minutes) | `renderer/components/buddy-onboarding.tsx:592` | [ ] | [ ] | [ ] |
-| P1088 | Draft live preview "The new look, alive. Click it to react." | Previews the new look, animated | `renderer/components/buddy-onboarding.tsx:1104` | [ ] | [ ] | [ ] |
-| P1089 | "Make it Alive" / "Use as my avatar" (⌘/Ctrl+Enter) | Keeps the draft, optionally opening the Alive creator | `renderer/components/buddy-onboarding.tsx:541` | [ ] | [ ] | [ ] |
-| P1090 | "Delete…" + confirm "Delete {name}" / "Keep it" | Deletes the drafted avatar | `renderer/components/buddy-onboarding.tsx:486` | [ ] | [ ] | [ ] |
-| P1091 | "Start a new one" | Throws the draft away and starts over | `renderer/components/buddy-onboarding.tsx:496` | [ ] | [ ] | [ ] |
-| P1092 | Gate alerts (sign in, Premium, allowance, "Allow cloud AI") | Explains why creating is locked and offers the fix | `renderer/components/buddy-create-gate-alert.tsx:30` | [ ] | [ ] | [ ] |
-| P1093 | Failure alert | "Couldn't draw the pictures…" | `renderer/components/buddy-onboarding.tsx:1139` | [ ] | [ ] | [ ] |
+| P1077 | Dialog title per step ("Meet your avatar", "Describe it", "Give it a personality", "Create your avatar") | Four-step wizard for creating an avatar | `renderer/components/buddy-onboarding.tsx:376` | [x] | [ ] | [ ] |
+| P1078 | Step 1 gallery card "Use this one" | Uses an official avatar | `renderer/components/buddy-onboarding.tsx:712` | [x] | [ ] | [ ] |
+| P1079 | Step 1 "Create my own" (⌘/Ctrl+Enter) | Moves on to describing a custom avatar | `renderer/components/buddy-onboarding.tsx:529` | [x] | [ ] | [ ] |
+| P1080 | Step 2 "What does it look like?" textarea + example chips | Describes the avatar | `renderer/components/buddy-onboarding.tsx:790` | [x] | [ ] | [ ] |
+| P1081 | Step 2 "Choose a picture" / "Remove" | Adds or removes an optional inspiration picture | `renderer/components/buddy-onboarding.tsx:849` | [x] | [ ] | [ ] |
+| P1082 | Step 3 "Name" (Enter advances), "Personality", "About you (optional)" | Sets the avatar's name, personality and context | `renderer/components/buddy-onboarding.tsx:909` | [x] | [ ] | [ ] |
+| P1083 | "Back" | Goes to the previous step | `renderer/components/buddy-onboarding.tsx:474` | [x] | [ ] | [ ] |
+| P1084 | "Skip for now" | Skips an optional step | `renderer/components/buddy-onboarding.tsx:567` | [x] | [ ] | [ ] |
+| P1085 | "Next" (⌘/Ctrl+Enter) | Goes to the next step | `renderer/components/buddy-onboarding.tsx:577` | [x] | [ ] | [ ] |
+| P1086 | Step 4 summary (Look / Name / Personality / About you) | Reviews the answers before creating | `renderer/components/buddy-onboarding.tsx:1049` | [x] | [ ] | [ ] |
+| P1087 | "Create my avatar" (⌘/Ctrl+Enter) | Starts AI drawing (1–3 minutes) | `renderer/components/buddy-onboarding.tsx:592` | [x] | [ ] | [ ] |
+| P1088 | Draft live preview "The new look, alive. Click it to react." | Previews the new look, animated | `renderer/components/buddy-onboarding.tsx:1104` | [x] | [ ] | [ ] |
+| P1089 | "Make it Alive" / "Use as my avatar" (⌘/Ctrl+Enter) | Keeps the draft, optionally opening the Alive creator | `renderer/components/buddy-onboarding.tsx:541` | [x] | [ ] | [ ] |
+| P1090 | "Delete…" + confirm "Delete {name}" / "Keep it" | Deletes the drafted avatar | `renderer/components/buddy-onboarding.tsx:486` | [x] | [ ] | [ ] |
+| P1091 | "Start a new one" | Throws the draft away and starts over | `renderer/components/buddy-onboarding.tsx:496` | [x] | [ ] | [ ] |
+| P1092 | Gate alerts (sign in, Premium, allowance, "Allow cloud AI") | Explains why creating is locked and offers the fix | `renderer/components/buddy-create-gate-alert.tsx:30` | [x] | [ ] | [ ] |
+| P1093 | Failure alert | "Couldn't draw the pictures…" | `renderer/components/buddy-onboarding.tsx:1139` | [x] | [ ] | [ ] |
 
 ### Avatar → Profile: Name and personality (buddy-persona-section.tsx)
 
@@ -1717,23 +1717,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1133 | "Back" + title "Create an Alive avatar" + allowance line | Leaves the creator, back to Profile | `renderer/components/buddy-pet-creator.tsx:328` | [ ] | [ ] | [ ] |
-| P1134 | Step list (Picture / First poses / All poses / Check / Save) | Shows the creator's progress | `renderer/components/buddy-pet-creator.tsx:607` | [ ] | [ ] | [ ] |
-| P1135 | Expired alert + "Start a new one" | Restarts a creation that expired | `renderer/components/buddy-pet-creator.tsx:357` | [ ] | [ ] | [ ] |
-| P1136 | "Start from one picture": "My avatar's picture" / "Upload" | Chooses the reference image source | `renderer/components/buddy-pet-creator.tsx:808` | [ ] | [ ] | [ ] |
-| P1137 | "New avatar…" / "Choose a picture…" | Opens the onboarding or a file picker | `renderer/components/buddy-pet-creator.tsx:842` | [ ] | [ ] | [ ] |
-| P1138 | "What Videorc sees" fields: "Its colors are", "It's made of", "Its proportions" | Edits the AI-read description | `renderer/components/buddy-pet-creator.tsx:918` | [ ] | [ ] | [ ] |
-| P1139 | "On one side only" feature rows + side select (Its left / Its right) + remove | Lists asymmetric features | `renderer/components/buddy-pet-creator.tsx:946` | [ ] | [ ] | [ ] |
-| P1140 | "Add a feature" | Adds a feature row | `renderer/components/buddy-pet-creator.tsx:1011` | [ ] | [ ] | [ ] |
-| P1141 | "Use another picture" | Goes back and picks a new reference | `renderer/components/buddy-pet-creator.tsx:1053` | [ ] | [ ] | [ ] |
-| P1142 | "First poses" + "Draw them again ({n} left)" | Shows the pilot sheet and lets you redraw it | `renderer/components/buddy-pet-creator.tsx:1094` | [ ] | [ ] | [ ] |
-| P1143 | "Poses" sheet rows + "Redo" / "Try again" | Eight pose sheets, each with a redo | `renderer/components/buddy-pet-creator.tsx:1161` | [ ] | [ ] | [ ] |
-| P1144 | "Moves" progress + "Redo {sheet}" on failure | Builds the pack on this computer | `renderer/components/buddy-pet-creator.tsx:1223` | [ ] | [ ] | [ ] |
-| P1145 | "Check": per-row "Looks right" / "Redo row" + "{n} of {m} rows look right" | Reviews every animation row | `renderer/components/buddy-pet-creator.tsx:1320` | [ ] | [ ] | [ ] |
-| P1146 | "Name it": "Name of the moves" input + "Back to Check" | Names the pack | `renderer/components/buddy-pet-creator.tsx:1486` | [ ] | [ ] | [ ] |
-| P1147 | Primary action (⌘/Ctrl+Enter): "Read the picture" / "Looks like my avatar" / "Draw the poses" / "Make the moves" / "Name it" / "Save and wear it" | Runs the current step's main action | `renderer/components/buddy-pet-creator.tsx:466` | [ ] | [ ] | [ ] |
-| P1148 | "Cancel creation" + confirm "Cancel this creation?" ("Keep it") | Deletes an in-progress creation | `renderer/components/buddy-pet-creator.tsx:455` | [ ] | [ ] | [ ] |
-| P1149 | Problem alerts | Show creation errors | `renderer/components/buddy-pet-creator.tsx:378` | [ ] | [ ] | [ ] |
+| P1133 | "Back" + title "Create an Alive avatar" + allowance line | Leaves the creator, back to Profile | `renderer/components/buddy-pet-creator.tsx:328` | [x] | [ ] | [ ] |
+| P1134 | Step list (Picture / First poses / All poses / Check / Save) | Shows the creator's progress | `renderer/components/buddy-pet-creator.tsx:607` | [x] | [ ] | [ ] |
+| P1135 | Expired alert + "Start a new one" | Restarts a creation that expired | `renderer/components/buddy-pet-creator.tsx:357` | [x] | [ ] | [ ] |
+| P1136 | "Start from one picture": "My avatar's picture" / "Upload" | Chooses the reference image source | `renderer/components/buddy-pet-creator.tsx:808` | [x] | [ ] | [ ] |
+| P1137 | "New avatar…" / "Choose a picture…" | Opens the onboarding or a file picker | `renderer/components/buddy-pet-creator.tsx:842` | [x] | [ ] | [ ] |
+| P1138 | "What Videorc sees" fields: "Its colors are", "It's made of", "Its proportions" | Edits the AI-read description | `renderer/components/buddy-pet-creator.tsx:918` | [x] | [ ] | [ ] |
+| P1139 | "On one side only" feature rows + side select (Its left / Its right) + remove | Lists asymmetric features | `renderer/components/buddy-pet-creator.tsx:946` | [x] | [ ] | [ ] |
+| P1140 | "Add a feature" | Adds a feature row | `renderer/components/buddy-pet-creator.tsx:1011` | [x] | [ ] | [ ] |
+| P1141 | "Use another picture" | Goes back and picks a new reference | `renderer/components/buddy-pet-creator.tsx:1053` | [x] | [ ] | [ ] |
+| P1142 | "First poses" + "Draw them again ({n} left)" | Shows the pilot sheet and lets you redraw it | `renderer/components/buddy-pet-creator.tsx:1094` | [x] | [ ] | [ ] |
+| P1143 | "Poses" sheet rows + "Redo" / "Try again" | Eight pose sheets, each with a redo | `renderer/components/buddy-pet-creator.tsx:1161` | [x] | [ ] | [ ] |
+| P1144 | "Moves" progress + "Redo {sheet}" on failure | Builds the pack on this computer | `renderer/components/buddy-pet-creator.tsx:1223` | [x] | [ ] | [ ] |
+| P1145 | "Check": per-row "Looks right" / "Redo row" + "{n} of {m} rows look right" | Reviews every animation row | `renderer/components/buddy-pet-creator.tsx:1320` | [x] | [ ] | [ ] |
+| P1146 | "Name it": "Name of the moves" input + "Back to Check" | Names the pack | `renderer/components/buddy-pet-creator.tsx:1486` | [x] | [ ] | [ ] |
+| P1147 | Primary action (⌘/Ctrl+Enter): "Read the picture" / "Looks like my avatar" / "Draw the poses" / "Make the moves" / "Name it" / "Save and wear it" | Runs the current step's main action | `renderer/components/buddy-pet-creator.tsx:466` | [x] | [ ] | [ ] |
+| P1148 | "Cancel creation" + confirm "Cancel this creation?" ("Keep it") | Deletes an in-progress creation | `renderer/components/buddy-pet-creator.tsx:455` | [x] | [ ] | [ ] |
+| P1149 | Problem alerts | Show creation errors | `renderer/components/buddy-pet-creator.tsx:378` | [x] | [ ] | [ ] |
 
 ### Avatar → Greetings (buddy-greetings-section.tsx)
 
