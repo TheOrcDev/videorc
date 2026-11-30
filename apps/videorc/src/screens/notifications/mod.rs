@@ -578,6 +578,9 @@ impl Centre {
     pub fn toasts(&self) -> Entity<Toaster> {
         self.toaster.clone()
     }
+    pub fn unread_count(&self, cx: &gpui::App) -> u32 {
+        self.hub.read(cx).store.count().unread
+    }
     fn act(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
         if self.hub.update(cx, |hub, cx| hub.run(key, id, cx)) == Some(ActionKind::Door) {
             self.set_open(false, cx);
