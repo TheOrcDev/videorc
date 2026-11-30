@@ -41,6 +41,49 @@ const CLOUD_STATUS: &str = "cloud.status";
 /// At most one push a second (Electron's coalescer).
 pub const PUSH_INTERVAL_MS: u64 = 1_000;
 
+/// Debug-only destination failure/recovery event seed for Stream Manager parity.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeDestinationEventSeed {
+    pub id: String,
+    pub kind: String,
+    pub target_id: String,
+    pub platform: String,
+    pub label: String,
+    pub message: Option<String>,
+    pub at: String,
+}
+
+/// Debug-only dashboard patch for `studio-stream-manager-parity-seed`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeDashboardSeed {
+    pub session: Option<String>,
+    pub started_at: Option<Option<String>>,
+    pub latest_viewers: Option<Option<ViewerSample>>,
+    pub peak_viewers: Option<Option<u64>>,
+    pub viewer_history: Option<Vec<(String, u64)>>,
+    pub audience: Option<Option<AudienceSnapshot>>,
+    pub chat_totals: Option<Option<SessionChatTotals>>,
+    pub destination_events: Option<Vec<SmokeDestinationEventSeed>>,
+    pub alerts: Option<Vec<Value>>,
+}
+
+/// Debug-only smoke seed (`studio-stream-manager-parity-seed`): seeds or clears
+/// Stream Manager live dashboard, live chat, and clip availability for parity
+/// proofs (`P945`-`P951`, `P983`-`P989`, `P1007`-`P1022`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeStreamManagerSeed {
+    pub clear: bool,
+    pub dashboard: Option<SmokeDashboardSeed>,
+    pub chat: Option<crate::chat::model::LiveChatSnapshotWire>,
+    pub clip_available: Option<bool>,
+}
+
 /// A buffer-only session never owns the window (plan 181).
 fn session_runs_for_the_window(status: &RecordingStatus) -> bool {
     matches!(
@@ -532,6 +575,82 @@ impl<B: StudioBackend> Studio<B> {
             })
             .map(|alert| crate::studio::screen_views::watchdog_card(&alert, true))
             .collect()
+    }
+
+    /// Debug-only parity/smoke seam (`studio-stream-manager-parity-seed`):
+    /// seeds or clears the Stream Manager live dashboard, live chat snapshot,
+    /// and clip availability without touching real backend sessions.
+    #[cfg(debug_assertions)]
+    pub fn seed_stream_manager_for_smoke(&self, seed: SmokeStreamManagerSeed) {
+        if seed.clear {
+            self.lock().smoke_clip_available_override = None;
+            self.publish();
+            self.dashboard_tx.send_replace(LiveDashboard::default());
+            self.live_chat_tx
+                .send_replace(crate::chat::LiveChat::default());
+            return;
+        }
+        if let Some(available) = seed.clip_available {
+            self.lock().smoke_clip_available_override = Some(available);
+            self.publish();
+        }
+        if let Some(dashboard) = seed.dashboard {
+            let mut next = self.dashboard_tx.borrow().clone();
+            if let Some(session) = dashboard.session.as_deref() {
+                next.session = match session {
+                    "live" => SessionState::Live,
+                    "recording" => SessionState::Recording,
+                    _ => SessionState::OffAir,
+                };
+            }
+            if let Some(started_at) = dashboard.started_at {
+                next.started_at = started_at;
+            }
+            if let Some(latest_viewers) = dashboard.latest_viewers {
+                next.latest_viewers = latest_viewers;
+            }
+            if let Some(peak_viewers) = dashboard.peak_viewers {
+                next.peak_viewers = peak_viewers;
+            }
+            if let Some(viewer_history) = dashboard.viewer_history {
+                next.viewer_history = viewer_history;
+            }
+            if let Some(audience) = dashboard.audience {
+                next.audience = audience;
+            }
+            if let Some(chat_totals) = dashboard.chat_totals {
+                next.chat_totals = chat_totals;
+            }
+            if let Some(destination_events) = dashboard.destination_events {
+                next.destination_events = destination_events
+                    .into_iter()
+                    .map(|event| crate::stream_manager::dashboard::DestinationEvent {
+                        id: event.id,
+                        kind: if event.kind == "recovered" {
+                            "recovered"
+                        } else {
+                            "failed"
+                        },
+                        target_id: event.target_id,
+                        platform: event.platform,
+                        label: event.label,
+                        message: event.message,
+                        at: event.at,
+                    })
+                    .collect();
+            }
+            if let Some(alerts) = dashboard.alerts {
+                next.alerts = alerts;
+            }
+            next.updated_at =
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            self.dashboard_tx.send_replace(next);
+        }
+        if let Some(snapshot) = seed.chat {
+            let mut chat = crate::chat::LiveChat::default();
+            chat.apply_snapshot(snapshot, true);
+            self.live_chat_tx.send_replace(chat);
+        }
     }
 
     fn lock_dashboard(&self) -> std::sync::MutexGuard<'_, DashboardInner> {

@@ -1,25 +1,32 @@
-//! The stats bar (P945–P951): session chip, Clock / Viewers / Followers
-//! cells from [`LiveDashboard`], Wide-only sparklines, drag-reorder, and
-//! Hide screen's chip at the trailing edge (P950).
+//! The stats bar (P945-P951): session chip, watchdog alert chip, Clock /
+//! Viewers / Followers / Subs and members / Tips / Chat pace cells from
+//! [`LiveDashboard`], Wide-only sparklines, drag-reorder, right-click "Stats"
+//! menu, and Hide screen's chip at the trailing edge (P950).
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
+    Anchor, AnyElement, App, Context, FontWeight, IntoElement, Role, SharedString, Window, div,
+    prelude::*, px,
 };
+use videorc_app_core::chat::view::platform_label;
+use videorc_app_core::livestream::watchdog::WatchdogAlert;
 use videorc_app_core::stream_manager::copy::{
     HISTORY_CHIP, ON_AIR_CHIP, RECORDING_CHIP, STATS_REGION,
 };
 use videorc_app_core::stream_manager::dashboard::{LiveDashboard, SessionChatTotals, SessionState};
 use videorc_app_core::stream_manager::format::{group_thousands, parse_time};
 use videorc_app_core::studio::families::{
-    DEFAULT_STAT_ORDER, StatsLayout, arranged_stat_ids, move_stat,
+    DEFAULT_STAT_ORDER, StatsLayout, arranged_stat_ids, move_stat, set_stat_hidden,
 };
 use videorc_app_core::studio::scene_on_stream::copy::SCREEN_HIDDEN;
+use videorc_app_core::studio::screen_views::{CardTone, WatchdogCardView, watchdog_card};
 use videorc_app_core::studio::timecode::format_timecode;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
     context_menu::ContextMenu,
     dropdown_menu::{Menu, MenuItem},
+    hover_card::HoverCard,
     icon::{IconName, icon},
+    label::static_text_with_id,
     theme::hsla,
     tokens::Theme,
 };
@@ -30,6 +37,19 @@ use super::layout::WIDE_MIN;
 const OFF_AIR: &str = "Off air";
 /// A stat with no reading (`NO_VALUE`).
 const NO_VALUE: &str = "–";
+/// Right-click "Stats" menu copy (`stats-bar.tsx`).
+const STATS_MENU_LABEL: &str = "Stats";
+const RESET_STATS_LABEL: &str = "Reset stats";
+const DRAG_HINT_LABEL: &str = "Drag a stat to move it.";
+
+/// Toggleable stats in the right-click menu (`DEFAULT_STAT_ORDER` minus
+/// `LOCKED_STATS`, which keeps Clock and Viewers pinned).
+const TOGGLEABLE_STATS: &[(&str, &str)] = &[
+    ("followers", "Followers"),
+    ("supporters", "Subs and members"),
+    ("tips", "Tips"),
+    ("chat", "Chat pace"),
+];
 
 /// The session chip Electron's stats bar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,19 +87,22 @@ impl SessionChip {
     }
 }
 
-/// One stats cell: id (layout key), label, value, optional Wide sparkline.
+/// One stats cell: id (layout key), label, value, optional Wide sparkline,
+/// and hover-card detail rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatCell {
     pub id: &'static str,
     pub label: &'static str,
     pub value: String,
     pub spark: Vec<f32>,
+    pub details: Vec<(String, String)>,
 }
 
 /// What the stats bar reads from the live dashboard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatsView {
     pub chip: SessionChip,
+    pub alert: Option<WatchdogCardView>,
     pub cells: Vec<StatCell>,
 }
 
@@ -96,19 +119,32 @@ impl StatsView {
     /// Map the core's [`LiveDashboard`] at `now_ms` (for the ON AIR clock).
     pub fn from_dashboard(board: &LiveDashboard, now_ms: i64) -> Self {
         let chip = SessionChip::from_session(board.session);
+        let alert = top_watchdog_alert(board);
         let clock = clock_value(board, now_ms);
-        let (viewers, viewer_spark) = viewers_value(board);
-        let followers = followers_value(board);
-        let subs = subs_value(board);
-        let tips = tips_value(board);
-        let (pace, pace_spark) = chat_pace_value(board);
+        let (viewers, viewer_spark, viewer_details) = viewers_value(board);
+        let (followers, follower_details) = followers_value(board);
+        let (subs, sub_details) = subs_value(board);
+        let (tips, tip_details) = tips_value(board);
+        let (pace, pace_spark, pace_details) = chat_pace_value(board);
         let by_id = [
-            ("session", "Clock", clock, Vec::new()),
-            ("viewers", "Viewers", viewers, viewer_spark),
-            ("followers", "Followers", followers, Vec::new()),
-            ("supporters", "Subs and members", subs, Vec::new()),
-            ("tips", "Tips", tips, Vec::new()),
-            ("chat", "Chat pace", pace, pace_spark),
+            ("session", "Clock", clock, Vec::new(), Vec::new()),
+            ("viewers", "Viewers", viewers, viewer_spark, viewer_details),
+            (
+                "followers",
+                "Followers",
+                followers,
+                Vec::new(),
+                follower_details,
+            ),
+            (
+                "supporters",
+                "Subs and members",
+                subs,
+                Vec::new(),
+                sub_details,
+            ),
+            ("tips", "Tips", tips, Vec::new(), tip_details),
+            ("chat", "Chat pace", pace, pace_spark, pace_details),
         ];
         // `statItems`: a stat with nothing measured yet isn't in the bar
         // (never a run of placeholders): viewers once counted or live,
@@ -129,20 +165,22 @@ impl StatsView {
             .filter(|id| {
                 by_id
                     .iter()
-                    .any(|(cell_id, _, value, _)| cell_id == *id && shows(cell_id, value))
+                    .any(|(cell_id, _, value, _, _)| cell_id == *id && shows(cell_id, value))
             })
             .filter_map(|id| {
-                by_id.iter().find(|(cell_id, _, _, _)| cell_id == id).map(
-                    |(id, label, value, spark)| StatCell {
+                by_id
+                    .iter()
+                    .find(|(cell_id, _, _, _, _)| cell_id == id)
+                    .map(|(id, label, value, spark, details)| StatCell {
                         id,
                         label,
                         value: value.clone(),
                         spark: spark.clone(),
-                    },
-                )
+                        details: details.clone(),
+                    })
             })
             .collect();
-        Self { chip, cells }
+        Self { chip, alert, cells }
     }
 
     /// Cells in the stored layout order, with hidden ones dropped.
@@ -154,6 +192,15 @@ impl StatsView {
             .filter_map(|id| by_id.get(id.as_str()).cloned().cloned())
             .collect()
     }
+}
+
+fn top_watchdog_alert(board: &LiveDashboard) -> Option<WatchdogCardView> {
+    board
+        .alerts
+        .iter()
+        .filter_map(|raw| serde_json::from_value::<WatchdogAlert>(raw.clone()).ok())
+        .find(|alert| alert.state == "open")
+        .map(|alert| watchdog_card(&alert, true))
 }
 
 /// `sessionItem`: the session's clock, else "Off air".
@@ -168,7 +215,7 @@ fn clock_value(board: &LiveDashboard, now_ms: i64) -> String {
     format_timecode(elapsed.max(0))
 }
 
-fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>) {
+fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, String)>) {
     let spark: Vec<f32> = board
         .viewer_history
         .iter()
@@ -176,79 +223,159 @@ fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>) {
         .collect();
     let value = match &board.latest_viewers {
         Some(sample) => group_thousands(sample.total as i64),
-        None if matches!(board.session, SessionState::Live) => "–".into(),
-        None => "–".into(),
+        None => NO_VALUE.into(),
     };
-    (value, spark)
+    let mut details = Vec::new();
+    if let Some(sample) = &board.latest_viewers {
+        for entry in &sample.platforms {
+            details.push((
+                platform_label(&entry.platform).to_string(),
+                group_thousands(entry.count as i64),
+            ));
+        }
+    }
+    if let Some(peak) = board.peak_viewers {
+        details.push(("Peak".into(), group_thousands(peak as i64)));
+    }
+    (value, spark, details)
 }
 
-fn followers_value(board: &LiveDashboard) -> String {
+fn followers_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
     let Some(audience) = &board.audience else {
-        return "–".into();
+        return (NO_VALUE.into(), Vec::new());
     };
-    let delta: i64 = audience
+    let mut details = Vec::new();
+    let mut delta: i64 = 0;
+    let mut any_delta = false;
+    for p in audience
         .platforms
         .iter()
         .filter(|p| p.metric == "followers")
-        .filter_map(|p| p.delta)
-        .sum();
-    if delta == 0 && audience.platforms.iter().all(|p| p.delta.is_none()) {
-        return "–".into();
+    {
+        if let Some(d) = p.delta {
+            delta += d;
+            any_delta = true;
+            let formatted = if d > 0 {
+                format!("+{}", group_thousands(d))
+            } else if d < 0 {
+                format!("−{}", group_thousands(-d))
+            } else {
+                "0".into()
+            };
+            details.push((platform_label(&p.platform).to_string(), formatted));
+        } else if let Some(total) = p.total {
+            details.push((
+                platform_label(&p.platform).to_string(),
+                group_thousands(total as i64),
+            ));
+        }
     }
-    if delta > 0 {
+    if !any_delta {
+        return (NO_VALUE.into(), details);
+    }
+    let value = if delta > 0 {
         format!("+{}", group_thousands(delta))
     } else if delta < 0 {
         format!("−{}", group_thousands(-delta))
     } else {
         "0".into()
-    }
+    };
+    (value, details)
 }
 
-fn subs_value(board: &LiveDashboard) -> String {
+fn subs_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
     let Some(audience) = &board.audience else {
-        return "–".into();
+        return (NO_VALUE.into(), Vec::new());
     };
-    let total: u64 = audience
-        .platforms
-        .iter()
-        .filter_map(|p| {
-            p.subscribers
-                .or(p.total.filter(|_| p.metric == "subscribers"))
-        })
-        .sum();
-    if total == 0 {
-        "–".into()
+    let mut details = Vec::new();
+    let mut total: u64 = 0;
+    for p in &audience.platforms {
+        if let Some(count) = p
+            .subscribers
+            .or(p.total.filter(|_| p.metric == "subscribers"))
+        {
+            total += count;
+            details.push((
+                platform_label(&p.platform).to_string(),
+                group_thousands(count as i64),
+            ));
+        }
+    }
+    let value = if total == 0 {
+        NO_VALUE.into()
     } else {
         group_thousands(total as i64)
-    }
+    };
+    (value, details)
 }
 
-fn tips_value(board: &LiveDashboard) -> String {
+fn tips_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
     match &board.chat_totals {
         Some(SessionChatTotals::Available { tips, .. }) if !tips.is_empty() => {
-            let micros: u64 = tips.iter().map(|t| t.amount_micros).sum();
-            let amount = micros as f64 / 1_000_000.0;
-            if micros.is_multiple_of(1_000_000) {
-                format!("${}", group_thousands(amount as i64))
-            } else {
-                format!("${amount:.2}")
+            let mut details = Vec::new();
+            let mut micros: u64 = 0;
+            for tip in tips {
+                micros += tip.amount_micros;
+                details.push((
+                    tip.currency.clone(),
+                    format_currency_micros(tip.amount_micros),
+                ));
             }
+            (format_currency_micros(micros), details)
         }
-        _ => "–".into(),
+        _ => (NO_VALUE.into(), Vec::new()),
     }
 }
 
-fn chat_pace_value(board: &LiveDashboard) -> (String, Vec<f32>) {
-    match &board.chat_totals {
-        Some(SessionChatTotals::Available { message_count, .. }) => {
-            (group_thousands(*message_count as i64), Vec::new())
-        }
-        _ => ("–".into(), Vec::new()),
+fn format_currency_micros(micros: u64) -> String {
+    let amount = micros as f64 / 1_000_000.0;
+    if micros.is_multiple_of(1_000_000) {
+        format!("${}", group_thousands(amount as i64))
+    } else {
+        format!("${amount:.2}")
     }
+}
+
+fn chat_pace_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, String)>) {
+    match &board.chat_totals {
+        Some(SessionChatTotals::Available {
+            message_count,
+            chatters,
+            ..
+        }) => (
+            group_thousands(*message_count as i64),
+            Vec::new(),
+            vec![
+                ("Messages".into(), group_thousands(*message_count as i64)),
+                ("Chatters".into(), group_thousands(*chatters as i64)),
+            ],
+        ),
+        _ => (NO_VALUE.into(), Vec::new(), Vec::new()),
+    }
+}
+
+/// Whether `layout` matches `StatsLayout::default()` (disables "Reset stats").
+fn is_default_layout(layout: &StatsLayout) -> bool {
+    let default = StatsLayout::default();
+    layout.hidden.is_empty() && layout.order == default.order
+}
+
+/// Move `id` next to `neighbor` (before when `!after`, after when `after`).
+fn placed_stat(layout: &StatsLayout, id: &str, neighbor: &str, after: bool) -> StatsLayout {
+    let without: Vec<String> = layout
+        .order
+        .iter()
+        .filter(|candidate| candidate.as_str() != id)
+        .cloned()
+        .collect();
+    let Some(ix) = without.iter().position(|candidate| candidate == neighbor) else {
+        return layout.clone();
+    };
+    move_stat(layout, id, ix + usize::from(after))
 }
 
 /// A 48×16 bar sparkline (Wide only). Needs ≥2 points.
-fn sparkline(points: &[f32], ink: gpui::Hsla) -> Option<AnyElement> {
+fn sparkline(id: &str, label: &str, points: &[f32], ink: gpui::Hsla) -> Option<AnyElement> {
     if points.len() < 2 {
         return None;
     }
@@ -267,7 +394,9 @@ fn sparkline(points: &[f32], ink: gpui::Hsla) -> Option<AnyElement> {
     });
     Some(
         div()
-            .id("sparkline")
+            .id(SharedString::from(format!("sparkline-{id}")))
+            .role(Role::Image)
+            .aria_label(format!("{label} sparkline"))
             .flex_none()
             .w(px(48.))
             .h(px(16.))
@@ -277,6 +406,49 @@ fn sparkline(points: &[f32], ink: gpui::Hsla) -> Option<AnyElement> {
             .children(bars)
             .into_any_element(),
     )
+}
+
+/// Compact watchdog alert chip beside ON AIR with hover card (P946).
+fn alert_chip(alert: &WatchdogCardView, t: &Theme) -> AnyElement {
+    let variant = match alert.tone {
+        CardTone::Destructive => BadgeVariant::Destructive,
+        CardTone::Warning => BadgeVariant::Warning,
+        CardTone::Default => BadgeVariant::Outline,
+    };
+    let title = alert.title.clone();
+    let detail = alert.detail.clone();
+    let muted = hsla(t.muted_foreground);
+    let trigger = div()
+        .id("stats-session-alert")
+        .flex_none()
+        .aria_label(title.clone())
+        .child(Badge::new(title.clone()).variant(variant));
+    HoverCard::new("stats-session-alert-card")
+        .anchor(Anchor::TopLeft)
+        .width(288.0)
+        .padding(10.0)
+        .trigger(trigger)
+        .content(move |_, _| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(static_text_with_id(
+                            "stats-session-alert-title",
+                            title.clone(),
+                        )),
+                )
+                .when(!detail.is_empty(), |card| {
+                    card.child(div().text_size(px(12.)).text_color(muted).child(
+                        static_text_with_id("stats-session-alert-detail", detail.clone()),
+                    ))
+                })
+        })
+        .into_any_element()
 }
 
 /// Drag payload for reordering a stats cell.
@@ -302,8 +474,86 @@ impl Render for StatDrag {
     }
 }
 
-/// The bar under the header. `on_layout` persists a new order after drag or
-/// Move left / Move right.
+/// Build the right-click "Stats" menu for `cell_id` / `cell_label` (P951).
+fn stats_context_menu(
+    cell_id: SharedString,
+    cell_label: &'static str,
+    shown: Vec<SharedString>,
+    index: usize,
+    layout: StatsLayout,
+    on_layout: impl Fn(StatsLayout, &mut App) + Clone + 'static,
+) -> Menu {
+    let position = shown
+        .iter()
+        .position(|candidate| candidate.as_ref() == cell_id.as_ref())
+        .unwrap_or(index);
+    let move_left = if position > 0 {
+        placed_stat(
+            &layout,
+            cell_id.as_ref(),
+            shown[position - 1].as_ref(),
+            false,
+        )
+    } else {
+        layout.clone()
+    };
+    let move_right = if position + 1 < shown.len() {
+        placed_stat(
+            &layout,
+            cell_id.as_ref(),
+            shown[position + 1].as_ref(),
+            true,
+        )
+    } else {
+        layout.clone()
+    };
+    let can_left = move_left != layout;
+    let can_right = move_right != layout;
+    let default_layout = is_default_layout(&layout);
+
+    let mut menu = Menu::new().label(STATS_MENU_LABEL);
+    for &(stat_id, stat_name) in TOGGLEABLE_STATS {
+        let checked = !layout.hidden.iter().any(|hidden| hidden == stat_id);
+        let current = layout.clone();
+        let on_toggle = on_layout.clone();
+        menu = menu.checkbox(stat_name, checked, move |next_checked, _, app| {
+            let next = set_stat_hidden(&current, stat_id, !next_checked);
+            if next != current {
+                on_toggle(next, app);
+            }
+        });
+    }
+    let on_left = on_layout.clone();
+    let on_right = on_layout.clone();
+    let on_reset = on_layout;
+    menu.separator()
+        .item(
+            MenuItem::new(format!("Move {cell_label} left"))
+                .disabled(!can_left)
+                .on_select(move |_, app| {
+                    on_left(move_left.clone(), app);
+                }),
+        )
+        .item(
+            MenuItem::new(format!("Move {cell_label} right"))
+                .disabled(!can_right)
+                .on_select(move |_, app| {
+                    on_right(move_right.clone(), app);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(RESET_STATS_LABEL)
+                .disabled(default_layout)
+                .on_select(move |_, app| {
+                    on_reset(StatsLayout::default(), app);
+                }),
+        )
+        .label(DRAG_HINT_LABEL)
+}
+
+/// The bar under the header. `on_layout` persists a new order or visibility
+/// after drag or right-click menu selection.
 pub fn stats_bar(
     t: &Theme,
     view: &StatsView,
@@ -333,11 +583,20 @@ pub fn stats_bar(
         .border_color(hsla(t.border))
         .aria_label(STATS_REGION)
         .when_some(chip.words(), |bar, words| {
-            bar.child(Badge::new(words).variant(chip.badge()))
+            bar.child(
+                div()
+                    .id("stats-session-chip")
+                    .flex_none()
+                    .aria_label(words)
+                    .child(Badge::new(words).variant(chip.badge())),
+            )
+        })
+        .when_some(view.alert.as_ref(), |bar, alert| {
+            bar.child(alert_chip(alert, t))
         })
         .children(cells.into_iter().enumerate().map(|(index, cell)| {
             let spark = if wide {
-                sparkline(&cell.spark, muted)
+                sparkline(cell.id, cell.label, &cell.spark, muted)
             } else {
                 None
             };
@@ -349,8 +608,11 @@ pub fn stats_bar(
             let layout_for_menu = layout.clone();
             let on_menu = on_layout.clone();
             let cell_id = id.clone();
+            let cell_label = cell.label;
+            let details = cell.details;
             let body = div()
                 .id(SharedString::from(format!("stat-{}", cell.id)))
+                .role(Role::Image)
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -376,82 +638,81 @@ pub fn stats_bar(
                     if info.id.as_ref() == cell_id.as_ref() {
                         return;
                     }
-                    let without: Vec<String> = layout_for_drop
-                        .order
-                        .iter()
-                        .filter(|candidate| candidate.as_str() != info.id.as_ref())
-                        .cloned()
-                        .collect();
-                    let neighbor = cell_id.as_ref();
-                    let Some(neighbor_ix) = without.iter().position(|c| c == neighbor) else {
-                        return;
-                    };
-                    let next = move_stat(&layout_for_drop, info.id.as_ref(), neighbor_ix);
+                    let next =
+                        placed_stat(&layout_for_drop, info.id.as_ref(), cell_id.as_ref(), false);
                     if next != layout_for_drop {
                         on_drop(next, app);
                     }
                 });
-            ContextMenu::new(SharedString::from(format!("stat-menu-{}", cell.id)), body)
-                .menu(move |_, _| {
-                    let position = shown_for_menu
-                        .iter()
-                        .position(|candidate| candidate.as_ref() == id.as_ref())
-                        .unwrap_or(index);
-                    let can_left = position > 0;
-                    let can_right = position + 1 < shown_for_menu.len();
-                    let left_neighbor = can_left.then(|| shown_for_menu[position - 1].clone());
-                    let right_neighbor = can_right.then(|| shown_for_menu[position + 1].clone());
-                    let layout = layout_for_menu.clone();
-                    let on_left = on_menu.clone();
-                    let on_right = on_menu.clone();
-                    let move_id = id.clone();
-                    Menu::new()
-                        .item(MenuItem::new("Move left").disabled(!can_left).on_select(
-                            move |_, app| {
-                                let Some(neighbor) = &left_neighbor else {
-                                    return;
-                                };
-                                let without: Vec<String> = layout
-                                    .order
-                                    .iter()
-                                    .filter(|c| c.as_str() != move_id.as_ref())
-                                    .cloned()
-                                    .collect();
-                                let Some(ix) = without.iter().position(|c| c == neighbor.as_ref())
-                                else {
-                                    return;
-                                };
-                                let next = move_stat(&layout, move_id.as_ref(), ix);
-                                if next != layout {
-                                    on_left(next, app);
-                                }
-                            },
-                        ))
-                        .item(MenuItem::new("Move right").disabled(!can_right).on_select({
-                            let move_id = id.clone();
-                            let layout = layout_for_menu.clone();
-                            move |_, app| {
-                                let Some(neighbor) = &right_neighbor else {
-                                    return;
-                                };
-                                let without: Vec<String> = layout
-                                    .order
-                                    .iter()
-                                    .filter(|c| c.as_str() != move_id.as_ref())
-                                    .cloned()
-                                    .collect();
-                                let Some(ix) = without.iter().position(|c| c == neighbor.as_ref())
-                                else {
-                                    return;
-                                };
-                                let next = move_stat(&layout, move_id.as_ref(), ix + 1);
-                                if next != layout {
-                                    on_right(next, app);
-                                }
-                            }
-                        }))
-                })
-                .into_any_element()
+            let trigger: AnyElement = if details.is_empty() {
+                body.into_any_element()
+            } else {
+                let hover_id = SharedString::from(format!("stat-details-{}", cell.id));
+                let stat_id = cell.id;
+                HoverCard::new(hover_id)
+                    .anchor(Anchor::TopLeft)
+                    .width(240.0)
+                    .padding(8.0)
+                    .trigger(body)
+                    .content(move |_, _| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(static_text_with_id(
+                                        SharedString::from(format!(
+                                            "stat-detail-heading-{stat_id}"
+                                        )),
+                                        cell_label,
+                                    )),
+                            )
+                            .children(details.iter().enumerate().map(
+                                |(ix, (row_label, row_value))| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .text_size(px(12.))
+                                        .child(div().text_color(muted).child(static_text_with_id(
+                                            SharedString::from(format!(
+                                                "stat-detail-k-{stat_id}-{ix}"
+                                            )),
+                                            row_label.clone(),
+                                        )))
+                                        .child(div().font_weight(FontWeight::MEDIUM).child(
+                                            static_text_with_id(
+                                                SharedString::from(format!(
+                                                    "stat-detail-v-{stat_id}-{ix}"
+                                                )),
+                                                row_value.clone(),
+                                            ),
+                                        ))
+                                },
+                            ))
+                    })
+                    .into_any_element()
+            };
+            ContextMenu::new(
+                SharedString::from(format!("stat-menu-{}", cell.id)),
+                trigger,
+            )
+            .menu(move |_, _| {
+                stats_context_menu(
+                    id.clone(),
+                    cell_label,
+                    shown_for_menu.clone(),
+                    index,
+                    layout_for_menu.clone(),
+                    on_menu.clone(),
+                )
+            })
+            .into_any_element()
         }))
         // P950 (plan 210 D9): Hide screen's chip at the trailing edge. It is
         // never clipped and no stat moves when it comes or goes; a warn
@@ -460,6 +721,7 @@ pub fn stats_bar(
             bar.child(
                 div()
                     .id("stats-screen-hidden")
+                    .aria_label(SCREEN_HIDDEN)
                     .ml_auto()
                     .flex_none()
                     .pl(px(12.))
@@ -471,4 +733,128 @@ pub fn stats_bar(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use videorc_app_core::stream_manager::dashboard::{
+        AudienceSnapshot, PlatformAudience, TipTotal, ViewerPlatformCount, ViewerSample,
+    };
+
+    #[test]
+    fn from_dashboard_populates_chips_cells_sparklines_details_and_alert() {
+        let board = LiveDashboard {
+            session_id: Some("sess-1".into()),
+            session: SessionState::Live,
+            started_at: Some("2026-11-30T00:00:00Z".into()),
+            latest_viewers: Some(ViewerSample {
+                session_id: "sess-1".into(),
+                platforms: vec![
+                    ViewerPlatformCount {
+                        platform: "twitch".into(),
+                        count: 140,
+                    },
+                    ViewerPlatformCount {
+                        platform: "youtube".into(),
+                        count: 85,
+                    },
+                ],
+                total: 225,
+                at: "2026-11-30T00:15:00Z".into(),
+            }),
+            peak_viewers: Some(260),
+            viewer_history: vec![
+                ("2026-11-30T00:05:00Z".into(), 120),
+                ("2026-11-30T00:10:00Z".into(), 190),
+                ("2026-11-30T00:15:00Z".into(), 225),
+            ],
+            audience: Some(AudienceSnapshot {
+                session_id: "sess-1".into(),
+                platforms: vec![PlatformAudience {
+                    platform: "twitch".into(),
+                    metric: "followers".into(),
+                    capability: "available".into(),
+                    total: Some(1200),
+                    delta: Some(14),
+                    subscribers: Some(32),
+                    ..PlatformAudience::default()
+                }],
+                updated_at: "2026-11-30T00:15:00Z".into(),
+            }),
+            chat_totals: Some(SessionChatTotals::Available {
+                session_id: "sess-1".into(),
+                revision: 4,
+                message_count: 88,
+                chatters: 29,
+                follows: 14,
+                supporters: 5,
+                bits: 500,
+                raids: 1,
+                platforms: vec!["twitch".into(), "youtube".into()],
+                tips: vec![TipTotal {
+                    currency: "USD".into(),
+                    amount_micros: 15_500_000,
+                }],
+            }),
+            alerts: vec![json!({
+                "id": "alert-1",
+                "kind": "bitrate-low",
+                "severity": "warning",
+                "state": "open",
+                "title": "Bitrate dropped",
+                "detail": "Upload fell below target.",
+                "openedAt": "2026-11-30T00:14:00Z",
+                "updatedAt": "2026-11-30T00:15:00Z",
+                "fixes": []
+            })],
+            ..LiveDashboard::default()
+        };
+        let now = parse_time("2026-11-30T00:15:05Z")
+            .unwrap()
+            .timestamp_millis();
+        let view = StatsView::from_dashboard(&board, now);
+        assert_eq!(view.chip, SessionChip::OnAir);
+        assert_eq!(
+            view.alert.as_ref().map(|a| a.title.as_str()),
+            Some("Bitrate dropped")
+        );
+        let ids: Vec<&str> = view.cells.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "session",
+                "viewers",
+                "followers",
+                "supporters",
+                "tips",
+                "chat"
+            ]
+        );
+        let viewers = view.cells.iter().find(|c| c.id == "viewers").unwrap();
+        assert_eq!(viewers.value, "225");
+        assert_eq!(viewers.spark, vec![120.0, 190.0, 225.0]);
+        assert!(
+            viewers
+                .details
+                .iter()
+                .any(|(k, v)| k == "Peak" && v == "260")
+        );
+        let tips = view.cells.iter().find(|c| c.id == "tips").unwrap();
+        assert_eq!(tips.value, "$15.50");
+    }
+
+    #[test]
+    fn placed_stat_and_default_layout_check_respect_order_and_hidden() {
+        let default = StatsLayout::default();
+        assert!(is_default_layout(&default));
+        let hidden = set_stat_hidden(&default, "tips", true);
+        assert!(!is_default_layout(&hidden));
+        let moved = placed_stat(&default, "tips", "followers", false);
+        assert!(!is_default_layout(&moved));
+        let tips_ix = moved.order.iter().position(|id| id == "tips").unwrap();
+        let followers_ix = moved.order.iter().position(|id| id == "followers").unwrap();
+        assert!(tips_ix < followers_ix);
+    }
 }

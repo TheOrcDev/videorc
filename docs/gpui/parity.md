@@ -1448,11 +1448,11 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P945 | "ON AIR" / "Recording" / "History" chip | Session state | `renderer/components/stream-manager/stats-bar.tsx:114` | [ ] | [ ] | [ ] |
 | P946 | Watchdog alert chip + hover card (fix relayed to Studio) | Open alert summary | `renderer/components/stream-manager/stats-bar.tsx:46` | [ ] | [ ] | [ ] |
-| P947 | Stat cells: Clock, Viewers, Followers, Subs and members, Tips, Chat pace | Live stats; details hover card on hover/focus | `renderer/components/stream-manager/stats-bar.tsx:178` | [ ] | [ ] | [ ] |
-| P948 | Sparklines | Trend graphs at Wide only | `renderer/components/stream-manager/stats-bar.tsx:238` | [ ] | [ ] | [ ] |
+| P947 | Stat cells: Clock, Viewers, Followers, Subs and members, Tips, Chat pace | Live stats; details hover card on hover/focus | `renderer/components/stream-manager/stats-bar.tsx:178` | [x] | [ ] | [ ] |
+| P948 | Sparklines | Trend graphs at Wide only | `renderer/components/stream-manager/stats-bar.tsx:238` | [x] | [ ] | [ ] |
 | P949 | Drag a stat | Reorders stats | `renderer/components/stream-manager/stats-bar.tsx:289` | [ ] | [ ] | [ ] |
-| P950 | Screen hidden chip | Screen hidden from viewers | `renderer/components/stream-manager/stats-bar.tsx:375` | [ ] | [ ] | [ ] |
-| P951 | Right-click menu "Stats": per-stat checkboxes, "Move {stat} left/right", "Reset stats" | Show/hide/reorder stats | `renderer/components/stream-manager/stats-bar.tsx:384` | [ ] | [ ] | [ ] |
+| P950 | Screen hidden chip | Screen hidden from viewers | `renderer/components/stream-manager/stats-bar.tsx:375` | [x] | [ ] | [ ] |
+| P951 | Right-click menu "Stats": per-stat checkboxes, "Move {stat} left/right", "Reset stats" | Show/hide/reorder stats | `renderer/components/stream-manager/stats-bar.tsx:384` | [x] | [ ] | [ ] |
 
 ### Stream Manager — panes and shortcuts (stream-manager.tsx)
 
@@ -1504,13 +1504,13 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P983 | Platform filter ("Show activity from") | Filter activity by platform | `renderer/components/stream-manager/activity-pane.tsx:478` | [ ] | [ ] | [ ] |
-| P984 | Kind chips with counts: Follows, Subs, Tips, Rewards, Raids, Streaks, Destinations | Filter activity kind | `renderer/components/stream-manager/activity-pane.tsx:485; renderer/lib/stream-activity.ts:45` | [ ] | [ ] | [ ] |
+| P983 | Platform filter ("Show activity from") | Filter activity by platform | `renderer/components/stream-manager/activity-pane.tsx:478` | [x] | [ ] | [ ] |
+| P984 | Kind chips with counts: Follows, Subs, Tips, Rewards, Raids, Streaks, Destinations | Filter activity kind | `renderer/components/stream-manager/activity-pane.tsx:485; renderer/lib/stream-activity.ts:45` | [x] | [ ] | [ ] |
 | P985 | "Filters" menu (Narrow): "Everything"/kinds + platforms | Same filters <640 px | `renderer/components/stream-manager/activity-pane.tsx:507` | [ ] | [ ] | [ ] |
-| P986 | "Auto-show" switch | Auto-highlights new events on stream | `renderer/components/stream-manager/activity-pane.tsx:567` | [ ] | [ ] | [ ] |
-| P987 | Power-ups banner + "Reconnect Twitch" | Requests Twitch bits/points scope | `renderer/components/stream-manager/activity-pane.tsx:585` | [ ] | [ ] | [ ] |
+| P986 | "Auto-show" switch | Auto-highlights new events on stream | `renderer/components/stream-manager/activity-pane.tsx:567` | [x] | [ ] | [ ] |
+| P987 | Power-ups banner + "Reconnect Twitch" | Requests Twitch bits/points scope | `renderer/components/stream-manager/activity-pane.tsx:585` | [x] | [ ] | [ ] |
 | P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | Activity row actions | `renderer/components/stream-manager/activity-pane.tsx:205` | [ ] | [ ] | [ ] |
-| P989 | Empty: "Follows, subs, gifts…" / "Nothing matches this filter." + "Reconnect Twitch" | Empty state + follow-names fix | `renderer/components/stream-manager/activity-pane.tsx:620` | [ ] | [ ] | [ ] |
+| P989 | Empty: "Follows, subs, gifts…" / "Nothing matches this filter." + "Reconnect Twitch" | Empty state + follow-names fix | `renderer/components/stream-manager/activity-pane.tsx:620` | [x] | [ ] | [ ] |
 
 ### Stream Manager — Sidekick pane and cards
 
@@ -1538,22 +1538,22 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1007 | Per-platform chat state (icon, dot, words, hover card) | Chat read/send capability and problems | `renderer/components/stream-manager/stream-manager-status-bar.tsx:457` | [ ] | [ ] | [ ] |
-| P1008 | "Hidden from your stream" footer | Window excluded from capture *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:517` | [ ] | [ ] | n/a |
-| P1009 | Hints "Search" ⌘F, "Write" ⌘L, "Sidekick" ⌘J | Clickable shortcut hints | `renderer/components/stream-manager/stream-manager-status-bar.tsx:548` | [ ] | [ ] | [ ] |
-| P1010 | "Hide screen" / "Show screen" | Frosts screen on recording and streams | `renderer/components/stream-manager/stream-manager-status-bar.tsx:561` | [ ] | [ ] | [ ] |
-| P1011 | "Keep on top" pin | Always-on-top window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:575` | [ ] | [ ] | [ ] |
-| P1012 | "Hide from stream" toggle | Keeps window out of capture *(macOS capture filter; Windows content protection; Linux disabled with reason (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:583` | [ ] | [ ] | [ ] |
-| P1013 | "Highlight position" menu (Top/Bottom left/right) | Highlight card corner | `renderer/components/stream-manager/stream-manager-status-bar.tsx:601` | [ ] | [ ] | [ ] |
-| P1014 | "Clip 30 s" / "1 min" | Save last seconds as clip | `renderer/components/stream-manager/stream-manager-status-bar.tsx:617` | [ ] | [ ] | [ ] |
-| P1015 | "Banners" menu (banner checks, "Hide all banners", "Import banners in Images") | Show/hide banners | `renderer/components/stream-manager/stream-manager-status-bar.tsx:633` | [ ] | [ ] | [ ] |
-| P1016 | "Sounds" | Opens Sounds popover | `renderer/components/stream-manager/stream-manager-status-bar.tsx:651` | [ ] | [ ] | [ ] |
-| P1017 | "Clear" | Asks to clear the view | `renderer/components/stream-manager/stream-manager-status-bar.tsx:663` | [ ] | [ ] | [ ] |
-| P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | [ ] | [ ] | [ ] |
-| P1019 | "Open {Preview}" | Opens preview window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | [ ] | [ ] | [ ] |
-| P1020 | Notification bell | Opens notification list | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | [ ] | [ ] | [ ] |
+| P1007 | Per-platform chat state (icon, dot, words, hover card) | Chat read/send capability and problems | `renderer/components/stream-manager/stream-manager-status-bar.tsx:457` | [x] | [ ] | [ ] |
+| P1008 | "Hidden from your stream" footer | Window excluded from capture *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:517` | [x] | [ ] | n/a |
+| P1009 | Hints "Search" ⌘F, "Write" ⌘L, "Sidekick" ⌘J | Clickable shortcut hints | `renderer/components/stream-manager/stream-manager-status-bar.tsx:548` | [x] | [ ] | [ ] |
+| P1010 | "Hide screen" / "Show screen" | Frosts screen on recording and streams | `renderer/components/stream-manager/stream-manager-status-bar.tsx:561` | [x] | [ ] | [ ] |
+| P1011 | "Keep on top" pin | Always-on-top window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:575` | [x] | [ ] | [ ] |
+| P1012 | "Hide from stream" toggle | Keeps window out of capture *(macOS capture filter; Windows content protection; Linux disabled with reason (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:583` | [x] | [ ] | [ ] |
+| P1013 | "Highlight position" menu (Top/Bottom left/right) | Highlight card corner | `renderer/components/stream-manager/stream-manager-status-bar.tsx:601` | [x] | [ ] | [ ] |
+| P1014 | "Clip 30 s" / "1 min" | Save last seconds as clip | `renderer/components/stream-manager/stream-manager-status-bar.tsx:617` | [x] | [ ] | [ ] |
+| P1015 | "Banners" menu (banner checks, "Hide all banners", "Import banners in Images") | Show/hide banners | `renderer/components/stream-manager/stream-manager-status-bar.tsx:633` | [x] | [ ] | [ ] |
+| P1016 | "Sounds" | Opens Sounds popover | `renderer/components/stream-manager/stream-manager-status-bar.tsx:651` | [x] | [ ] | [ ] |
+| P1017 | "Clear" | Asks to clear the view | `renderer/components/stream-manager/stream-manager-status-bar.tsx:663` | [x] | [ ] | [ ] |
+| P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | [x] | [ ] | [ ] |
+| P1019 | "Open {Preview}" | Opens preview window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | [x] | [ ] | [ ] |
+| P1020 | Notification bell | Opens notification list | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | [x] | [ ] | [ ] |
 | P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [ ] | [ ] | [ ] |
-| P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | [ ] | [ ] | [ ] |
+| P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | [x] | [ ] | [ ] |
 
 ### Stream Manager — Sounds popover (sounds-popover.tsx)
 

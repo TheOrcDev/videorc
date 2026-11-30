@@ -62,7 +62,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
 use videorc_app_core::smoke::security::{
-    UiClickVia, UiDriverRequest, UiKeyName, UiModifier, UiWindow, validate_ui_driver_request,
+    UiClickButton, UiClickVia, UiDriverRequest, UiKeyName, UiModifier, UiWindow,
+    validate_ui_driver_request,
 };
 use videorc_app_core::smoke::ui_tree::{UiNode, UiSelector};
 use videorc_app_core::smoke::{CommandFuture, SmokeCommandHandler};
@@ -193,11 +194,18 @@ fn dispatch_coordinate_pointer(
     match request {
         UiDriverRequest::Click {
             point: Some((x, y)),
+            button,
             modifiers,
             ..
         } => {
             let held = modifiers_of(modifiers);
-            pointer_click(point(px(*x as f32), px(*y as f32)), held, window, cx);
+            pointer_click(
+                point(px(*x as f32), px(*y as f32)),
+                mouse_button(*button),
+                held,
+                window,
+                cx,
+            );
             Some(json!({ "clicked": true, "x": x, "y": y }))
         }
         UiDriverRequest::Drag {
@@ -345,6 +353,7 @@ fn look(
         UiDriverRequest::Click {
             selector,
             via,
+            button,
             modifiers,
             ..
         } => {
@@ -362,7 +371,7 @@ fn look(
             match via {
                 UiClickVia::Action => Err(NO_ACTIONS.into()),
                 UiClickVia::Pointer => {
-                    click_node(node, held, window, cx)?;
+                    click_node_with_button(node, mouse_button(*button), held, window, cx)?;
                     Ok(Attempt::Done(json!({
                         "clicked": true,
                         "element": node.json(false, Some(0)),
@@ -562,9 +571,26 @@ fn centre(node: &UiNode) -> Result<Point<gpui::Pixels>, String> {
     Ok(point(px(x as f32), px(y as f32)))
 }
 
+fn mouse_button(button: UiClickButton) -> MouseButton {
+    match button {
+        UiClickButton::Left => MouseButton::Left,
+        UiClickButton::Right => MouseButton::Right,
+    }
+}
+
 /// A pointer move, press and release at the element's centre.
 fn click_node(
     node: &UiNode,
+    modifiers: Modifiers,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    click_node_with_button(node, MouseButton::Left, modifiers, window, cx)
+}
+
+fn click_node_with_button(
+    node: &UiNode,
+    button: MouseButton,
     modifiers: Modifiers,
     window: &mut Window,
     cx: &mut App,
@@ -588,7 +614,7 @@ fn click_node(
             f32::from(viewport.height),
         ));
     }
-    pointer_click(at, modifiers, window, cx);
+    pointer_click(at, button, modifiers, window, cx);
     Ok(())
 }
 
@@ -596,6 +622,7 @@ fn click_node(
 /// dispatch: what a mouse does.
 fn pointer_click(
     position: Point<gpui::Pixels>,
+    button: MouseButton,
     modifiers: Modifiers,
     window: &mut Window,
     cx: &mut App,
@@ -610,7 +637,7 @@ fn pointer_click(
     );
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,
@@ -627,7 +654,7 @@ fn pointer_click(
     window.draw(cx).clear(cx);
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,

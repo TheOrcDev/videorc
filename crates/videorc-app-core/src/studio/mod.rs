@@ -789,6 +789,8 @@ struct Inner {
     smoke_screen_privacy_override: Option<videorc_protocol::ScreenPrivacy>,
     #[cfg(debug_assertions)]
     smoke_room_screen_privacy_override: Option<scene_on_stream::RoomScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    smoke_clip_available_override: Option<bool>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
@@ -1156,6 +1158,8 @@ impl<B: StudioBackend> Studio<B> {
             smoke_screen_privacy_override: None,
             #[cfg(debug_assertions)]
             smoke_room_screen_privacy_override: None,
+            #[cfg(debug_assertions)]
+            smoke_clip_available_override: None,
             live_due: None,
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
