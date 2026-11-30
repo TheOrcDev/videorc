@@ -43,8 +43,8 @@ use videorc_kit::{
     window_frame::{WindowFrame, WindowHeader},
 };
 
-use super::activity::ActivityPane;
-use super::chat::{ChatPane, MarkerContextState};
+use super::activity::{ActivityEvent, ActivityPane};
+use super::chat::{self, ChatPane, MarkerContextState};
 use super::cohost::{self, SidekickEvent};
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, StreamManagerFrame};
 use super::layout::{
@@ -104,6 +104,7 @@ pub fn install(
         KeyBinding::new(secondary!("l"), WriteInChat, Some(KEY_CONTEXT)),
     ]);
     cohost::bind_keys(cx);
+    chat::bind_list_keys(cx);
     let reopens = frame.reopens();
     cx.set_global(Open {
         frame,
@@ -471,6 +472,8 @@ pub struct StreamManager {
     _screen_frame_settle: Option<gpui::Task<()>>,
     /// Sidekick's Reply, recap, Show on stream and Jump to message.
     _sidekick: Subscription,
+    /// Activity's Thank in chat prefill (P988).
+    _activity: Subscription,
 }
 
 impl StreamManager {
@@ -516,6 +519,20 @@ impl StreamManager {
             pane
         });
         let activity = cx.new(|cx| ActivityPane::new(studio.live_chat(), dashboard.clone(), cx));
+        let activity_events = cx.subscribe_in(
+            &activity,
+            window,
+            |sm, _, event: &ActivityEvent, window, cx| {
+                let ActivityEvent::PrefillChat(text) = event;
+                sm.panes.prefill();
+                let text = text.clone();
+                sm.chat.update(cx, |chat, cx| {
+                    chat.prefill_draft(text, cx);
+                    chat.focus_composer(window, cx);
+                });
+                cx.notify();
+            },
+        );
         let focus = cx.focus_handle();
         let user_data_dir = frame.user_data_dir();
         let sidekick = cx.new(|cx| {
@@ -718,6 +735,7 @@ impl StreamManager {
             _bounds: bounds,
             _screen_frame_settle: None,
             _sidekick: sidekick_events,
+            _activity: activity_events,
         }
     }
 
@@ -759,6 +777,11 @@ impl StreamManager {
             SidekickEvent::ShowMilestone(milestone) => {
                 self.chat
                     .update(cx, |chat, cx| chat.press_milestone(milestone.clone(), cx));
+            }
+            SidekickEvent::QuestionMessages(ids) => {
+                let ids = ids.clone();
+                self.chat
+                    .update(cx, |chat, cx| chat.set_question_messages(ids, cx));
             }
         }
         cx.notify();
@@ -1685,7 +1708,13 @@ impl Render for StreamManager {
                         let this = cx.entity().downgrade();
                         let layout = self.stats_layout.clone();
                         let hidden = self.screen_hidden;
-                        stats_bar(t, &self.stats, &layout, width, hidden, move |next, app| {
+                        let history_stats = self.history.as_ref().map(|(title, started)| {
+                            let mut stats = self.stats.clone();
+                            stats.apply_history(title, started);
+                            stats
+                        });
+                        let stats = history_stats.as_ref().unwrap_or(&self.stats);
+                        stats_bar(t, stats, &layout, width, hidden, move |next, app| {
                             let _ = this.update(app, |sm, cx| sm.apply_stats_layout(next, cx));
                         })
                     })

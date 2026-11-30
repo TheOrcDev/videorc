@@ -13,11 +13,13 @@
 
 use std::sync::Arc;
 
+use super::copy::START_A_LIVESTREAM;
 use super::links::{MAX_MENU_LINKS, chat_links_in};
 use super::removal::REMOVE_FROM_CHAT;
 use super::rows::comment_mentions;
+use crate::buddy::community::about_item;
 use crate::chat::model::{LiveChatMessage, LiveChatProviderState};
-use crate::chat::view::{notice_viewer_words, platform_label};
+use crate::chat::view::{self, notice_viewer_words, platform_label};
 
 /// The pane's words.
 pub mod copy {
@@ -200,6 +202,7 @@ pub fn comment_link_text(message: &LiveChatMessage) -> Option<String> {
 pub enum RowAction {
     Highlight,
     Reply,
+    About,
     OpenLink(String),
     CopyLink(String),
     Copy,
@@ -211,7 +214,7 @@ pub enum RowAction {
 pub struct RowMenuItem {
     pub action: RowAction,
     pub label: String,
-    /// `livestream`, `send`, `external-link`, `copy` or `delete`.
+    /// `livestream`, `send`, `user`, `external-link`, `copy` or `delete`.
     pub icon: &'static str,
     pub destructive: bool,
     pub disabled: bool,
@@ -239,6 +242,9 @@ pub struct RowMenuInputs<'a> {
     pub highlightable: bool,
     pub on_stream: bool,
     pub can_reply: bool,
+    /// When the row belongs to a remembered viewer (`chat_row_person`), offer
+    /// "About {name}" to open the person card.
+    pub about_name: Option<&'a str>,
     /// Remove from chat can run (`rowRemoval`'s `onRemove`).
     pub removable: bool,
     /// Why Remove from chat is off; the item stays, disabled.
@@ -261,8 +267,11 @@ pub fn row_menu(message: &LiveChatMessage, inputs: RowMenuInputs<'_>) -> Vec<Row
             "livestream",
         ));
     }
-    if inputs.can_reply && matches!(message.event_type.as_str(), "message" | "paid") {
+    if inputs.can_reply && can_reply_to(message) {
         items.push(item(RowAction::Reply, copy::REPLY, "send"));
+    }
+    if let Some(name) = inputs.about_name {
+        items.push(item(RowAction::About, about_item(name), "user"));
     }
     let links = comment_link_text(message)
         .map(|text| chat_links_in(&text))
@@ -309,6 +318,106 @@ pub fn row_menu_label(author: &str) -> String {
 /// "name: words" for Copy and C.
 pub fn copy_text(message: &LiveChatMessage) -> String {
     format!("{}: {}", message.author_name, message.message_text)
+}
+
+/// Electron's `CHAT_BOTTOM_THRESHOLD_PX`: within 64 px of the bottom counts as
+/// pinned to the newest message.
+pub const CHAT_BOTTOM_THRESHOLD_PX: f32 = 64.0;
+
+/// Whether the chat overlay is shown on stream in `overlays.layout`.
+pub fn chat_show_on_stream(layout: &serde_json::Value) -> bool {
+    layout
+        .pointer("/chat/showOnStream")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Providers shown under the empty chat body: live providers that do not
+/// already have their own sign-in row above the list (`remainingProviders`).
+pub fn remaining_empty_providers(
+    providers: &[LiveChatProviderState],
+    sign_in_rows: &[SignInRow],
+) -> Vec<LiveChatProviderState> {
+    providers
+        .iter()
+        .filter(|provider| !sign_in_rows.iter().any(|row| row.id == provider.id))
+        .cloned()
+        .collect()
+}
+
+/// The empty chat body's description (`chat-pane.tsx`, P965):
+/// - off-air: "Start a livestream to see chat here."
+/// - live with no remaining chat providers: "No destination on this livestream has chat."
+/// - live with a provider notice (failed/missing-scope/unavailable/unsupported): that notice
+/// - otherwise: "Chat is connected. New messages appear here."
+pub fn empty_chat_message(live: bool, remaining: &[LiveChatProviderState]) -> String {
+    if !live {
+        return START_A_LIVESTREAM.to_string();
+    }
+    if remaining.is_empty() {
+        return view::copy::NO_CHAT.to_string();
+    }
+    if let Some(notice) = view::provider_notice(remaining) {
+        let trimmed = notice.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    view::copy::CONNECTED.to_string()
+}
+
+/// Keyboard navigation move inside the focused chat list (`Up`/`Down`/`Home`/`End`, P966).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRowMove {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+/// Resolves the active row index from the visible row ids, defaulting to the
+/// newest (last) row when nothing is selected or the previous active id left
+/// the filtered view.
+pub fn resolve_active_index(ids: &[&str], active_id: Option<&str>) -> Option<usize> {
+    if ids.is_empty() {
+        return None;
+    }
+    active_id
+        .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+        .or_else(|| Some(ids.len() - 1))
+}
+
+/// Next active message id for `Up`/`Down`/`Home`/`End` navigation (clamped at ends).
+pub fn chat_row_after_move(
+    ids: &[&str],
+    active_id: Option<&str>,
+    mv: ChatRowMove,
+) -> Option<String> {
+    let current = resolve_active_index(ids, active_id)?;
+    let next = match mv {
+        ChatRowMove::Previous => current.saturating_sub(1),
+        ChatRowMove::Next => (current + 1).min(ids.len() - 1),
+        ChatRowMove::First => 0,
+        ChatRowMove::Last => ids.len() - 1,
+    };
+    ids.get(next).map(|id| (*id).to_string())
+}
+
+/// Whether `Reply` (menu or `R`) applies to a row: viewer message or paid row.
+pub fn can_reply_to(message: &LiveChatMessage) -> bool {
+    matches!(message.event_type.as_str(), "message" | "paid")
+}
+
+/// `@author ` prefill inserted when replying to a chat row (`R` or Reply menu item).
+pub fn reply_prefill(author: &str) -> String {
+    let trimmed = author.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with('@') {
+        format!("{trimmed} ")
+    } else {
+        format!("@{trimmed} ")
+    }
 }
 
 #[cfg(test)]
@@ -375,6 +484,7 @@ mod tests {
                 highlightable: true,
                 on_stream: true,
                 can_reply: true,
+                about_name: Some("Ada"),
                 removable: false,
                 remove_reason: Some("Reconnect Twitch to remove messages"),
             },
@@ -385,6 +495,7 @@ mod tests {
             [
                 "Take off stream",
                 "Reply",
+                "About Ada",
                 "Open videorc.com",
                 "Copy videorc.com link",
                 "Open docs.videorc.com",
@@ -428,5 +539,87 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].button_label(), "X: Sign in to Videorc");
         assert_eq!(rows[1].button_label(), "X: Use Sign in");
+    }
+
+    #[test]
+    fn empty_chat_message_and_remaining_providers_match_live_states() {
+        assert_eq!(
+            empty_chat_message(false, &[]),
+            "Start a livestream to see chat here."
+        );
+        assert_eq!(
+            empty_chat_message(true, &[]),
+            "No destination on this livestream has chat."
+        );
+        let providers = [
+            LiveChatProviderState {
+                id: "yt-1".into(),
+                platform: "youtube".into(),
+                state: "connected".into(),
+                read: "ready".into(),
+                write: "ready".into(),
+                ..LiveChatProviderState::default()
+            },
+            LiveChatProviderState {
+                id: "x-1".into(),
+                platform: "x".into(),
+                state: "waiting".into(),
+                read: "needs-videorc-sign-in".into(),
+                message: "Sign in to Videorc to read X chat.".into(),
+                ..LiveChatProviderState::default()
+            },
+        ];
+        let sign_ins = chat_sign_in_rows(&providers);
+        let remaining = remaining_empty_providers(&providers, &sign_ins);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "yt-1");
+        assert_eq!(
+            empty_chat_message(true, &remaining),
+            "Chat is connected. New messages appear here."
+        );
+        let failed = [LiveChatProviderState {
+            id: "tw-1".into(),
+            platform: "twitch".into(),
+            state: "failed".into(),
+            read: "failed".into(),
+            message: "Twitch chat disconnected.".into(),
+            ..LiveChatProviderState::default()
+        }];
+        assert_eq!(
+            empty_chat_message(true, &failed),
+            "Twitch chat disconnected."
+        );
+    }
+
+    #[test]
+    fn chat_row_navigation_and_reply_prefill_behave_cleanly() {
+        let ids = ["m1", "m2", "m3"];
+        assert_eq!(resolve_active_index(&ids, None), Some(2));
+        assert_eq!(resolve_active_index(&ids, Some("missing")), Some(2));
+        assert_eq!(
+            chat_row_after_move(&ids, None, ChatRowMove::Previous).as_deref(),
+            Some("m2")
+        );
+        assert_eq!(
+            chat_row_after_move(&ids, Some("m1"), ChatRowMove::Previous).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            chat_row_after_move(&ids, Some("m1"), ChatRowMove::Last).as_deref(),
+            Some("m3")
+        );
+        assert_eq!(
+            chat_row_after_move(&ids, Some("m3"), ChatRowMove::First).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(reply_prefill("Ada"), "@Ada ");
+        assert_eq!(reply_prefill("@Ada"), "@Ada ");
+        assert_eq!(reply_prefill("  "), "");
+        assert!(chat_show_on_stream(&serde_json::json!({
+            "chat": { "showOnStream": true }
+        })));
+        assert!(!chat_show_on_stream(&serde_json::json!({
+            "chat": { "showOnStream": false }
+        })));
     }
 }

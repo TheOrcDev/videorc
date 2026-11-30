@@ -32,6 +32,8 @@ pub struct SmokeCohostParitySeed {
     pub overlay_layout: Option<Value>,
     pub highlight: Option<Value>,
     pub recap_draft_text: Option<String>,
+    /// Optional community people returned by `cohost.community.person` / `list`.
+    pub community_people: Option<Vec<Value>>,
     /// When true, clears previously recorded RPC mutation calls.
     pub reset_calls: bool,
 }
@@ -49,6 +51,7 @@ pub struct CohostParityMock {
     pub overlay_layout: Value,
     pub highlight: Value,
     pub recap_draft_text: String,
+    pub community_people: Vec<Value>,
     pub max_tick_seq: u64,
     pub calls: Vec<Value>,
 }
@@ -96,6 +99,7 @@ impl Default for CohostParityMock {
             recap_draft_text:
                 "Quick recap: we're walking through the Stream Manager Sidekick triage tools."
                     .to_string(),
+            community_people: Vec::new(),
             max_tick_seq: 1,
             calls: Vec::new(),
         }
@@ -194,6 +198,9 @@ impl CohostParityMock {
         }
         if let Some(recap) = &seed.recap_draft_text {
             self.recap_draft_text = recap.clone();
+        }
+        if let Some(people) = &seed.community_people {
+            self.community_people = people.clone();
         }
         vec![
             ("account.changed".to_string(), json!({})),
@@ -512,6 +519,120 @@ impl CohostParityMock {
                     Ok(json!({ "ok": true })),
                     vec![("cohost.buddy.state".to_string(), buddy)],
                 ))
+            }
+            "cohost.community.person" => {
+                self.record(method, params);
+                let person_id = params.get("personId").and_then(Value::as_str);
+                let platform = params.get("platform").and_then(Value::as_str);
+                let author_id = params.get("authorId").and_then(Value::as_str);
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Viewer");
+                let account_key = match (platform, author_id) {
+                    (Some(p), Some(a)) => Some(format!("{p}:{a}")),
+                    _ => None,
+                };
+                let found = self.community_people.iter().find(|person| {
+                    if let Some(pid) = person_id
+                        && person.get("id").and_then(Value::as_str) == Some(pid)
+                    {
+                        return true;
+                    }
+                    if let Some(key) = account_key.as_deref()
+                        && person
+                            .get("accounts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|accounts| {
+                                accounts.iter().any(|acc| {
+                                    acc.get("accountKey").and_then(Value::as_str) == Some(key)
+                                })
+                            })
+                    {
+                        return true;
+                    }
+                    false
+                });
+                let response = found.cloned().unwrap_or_else(|| {
+                    json!({
+                        "id": "",
+                        "name": name,
+                        "accounts": [],
+                        "streams": 0,
+                        "messages": 0,
+                        "inARow": 0,
+                        "bestInARow": 0,
+                        "regular": false,
+                        "support": {
+                            "bits": 0,
+                            "kicks": 0,
+                            "giftedSubs": 0,
+                            "subMonths": 0,
+                            "tips": {}
+                        },
+                        "note": "",
+                        "status": "normal",
+                        "platforms": platform.map(|p| vec![p]).unwrap_or_default(),
+                        "memories": [],
+                        "youtube": platform == Some("youtube"),
+                    })
+                });
+                Some((Ok(response), Vec::new()))
+            }
+            "cohost.community.update" => {
+                self.record(method, params);
+                let person_id = params
+                    .get("personId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut updated = None;
+                for person in &mut self.community_people {
+                    if person.get("id").and_then(Value::as_str) == Some(person_id) {
+                        if let Some(obj) = person.as_object_mut() {
+                            if let Some(status) = params.get("status").and_then(Value::as_str) {
+                                obj.insert("status".to_string(), json!(status));
+                            }
+                            if let Some(note) = params.get("note").and_then(Value::as_str) {
+                                obj.insert("note".to_string(), json!(note));
+                            }
+                        }
+                        updated = Some(person.clone());
+                        break;
+                    }
+                }
+                let result = updated.unwrap_or_else(|| {
+                    json!({
+                        "id": person_id,
+                        "status": params.get("status").and_then(Value::as_str).unwrap_or("normal"),
+                    })
+                });
+                Some((Ok(result), Vec::new()))
+            }
+            "cohost.community.list" => {
+                let query = params
+                    .get("query")
+                    .or_else(|| params.get("search"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase();
+                let people: Vec<Value> = self
+                    .community_people
+                    .iter()
+                    .filter(|person| {
+                        query.is_empty()
+                            || person
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|n| n.to_lowercase().contains(&query))
+                    })
+                    .cloned()
+                    .collect();
+                Some((Ok(json!({ "people": people })), Vec::new()))
+            }
+            "cohost.community.link" => {
+                self.record(method, params);
+                Some((Ok(json!({ "ok": true })), Vec::new()))
             }
             "liveChat.moderation.request" => {
                 self.record(method, params);

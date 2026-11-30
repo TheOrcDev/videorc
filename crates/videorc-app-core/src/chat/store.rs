@@ -104,6 +104,20 @@ impl ChatDelivery {
     /// from another generation (or none) resets; one the journal no longer
     /// reaches, or a loss since it, is incomplete.
     pub fn progress(&self, prior: Option<DeliveryCursor>) -> DeliveryProgress {
+        self.progress_where(prior, |_| true)
+    }
+
+    /// Filtered `chatDeliveryProgress`: counts only arrivals whose id passes
+    /// `include_id` (used by Stream Manager when platform/mentions/search
+    /// filters are active so hidden arrivals never bump the unread chip).
+    pub fn progress_where<F>(
+        &self,
+        prior: Option<DeliveryCursor>,
+        mut include_id: F,
+    ) -> DeliveryProgress
+    where
+        F: FnMut(&str) -> bool,
+    {
         let Some(prior) = prior.filter(|prior| prior.generation == self.generation) else {
             return DeliveryProgress {
                 count: 0,
@@ -119,7 +133,9 @@ impl ChatDelivery {
         let count = self
             .entries
             .iter()
-            .filter(|entry| entry.sequence > prior.sequence && entry.counts)
+            .filter(|entry| {
+                entry.sequence > prior.sequence && entry.counts && include_id(&entry.id)
+            })
             .count();
         DeliveryProgress {
             count,
@@ -458,5 +474,18 @@ mod tests {
         ));
         assert_eq!(chat.messages.len(), 1);
         assert!(chat.delivery.generation > cursor.generation);
+    }
+
+    #[test]
+    fn progress_where_counts_only_matching_arrivals() {
+        let mut chat = LiveChat::default();
+        chat.apply_snapshot(snapshot(Some("s"), vec![message("a", "1")]), true);
+        let cursor = chat.delivery.cursor();
+        chat.apply_message(message("b", "2"), true);
+        chat.apply_message(message("c", "3"), true);
+        let filtered = chat.delivery.progress_where(Some(cursor), |id| id == "c");
+        assert_eq!(filtered.count, 1);
+        assert!(!filtered.incomplete);
+        assert!(!filtered.reset);
     }
 }

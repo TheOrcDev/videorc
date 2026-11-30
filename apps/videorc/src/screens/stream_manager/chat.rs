@@ -4,13 +4,14 @@
 //! corner pick writes the highlight's place into the overlay layout
 //! (Electron's `snapHighlightToAnchor`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, IntoElement, KeyBinding, ScrollHandle,
-    SharedString, Subscription, Window, actions, div, prelude::*, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    IntoElement, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div,
+    prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -23,8 +24,12 @@ use videorc_app_core::chat::model::{LiveChatMessage, LiveChatProviderState};
 use videorc_app_core::chat::store::DeliveryCursor;
 use videorc_app_core::chat::view::{self, platform_label};
 use videorc_app_core::client::BackendEvent;
-use videorc_app_core::editor::inspector::{overlay_snap_rect, with_overlay_rect};
-use videorc_app_core::livestream::chat_commands::ChatCommandsSummary;
+use videorc_app_core::editor::inspector::{
+    overlay_snap_rect, with_overlay_rect, with_overlay_switches,
+};
+use videorc_app_core::livestream::chat_commands::{
+    ChatCommandReplyFailed, ChatCommandsSummary, failure_key, reply_failed_line,
+};
 use videorc_app_core::protocol::ScreenPrivacyReason;
 use videorc_app_core::stream_manager::completions::{
     BannerCommandAction, BannerRef, CompletionRow, ComposerCommand, DEFAULT_CLIP_SECONDS,
@@ -32,20 +37,20 @@ use videorc_app_core::stream_manager::completions::{
     chat_command_post_notice, classify_composer_draft, clip_duration_words,
     composer_completions_for, marker_time, mode_tag,
 };
-use videorc_app_core::stream_manager::copy::{
-    CHAT_MESSAGES, CHAT_ON_STREAM, CHAT_PANE, START_A_LIVESTREAM,
-};
+use videorc_app_core::stream_manager::copy::{CHAT_MESSAGES, CHAT_ON_STREAM, CHAT_PANE};
+use videorc_app_core::stream_manager::links::openable_chat_link;
 use videorc_app_core::stream_manager::pane::{
-    self, ChatFilter, chat_pane_messages, filter_platforms,
+    self, ChatFilter, ChatRowMove, chat_pane_messages, filter_platforms,
 };
 use videorc_app_core::stream_manager::removal::{
     self, ModerationOperation, OutcomeKind, latest_by_message, removal_outcome_toast,
     remove_from_chat_available,
 };
 use videorc_app_core::stream_manager::send::{
-    CommentsSendOperation, chat_draft_max_chars, destination_notes, draft_length,
-    pending_send_operation, pick_label, picked_send_providers, reconcile_send_operation,
-    retry_plan, send_failures, target_platforms, validate_chat_draft, writable_providers,
+    CommentsSendOperation, chat_draft_max_chars, destination_badges, destination_notes,
+    draft_length, pending_send_operation, pick_label, picked_send_providers,
+    reconcile_send_operation, retry_plan, send_failures, target_platforms, validate_chat_draft,
+    writable_providers,
 };
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families;
@@ -60,6 +65,7 @@ use videorc_kit::{
     empty::Empty,
     icon::{IconName, icon},
     input::{Input, InputState},
+    platform_glyph::PlatformMark,
     shortcut_keys::ShortcutKeys,
     switch::Switch,
     theme::{self, hsla},
@@ -70,7 +76,11 @@ use videorc_kit::{
 
 use super::SharedStudio;
 use super::layout::{Tier, Unseen, full_labels};
-use super::rows::{OnHighlight, OnPerson, OnRemove, chat_row};
+use super::person_card::PersonCardTarget;
+use super::rows::{
+    OnCopy, OnHighlight, OnMarkAsBot, OnOpenLink, OnPerson, OnRemove, OnReply, OnSelectRow,
+    RowCallbacks, chat_row,
+};
 use crate::screens::chat_media::{self, Picture};
 
 /// How many emote/GIF pictures to keep for the visible chat.
@@ -133,6 +143,41 @@ const COMPOSER_PLACEHOLDER: &str = "Message, /marker [title] or /clip…";
 const COMPOSER_PLACEHOLDER_LOCAL: &str = "/marker [title], /clip · Local commands";
 
 actions!(videorc_chat_composer, [AcceptComposerCompletion]);
+actions!(
+    chat_list,
+    [
+        ChatSelectPrev,
+        ChatSelectNext,
+        ChatSelectFirst,
+        ChatSelectLast,
+        ChatHighlightRow,
+        ChatReplyRow,
+        ChatCopyRow,
+        ChatRemoveRow,
+        ChatFocusComposer
+    ]
+);
+
+/// Key context set on the chat message list while focused (P966).
+pub const CHAT_LIST_CONTEXT: &str = "ChatList";
+
+/// Binds keyboard shortcuts for the focused chat message list (P966).
+pub fn bind_list_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", ChatSelectPrev, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("down", ChatSelectNext, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("home", ChatSelectFirst, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("end", ChatSelectLast, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("enter", ChatHighlightRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("space", ChatHighlightRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("h", ChatHighlightRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("r", ChatReplyRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("c", ChatCopyRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("backspace", ChatRemoveRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("delete", ChatRemoveRow, Some(CHAT_LIST_CONTEXT)),
+        KeyBinding::new("/", ChatFocusComposer, Some(CHAT_LIST_CONTEXT)),
+    ]);
+}
 
 /// Key context set on the composer wrapper only while the completion popup is
 /// open. Paired with `Input` and bound after `app::tab_focus::init`, so `Tab`
@@ -233,6 +278,15 @@ pub struct ChatPane {
     toaster: Entity<Toaster>,
     /// P962: the destinations whose chat only a sign-in brings.
     sign_in_rows: Vec<pane::SignInRow>,
+    /// P958: live open question message ids fed from Sidekick (restored after History).
+    live_question_messages: Vec<String>,
+    /// P963: chat command replies that couldn't go out in this session.
+    command_failures: Vec<ChatCommandReplyFailed>,
+    /// P963: failure keys dismissed by the streamer in this session.
+    dismissed_failures: HashSet<String>,
+    /// P966: roving keyboard focus handle + active message id for `#chat-messages`.
+    list_focus: FocusHandle,
+    active_id: Option<String>,
     search: Entity<InputState>,
     draft: Entity<InputState>,
     chat_on_stream: bool,
@@ -371,7 +425,10 @@ impl ChatPane {
         let settle_scroll = if messages.is_empty() { 0 } else { 3 };
         let operations = moderation.borrow().clone();
         let mut chat_commands_rx = studio.chat_commands();
-        let chat_commands = chat_commands_rx.borrow().summary();
+        let initial_commands = chat_commands_rx.borrow().clone();
+        let chat_commands = initial_commands.summary();
+        let command_failures = initial_commands.failures;
+        let list_focus = cx.focus_handle().tab_stop(true);
         let mut events = studio.backend().subscribe();
         cx.spawn(async move |this, cx| {
             loop {
@@ -393,9 +450,12 @@ impl ChatPane {
         .detach();
         cx.spawn(async move |this, cx| {
             while chat_commands_rx.changed().await.is_ok() {
-                let summary = chat_commands_rx.borrow().summary();
+                let store = chat_commands_rx.borrow().clone();
+                let summary = store.summary();
+                let failures = store.failures;
                 let alive = this.update(cx, |pane, cx| {
                     pane.chat_commands = summary;
+                    pane.command_failures = failures;
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -453,6 +513,11 @@ impl ChatPane {
             requesting: Vec::new(),
             toaster,
             sign_in_rows,
+            live_question_messages: Vec::new(),
+            command_failures,
+            dismissed_failures: HashSet::new(),
+            list_focus,
+            active_id: None,
             search,
             draft,
             chat_on_stream: false,
@@ -510,7 +575,11 @@ impl ChatPane {
                         cx.notify();
                     }
                 }
-                OVERLAY_LAYOUT_EVENT => self.overlay_layout = Some(payload),
+                OVERLAY_LAYOUT_EVENT => {
+                    self.chat_on_stream = pane::chat_show_on_stream(&payload);
+                    self.overlay_layout = Some(payload);
+                    cx.notify();
+                }
                 "session.marker.created" | "cloud.marker.created" => {
                     if payload.get("source").and_then(Value::as_str) == Some("voice") {
                         self.note_created_marker(&payload);
@@ -564,8 +633,9 @@ impl ChatPane {
                 return;
             };
             let _ = this.update(cx, |pane, cx| {
-                if layout.is_some() {
-                    pane.overlay_layout = layout;
+                if let Some(layout) = layout {
+                    pane.chat_on_stream = pane::chat_show_on_stream(&layout);
+                    pane.overlay_layout = Some(layout);
                 }
                 if let Some(state) = status {
                     pane.highlight.authoritative(state);
@@ -1073,20 +1143,33 @@ impl ChatPane {
         self.composer = !self.history;
         if session_changed {
             self.requesting.clear();
+            self.dismissed_failures.clear();
             self.send_operation = None;
             self.last_send = None;
         }
-        let progress = chat.delivery.progress(Some(self.delivery_cursor));
+        let tab_progress = chat.delivery.progress(Some(self.delivery_cursor));
+        let filter = &self.filter;
+        let mention_names = &self.mention_names;
+        let current_messages = &self.messages;
+        let list_progress = chat
+            .delivery
+            .progress_where(Some(self.delivery_cursor), |id| {
+                current_messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.id == id)
+                    .is_some_and(|m| filter.shows(m, mention_names))
+            });
         self.delivery_cursor = chat.delivery.cursor();
-        if progress.reset {
+        if tab_progress.reset {
             self.pane_unseen = Unseen::default();
         } else if !self.pane_visible {
-            self.pane_unseen.count = self.pane_unseen.count.saturating_add(progress.count);
-            if progress.incomplete {
+            self.pane_unseen.count = self.pane_unseen.count.saturating_add(tab_progress.count);
+            if tab_progress.incomplete {
                 self.pane_unseen.incomplete = true;
             }
         }
-        if progress.reset || self.following {
+        if list_progress.reset || self.following {
             self.unread = 0;
             self.incomplete = false;
             if self.following {
@@ -1097,8 +1180,8 @@ impl ChatPane {
                 self.settle_scroll = 2;
             }
         } else {
-            self.unread = self.unread.saturating_add(progress.count);
-            if progress.incomplete {
+            self.unread = self.unread.saturating_add(list_progress.count);
+            if list_progress.incomplete {
                 self.incomplete = true;
             }
         }
@@ -1301,8 +1384,10 @@ impl ChatPane {
     fn note_scroll(&mut self, cx: &mut Context<Self>) {
         let offset = self.scroll.offset();
         let max = self.scroll.max_offset();
-        // GPUI scrolls with a negative Y; near the bottom means following.
-        let at_bottom = max.y <= px(1.) || (-offset.y) >= max.y - px(24.);
+        // GPUI scrolls with a negative Y; within 64 px of bottom means following
+        // (Electron's CHAT_BOTTOM_THRESHOLD_PX, P970).
+        let at_bottom =
+            max.y <= px(1.) || (-offset.y) >= max.y - px(pane::CHAT_BOTTOM_THRESHOLD_PX);
         if at_bottom {
             if !self.following || self.unread > 0 || self.incomplete {
                 self.following = true;
@@ -1337,6 +1422,8 @@ impl ChatPane {
         );
         self.history = true;
         self.following = true;
+        self.filter.questions = false;
+        self.filter.question_messages.clear();
         self.apply_live_chat(&chat, cx);
         self.composer = false;
         cx.notify();
@@ -1349,6 +1436,7 @@ impl ChatPane {
         }
         self.history = false;
         self.smoke_snapshot_override = false;
+        self.filter.question_messages = self.live_question_messages.clone();
         let chat = self.studio.live_chat_now();
         self.apply_live_chat(&chat, cx);
     }
@@ -2040,6 +2128,246 @@ impl ChatPane {
         cx.notify();
     }
 
+    /// A non-Sidekick prefill (Activity's "Thank in chat" or row Reply) lands
+    /// in the composer without the Sidekick-draft caption (P966, P967, P988).
+    pub fn prefill_draft(&mut self, text: String, cx: &mut Context<Self>) {
+        self.pending_draft = Some(text);
+        self.is_sidekick_draft = false;
+        cx.notify();
+    }
+
+    /// Reply to a viewer's row (`R` or ⋯ Reply): prefill `@author ` and focus
+    /// the composer (P966, P967).
+    pub fn reply_to(&mut self, author: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer {
+            return;
+        }
+        let draft = pane::reply_prefill(author);
+        if !draft.is_empty() {
+            self.prefill_draft(draft, cx);
+        }
+        self.focus_composer(window, cx);
+    }
+
+    /// Sidekick's open question message ids (P958): enables the `Questions`
+    /// filter chip + menu checkbox while live.
+    pub fn set_question_messages(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.live_question_messages = ids;
+        if !self.history {
+            self.filter.question_messages = self.live_question_messages.clone();
+            cx.notify();
+        }
+    }
+
+    /// Esc in `#chat-search`: clears the search query and blurs (P960).
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.filter.search.clear();
+        window.blur(cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn dismiss_command_failure(&mut self, key: String, cx: &mut Context<Self>) {
+        self.dismissed_failures.insert(key);
+        cx.notify();
+    }
+
+    fn copy_text_to_clipboard(
+        &mut self,
+        text: String,
+        _is_link: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn open_chat_link(&mut self, href: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(safe) = openable_chat_link(&href) else {
+            let toast = ToastData::new(ToastKind::Error, pane::copy::OPEN_FAILED)
+                .description(pane::copy::OPEN_FAILED_NEXT);
+            self.toaster.update(cx, |toaster, cx| {
+                toaster.show("chat-open-link-failed", toast, window, cx);
+            });
+            return;
+        };
+        crate::app::menus::open_url_or_capture(&safe, cx);
+    }
+
+    /// Right-click "Mark as bot" (P969): resolves the person via
+    /// `cohost.community.person`, warns if Videorc hasn't remembered them yet,
+    /// otherwise calls `cohost.community.update { personId, status: "bot" }`
+    /// and shows the confirmation toast with `"Undo"`.
+    fn mark_as_bot(
+        &mut self,
+        target: PersonCardTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.studio.backend().clone();
+        let runtime = self.runtime.clone();
+        let toaster = self.toaster.clone();
+        let name = target.name.clone();
+        let params = json!({
+            "platform": target.platform,
+            "authorId": target.author_id,
+            "name": target.name,
+        });
+        let job = runtime.spawn({
+            let backend = backend.clone();
+            async move {
+                let person = backend.request("cohost.community.person", params).await?;
+                let id = person
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    return Ok::<Option<String>, _>(None);
+                }
+                backend
+                    .request(
+                        "cohost.community.update",
+                        json!({ "personId": id, "status": "bot" }),
+                    )
+                    .await?;
+                Ok(Some(id))
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(Ok(None)) => {
+                    let toast = ToastData::new(
+                        ToastKind::Warning,
+                        format!("Videorc starts remembering {name} from their next message."),
+                    );
+                    toaster.update(cx, |t, cx| t.show("community-bot", toast, window, cx));
+                }
+                Ok(Ok(Some(person_id))) => {
+                    let toast_id = SharedString::from(format!("community-bot:{person_id}"));
+                    let undo_backend = backend.clone();
+                    let undo_runtime = runtime.clone();
+                    let undo_toaster = toaster.clone();
+                    let undo_toast_id = toast_id.clone();
+                    let undo_person_id = person_id.clone();
+                    let toast =
+                        ToastData::new(ToastKind::Success, format!("{name} is marked as a bot"))
+                            .description("Bots get no welcome and never count as regulars.")
+                            .action(UNDO, move |window, app| {
+                                let backend = undo_backend.clone();
+                                let person_id = undo_person_id.clone();
+                                undo_runtime.spawn(async move {
+                                    let _ = backend
+                                        .request(
+                                            "cohost.community.update",
+                                            json!({ "personId": person_id, "status": "normal" }),
+                                        )
+                                        .await;
+                                });
+                                undo_toaster
+                                    .update(app, |t, cx| t.dismiss(&undo_toast_id, window, cx));
+                            });
+                    toaster.update(cx, |t, cx| t.show(toast_id, toast, window, cx));
+                }
+                Ok(Err(error)) => {
+                    if let Some(pane) = this.upgrade() {
+                        pane.update(cx, |pane, _| {
+                            if let Some(cmd) = toast_user_error(
+                                Failure::Rpc(&error),
+                                videorc_app_core::user_error::UserErrorContext {
+                                    action: "mark",
+                                    object: "this viewer as a bot",
+                                },
+                                "community-bot",
+                            ) {
+                                pane.studio.post_notices(vec![cmd]);
+                            }
+                        });
+                    }
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn select_row(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_id = Some(id.to_string());
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn active_message(&self) -> Option<Arc<LiveChatMessage>> {
+        let shown = chat_pane_messages(&self.messages, &self.filter, &self.mention_names);
+        let ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
+        let index = pane::resolve_active_index(&ids, self.active_id.as_deref())?;
+        shown.get(index).map(|m| (*m).clone())
+    }
+
+    fn move_active_row(&mut self, mv: ChatRowMove, cx: &mut Context<Self>) {
+        let shown = chat_pane_messages(&self.messages, &self.filter, &self.mention_names);
+        let ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
+        let Some(next) = pane::chat_row_after_move(&ids, self.active_id.as_deref(), mv) else {
+            return;
+        };
+        if let Some(index) = shown.iter().position(|m| m.id == next) {
+            self.scroll.scroll_to_item(index);
+        }
+        self.active_id = Some(next);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn highlight_active_row(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        self.active_id = Some(message.id.clone());
+        let _ = self.press_highlight(&message.id, cx);
+        cx.stop_propagation();
+    }
+
+    fn reply_active_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        if !pane::can_reply_to(&message) {
+            return;
+        }
+        self.active_id = Some(message.id.clone());
+        self.reply_to(&message.author_name, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn copy_active_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        self.active_id = Some(message.id.clone());
+        self.copy_text_to_clipboard(pane::copy_text(&message), false, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn remove_active_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        self.active_id = Some(message.id.clone());
+        self.remove_from_chat(&message.id, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn focus_composer_from_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer {
+            self.focus_composer(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
     /// Sidekick's Jump to message: the row comes into view and the list
     /// stops following the newest. Nothing when no shown row is `id`.
     pub fn jump_to(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2075,16 +2403,39 @@ impl ChatPane {
     }
 
     fn set_chat_on_stream(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(layout) = self.overlay_layout.as_ref() else {
+            return;
+        };
+        let next = with_overlay_switches(layout, "chat", "showOnStream", on);
         self.chat_on_stream = on;
+        self.overlay_layout = Some(next.clone());
         cx.notify();
+        let studio = self.studio.clone();
+        let job = self
+            .runtime
+            .spawn(async move { studio.set_overlay_layout(next).await });
+        cx.spawn(async move |this, cx| {
+            let saved = job.await.ok().flatten();
+            let _ = this.update(cx, |pane, cx| {
+                if let Some(saved) = saved {
+                    pane.chat_on_stream = pane::chat_show_on_stream(&saved);
+                    pane.overlay_layout = Some(saved);
+                    cx.notify();
+                } else {
+                    pane.read_backend(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn build_filters_menu(&self, this: gpui::WeakEntity<Self>) -> Menu {
         let platforms = self.platforms.clone();
         let platform = self.filter.platform.clone();
         let questions = self.filter.questions;
+        let show_questions = !self.filter.question_messages.is_empty() || questions;
         let mentions = self.filter.mentions;
-        let mut menu = Menu::new();
+        let mut menu = Menu::new().width(208.);
         if platforms.len() >= 2 {
             menu = menu.label(pane::copy::SHOW_CHAT_FROM);
             menu = menu.radio(pane::copy::EVERY_PLATFORM, platform.is_none(), {
@@ -2106,13 +2457,15 @@ impl ChatPane {
             }
             menu = menu.separator();
         }
-        menu.checkbox(pane::copy::QUESTIONS, questions, {
-            let this = this.clone();
-            move |on, _, app| {
-                let _ = this.update(app, |this, cx| this.set_questions(on, cx));
-            }
-        })
-        .checkbox(pane::copy::MENTIONS, mentions, {
+        if show_questions {
+            menu = menu.checkbox(pane::copy::QUESTIONS, questions, {
+                let this = this.clone();
+                move |on, _, app| {
+                    let _ = this.update(app, |this, cx| this.set_questions(on, cx));
+                }
+            });
+        }
+        menu.checkbox(pane::copy::MENTIONS, mentions, {
             let this = this;
             move |on, _, app| {
                 let _ = this.update(app, |this, cx| this.set_mentions(on, cx));
@@ -2134,8 +2487,10 @@ impl ChatPane {
         let platforms = self.platforms.clone();
         let platform = self.filter.platform.clone();
         let questions = self.filter.questions;
+        let show_questions = !self.filter.question_messages.is_empty() || questions;
         let mentions = self.filter.mentions;
         let chat_on_stream = self.chat_on_stream;
+        let show_on_stream_switch = !self.history && self.overlay_layout.is_some();
         let active = self.filter.active_count();
 
         let mut kind_values: Vec<SharedString> = Vec::new();
@@ -2149,12 +2504,16 @@ impl ChatPane {
             .xs(true)
             .multiple(true)
             .accessibility_label(pane::copy::CHAT_FILTERS)
-            // Questions shows while it is on (Electron also while Sidekick
-            // holds open questions, which this pane doesn't read yet).
-            .when(questions, |group| {
-                group.item(ToggleItem::new("questions", pane::copy::QUESTIONS))
+            .when(show_questions, |group| {
+                group.item(
+                    ToggleItem::new("questions", pane::copy::QUESTIONS)
+                        .tooltip(pane::copy::QUESTIONS_HINT),
+                )
             })
-            .item(ToggleItem::new("mentions", pane::copy::MENTIONS))
+            .item(
+                ToggleItem::new("mentions", pane::copy::MENTIONS)
+                    .tooltip(pane::copy::MENTIONS_HINT),
+            )
             .value(kind_values)
             .on_change({
                 let this = this.clone();
@@ -2189,17 +2548,16 @@ impl ChatPane {
                     }
                 });
             // `PlatformFilter`: each platform is its mark (`ChatPlatformIcon`),
-            // named by its label.
+            // named by its label, with "Only {Platform}" tooltip (P957).
             for p in &platforms {
                 group = group.item(
                     ToggleItem::new(p.clone(), platform_label(p))
                         .child(
-                            videorc_kit::platform_glyph::PlatformMark::new(
-                                super::rows::chat_platform(p),
-                            )
-                            .id(SharedString::from(format!("chat-filter-mark-{p}")))
-                            .size(20.),
+                            PlatformMark::new(super::rows::chat_platform(p))
+                                .id(SharedString::from(format!("chat-filter-mark-{p}")))
+                                .size(20.),
                         )
+                        .tooltip(pane::only_platform(p))
                         .chip(true),
                 );
             }
@@ -2212,9 +2570,13 @@ impl ChatPane {
             .trigger(
                 Button::new("chat-filters")
                     .label(pane::copy::FILTERS)
+                    .icon_end(IconName::CaretDown)
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
-                    .accessibility_label(pane::copy::CHAT_FILTERS),
+                    .accessibility_label(pane::copy::CHAT_FILTERS)
+                    .when(active > 0, |btn| {
+                        btn.child(Badge::new(format!("{active}")).variant(BadgeVariant::Outline))
+                    }),
             )
             .menu({
                 let this = this.clone();
@@ -2235,6 +2597,11 @@ impl ChatPane {
             .min_w(px(112.))
             .items_center()
             .gap(px(4.))
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::Escape, window, cx| {
+                    this.clear_search(window, cx);
+                }),
+            )
             .child(icon(IconName::MagnifyingGlass, 14., muted))
             .child(
                 div().flex_1().min_w(px(0.)).child(
@@ -2293,13 +2660,9 @@ impl ChatPane {
                         .child(kind_filters),
                 )
             })
-            .when(tier == Tier::Narrow, |row| {
-                row.child(filters_menu).when(active > 0, |row| {
-                    row.child(Badge::new(format!("{active}")).variant(BadgeVariant::Outline))
-                })
-            })
+            .when(tier == Tier::Narrow, |row| row.child(filters_menu))
             .child(search)
-            .child(on_stream)
+            .when(show_on_stream_switch, |row| row.child(on_stream))
             .into_any_element()
     }
 }
@@ -2511,6 +2874,29 @@ impl Render for ChatPane {
                 let _ = this.update(app, |pane, cx| pane.press_highlight(&id, cx));
             })
         };
+        let on_reply: OnReply = {
+            let this = this.clone();
+            Rc::new(move |author: &str, window: &mut Window, app: &mut App| {
+                let author = author.to_string();
+                let _ = this.update(app, |pane, cx| pane.reply_to(&author, window, cx));
+            })
+        };
+        let on_copy: OnCopy = {
+            let this = this.clone();
+            Rc::new(
+                move |text: String, is_link: bool, window: &mut Window, app: &mut App| {
+                    let _ = this.update(app, |pane, cx| {
+                        pane.copy_text_to_clipboard(text, is_link, window, cx);
+                    });
+                },
+            )
+        };
+        let on_open_link: OnOpenLink = {
+            let this = this.clone();
+            Rc::new(move |href: String, window: &mut Window, app: &mut App| {
+                let _ = this.update(app, |pane, cx| pane.open_chat_link(href, window, cx));
+            })
+        };
         let on_remove: OnRemove = {
             let this = this.clone();
             Rc::new(move |id: &str, window: &mut Window, app: &mut App| {
@@ -2518,7 +2904,31 @@ impl Render for ChatPane {
                 let _ = this.update(app, |pane, cx| pane.remove_from_chat(&id, window, cx));
             })
         };
-        let on_person = self.on_person.clone();
+        let on_select: OnSelectRow = {
+            let this = this.clone();
+            Rc::new(move |id: &str, window: &mut Window, app: &mut App| {
+                let id = id.to_string();
+                let _ = this.update(app, |pane, cx| pane.select_row(&id, window, cx));
+            })
+        };
+        let on_mark_as_bot: OnMarkAsBot = {
+            let this = this.clone();
+            Rc::new(
+                move |target: PersonCardTarget, window: &mut Window, app: &mut App| {
+                    let _ = this.update(app, |pane, cx| pane.mark_as_bot(target, window, cx));
+                },
+            )
+        };
+        let row_callbacks = RowCallbacks {
+            on_highlight,
+            on_reply,
+            on_copy,
+            on_open_link,
+            on_remove,
+            on_select,
+            on_person: self.on_person.clone(),
+            on_mark_as_bot,
+        };
         let highlight = self.highlight.clone();
         let mention_names = self.mention_names.clone();
         let providers = self.providers.clone();
@@ -2528,12 +2938,50 @@ impl Render for ChatPane {
         let completion_scroll = ScrollHandle::new();
         let show_jump = !self.following && !shown.is_empty();
         let (jump_label, jump_name) = view::jump_chip(self.unread, self.incomplete);
+        let list_focused = self.list_focus.is_focused(window);
+        let shown_ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
+        let active_id = pane::resolve_active_index(&shown_ids, self.active_id.as_deref())
+            .and_then(|idx| shown_ids.get(idx).copied());
         let list: AnyElement = if shown.is_empty() {
-            let empty = if filtering {
-                pane::copy::NO_MATCH
+            let remaining = pane::remaining_empty_providers(&self.providers, &self.sign_in_rows);
+            let empty_text = if filtering {
+                pane::copy::NO_MATCH.to_string()
             } else {
-                START_A_LIVESTREAM
+                pane::empty_chat_message(self.live, &remaining)
             };
+            let mut empty = Empty::new().description(empty_text);
+            if self.live && !filtering && !remaining.is_empty() {
+                let (badges, details) = destination_badges(&remaining);
+                empty =
+                    empty.child(
+                        div()
+                            .id("chat-empty-destinations")
+                            .mt(px(12.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap(px(6.))
+                                    .children(badges.into_iter().map(|badge| {
+                                        let variant = match badge.tone {
+                                            "success" => BadgeVariant::Success,
+                                            "warning" => BadgeVariant::Warning,
+                                            "destructive" => BadgeVariant::Destructive,
+                                            _ => BadgeVariant::Outline,
+                                        };
+                                        Badge::new(badge.text).variant(variant)
+                                    })),
+                            )
+                            .children(details.into_iter().map(|line| {
+                                div().text_size(px(11.)).text_color(muted).child(line)
+                            })),
+                    );
+            }
             div()
                 .flex_1()
                 .min_h(px(0.))
@@ -2541,11 +2989,12 @@ impl Render for ChatPane {
                 .items_center()
                 .justify_center()
                 .px(px(16.))
-                .child(Empty::new().description(empty))
+                .child(empty)
                 .into_any_element()
         } else {
             let scroll = self.scroll.clone();
             let this_scroll = this.clone();
+            let can_reply = self.composer;
             div()
                 .id("chat-messages-host")
                 .flex_1()
@@ -2555,6 +3004,35 @@ impl Render for ChatPane {
                 .child(
                     div()
                         .id("chat-messages")
+                        .key_context(CHAT_LIST_CONTEXT)
+                        .track_focus(&self.list_focus)
+                        .on_action(cx.listener(|this, _: &ChatSelectPrev, _, cx| {
+                            this.move_active_row(ChatRowMove::Previous, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatSelectNext, _, cx| {
+                            this.move_active_row(ChatRowMove::Next, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatSelectFirst, _, cx| {
+                            this.move_active_row(ChatRowMove::First, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatSelectLast, _, cx| {
+                            this.move_active_row(ChatRowMove::Last, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatHighlightRow, _, cx| {
+                            this.highlight_active_row(cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatReplyRow, window, cx| {
+                            this.reply_active_row(window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatCopyRow, window, cx| {
+                            this.copy_active_row(window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatRemoveRow, window, cx| {
+                            this.remove_active_row(window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ChatFocusComposer, window, cx| {
+                            this.focus_composer_from_list(window, cx);
+                        }))
                         .size_full()
                         .flex()
                         .flex_col()
@@ -2563,6 +3041,7 @@ impl Render for ChatPane {
                         .py(px(4.))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
+                        .role(gpui::Role::List)
                         .aria_label(CHAT_MESSAGES)
                         .on_scroll(move |_, _, app| {
                             let _ = this_scroll.update(app, |pane, cx| pane.note_scroll(cx));
@@ -2576,19 +3055,22 @@ impl Render for ChatPane {
                             );
                             let operation = latest.get(message.id.as_str()).copied();
                             let in_flight = requesting.iter().any(|id| id == &message.id);
+                            let active_focused =
+                                list_focused && active_id == Some(message.id.as_str());
                             chat_row(
+                                t,
                                 message,
                                 presentation,
                                 live,
+                                can_reply,
+                                active_focused,
                                 &mention_names,
                                 &providers,
                                 operation,
                                 in_flight,
                                 &pictures,
                                 &self.painted_images,
-                                on_highlight.clone(),
-                                on_remove.clone(),
-                                on_person.clone(),
+                                &row_callbacks,
                             )
                         })),
                 )
@@ -2606,6 +3088,7 @@ impl Render for ChatPane {
                             .child(
                                 Button::new("chat-jump")
                                     .label(jump_label)
+                                    .icon_end(IconName::ArrowDown)
                                     .variant(ButtonVariant::Secondary)
                                     .size(ButtonSize::Xs)
                                     .accessibility_label(jump_name)
@@ -2747,6 +3230,30 @@ impl Render for ChatPane {
         });
         let completion_count = completions.len();
 
+        let visible_command_failures: Vec<ChatCommandReplyFailed> = if self.live && !self.history {
+            self.command_failures
+                .iter()
+                .filter(|f| {
+                    self.session_id.as_deref() == Some(f.session_id.as_str())
+                        && !self.dismissed_failures.contains(&failure_key(f))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let warning = hsla(t.warning);
+        let failure_rows = command_failure_rows(
+            &visible_command_failures,
+            border,
+            muted,
+            warning,
+            this.clone(),
+        );
+        let sign_ins = (!self.history)
+            .then(|| sign_in_rows(&self.sign_in_rows, border, muted))
+            .flatten();
+
         div()
             .id("chat-pane")
             .size_full()
@@ -2756,7 +3263,8 @@ impl Render for ChatPane {
             .flex_col()
             .aria_label(CHAT_PANE)
             .child(filters)
-            .children(sign_in_rows(&self.sign_in_rows, border, muted))
+            .children(sign_ins)
+            .children(failure_rows)
             .child(list)
             .when(self.composer, |pane| {
                 pane.child(
@@ -2929,14 +3437,20 @@ fn sign_in_rows(
         .flex_col()
         .border_b_1()
         .border_color(border)
-        .aria_label("Chat that needs a sign-in");
-    for row in rows {
+        .aria_label(pane::copy::SIGN_IN_ROWS);
+    for (index, row) in rows.iter().enumerate() {
         let mut line = div()
             .flex()
             .items_center()
             .gap(px(8.))
             .px(px(12.))
             .py(px(6.))
+            .when(index > 0, |line| line.border_t_1().border_color(border))
+            .child(
+                div()
+                    .flex_none()
+                    .child(PlatformMark::new(super::rows::chat_platform(&row.platform)).size(16.)),
+            )
             .child(
                 div()
                     .min_w(px(0.))
@@ -2950,16 +3464,86 @@ fn sign_in_rows(
             .variant(ButtonVariant::Outline)
             .accessibility_label(row.button_label());
         if row.videorc {
-            line = line.child(button.label("Sign in to Videorc").on_click(|_, _, app| {
-                crate::app::exit::ExitGuard::show_main_window(app);
-                crate::app::accounts::sign_in(app);
-            }));
+            line = line.child(button.label(pane::copy::SIGN_IN_TO_VIDEORC).on_click(
+                |_, _, app| {
+                    crate::app::exit::ExitGuard::show_main_window(app);
+                    crate::app::accounts::sign_in(app);
+                },
+            ));
         } else if let Some(target) = row.target_id.clone() {
-            line = line.child(button.label("Use Sign in").on_click(move |_, _, app| {
-                crate::app::shell::open_destination_in_main(target.clone(), app);
-            }));
+            line = line.child(
+                button
+                    .label(pane::copy::USE_SIGN_IN)
+                    .on_click(move |_, _, app| {
+                        crate::app::shell::open_destination_in_main(target.clone(), app);
+                    }),
+            );
         }
         list = list.child(line);
+    }
+    Some(list.into_any_element())
+}
+
+/// `!go couldn't answer on YouTube: Chat is off.` (P963, plan 226 D12):
+/// one quiet dismissible row per chat + reason over the live chat list.
+fn command_failure_rows(
+    rows: &[ChatCommandReplyFailed],
+    border: gpui::Hsla,
+    muted: gpui::Hsla,
+    warning: gpui::Hsla,
+    this: gpui::WeakEntity<ChatPane>,
+) -> Option<AnyElement> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut list = div()
+        .id("chat-command-failures")
+        .flex_none()
+        .flex()
+        .flex_col()
+        .border_b_1()
+        .border_color(border)
+        .aria_label(pane::copy::FAILURES_LABEL);
+    for (index, failure) in rows.iter().enumerate() {
+        let line_text = reply_failed_line(failure);
+        let dismiss_label = pane::copy::dismiss_label(&line_text);
+        let key = failure_key(failure);
+        let this = this.clone();
+        let row =
+            div()
+                .id(SharedString::from(format!("chat-command-failure-{index}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(6.))
+                .when(index > 0, |row| row.border_t_1().border_color(border))
+                .child(div().flex_none().child(
+                    PlatformMark::new(super::rows::chat_platform(&failure.platform)).size(16.),
+                ))
+                .child(icon(IconName::WarningFill, 14., warning))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .type_scale(videorc_kit::tokens::text::META)
+                        .text_color(muted)
+                        .child(line_text),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "chat-command-failure-dismiss-{index}"
+                    )))
+                    .icon(IconName::X)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconXs)
+                    .accessibility_label(dismiss_label)
+                    .on_click(move |_, _, app| {
+                        let key = key.clone();
+                        let _ = this.update(app, |pane, cx| pane.dismiss_command_failure(key, cx));
+                    }),
+                );
+        list = list.child(row);
     }
     Some(list.into_any_element())
 }
