@@ -162,6 +162,22 @@ pub struct DestinationsPanel {
     /// transitions `Idle -> Loading -> Ready/Failed` without changing `setup`.
     x_live_categories: Vec<videorc_app_core::livestream::x_categories::XLiveCategory>,
     x_live_categories_status: videorc_app_core::livestream::x_categories::XLiveCategoriesStatus,
+    #[cfg(debug_assertions)]
+    smoke_upcoming: Option<SmokeUpcomingOverride>,
+}
+
+/// Debug-only local override for Destinations -> Upcoming parity proof
+/// (`P842`, `P844`, `P846`-`P859`) without calling live YouTube/X APIs or
+/// modifying off-limits `scheduled.rs` files.
+#[cfg(debug_assertions)]
+#[derive(Clone, Default)]
+struct SmokeUpcomingOverride {
+    state: ScheduledState,
+    session_active: bool,
+    candidates: std::collections::BTreeMap<String, Vec<upcoming_dialogs::Candidate>>,
+    candidates_error: Option<String>,
+    start_targets: Option<Vec<serde_json::Value>>,
+    actions: Vec<String>,
 }
 
 /// Electron's vertical `Field` in an open destination's card (Server URL,
@@ -326,6 +342,8 @@ impl DestinationsPanel {
             starting: None,
             start_dialog: DialogHandle::new(false),
             question_busy: false,
+            #[cfg(debug_assertions)]
+            smoke_upcoming: None,
         };
         panel.rebuild_from_studio();
         panel
@@ -406,7 +424,11 @@ impl DestinationsPanel {
     fn set_tab(&mut self, tab: DestinationsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            if tab == DestinationsTab::Upcoming {
+            #[cfg(debug_assertions)]
+            let skip_focus = self.smoke_upcoming.is_some();
+            #[cfg(not(debug_assertions))]
+            let skip_focus = false;
+            if tab == DestinationsTab::Upcoming && !skip_focus {
                 let studio = self.studio.clone();
                 self.runtime.spawn(async move {
                     studio.scheduled_focus().await;
@@ -414,6 +436,239 @@ impl DestinationsPanel {
             }
             cx.notify();
         }
+    }
+
+    /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
+    /// Destinations -> Upcoming (`P842`, `P844`, `P846`-`P859`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_seed_upcoming(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::livestream::scheduled::{Capabilities, Event};
+
+        for key in params.keys() {
+            if !matches!(
+                key.as_str(),
+                "clear"
+                    | "view"
+                    | "loaded"
+                    | "refreshing"
+                    | "error"
+                    | "lastCheckedAt"
+                    | "pending"
+                    | "events"
+                    | "capabilities"
+                    | "sessionActive"
+                    | "candidates"
+                    | "candidatesError"
+                    | "startTargets"
+                    | "interceptUrls"
+            ) {
+                return Err(format!(
+                    "destinations-upcoming-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            self.smoke_upcoming = None;
+            self.repairs.clear();
+            self.upcoming_view = upcoming::UpcomingView::Upcoming;
+            self.cancel_target = None;
+            if self.cancel_dialog.is_open() {
+                self.cancel_dialog.close(window, cx);
+            }
+            self.recovering = None;
+            if self.recover_dialog.is_open() {
+                self.recover_dialog.close(window, cx);
+            }
+            self.starting = None;
+            if self.start_dialog.is_open() {
+                self.start_dialog.close(window, cx);
+            }
+            self.schedule = None;
+            crate::app::menus::smoke_set_intercept_urls(false);
+            cx.notify();
+            return Ok(json!({ "ok": true, "cleared": true }));
+        }
+
+        if let Some(val) = params.get("interceptUrls") {
+            let intercept = val
+                .as_bool()
+                .ok_or("destinations-upcoming-parity-seed: interceptUrls must be a bool.")?;
+            crate::app::menus::smoke_set_intercept_urls(intercept);
+        }
+
+        if let Some(view) = params.get("view").and_then(Value::as_str) {
+            self.upcoming_view = match view {
+                "upcoming" => upcoming::UpcomingView::Upcoming,
+                "past" => upcoming::UpcomingView::Past,
+                other => {
+                    return Err(format!(
+                        "destinations-upcoming-parity-seed: unknown view {other:?}."
+                    ));
+                }
+            };
+        }
+
+        let has_state_keys = params.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "loaded"
+                    | "refreshing"
+                    | "error"
+                    | "lastCheckedAt"
+                    | "pending"
+                    | "events"
+                    | "capabilities"
+                    | "sessionActive"
+                    | "candidates"
+                    | "candidatesError"
+                    | "startTargets"
+            )
+        });
+        if has_state_keys {
+            let ov = self.smoke_upcoming.get_or_insert_with(|| {
+                let mut state = ScheduledState::default();
+                state.loaded = true;
+                SmokeUpcomingOverride {
+                    state,
+                    ..SmokeUpcomingOverride::default()
+                }
+            });
+            if let Some(val) = params.get("loaded") {
+                ov.state.loaded = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: loaded must be a bool.")?;
+            }
+            if let Some(val) = params.get("refreshing") {
+                ov.state.refreshing = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: refreshing must be a bool.")?;
+            }
+            if let Some(val) = params.get("error") {
+                ov.state.error = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: error must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("lastCheckedAt") {
+                ov.state.last_checked_at = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: lastCheckedAt must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("pending") {
+                let arr = val
+                    .as_array()
+                    .ok_or("destinations-upcoming-parity-seed: pending must be an array.")?;
+                ov.state.pending = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+            if let Some(val) = params.get("events") {
+                ov.state.events =
+                    serde_json::from_value::<Vec<Event>>(val.clone()).map_err(|e| {
+                        format!("destinations-upcoming-parity-seed: invalid events: {e}")
+                    })?;
+            }
+            if let Some(val) = params.get("capabilities") {
+                ov.state.capabilities = match val {
+                    Value::Null => None,
+                    other => Some(
+                        serde_json::from_value::<Capabilities>(other.clone()).map_err(|e| {
+                            format!("destinations-upcoming-parity-seed: invalid capabilities: {e}")
+                        })?,
+                    ),
+                };
+            }
+            if let Some(val) = params.get("sessionActive") {
+                ov.session_active = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: sessionActive must be a bool.")?;
+            }
+            if let Some(val) = params.get("candidates") {
+                let map = val
+                    .as_object()
+                    .ok_or("destinations-upcoming-parity-seed: candidates must be an object.")?;
+                ov.candidates.clear();
+                for (event_id, rows) in map {
+                    let parsed = rows
+                        .as_array()
+                        .ok_or(
+                            "destinations-upcoming-parity-seed: candidates values must be arrays.",
+                        )?
+                        .iter()
+                        .filter_map(upcoming_dialogs::Candidate::from_json)
+                        .collect();
+                    ov.candidates.insert(event_id.clone(), parsed);
+                }
+            }
+            if let Some(val) = params.get("candidatesError") {
+                ov.candidates_error = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: candidatesError must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("startTargets") {
+                ov.start_targets = match val {
+                    Value::Null => None,
+                    Value::Array(arr) => Some(arr.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: startTargets must be array or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+        }
+
+        cx.notify();
+        let (actions, event_count) = self
+            .smoke_upcoming
+            .as_ref()
+            .map(|ov| (ov.actions.clone(), ov.state.events.len()))
+            .unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "tab": match self.tab {
+                DestinationsTab::Setup => "setup",
+                DestinationsTab::Upcoming => "upcoming",
+                DestinationsTab::Discord => "discord",
+            },
+            "view": match self.upcoming_view {
+                upcoming::UpcomingView::Upcoming => "upcoming",
+                upcoming::UpcomingView::Past => "past",
+            },
+            "actions": actions,
+            "eventCount": event_count,
+            "openedUrls": crate::app::menus::smoke_opened_urls(),
+            "clipboard": cx.read_from_clipboard().and_then(|c| c.text()),
+        }))
     }
 
     fn toggle_expanded(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1453,10 +1708,20 @@ impl Render for DestinationsPanel {
             }
             // Upcoming and Discord keep the gutter they had (not in this
             // design pass).
-            DestinationsTab::Upcoming => div()
-                .p(px(size::GUTTER))
-                .child(self.upcoming_body(&self.scheduled.clone(), window, cx))
-                .into_any_element(),
+            DestinationsTab::Upcoming => {
+                #[cfg(debug_assertions)]
+                let state = self
+                    .smoke_upcoming
+                    .as_ref()
+                    .map(|ov| ov.state.clone())
+                    .unwrap_or_else(|| self.scheduled.clone());
+                #[cfg(not(debug_assertions))]
+                let state = self.scheduled.clone();
+                div()
+                    .p(px(size::GUTTER))
+                    .child(self.upcoming_body(&state, window, cx))
+                    .into_any_element()
+            }
             DestinationsTab::Discord => {
                 let details = self.studio.details_now();
                 let now_ms = chrono::Utc::now().timestamp_millis();

@@ -962,6 +962,20 @@ impl Shell {
         }))
     }
 
+    /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
+    /// Destinations -> Upcoming (`P842`, `P844`, `P846`-`P859`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_destinations_upcoming_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.destinations.update(cx, |panel, cx| {
+            panel.smoke_seed_upcoming(params, window, cx)
+        })
+    }
+
     /// Debug-only parity seed (`os-integration-2-parity-seed`) for macOS OS
     /// integration part 2 (`P1538`-`P1559`: permissions/relaunch override,
     /// capture/cloud-room sleep guard, OS release override, updater status,

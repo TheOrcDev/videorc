@@ -480,6 +480,7 @@ impl EditorModel {
             match smoke_seed.and_then(|s| s.live_edit_mode.as_deref()) {
                 Some("locked") => (true, None),
                 Some("unavailable") => (true, Some(false)),
+                Some("live") => (true, Some(true)),
                 _ => (
                     transport_active(&snapshot.session),
                     snapshot.session.status.accepts_live_scene_edits,

@@ -372,7 +372,7 @@ impl ScenePage {
             );
         }
 
-        let footer = self.stage_footer(&snapshot, vertical_view, docked, window, cx);
+        let footer = self.stage_footer(&snapshot, vertical_view, docked, scene_docked, window, cx);
         let mut card: Vec<AnyElement> = vec![
             div()
                 .id("scene-stage-toolbar")
@@ -402,6 +402,7 @@ impl ScenePage {
         snapshot: &StudioSnapshot,
         vertical_view: bool,
         docked: bool,
+        scene_docked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -513,13 +514,13 @@ impl ScenePage {
                 .child(vertical_rule(rule));
         }
         // P540: the preview docks here or floats, where the canvas hosts
-        // it; elsewhere P541's plain Open / Close Preview.
+        // it; elsewhere P541's plain Open / Close Preview (even if native
+        // preview failed to start, matching Electron).
         let (can_float, preview_open) = {
             let preview = self.preview.read(cx);
             (preview.can_float(), !preview.is_closed())
         };
-        let scene_docked = self.preview.read(cx).scene_hosts_docked();
-        if !scene_docked && can_float {
+        if !scene_docked {
             let label = if preview_open {
                 words::CLOSE_PREVIEW
             } else {
