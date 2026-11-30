@@ -4,8 +4,8 @@ Every macOS line of [parity.md](parity.md) that was still unticked on `origin/ma
 
 On **2026-11-30** this audit was synced against `origin/main` `e3930fbb8` plus `P613` (Images drag-reorder and inline rename): 62 lines that have since been built (60 already ticked `[x]` on macOS in [parity.md](parity.md), plus `P613` and `P985`) were removed from the gaps table below, `P946` and `P988` moved from `missing` to `partial` after `#2743`, `P1021` and `P1453` were narrowed to their remaining sub-gaps, and three genuinely partial/missing unticked lines exposed by the OS and X category parity sweeps (`P1551`, `P1559`, `P1562`) were added.
 
-- **present** (508 of the 572 tracked lines, including `P1560` to `P1566`): GPUI draws the control with the same words and behaviour (most already ticked `[x]` on macOS in [parity.md](parity.md); remaining unticked ones wait for proof). Not listed below.
-- **partial** (36) and **missing** (28): listed below with the file that holds what exists and what is different or absent (64 lines total).
+- **present** (511 of the 572 tracked lines, including `P1560` to `P1566`): GPUI draws the control with the same words and behaviour (most already ticked `[x]` on macOS in [parity.md](parity.md); remaining unticked ones wait for proof). Not listed below.
+- **partial** (33) and **missing** (28): listed below with the file that holds what exists and what is different or absent (61 lines total).
 - **removed** (0): none; Electron removed no control that had a line.
 
 Line numbers in the evidence column are approximate where marked with `~`; the file is the anchor.
@@ -51,7 +51,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - activity pane (activity-pane.tsx) | 6 | 1 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sidekick pane and cards | 6 | 4 | 7 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - status bar (stream-manager-status-bar.tsx) | 15 | 1 | 0 |
-| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sounds popover (sounds-popover.tsx) | 0 | 3 | 0 |
+| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sounds popover (sounds-popover.tsx) | 3 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Notes window (notes-window.tsx) | 12 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Avatar onboarding dialog (buddy-onboarding.tsx, copy in lib/buddy-onboarding-copy.ts) | 17 | 0 | 0 |
 | Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Alive creator (buddy-pet-creator.tsx) | 17 | 0 | 0 |
@@ -171,14 +171,6 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on  | partial | apps/videorc/src/screens/stream_manager/status.rs:344-407 | #2743 wired Chat commands…, Open Preview, and Highlight position; hints, Notifications (n), and 'Show or hide stats' still remain outside the Narrow More menu. |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - Sounds popover (sounds-popover.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1023 | "Sounds" header + Stop all | partial | apps/videorc/src/screens/stream_manager/status.rs:468-470 | 'Stop all sounds' menu item, no 'Sounds' header and wording differs from 'Stop all' |
-| P1024 | Sound pads (4 per row) | partial | apps/videorc/src/screens/stream_manager/status.rs:460-467 | Each sound is a menu row that plays it, not a 4-per-row pad grid; no stop-on-press |
-| P1025 | "Loading sounds…" / "No sounds yet. Add them in Sounds." | partial | apps/videorc/src/screens/stream_manager/status.rs:451-457 | 'Loading sounds…' matches; empty state is disabled 'Import sounds in Sounds' not 'No sounds yet. Add them in Sounds.' |
-
 ### Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9, Images, Sounds, Library ⌘0 and Settings ⌘, › Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -225,6 +217,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Upgraded `P946` and `P988` from `missing` to `partial` (partially wired in `#2743`), and narrowed `P1021` (`#2743`) and `P1453` (`#2701`).
 - Added three unticked genuine gaps exposed during live sweeps: `P1551` (`partial`), `P1559` (`partial`), and `P1562` (`missing`).
 - Co-host live sweep (`P1256` to `P1280`): proved 21 rows on macOS and exposed four `#2647`-owned `cohost.rs` / `cohost_list.rs` gaps (`P1259`, `P1261`, `P1262`, `P1268`), now listed as `partial` above.
+- Stream Manager Sounds popover (`P1023`, `P1024`, `P1025`) moved from `partial` to `present` and proven on macOS alongside Studio Soundboard (`P341` to `P346`, completing `Studio ⌘1 and Sources ⌘2` at 303/303) and `#2651` `DropdownMenu` per-item focus (`videorc-ui#119`, `videorc-ui#123`).
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 
