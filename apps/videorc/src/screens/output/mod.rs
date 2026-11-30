@@ -1340,7 +1340,11 @@ impl OutputPanel {
         }
         match action {
             CameraAction::OpenApprovalSettings => {
-                cx.open_url(camera_extension_approval_url(None));
+                let release = crate::app::menus::host_os_release();
+                crate::app::menus::open_url_or_capture(
+                    camera_extension_approval_url(release.as_deref()),
+                    cx,
+                );
             }
             CameraAction::LoadModule => self.load_camera_module(cx),
             // Windows' driver setup waits for its platform pass (plan 260:

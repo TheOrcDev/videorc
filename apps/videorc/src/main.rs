@@ -468,6 +468,7 @@ fn main() -> Result<()> {
         client.subscribe(),
         logger.clone(),
     );
+    let smoke_camera = camera_controller.clone();
     let deep_links: links::Links = Arc::new(DeepLinks::new(client.clone(), logger.clone()));
     // An AppImage installs no desktop entry: this launch writes the user's
     // (`videorc.desktop`, `x-scheme-handler/videorc`) so a browser's
@@ -585,6 +586,7 @@ fn main() -> Result<()> {
     application.on_reopen(ExitGuard::show_main_window);
     application.run(move |cx: &mut App| {
         cx.set_global(app::links::LinksGlobal(smoke_links.clone()));
+        cx.set_global(app::camera::CameraGlobal(smoke_camera.clone()));
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);

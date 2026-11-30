@@ -948,8 +948,10 @@ mod mac {
                         }
                     }
                 } else {
-                    updates.relaunch.store(true, Ordering::SeqCst);
-                    true
+                    log.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .warn("the install's lease could not be checked: backend disconnected");
+                    false
                 };
                 if admitted {
                     let _ = updates.quit.send_replace(true);
@@ -1489,8 +1491,10 @@ mod win {
                         }
                     }
                 } else {
-                    updates.relaunch.store(true, Ordering::SeqCst);
-                    true
+                    log.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .warn("the install's lease could not be checked: backend disconnected");
+                    false
                 };
                 if admitted {
                     let _ = updates.quit.send_replace(true);

@@ -368,8 +368,9 @@ fn windows() -> Vec<WindowId> {
     .collect()
 }
 
-/// Debug-only smoke URL capture so Help -> "Release Notes" (`P1508`) can be
-/// verified end-to-end without opening an external browser window.
+/// Debug-only smoke URL capture so Help -> "Release Notes" (`P1508`),
+/// Settings privacy panes (`P1543`), and Virtual Camera approval (`P1545`) can
+/// be verified end-to-end without opening an external browser or System Settings.
 #[cfg(debug_assertions)]
 #[derive(Default)]
 pub struct SmokeOpenedUrls {
@@ -379,6 +380,84 @@ pub struct SmokeOpenedUrls {
 
 #[cfg(debug_assertions)]
 impl gpui::Global for SmokeOpenedUrls {}
+
+#[cfg(debug_assertions)]
+fn smoke_url_slot() -> &'static std::sync::Mutex<SmokeOpenedUrls> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<SmokeOpenedUrls>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(SmokeOpenedUrls::default()))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_intercept_urls(intercept: bool) {
+    let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+    slot.intercept = intercept;
+    if intercept {
+        slot.urls.clear();
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_opened_urls() -> Vec<String> {
+    smoke_url_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .urls
+        .clone()
+}
+
+/// Opens `url` through the OS, or records it in `SmokeOpenedUrls` when debug
+/// URL interception is armed.
+pub fn open_url_or_capture(url: &str, cx: &App) {
+    #[cfg(debug_assertions)]
+    {
+        let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if slot.intercept {
+            slot.urls.push(url.to_string());
+            return;
+        }
+    }
+    cx.open_url(url);
+}
+
+#[cfg(debug_assertions)]
+fn smoke_os_release_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_os_release_override(release: Option<String>) {
+    *smoke_os_release_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = release;
+}
+
+/// The host kernel release (`uname -r`, e.g. `"24.3.0"` on macOS 15), cached
+/// once per process so macOS 13/14 vs macOS 15+ System Settings URLs match.
+pub fn host_os_release() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(overridden) = smoke_os_release_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return Some(overridden);
+    }
+    static RELEASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    RELEASE
+        .get_or_init(|| {
+            std::process::Command::new("uname")
+                .arg("-r")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .clone()
+}
 
 /// Only the menu labels change. Digit actions are bound once and resolve
 /// against current availability when fired, including from auxiliary windows.
@@ -452,15 +531,7 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &CloseWindow, cx| cx.defer(super::exit::ExitGuard::close_active_window));
     cx.on_action(|_: &OpenReleaseNotes, cx| {
         let url = release_notes_url(crate::APP_VERSION);
-        #[cfg(debug_assertions)]
-        if cx.has_global::<SmokeOpenedUrls>() {
-            let capture = cx.global_mut::<SmokeOpenedUrls>();
-            if capture.intercept {
-                capture.urls.push(url);
-                return;
-            }
-        }
-        cx.open_url(&url);
+        open_url_or_capture(&url, cx);
     });
     #[cfg(target_os = "macos")]
     {

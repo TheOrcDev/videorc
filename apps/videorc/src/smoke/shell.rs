@@ -85,7 +85,7 @@ impl ShellSmoke for ShellWindows {
                 .borrow()
                 .as_ref()
                 .and_then(|preview| preview.read(cx).floating_window()),
-            UiWindow::Captions => None,
+            UiWindow::Captions => crate::screens::captions::reader::handle(cx),
         }
     }
 
@@ -278,6 +278,64 @@ impl ShellSmoke for ShellWindows {
                 shell.smoke_os_integration_parity_seed(params, window, cx)
             })
             .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())?
+    }
+
+    #[cfg(debug_assertions)]
+    fn os_integration_2_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String> {
+        let mut out = self
+            .main
+            .update(cx, |shell, window, cx| {
+                shell.smoke_os_integration_2_parity_seed(params, window, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())??;
+        let inspect = |handle: Option<AnyWindowHandle>, cx: &mut App| -> Value {
+            let Some(handle) = handle else {
+                return Value::Null;
+            };
+            handle
+                .update(cx, |_, window, _| {
+                    #[cfg(target_os = "macos")]
+                    let sharing = crate::platform::macos::window_sharing_type(window);
+                    #[cfg(not(target_os = "macos"))]
+                    let sharing: Option<&str> = None;
+                    let capture_id = crate::platform::current().capture_window_id(window);
+                    json!({
+                        "open": true,
+                        "sharingType": sharing,
+                        "captureWindowId": capture_id,
+                    })
+                })
+                .unwrap_or(Value::Null)
+        };
+        let main_info = inspect(Some(self.main.into()), cx);
+        let preview_handle = self
+            .preview
+            .borrow()
+            .as_ref()
+            .and_then(|preview| preview.read(cx).floating_window());
+        let preview_info = inspect(preview_handle, cx);
+        let notes_info = inspect(crate::screens::notes::window::handle(cx), cx);
+        let sm_info = inspect(crate::screens::stream_manager::window::handle(cx), cx);
+        let captions_info = inspect(crate::screens::captions::reader::handle(cx), cx);
+        let filtered_ids = crate::app::hide::HideFromStream::filtered_window_ids(cx);
+        if let Some(map) = out.as_object_mut() {
+            map.insert(
+                "windowProtection".into(),
+                json!({
+                    "main": main_info,
+                    "preview": preview_info,
+                    "notes": notes_info,
+                    "streamManager": sm_info,
+                    "captions": captions_info,
+                    "filteredIds": filtered_ids,
+                }),
+            );
+        }
+        Ok(out)
     }
 
     fn room_switch(&self, switch: &str, enabled: bool, cx: &mut App) -> Result<Value, String> {

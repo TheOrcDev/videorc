@@ -47,20 +47,10 @@ impl Centre {
             armed: 0,
         });
         // The app's one response handler (GPUI keeps the last one): a
-        // watchdog notification's click opens the Studio in front.
+        // watchdog notification's click restores and opens the Studio in front.
         let hub = self.hub.clone();
-        let main = window.window_handle();
         cx.on_system_notification_response(move |response, cx| {
-            if wn::alert_of_tag(&response.tag).is_none() {
-                return;
-            }
-            cx.activate(true);
-            let _ = main.update(cx, |_, window, _| window.activate_window());
-            hub.update(cx, |_, cx| {
-                cx.emit(Navigate::Action(NoticeAction::OpenPage(
-                    videorc_app_core::nav::PageId::Studio,
-                )))
-            });
+            handle_watchdog_notification_click(&response.tag, &hub, cx);
         });
         self.start_idle_reports(window, cx);
         let mut alerts = studio.watchdog();
@@ -257,11 +247,75 @@ impl Centre {
         }
         notices.ledger.mark(&alert.id, now);
         let (title, body) = wn::notification_words(alert);
-        cx.show_system_notification(SystemNotification {
-            tag: wn::tag(&alert.id).into(),
-            title: title.into(),
-            body: body.into(),
-            actions: Vec::new(),
-        });
+        crate::app::updater::show_system_notification_or_capture(
+            SystemNotification {
+                tag: wn::tag(&alert.id).into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
     }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_fire_watchdog_notification(
+        &mut self,
+        alert: &WatchdogAlert,
+        main_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = now_ms();
+        let Some(notices) = self.watchdog_notices.as_mut() else {
+            return false;
+        };
+        let ask = Ask {
+            reason: Reason::Opened,
+            critical: alert.severity == "critical",
+            open_seconds: wn::open_seconds(alert, now),
+            main_focused,
+            toast_showing: false,
+            enabled: true,
+            last_shown_at: notices.ledger.last_shown_at(&alert.id),
+            now_ms: now,
+        };
+        if wn::decide(&ask).is_err() {
+            return false;
+        }
+        notices.ledger.mark(&alert.id, now);
+        let (title, body) = wn::notification_words(alert);
+        crate::app::updater::show_system_notification_or_capture(
+            SystemNotification {
+                tag: wn::tag(&alert.id).into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
+        true
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_click_watchdog_notification(
+        &self,
+        tag: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let hub = self.hub.clone();
+        handle_watchdog_notification_click(tag, &hub, cx)
+    }
+}
+
+fn handle_watchdog_notification_click(tag: &str, hub: &Entity<Hub>, cx: &mut App) -> bool {
+    if wn::alert_of_tag(tag).is_none() {
+        return false;
+    }
+    cx.defer(crate::app::exit::ExitGuard::show_main_window);
+    hub.update(cx, |_, cx| {
+        cx.emit(Navigate::Action(NoticeAction::OpenPage(
+            videorc_app_core::nav::PageId::Studio,
+        )))
+    });
+    true
 }
