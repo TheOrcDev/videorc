@@ -787,6 +787,195 @@ impl Shell {
             .update(cx, |scene, cx| scene.smoke_select_stage(stage_id, cx))
     }
 
+    /// `main-window-state`: live visibility, current page, and auxiliary window
+    /// open states for macOS menu/dock/lifecycle parity verification.
+    pub fn smoke_main_window_state(&self, window: &Window, cx: &gpui::App) -> serde_json::Value {
+        #[cfg(target_os = "macos")]
+        let visible = crate::platform::macos::is_window_visible(window);
+        #[cfg(not(target_os = "macos"))]
+        let visible = true;
+        #[cfg(target_os = "macos")]
+        let miniaturized = crate::platform::macos::is_window_miniaturized(window);
+        #[cfg(not(target_os = "macos"))]
+        let miniaturized = false;
+        let _ = window;
+        serde_json::json!({
+            "visible": visible,
+            "miniaturized": miniaturized,
+            "page": format!("{:?}", self.page),
+            "guestsShown": self.guests_shown(cx),
+            "notesOpen": crate::screens::notes::window::handle(cx).is_some(),
+            "streamManagerOpen": crate::screens::stream_manager::window::handle(cx).is_some(),
+            "captionsOpen": crate::screens::captions::reader::handle(cx).is_some(),
+            "livestreamOnAir": crate::app::exit::ExitGuard::livestream_on_air(cx),
+            "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
+            "firstRunOpen": self.first_run.read(cx).is_open(),
+        })
+    }
+
+    /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
+    /// integration (URL interception, live exit guard, dynamic Guests menu,
+    /// Dock reopen/close, registration notices, live stop arming).
+    #[cfg(debug_assertions)]
+    pub fn smoke_os_integration_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::desktop::global_shortcuts::RegistrationNotice;
+
+        for key in params.keys() {
+            if !matches!(
+                key.as_str(),
+                "clear"
+                    | "interceptUrls"
+                    | "livestreamOnAir"
+                    | "liveSessionStopTest"
+                    | "guestsMenu"
+                    | "reopenMain"
+                    | "closeMain"
+                    | "requestQuit"
+                    | "registrationProblem"
+            ) {
+                return Err(format!(
+                    "os-integration-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            if cx.has_global::<crate::app::menus::SmokeOpenedUrls>() {
+                let urls = cx.global_mut::<crate::app::menus::SmokeOpenedUrls>();
+                urls.intercept = false;
+                urls.urls.clear();
+            }
+            crate::app::exit::ExitGuard::smoke_set_livestream_on_air(false, cx);
+            self.studio
+                .read(cx)
+                .smoke_set_live_session_for_stop_test(false, cx);
+            let guests = self.guests_shown(cx);
+            crate::app::menus::refresh_page_menu(guests, cx);
+            if let Some(keys) = cx.try_global::<crate::app::hotkeys::HotkeysGlobal>() {
+                keys.0
+                    .smoke_send_registration_notice(RegistrationNotice::Resolve);
+            }
+            self.dialogs.update(cx, |dialogs, cx| {
+                dialogs.smoke_seed_end_livestream(None, window, cx);
+            });
+        }
+
+        if let Some(val) = params.get("interceptUrls") {
+            let intercept = val
+                .as_bool()
+                .ok_or("os-integration-parity-seed: interceptUrls must be a bool.")?;
+            if !cx.has_global::<crate::app::menus::SmokeOpenedUrls>() {
+                cx.set_global(crate::app::menus::SmokeOpenedUrls::default());
+            }
+            let urls = cx.global_mut::<crate::app::menus::SmokeOpenedUrls>();
+            urls.intercept = intercept;
+            if intercept {
+                urls.urls.clear();
+            }
+        }
+
+        if let Some(val) = params.get("livestreamOnAir") {
+            let on_air = val
+                .as_bool()
+                .ok_or("os-integration-parity-seed: livestreamOnAir must be a bool.")?;
+            crate::app::exit::ExitGuard::smoke_set_livestream_on_air(on_air, cx);
+            self.studio
+                .read(cx)
+                .smoke_set_live_session_for_stop_test(on_air, cx);
+        }
+
+        if let Some(val) = params.get("liveSessionStopTest") {
+            let live = val
+                .as_bool()
+                .ok_or("os-integration-parity-seed: liveSessionStopTest must be a bool.")?;
+            self.studio
+                .read(cx)
+                .smoke_set_live_session_for_stop_test(live, cx);
+        }
+
+        if let Some(val) = params.get("guestsMenu") {
+            let shown = val
+                .as_bool()
+                .ok_or("os-integration-parity-seed: guestsMenu must be a bool.")?;
+            crate::app::menus::refresh_page_menu(shown, cx);
+        }
+
+        if params.get("closeMain") == Some(&Value::Bool(true)) {
+            cx.defer(|cx| {
+                if crate::app::exit::ExitGuard::may_exit(
+                    videorc_app_core::desktop::exit_guard::AppExitKind::Close,
+                    cx,
+                ) && let Some(main) = crate::app::exit::ExitGuard::main_window(cx)
+                {
+                    #[cfg(target_os = "macos")]
+                    let _ = main.update(cx, |_, window, _| {
+                        crate::platform::macos::hide_window(window)
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = main;
+                }
+            });
+        }
+
+        if params.get("reopenMain") == Some(&Value::Bool(true)) {
+            cx.defer(crate::app::exit::ExitGuard::show_main_window);
+        }
+
+        if params.get("requestQuit") == Some(&Value::Bool(true)) {
+            cx.defer(crate::app::exit::ExitGuard::request_quit);
+        }
+
+        if let Some(val) = params.get("registrationProblem") {
+            let keys = cx
+                .try_global::<crate::app::hotkeys::HotkeysGlobal>()
+                .ok_or("os-integration-parity-seed: global shortcuts are not installed.")?;
+            match val {
+                Value::Null => {
+                    keys.0
+                        .smoke_send_registration_notice(RegistrationNotice::Resolve);
+                }
+                Value::Object(map) => {
+                    let title = map
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .ok_or("os-integration-parity-seed: registrationProblem.title must be a string.")?
+                        .to_string();
+                    let description = map
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    keys.0
+                        .smoke_send_registration_notice(RegistrationNotice::Problem {
+                            title,
+                            description,
+                        });
+                }
+                _ => {
+                    return Err(
+                        "os-integration-parity-seed: registrationProblem must be an object or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        let opened_urls = cx
+            .try_global::<crate::app::menus::SmokeOpenedUrls>()
+            .map(|u| u.urls.clone())
+            .unwrap_or_default();
+        Ok(serde_json::json!({
+            "ok": true,
+            "openedUrls": opened_urls,
+        }))
+    }
+
     /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
     /// sources and layout-only stage states.
     #[cfg(debug_assertions)]

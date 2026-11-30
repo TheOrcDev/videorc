@@ -138,6 +138,11 @@ impl DialogsHost {
             whats_new: whats_new::WhatsNewState::default(),
         }
     }
+
+    /// Whether the End livestream confirmation dialog is open.
+    pub fn end_livestream_open(&self) -> bool {
+        self.end.is_open()
+    }
 }
 
 impl Render for DialogsHost {

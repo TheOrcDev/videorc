@@ -58,7 +58,7 @@ pub fn install(cx: &mut App, frame: NotesFrame, app_id: &'static str) {
         #[cfg(debug_assertions)]
         flush_count: 0,
     });
-    cx.on_action(|_: &ToggleNotes, cx| toggle(cx));
+    cx.on_action(|_: &ToggleNotes, cx| cx.defer(toggle));
     cx.on_window_closed(|cx, id| {
         let open = cx.global_mut::<Open>();
         if open.window.is_some_and(|window| window.window_id() == id) {
@@ -123,6 +123,10 @@ pub fn handle(cx: &App) -> Option<gpui::AnyWindowHandle> {
 }
 
 pub fn toggle(cx: &mut App) {
+    if !crate::app::menus::window_enabled(videorc_app_core::desktop::menu::WindowId::Notes) {
+        return;
+    }
+    crate::app::exit::ExitGuard::show_main_window(cx);
     let open = cx.global::<Open>().window;
     match open {
         Some(window) => {

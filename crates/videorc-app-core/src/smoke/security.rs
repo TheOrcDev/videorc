@@ -200,6 +200,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "studio-room-picker-parity-seed",
+    // Debug-only parity seed for macOS OS integration (menu URL capture, live exit guard, dynamic Guests
+    // menu toggle, Dock reopen/close, global shortcut registration notices). Compiled out of release
+    // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-parity-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

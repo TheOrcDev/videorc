@@ -395,6 +395,8 @@ impl Hub {
         matches!(
             action,
             NoticeAction::RetryStart
+                | NoticeAction::SignIn
+                | NoticeAction::OpenSettings(_)
                 | NoticeAction::OpenLibrary { .. }
                 | NoticeAction::Copy { .. }
                 | NoticeAction::OpenHealth

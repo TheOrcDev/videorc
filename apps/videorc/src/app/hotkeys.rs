@@ -91,20 +91,27 @@ impl ShortcutActions for StudioActions {
             use videorc_app_core::studio::scene_on_stream::screen_privacy_request;
             use videorc_app_core::{SessionPhase, StopOrigin};
             let snapshot = studio.snapshot();
+            let replay_only = snapshot.session.status.replay_only;
             match action.as_str() {
-                "record-toggle" => match snapshot.session.phase {
-                    SessionPhase::Idle | SessionPhase::Failed => {
+                "record-toggle" => {
+                    if replay_only {
                         studio.start_recording().await;
+                    } else {
+                        match snapshot.session.phase {
+                            SessionPhase::Idle | SessionPhase::Failed => {
+                                studio.start_recording().await;
+                            }
+                            SessionPhase::Recording => {
+                                studio.request_stop(StopOrigin::GlobalHotkey).await;
+                            }
+                            _ => {}
+                        }
                     }
-                    SessionPhase::Recording => {
-                        studio.request_stop(StopOrigin::GlobalHotkey).await;
-                    }
-                    _ => {}
-                },
+                }
                 // Electron `executeGlobalShortcut('stream-toggle')`: end any
                 // active session, otherwise open Go Live (plan 174 S3.1).
                 "stream-toggle" => {
-                    if snapshot.session.phase.is_active() {
+                    if snapshot.session.phase.is_active() && !replay_only {
                         studio.request_stop(StopOrigin::GlobalHotkey).await;
                     } else {
                         studio.open_go_live().await;
@@ -228,6 +235,7 @@ struct State {
     armed_at: Option<Instant>,
     result: videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult,
     logger: Logger,
+    last_config: GlobalShortcutsConfig,
     /// What goes behind the bell after each apply (plan 250, P1536): the
     /// notifications hub reads it ([`Hotkeys::take_notices`]).
     notices: tokio::sync::mpsc::UnboundedSender<RegistrationNotice>,
@@ -272,6 +280,7 @@ impl Hotkeys {
                 armed_at: None,
                 result: Default::default(),
                 logger,
+                last_config: GlobalShortcutsConfig::default(),
                 notices,
                 notices_rx: Some(notices_rx),
             })),
@@ -303,6 +312,7 @@ impl Hotkeys {
     /// change. `platform` is Node's name (`darwin`, `win32`, `linux`).
     pub fn apply(&self, config: &GlobalShortcutsConfig, platform: &str) {
         let mut state = self.state.borrow_mut();
+        state.last_config = config.clone();
         let mut requested = Vec::new();
         for (action, value) in global_shortcut_entries(config, Some(platform)) {
             let value = value
@@ -350,7 +360,15 @@ impl Hotkeys {
     #[allow(dead_code)]
     pub fn set_recorder_armed(&self, armed: bool) {
         let mut state = self.state.borrow_mut();
-        let State { gate, armed_at, .. } = &mut *state;
+        let State {
+            gate,
+            armed_at,
+            result: last_result,
+            last_config,
+            logger,
+            notices,
+            ..
+        } = &mut *state;
         let Some(gate) = gate.as_mut() else {
             return;
         };
@@ -361,9 +379,41 @@ impl Hotkeys {
             let result = gate.disarm();
             *armed_at = None;
             if let Some(result) = result {
-                state.result = result;
+                *last_result = result.clone();
+                if let Some(notice) = registration_notice(last_config, &result) {
+                    if let RegistrationNotice::Problem { title, description } = &notice {
+                        logger.warn(format!("[shortcuts] {title}: {description}"));
+                    }
+                    let _ = notices.send(notice);
+                }
             }
         }
+    }
+
+    /// Whether the shortcut recorder is currently armed (global keys suspended, P1537).
+    pub fn is_recorder_armed(&self) -> bool {
+        self.state.borrow().armed_at.is_some()
+    }
+
+    /// Debug-only smoke seam (`os-integration-parity-seed`): publishes a
+    /// registration problem or resolution notice through the same channel
+    /// `apply()` uses (`P1536`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_send_registration_notice(&self, notice: RegistrationNotice) {
+        let _ = self.state.borrow().notices.send(notice);
+    }
+
+    /// Debug-only smoke seam (`global-shortcuts-recorder`): simulates the 30s
+    /// idle timeout so `disarm_if_idle()` can be verified immediately (`P1537`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_expire_recorder_idle(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.armed_at.is_some() {
+                state.armed_at = Instant::now().checked_sub(RECORDER_IDLE + Duration::from_secs(1));
+            }
+        }
+        self.disarm_if_idle();
     }
 
     pub fn registration(

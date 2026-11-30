@@ -1363,6 +1363,13 @@ impl StudioPage {
             .read(cx)
             .smoke_seed_devices(override_devices);
     }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_live_session_for_stop_test(&self, live: bool, cx: &gpui::App) {
+        self.soundboard
+            .read(cx)
+            .smoke_set_live_session_for_stop_test(live);
+    }
 }
 
 /// Colour painted around the docked slot's rounded corners on macOS: the page

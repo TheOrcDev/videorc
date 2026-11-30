@@ -179,7 +179,7 @@ pub fn install(cx: &mut App, frame: CaptionsFrame, app_id: &'static str) {
         window: None,
         quitting: false,
     });
-    cx.on_action(|_: &ToggleCaptions, cx| toggle(cx));
+    cx.on_action(|_: &ToggleCaptions, cx| cx.defer(toggle));
     cx.on_window_closed(|cx, id| {
         let open = cx.global_mut::<Open>();
         if open.window.is_some_and(|window| window.window_id() == id) {
@@ -207,6 +207,10 @@ pub fn install(cx: &mut App, frame: CaptionsFrame, app_id: &'static str) {
 }
 
 pub fn toggle(cx: &mut App) {
+    if !crate::app::menus::window_enabled(videorc_app_core::desktop::menu::WindowId::Captions) {
+        return;
+    }
+    crate::app::exit::ExitGuard::show_main_window(cx);
     match cx.global::<Open>().window {
         Some(window) => {
             let _ = window.update(cx, |_, window, _| window.remove_window());
