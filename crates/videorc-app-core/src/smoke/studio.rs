@@ -112,6 +112,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-stream-manager-parity-seed",
     #[cfg(debug_assertions)]
     "studio-library-cloud-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1572,6 +1574,27 @@ impl StudioSmoke {
             "hasCloudClips": has_cloud_clips,
         }))
     }
+
+    /// Debug-only smoke seam (`studio-avatar-parity-seed`): seeds or clears
+    /// Avatar onboarding (`P1077`-`P1093`) and Alive creator (`P1133`-`P1149`)
+    /// states locally with zero cloud AI spend.
+    #[cfg(debug_assertions)]
+    fn avatar_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::SmokeAvatarParitySeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-avatar-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        let has_onboarding = seed.onboarding.is_some();
+        let has_creator = seed.creator.is_some();
+        self.studio.seed_avatar_parity_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasOnboarding": has_onboarding,
+            "hasCreator": has_creator,
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1811,6 +1834,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-stream-manager-parity-seed" => self.stream_manager_parity_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-library-cloud-parity-seed" => self.library_cloud_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-avatar-parity-seed" => self.avatar_parity_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

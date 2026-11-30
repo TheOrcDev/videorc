@@ -77,6 +77,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "select-microphone-device",
     "select-screen-device",
     "studio-ai-consent",
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
     "studio-background-remove",
     #[cfg(debug_assertions)]
     "studio-camera-state-seed",
@@ -975,6 +977,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_library_cloud_parity_seed_command() {
         let name = "studio-library-cloud-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_avatar_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-avatar-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_avatar_parity_seed_command() {
+        let name = "studio-avatar-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

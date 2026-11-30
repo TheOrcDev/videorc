@@ -36,6 +36,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
@@ -182,6 +183,8 @@ pub struct Creator {
     cancel_handle: DialogHandle,
     cancel_want_open: bool,
     cancel_was_open: bool,
+    #[cfg(debug_assertions)]
+    smoke_pilot: bool,
 }
 
 impl Creator {
@@ -220,6 +223,8 @@ impl Creator {
             cancel_handle: DialogHandle::new(false),
             cancel_want_open: false,
             cancel_was_open: false,
+            #[cfg(debug_assertions)]
+            smoke_pilot: false,
         }
     }
 
@@ -339,6 +344,14 @@ impl AvatarScreen {
 
     /// `cohost.pet.creation.status`.
     fn creator_refresh(&mut self, then: Then, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            if let Some(creator) = self.creator.as_mut() {
+                creator.loading = false;
+            }
+            cx.notify();
+            return;
+        }
         let Some(creator) = self.creator.as_ref() else {
             return;
         };
@@ -438,6 +451,12 @@ impl AvatarScreen {
         then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            // Strict zero-spend guard: never trigger real cloud AI sheet drawing.
+            let _ = (key, redo, notes, then, cx);
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -494,6 +513,11 @@ impl AvatarScreen {
 
     /// `cohost.pet.build`: the moves, put together on this computer.
     fn creator_build(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            let _ = cx;
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -528,6 +552,11 @@ impl AvatarScreen {
 
     /// "Read the picture": open a creation (when none is) and read it.
     fn creator_read_reference(&mut self, reference: Value, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            let _ = (reference, cx);
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -656,6 +685,11 @@ impl AvatarScreen {
 
     /// "Save and wear it": the avatar wears the new moves.
     fn creator_save(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            self.close_creator(cx);
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -702,6 +736,17 @@ impl AvatarScreen {
     /// "Cancel creation", once confirmed: true only when the backend says
     /// so.
     fn creator_cancel(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            if let Some(creator) = self.creator.as_mut() {
+                creator.cancel_want_open = false;
+                creator.reset();
+                creator.naming = false;
+                creator.redo_key = None;
+            }
+            cx.notify();
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -748,6 +793,16 @@ impl AvatarScreen {
 
     /// "Start a new one": cancel what is there, then begin with nothing.
     fn creator_start_over(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            if let Some(creator) = self.creator.as_mut() {
+                creator.reset();
+                creator.naming = false;
+                creator.redo_key = None;
+            }
+            cx.notify();
+            return;
+        }
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
@@ -1273,6 +1328,10 @@ impl AvatarScreen {
 
     /// The built moves for Check, read again per build.
     fn load_creator_atlas(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            return;
+        }
         let Some(persona_id) = self.persona.as_ref().map(|persona| persona.id.clone()) else {
             return;
         };
@@ -1307,6 +1366,118 @@ impl AvatarScreen {
             });
         })
         .detach();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn seed_creator_for_smoke(&mut self, cfg: &Value, cx: &mut Context<Self>) {
+        let open = cfg.get("open").and_then(Value::as_bool).unwrap_or(true);
+        let creator = self.creator.get_or_insert_with(Creator::new);
+        creator.open = open;
+        creator.loading = cfg.get("loading").and_then(Value::as_bool).unwrap_or(false);
+        creator.focus_root = open;
+        creator.naming = cfg.get("naming").and_then(Value::as_bool).unwrap_or(false);
+        creator.choosing_picture = cfg
+            .get("choosingPicture")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        creator.cancel_want_open = cfg
+            .get("cancelConfirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        creator.smoke_pilot = cfg
+            .get("syntheticPilot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        creator.reference = match cfg.get("reference").and_then(Value::as_str) {
+            Some("upload") => Reference::Upload,
+            _ => Reference::Persona,
+        };
+        creator.pending = match cfg.get("pending").and_then(Value::as_str) {
+            Some("build") => Some(Job::Build),
+            Some("sheet") => Some(Job::Sheet),
+            Some("identity") => Some(Job::Identity),
+            _ => None,
+        };
+        creator.problem = cfg
+            .get("problem")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                Some((
+                    arr.first()?.as_str()?.to_string(),
+                    arr.get(1)?.as_str()?.to_string(),
+                ))
+            });
+        creator.sheet_errors = cfg
+            .get("sheetErrors")
+            .and_then(|val| serde_json::from_value(val.clone()).ok())
+            .unwrap_or_default();
+        creator.build = cfg
+            .get("build")
+            .and_then(|val| serde_json::from_value(val.clone()).ok());
+        creator.creation = cfg
+            .get("creation")
+            .and_then(|val| serde_json::from_value(val.clone()).ok());
+        creator.applied_notes = None;
+        creator.redo_key = None;
+        creator.marks.clear();
+        if let Some(creation) = creator.creation.as_ref() {
+            if cfg.get("markAll").and_then(Value::as_bool) == Some(true) {
+                let marks = creator.marks.entry(creation.build_id.clone()).or_default();
+                for sheet in ATLAS_SHEETS {
+                    view::mark_row(marks, creation, sheet.key, true);
+                }
+            } else if cfg.get("markAllExceptFirst").and_then(Value::as_bool) == Some(true) {
+                let marks = creator.marks.entry(creation.build_id.clone()).or_default();
+                for sheet in ATLAS_SHEETS.iter().skip(1) {
+                    view::mark_row(marks, creation, sheet.key, true);
+                }
+            }
+        }
+        if cfg.get("syntheticAtlas").and_then(Value::as_bool) == Some(true)
+            && let Some(image) = super::pictures::default_idle()
+        {
+            let rect = files::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 256.0,
+                h: 256.0,
+            };
+            let mut frames = Vec::new();
+            for row in view::review_rows() {
+                for cell in row.cells {
+                    frames.push((cell, rect));
+                }
+            }
+            frames.push(("neutral".into(), rect));
+            creator.atlas_key = "smoke-atlas".into();
+            creator.atlas = Some(Atlas {
+                image,
+                width: 256.0,
+                height: 256.0,
+                frames,
+                neutral: "neutral".into(),
+            });
+        } else {
+            creator.atlas = None;
+            creator.atlas_key.clear();
+        }
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn clear_creator_for_smoke(&mut self) {
+        if let Some(creator) = self.creator.as_mut() {
+            creator.open = false;
+            creator.cancel_want_open = false;
+            creator.smoke_pilot = false;
+            creator.atlas = None;
+            creator.atlas_key.clear();
+            creator.reset();
+            creator.naming = false;
+            creator.choosing_picture = false;
+            creator.marks.clear();
+            creator.applied_notes = None;
+        }
     }
 }
 
@@ -1420,10 +1591,15 @@ pub(super) fn render_creator(
                 .line_height(px(20.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(hsla(t.foreground))
-                .child(TITLE),
+                .child(static_text_with_id("avatar-creator-title", TITLE)),
         );
     if let Some(allowance) = gate::pet_allowance_line(screen.capabilities.as_ref()) {
-        title_row = title_row.child(div().flex_1()).child(meta(allowance, t));
+        title_row = title_row.child(div().flex_1()).child(
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text_with_id("avatar-creator-allowance", allowance)),
+        );
     }
     let header = div()
         .flex()
@@ -1635,6 +1811,7 @@ fn step_header(current: Step, t: &Theme) -> impl IntoElement {
         .unwrap_or(0);
     let mut list = div()
         .id("avatar-creator-steps")
+        .role(Role::Group)
         .aria_label("Steps")
         .flex()
         .flex_wrap()
@@ -1664,7 +1841,10 @@ fn step_header(current: Step, t: &Theme) -> impl IntoElement {
                     step.font_weight(gpui::FontWeight::MEDIUM)
                 })
                 .child(mark)
-                .child(*label),
+                .child(static_text_with_id(
+                    SharedString::from(format!("avatar-creator-step-{position}")),
+                    *label,
+                )),
         );
     }
     list
@@ -2010,16 +2190,39 @@ fn pilot_step(
         .notes_draft(cx)
         .is_some_and(|draft| view::notes_from_draft(&draft).is_ok());
     let pilot = creation.pilot.as_ref();
-    let file = pilot.and_then(|pilot| {
-        let persona = screen.persona.as_ref()?;
-        files::creation_file(
-            &screen.user_data_dir,
-            &persona.id,
-            &creation.build_id,
-            &pilot.file,
-        )
-    });
-    let sheet = match (making, file) {
+    let pilot_image: Option<ImageSource> = {
+        #[cfg(debug_assertions)]
+        if creator.smoke_pilot {
+            super::pictures::default_idle().map(Into::into)
+        } else {
+            pilot
+                .and_then(|pilot| {
+                    let persona = screen.persona.as_ref()?;
+                    files::creation_file(
+                        &screen.user_data_dir,
+                        &persona.id,
+                        &creation.build_id,
+                        &pilot.file,
+                    )
+                })
+                .map(Into::into)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            pilot
+                .and_then(|pilot| {
+                    let persona = screen.persona.as_ref()?;
+                    files::creation_file(
+                        &screen.user_data_dir,
+                        &persona.id,
+                        &creation.build_id,
+                        &pilot.file,
+                    )
+                })
+                .map(Into::into)
+        }
+    };
+    let sheet = match (making, pilot_image) {
         (false, Some(file)) => div()
             .id("avatar-creator-pilot")
             .role(Role::Image)
@@ -2175,10 +2378,16 @@ fn build_step(
                     .bg(hsla(with_alpha(t.primary, 0.2)))
                     .child(div().h_full().w(relative(fraction)).bg(hsla(t.primary))),
             )
-            .child(meta(
-                progress.map_or_else(|| MOVES_STARTING.to_string(), view::build_progress_line),
-                t,
-            ))
+            .child(
+                div()
+                    .type_scale(text::META)
+                    .text_color(hsla(t.muted_foreground))
+                    .child(static_text_with_id(
+                        "avatar-creator-build-progress-text",
+                        progress
+                            .map_or_else(|| MOVES_STARTING.to_string(), view::build_progress_line),
+                    )),
+            )
             .into_any_element()
     } else if let Some(failure) = failure {
         let mut alert = Alert::new("avatar-creator-build-failure")
@@ -2358,8 +2567,11 @@ fn review_row(
         );
     }
     let key = row.key;
+    let sheet_name = view::sheet_label(key);
     let (mark, redo) = (cx.entity(), cx.entity());
     let redo_label = if this_redoing { REDOING } else { REDO_ROW };
+    let redo_a11y = format!("{redo_label}, {sheet_name}");
+    let mark_a11y = format!("{LOOKS_RIGHT}, {sheet_name}");
     let redo_button = Button::new(SharedString::from(format!("avatar-creator-redo-{key}")))
         .variant(ButtonVariant::Outline)
         .size(ButtonSize::Xs)
@@ -2367,12 +2579,13 @@ fn review_row(
         .on_click(move |_, _, cx| redo.update(cx, |screen, cx| screen.creator_redo_row(key, cx)));
     let redo_button = if this_redoing {
         redo_button
+            .accessibility_label(redo_a11y)
             .child(
                 Spinner::new(SharedString::from(format!("avatar-creator-redoing-{key}"))).size(12.),
             )
             .child(redo_label)
     } else {
-        redo_button.label(redo_label)
+        redo_button.label(redo_label).accessibility_label(redo_a11y)
     };
     div()
         .flex()
@@ -2387,7 +2600,7 @@ fn review_row(
                 .min_w(px(144.))
                 .gap(px(4.))
                 .child(
-                    meta(view::sheet_label(key).to_string(), t)
+                    meta(sheet_name.to_string(), t)
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground)),
                 )
@@ -2398,6 +2611,7 @@ fn review_row(
                         .gap(px(4.))
                         .child(
                             Button::new(SharedString::from(format!("avatar-creator-mark-{key}")))
+                                .accessibility_label(mark_a11y)
                                 .variant(if marked {
                                     ButtonVariant::Secondary
                                 } else {
@@ -2475,10 +2689,15 @@ fn review_step(
         .items_center()
         .gap(px(8.))
         .children(still)
-        .child(meta(
-            view::marked_line(view::marked_count(&marks, creation)),
-            t,
-        ));
+        .child(
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text_with_id(
+                    "avatar-creator-marked-count",
+                    view::marked_line(view::marked_count(&marks, creation)),
+                )),
+        );
     PanelSection::new("avatar-creator-check")
         .title(CHECK_TITLE)
         .description(CHECK_DESCRIPTION)

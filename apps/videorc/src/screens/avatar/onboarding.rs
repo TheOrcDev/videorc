@@ -44,6 +44,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::skeleton::Skeleton;
@@ -414,6 +415,12 @@ impl AvatarScreen {
         if !self.onboarding_can_create(cx) {
             return;
         }
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            // Strict zero-spend guard: never trigger real cloud AI image
+            // generation during local parity proofs.
+            return;
+        }
         let Some(onboarding) = self.onboarding.as_mut() else {
             return;
         };
@@ -433,6 +440,20 @@ impl AvatarScreen {
     /// creator with its idle as the picture and the description as notes.
     fn onboarding_keep(&mut self, alive: bool, cx: &mut Context<Self>) {
         if self.onboarding_draft().is_none() || self.look_ui.look.busy() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            if let Some(onboarding) = self.onboarding.as_mut() {
+                onboarding.forget();
+                onboarding.left_behind = None;
+                onboarding.step = 1;
+                onboarding.want_open = false;
+            }
+            if alive {
+                self.show_creator(None, cx);
+            }
+            cx.notify();
             return;
         }
         let Some(onboarding) = self.onboarding.as_mut() else {
@@ -473,11 +494,23 @@ impl AvatarScreen {
         if let Some(onboarding) = self.onboarding.as_mut() {
             onboarding.delete.want_open = false;
         }
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            self.look_ui.look.draft = None;
+            self.look_ui.draft_pictures.clear();
+            self.look_ui.draft_key = None;
+            cx.notify();
+            return;
+        }
         self.look_discard(cx);
     }
 
     fn onboarding_redo(&mut self, state: &'static str, cx: &mut Context<Self>) {
         if gate::look_redo_gate(&self.gate_input()).is_some() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
             return;
         }
         self.look_redo(state, cx);
@@ -505,6 +538,14 @@ impl AvatarScreen {
     fn onboarding_use_official(&mut self, avatar_id: String, cx: &mut Context<Self>) {
         if let Some(onboarding) = self.onboarding.as_mut() {
             onboarding.action_error = None;
+        }
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            if let Some(onboarding) = self.onboarding.as_mut() {
+                onboarding.want_open = false;
+            }
+            cx.notify();
+            return;
         }
         self.call(
             Pending::Use,
@@ -725,6 +766,119 @@ impl AvatarScreen {
             preview.update(cx, |preview, cx| preview.set_active(wanted, cx));
         }
     }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn seed_onboarding_for_smoke(&mut self, cfg: &Value, cx: &mut Context<Self>) {
+        let open = cfg.get("open").and_then(Value::as_bool).unwrap_or(true);
+        let onboarding = self.onboarding.get_or_insert_with(Onboarding::new);
+        onboarding.want_open = open;
+        onboarding.action_error = cfg
+            .get("actionError")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        onboarding.delete.want_open = cfg
+            .get("deleteConfirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        onboarding.replace.want_open = false;
+        onboarding.left_behind = None;
+        if let Some(step) = cfg.get("step").and_then(Value::as_u64) {
+            onboarding.step = (step as u8).clamp(1, view::STEP_COUNT);
+            onboarding.focus_body = true;
+        }
+        if let Some(with_picture) = cfg.get("withPicture").and_then(Value::as_bool) {
+            if with_picture {
+                let path = self.user_data_dir.join("smoke-onboarding-ref.webp");
+                let _ = std::fs::create_dir_all(&self.user_data_dir);
+                let _ = std::fs::write(&path, pictures::default_idle_bytes());
+                onboarding.picture = Some(ChosenPicture {
+                    name: "avatar-ref.webp".into(),
+                    path,
+                    base64: String::new(),
+                });
+            } else {
+                onboarding.picture = None;
+            }
+        }
+        if cfg.get("draft").and_then(Value::as_bool) == Some(true) {
+            let mut images = std::collections::BTreeMap::new();
+            self.look_ui.draft_pictures.clear();
+            for state in STATES {
+                images.insert(state.to_string(), format!("{state}.webp"));
+                if let Some(img) = pictures::default_state(state) {
+                    self.look_ui.draft_pictures.insert(state.to_string(), img);
+                }
+            }
+            self.look_ui.draft_key = Some("smoke-draft-1".into());
+            self.look_ui.look.running = None;
+            self.look_ui.look.problem = None;
+            self.look_ui.look.draft = Some(Draft {
+                request_id: "smoke-draft-1".into(),
+                images,
+                failed: std::collections::BTreeMap::new(),
+                library_avatar_id: Some("smoke-draft-lib-1".into()),
+            });
+            if let Some(draft_name) = cfg.get("draftName").and_then(Value::as_str) {
+                let lib = self.library.get_or_insert_with(|| {
+                    videorc_app_core::buddy::library::LibraryState {
+                        signed_in: true,
+                        official: Vec::new(),
+                        mine: Some(Vec::new()),
+                        active_avatar_id: None,
+                        server_active_avatar_id: None,
+                        limit: videorc_app_core::buddy::library::LIBRARY_LIMIT,
+                        busy: None,
+                        error: None,
+                    }
+                });
+                lib.signed_in = true;
+                let mine = lib.mine.get_or_insert_with(Vec::new);
+                if !mine.iter().any(|e| e.id == "smoke-draft-lib-1") {
+                    mine.push(videorc_app_core::buddy::library::MineEntry {
+                        id: "smoke-draft-lib-1".into(),
+                        name: draft_name.to_string(),
+                        description: String::new(),
+                        personality: String::new(),
+                        context: String::new(),
+                        poses: Default::default(),
+                        alive: None,
+                    });
+                }
+            }
+        } else if let Some(code) = cfg.get("failureCode").and_then(Value::as_str) {
+            self.look_ui.look.draft = None;
+            self.look_ui.look.running = None;
+            self.look_ui.draft_pictures.clear();
+            self.look_ui.draft_key = None;
+            self.look_ui.look.problem = Some((code.to_string(), "Failed".into()));
+        } else if cfg.get("clearDraft").and_then(Value::as_bool) == Some(true) {
+            self.look_ui.look.draft = None;
+            self.look_ui.look.running = None;
+            self.look_ui.look.problem = None;
+            self.look_ui.draft_pictures.clear();
+            self.look_ui.draft_key = None;
+        }
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn clear_onboarding_for_smoke(&mut self) {
+        if let Some(onboarding) = self.onboarding.as_mut() {
+            onboarding.want_open = false;
+            onboarding.delete.want_open = false;
+            onboarding.replace.want_open = false;
+            onboarding.action_error = None;
+            onboarding.picture = None;
+            onboarding.left_behind = None;
+            onboarding.step = 1;
+            onboarding.forget();
+        }
+        self.look_ui.look.draft = None;
+        self.look_ui.look.running = None;
+        self.look_ui.look.problem = None;
+        self.look_ui.draft_pictures.clear();
+        self.look_ui.draft_key = None;
+    }
 }
 
 /// The wizard and its two confirms. Opens and closes them with the window;
@@ -942,6 +1096,8 @@ fn meet_step(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>) -
     // The stream demo, still: the golem, the alert chip and its lines.
     let demo_picture: Option<ImageSource> = pictures::default_idle().map(Into::into);
     let mut bubbles = div()
+        .flex_1()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .items_start()
@@ -950,6 +1106,7 @@ fn meet_step(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>) -
     for line in view::DEMO_BUBBLES {
         bubbles = bubbles.child(
             body_text(line, hsla(t.foreground))
+                .max_w_full()
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(radius::ROW))
@@ -977,12 +1134,12 @@ fn meet_step(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>) -
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .pt(px(2.))
-                        .child(icon(IconName::Check, 16., hsla(t.muted_foreground))),
-                )
-                .child(body_text(line, hsla(t.foreground))),
+                .child(div().flex_none().pt(px(2.)).child(icon(
+                    IconName::Check,
+                    16.,
+                    hsla(t.muted_foreground),
+                )))
+                .child(body_text(line, hsla(t.foreground)).flex_1().min_w(px(0.))),
         );
     }
 
@@ -1076,11 +1233,13 @@ fn official_card(
         words_block = words_block.child(meta(detail.to_string(), t).line_clamp(3));
     }
     let id = card.id.clone();
+    let card_action_a11y = format!("{}, {}", view::CARD_ACTION, card.name);
     let use_it = (!card.active).then(|| {
         Button::new(SharedString::from(format!("avatar-onboarding-use-{key}")))
             .variant(ButtonVariant::Outline)
             .size(ButtonSize::Xs)
             .label(view::CARD_ACTION)
+            .accessibility_label(card_action_a11y)
             .disabled(busy)
             .on_click(move |_, _, cx| {
                 let id = id.clone();
@@ -1378,6 +1537,8 @@ fn summary_row(
     };
     div()
         .id(id)
+        .role(Role::Group)
+        .aria_label(format!("{label}: {shown}"))
         .flex()
         .items_start()
         .gap(px(12.))
@@ -1536,7 +1697,15 @@ fn create_step(
                 );
             }
             if has_preview {
-                lines = lines.child(meta(view::PREVIEW_LINE, t));
+                lines = lines.child(
+                    div()
+                        .type_scale(text::META)
+                        .text_color(hsla(t.muted_foreground))
+                        .child(static_text_with_id(
+                            "avatar-onboarding-preview-line",
+                            view::PREVIEW_LINE,
+                        )),
+                );
             }
             column = column.child(
                 div()
@@ -1644,12 +1813,14 @@ fn pose_tiles(
         let redo = (view_kind == View::Draft && state != "idle").then(|| {
             let entity = cx.entity();
             let reason = redo_gate.as_ref().map(|gate| gate.reason.clone());
+            let redo_text = gate::redo_label(view::REDO);
             let button = Button::new(SharedString::from(format!(
                 "avatar-onboarding-redo-{state}"
             )))
             .variant(ButtonVariant::Outline)
             .size(ButtonSize::Xs)
-            .label(gate::redo_label(view::REDO))
+            .label(redo_text.clone())
+            .accessibility_label(format!("{redo_text}, {label}"))
             .disabled(busy || reason.is_some() || redoing)
             .on_click(move |_, _, cx| {
                 entity.update(cx, |screen, cx| screen.onboarding_redo(state, cx))
@@ -1721,6 +1892,7 @@ fn primary_button(
     let button = Button::new(id).disabled(disabled);
     let button = if spinner {
         button
+            .accessibility_label(label)
             .child(Spinner::new("avatar-onboarding-primary-spinner").size(14.))
             .child(label)
     } else {
@@ -1880,6 +2052,7 @@ fn delete_confirm(
         &onboarding.delete.handle,
         view::delete_title(name.as_deref()),
     )
+    .layer(1)
     .description(words::LIBRARY_DELETE_BODY)
     .close_button(false)
     .footer(
@@ -1913,6 +2086,7 @@ fn replace_confirm(onboarding: &Onboarding, cx: &mut Context<AvatarScreen>) -> A
         &onboarding.replace.handle,
         words::replace_title(field.what()),
     )
+    .layer(1)
     .description(words::replace_description(&example))
     .close_button(false)
     .footer(
