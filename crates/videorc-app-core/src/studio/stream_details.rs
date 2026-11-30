@@ -369,11 +369,19 @@ impl<B: StudioBackend> Studio<B> {
     /// category search results/pending state, and thumbnail state.
     #[cfg(debug_assertions)]
     pub fn seed_destinations_parity_for_smoke(&self, seed: SmokeDestinationsParitySeed) {
-        if seed.clear || seed.accounts.is_some() || seed.credentials.is_some() {
+        if seed.clear
+            || seed.accounts.is_some()
+            || seed.credentials.is_some()
+            || seed.x_live_categories.is_some()
+            || seed.x_live_categories_status.is_some()
+        {
             self.edit_platforms(|state| {
                 if seed.clear {
                     state.accounts.clear();
                     state.credentials.clear();
+                    state.x_live_categories.clear();
+                    state.x_live_categories_status =
+                        crate::livestream::x_categories::XLiveCategoriesStatus::Idle;
                 }
                 if let Some(accounts) = seed.accounts {
                     state.accounts = accounts;
@@ -381,6 +389,12 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 if let Some(credentials) = seed.credentials {
                     state.credentials = credentials;
+                }
+                if let Some(categories) = seed.x_live_categories {
+                    state.x_live_categories = categories;
+                }
+                if let Some(status) = seed.x_live_categories_status {
+                    state.x_live_categories_status = status;
                 }
             });
         }
@@ -391,6 +405,7 @@ impl<B: StudioBackend> Studio<B> {
                 state.category_searched = None;
                 state.smoke_category_search = None;
                 state.smoke_thumbnail_error = None;
+                state.smoke_x_live = None;
                 if let Some(draft) = state.draft.as_mut() {
                     draft.thumbnail_asset_id = None;
                     if let Some(twitch) = draft
@@ -400,6 +415,14 @@ impl<B: StudioBackend> Studio<B> {
                     {
                         twitch.twitch_category_id = None;
                         twitch.twitch_category_name = None;
+                    }
+                    if let Some(x) = draft
+                        .target_overrides
+                        .iter_mut()
+                        .find(|t| t.platform == "x")
+                    {
+                        x.x_category_id = None;
+                        x.x_category_name = None;
                     }
                 }
             }
@@ -437,6 +460,42 @@ impl<B: StudioBackend> Studio<B> {
                         target.twitch_category_name = None;
                     }
                 }
+            }
+            if let Some(x_category) = seed.x_category {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                let target = if let Some(existing) = draft
+                    .target_overrides
+                    .iter_mut()
+                    .find(|t| t.platform == "x")
+                {
+                    existing
+                } else {
+                    draft.target_overrides.push(TargetDraft {
+                        platform: "x".to_string(),
+                        ..TargetDraft::default()
+                    });
+                    draft
+                        .target_overrides
+                        .last_mut()
+                        .expect("pushed x override")
+                };
+                match x_category {
+                    Some((id, name)) => {
+                        target.x_category_id = Some(id);
+                        target.x_category_name = Some(name);
+                    }
+                    None => {
+                        target.x_category_id = None;
+                        target.x_category_name = None;
+                    }
+                }
+            }
+            if let Some(draft_title) = seed.draft_title {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                draft.title = draft_title;
+            }
+            if let Some(x_live) = seed.x_live {
+                state.smoke_x_live = x_live;
             }
             if let Some(asset_id) = seed.thumbnail_asset_id {
                 let draft = state.draft.get_or_insert_with(MetadataDraft::default);
@@ -881,6 +940,11 @@ pub struct SmokeDestinationsParitySeed {
     pub credentials: Option<Vec<crate::livestream::accounts::ProviderCredentials>>,
     pub category_search: Option<Option<crate::livestream::SmokeCategorySearchSeed>>,
     pub twitch_category: Option<Option<(String, String)>>,
+    pub x_category: Option<Option<(String, String)>>,
+    pub x_live_categories: Option<Vec<crate::livestream::x_categories::XLiveCategory>>,
+    pub x_live_categories_status: Option<crate::livestream::x_categories::XLiveCategoriesStatus>,
+    pub draft_title: Option<String>,
+    pub x_live: Option<Option<crate::livestream::SmokeXLiveParityOverride>>,
     pub thumbnail_asset_id: Option<Option<String>>,
     pub thumbnail_error: Option<Option<String>>,
 }

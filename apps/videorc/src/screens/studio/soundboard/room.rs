@@ -4,6 +4,7 @@
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
 use videorc_app_core::soundboard::{RoomAudioRouting, RoomAux, SystemAudio, copy as words};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
@@ -92,12 +93,16 @@ pub fn render(
                     div()
                         .type_scale(text::LABEL)
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(words::ROOM_SOUNDS_LABEL),
+                        .child(static_text_with_id(
+                            "room-sounds-heading",
+                            words::ROOM_SOUNDS_LABEL,
+                        )),
                 )
                 .child(
                     div()
                         .id("room-sounds-status")
                         .role(gpui::Role::Status)
+                        .aria_label(status.clone())
                         .type_scale(text::META)
                         .text_color(muted)
                         .child(status),
@@ -128,12 +133,16 @@ pub fn render(
                             div()
                                 .type_scale(text::LABEL)
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(words::SYSTEM_AUDIO_LABEL),
+                                .child(static_text_with_id(
+                                    "room-system-audio-heading",
+                                    words::SYSTEM_AUDIO_LABEL,
+                                )),
                         )
                         .child(
                             div()
                                 .id("room-system-status")
                                 .role(gpui::Role::Status)
+                                .aria_label(system_status.clone())
                                 .type_scale(text::META)
                                 .text_color(muted)
                                 .child(system_status),
@@ -153,7 +162,10 @@ pub fn render(
                             div()
                                 .type_scale(text::META)
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(system_gain_label),
+                                .child(static_text_with_id(
+                                    "room-system-gain-label",
+                                    system_gain_label,
+                                )),
                         )
                         .child(Slider::new(&sliders.system_gain).accessibility_label("System gain"))
                         .child(
@@ -176,7 +188,10 @@ pub fn render(
                             div()
                                 .type_scale(text::META)
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(speech_gain_label),
+                                .child(static_text_with_id(
+                                    "room-speech-gain-label",
+                                    speech_gain_label,
+                                )),
                         )
                         .child(
                             Slider::new(&sliders.speech_gain)
@@ -202,7 +217,7 @@ pub fn render(
                             div()
                                 .type_scale(text::META)
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(aux_gain_label),
+                                .child(static_text_with_id("room-aux-gain-label", aux_gain_label)),
                         )
                         .child(
                             Slider::new(&sliders.auxiliary_gain)
@@ -223,7 +238,7 @@ pub fn render(
                             div()
                                 .type_scale(text::META)
                                 .text_color(muted)
-                                .child(footnote),
+                                .child(static_text_with_id("room-program-footnote", footnote)),
                         ),
                 ),
         )

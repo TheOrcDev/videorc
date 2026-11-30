@@ -1335,6 +1335,34 @@ impl StudioPage {
             other => Err(format!("No room switch is called {other:?}.")),
         }
     }
+
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`): seeds or
+    /// clears synthetic Room sounds and Room audio routing controls.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_room_audio(
+        &mut self,
+        aux: Option<videorc_app_core::soundboard::RoomAux>,
+        routing: Option<videorc_app_core::soundboard::RoomAudioRouting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.soundboard.update(cx, |soundboard, cx| {
+            soundboard.smoke_seed_room_audio(aux, routing, window, cx);
+        });
+    }
+
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`): seeds or
+    /// clears synthetic `sources.devices` and `sources.devices_known`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_devices(
+        &self,
+        override_devices: Option<(bool, Vec<videorc_protocol::Device>)>,
+        cx: &gpui::App,
+    ) {
+        self.soundboard
+            .read(cx)
+            .smoke_seed_devices(override_devices);
+    }
 }
 
 /// Colour painted around the docked slot's rounded corners on macOS: the page

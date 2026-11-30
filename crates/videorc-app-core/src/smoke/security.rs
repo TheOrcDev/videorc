@@ -195,6 +195,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "scene-stage-parity-seed",
+    // Debug-only parity seed for Studio Room sounds/audio routing and Scene/Studio Picker device states
+    // (Screen Recording alerts, Apps loading, empty states, window list). Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-room-picker-parity-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

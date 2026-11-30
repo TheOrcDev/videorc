@@ -190,6 +190,23 @@ pub struct SmokeDiscordParityOverride {
     pub connecting: bool,
 }
 
+/// Debug-only smoke seed for deterministic Live on X and X Category parity
+/// states (`studio-destinations-parity-seed`, `P1560`-`P1561`, `P1563`-`P1566`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeXLiveParityOverride {
+    pub broadcast_id: String,
+    pub account_id: Option<String>,
+    /// Forces the `"Updating…"` pending state (`P1563`).
+    pub pending: bool,
+    /// Forces a failure line (`P1566`).
+    pub failure: Option<String>,
+    /// Local response for `update_x_broadcast` so no real X API call runs.
+    pub update_result: Option<Result<x_live_edit::XBroadcastUpdated, String>>,
+    /// Local response for `load_x_live_categories` ("Try again" button, `P1561`).
+    pub retry_categories: Option<Vec<x_categories::XLiveCategory>>,
+}
+
 /// S3.5b: Stream details, the output check and Discord, apart from the
 /// snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -216,4 +233,6 @@ pub struct DetailsState {
     pub smoke_thumbnail_error: Option<String>,
     #[cfg(debug_assertions)]
     pub smoke_discord: Option<SmokeDiscordParityOverride>,
+    #[cfg(debug_assertions)]
+    pub smoke_x_live: Option<SmokeXLiveParityOverride>,
 }

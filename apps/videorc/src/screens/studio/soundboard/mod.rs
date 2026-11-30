@@ -401,6 +401,51 @@ impl SoundboardSection {
         Ok(serde_json::json!({ "enabled": enabled }))
     }
 
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`): seeds or
+    /// clears synthetic Room sounds and Room audio routing controls without
+    /// opening a live cloud talk-show room.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_room_audio(
+        &mut self,
+        aux: Option<RoomAux>,
+        routing: Option<RoomAudioRouting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match aux {
+            Some(aux) => {
+                self.room_aux = Some(aux);
+                self.room_routing = routing.unwrap_or_default();
+            }
+            None => {
+                let open = self.talk_show.read(cx).value().open;
+                self.room_aux = open.then(RoomAux::closed_room_default);
+                self.room_routing = RoomAudioRouting::default();
+            }
+        }
+        let sys_gain = self.room_routing.system.gain_db as f32;
+        let speech_gain = self.room_routing.program.speech_gain;
+        let aux_gain = self.room_routing.program.auxiliary_gain;
+        self.room_sliders
+            .system_gain
+            .update(cx, |s, cx| s.set_value(sys_gain, window, cx));
+        self.room_sliders
+            .speech_gain
+            .update(cx, |s, cx| s.set_value(speech_gain, window, cx));
+        self.room_sliders
+            .auxiliary_gain
+            .update(cx, |s, cx| s.set_value(aux_gain, window, cx));
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_devices(
+        &self,
+        override_devices: Option<(bool, Vec<videorc_protocol::Device>)>,
+    ) {
+        self.studio.seed_devices_for_smoke(override_devices);
+    }
+
     pub(crate) fn toggle_room_sounds(&mut self, cx: &mut Context<Self>) {
         let Some(aux) = self.room_aux.as_mut() else {
             return;

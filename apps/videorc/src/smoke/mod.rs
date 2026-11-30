@@ -118,6 +118,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`) for Studio
+    /// Room sounds/routing and Picker/On-stream device states.
+    #[cfg(debug_assertions)]
+    fn room_picker_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -228,6 +236,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "scene-stage-gesture"
             || command == "scene-stage-select"
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
+            || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -307,6 +316,13 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.scene_stage_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "studio-room-picker-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.room_picker_parity_seed(&params, cx))
                     .await?;
             }
             if command == "main-window-id" {
