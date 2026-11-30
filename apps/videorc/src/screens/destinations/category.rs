@@ -1,11 +1,14 @@
-//! Twitch / Kick category combobox (`CategoryCombobox`, P753–P757).
+//! Twitch / Kick category combobox (`CategoryCombobox`, P753-P757).
 
-use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::popover::Popover;
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -13,11 +16,15 @@ use videorc_kit::tokens::text;
 
 use super::DestinationsPanel;
 
+/// Electron `CategoryCombobox` debounce delay before searching the platform.
+const CATEGORY_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
 pub(super) struct CategoryPicker {
     pub platform: String,
     pub search: Entity<InputState>,
     pub open: bool,
     pub query: String,
+    pub search_epoch: u64,
 }
 
 impl DestinationsPanel {
@@ -42,14 +49,42 @@ impl DestinationsPanel {
                 return;
             }
             let query = state.read(cx).value().to_string();
-            if let Some(picker) = this.category_picker.as_mut() {
+            let epoch = if let Some(picker) = this.category_picker.as_mut() {
                 picker.query = query.clone();
-            }
+                picker.search_epoch = picker.search_epoch.wrapping_add(1);
+                picker.search_epoch
+            } else {
+                return;
+            };
             let platform = platform_owned.clone();
             let studio = this.studio.clone();
-            this.runtime.spawn(async move {
-                studio.search_categories(&platform, &query).await;
-            });
+            if query.trim().chars().count() < 2 {
+                this.runtime.spawn(async move {
+                    studio.search_categories(&platform, &query).await;
+                });
+            } else {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(CATEGORY_SEARCH_DEBOUNCE)
+                        .await;
+                    let _ = this.update(cx, |this, _| {
+                        let still_latest = this
+                            .category_picker
+                            .as_ref()
+                            .is_some_and(|p| p.platform == platform && p.search_epoch == epoch);
+                        if !still_latest {
+                            return;
+                        }
+                        let platform = platform.clone();
+                        let query = query.clone();
+                        let studio = this.studio.clone();
+                        this.runtime.spawn(async move {
+                            studio.search_categories(&platform, &query).await;
+                        });
+                    });
+                })
+                .detach();
+            }
             cx.notify();
         })
         .detach();
@@ -58,6 +93,7 @@ impl DestinationsPanel {
             search,
             open: false,
             query: String::new(),
+            search_epoch: 0,
         });
     }
 
@@ -93,7 +129,11 @@ impl DestinationsPanel {
         let open = picker.open;
         let entity = cx.entity();
         let platform_owned = platform.to_string();
-        let results = state.category_results.clone();
+        let results = if picker.query.trim().chars().count() >= 2 && status.is_none() {
+            state.category_results.clone()
+        } else {
+            Vec::new()
+        };
         let search = picker.search.clone();
         let t = *theme::current(window, cx).theme();
         let has_selected = selected_id.is_some();
@@ -104,10 +144,17 @@ impl DestinationsPanel {
             .width(288.)
             .on_open_change({
                 let entity = entity.clone();
-                move |now, _, cx| {
+                let search = search.clone();
+                move |now, window, cx| {
                     entity.update(cx, |this, cx| {
                         if let Some(picker) = this.category_picker.as_mut() {
                             picker.open = now;
+                            if !now {
+                                picker.search_epoch = picker.search_epoch.wrapping_add(1);
+                            }
+                        }
+                        if now {
+                            search.read(cx).focus_handle(cx).focus(window, cx);
                         }
                         cx.notify();
                     });
@@ -130,9 +177,16 @@ impl DestinationsPanel {
                     if let Some(status) = &status {
                         body = body.child(
                             div()
+                                .id(SharedString::from(format!(
+                                    "category-status-wrap-{platform}"
+                                )))
+                                .role(gpui::Role::Status)
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(status.clone()),
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("category-status-{platform}")),
+                                    status.clone(),
+                                )),
                         );
                     }
                     for (id, name) in &results {

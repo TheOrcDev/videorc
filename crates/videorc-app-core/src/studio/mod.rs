@@ -145,6 +145,8 @@ pub mod sources_audio;
 pub mod sources_page;
 pub mod sources_section;
 mod stream_details;
+#[cfg(debug_assertions)]
+pub use stream_details::SmokeDestinationsParitySeed;
 pub mod stream_report_store;
 pub mod takeover_microphone;
 pub mod takeover_mute;

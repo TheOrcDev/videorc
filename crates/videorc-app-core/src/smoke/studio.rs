@@ -104,6 +104,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-notices-seed",
     #[cfg(debug_assertions)]
     "studio-screen-privacy-seed",
+    #[cfg(debug_assertions)]
+    "studio-destinations-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1296,6 +1298,148 @@ impl StudioSmoke {
             "hasRoomOverride": snapshot.smoke_room_screen_privacy.is_some(),
         }))
     }
+
+    #[cfg(debug_assertions)]
+    async fn destinations_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use crate::livestream::SmokeCategorySearchSeed;
+        use crate::livestream::accounts::{PlatformAccount, ProviderCredentials};
+        use crate::studio::SmokeDestinationsParitySeed;
+
+        let clear = params
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let clear_chat_commands = params
+            .get("clearChatCommands")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut seed = SmokeDestinationsParitySeed {
+            clear,
+            ..SmokeDestinationsParitySeed::default()
+        };
+
+        if let Some(value) = params.get("accounts") {
+            let accounts: Vec<PlatformAccount> =
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    format!("studio-destinations-parity-seed accounts did not read: {error}")
+                })?;
+            seed.accounts = Some(accounts);
+        }
+
+        if let Some(value) = params.get("credentials") {
+            let credentials: Vec<ProviderCredentials> = serde_json::from_value(value.clone())
+                .map_err(|error| {
+                    format!("studio-destinations-parity-seed credentials did not read: {error}")
+                })?;
+            seed.credentials = Some(credentials);
+        }
+
+        if let Some(value) = params.get("categorySearch") {
+            if value.is_null() {
+                seed.category_search = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let pending = obj.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                let results = obj
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                let id = item.get("id").and_then(Value::as_str)?;
+                                let name = item.get("name").and_then(Value::as_str)?;
+                                Some((id.to_string(), name.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                seed.category_search = Some(Some(SmokeCategorySearchSeed { pending, results }));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed categorySearch must be an object or null."
+                        .into(),
+                );
+            }
+        }
+
+        if let Some(value) = params.get("twitchCategory") {
+            if value.is_null() {
+                seed.twitch_category = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("studio-destinations-parity-seed twitchCategory.id must be a string.")?;
+                let name = obj.get("name").and_then(Value::as_str).ok_or(
+                    "studio-destinations-parity-seed twitchCategory.name must be a string.",
+                )?;
+                seed.twitch_category = Some(Some((id.to_string(), name.to_string())));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed twitchCategory must be an object or null."
+                        .into(),
+                );
+            }
+        }
+
+        if let Some(value) = params.get("thumbnailAssetId") {
+            if value.is_null() {
+                seed.thumbnail_asset_id = Some(None);
+            } else if let Some(id) = value.as_str() {
+                seed.thumbnail_asset_id = Some(Some(id.to_string()));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed thumbnailAssetId must be a string or null."
+                        .into(),
+                );
+            }
+        }
+
+        if let Some(value) = params.get("thumbnailError") {
+            if value.is_null() {
+                seed.thumbnail_error = Some(None);
+            } else if let Some(message) = value.as_str() {
+                seed.thumbnail_error = Some(Some(message.to_string()));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed thumbnailError must be a string or null."
+                        .into(),
+                );
+            }
+        }
+
+        let refresh_accounts = clear && seed.accounts.is_none() && seed.credentials.is_none();
+        self.studio.seed_destinations_parity_for_smoke(seed);
+
+        if refresh_accounts {
+            self.studio.refresh_platform_accounts().await;
+        }
+        if clear_chat_commands {
+            let existing = self
+                .studio
+                .chat_commands_now()
+                .state
+                .map(|s| s.commands)
+                .unwrap_or_default();
+            for command in existing {
+                let _ = self
+                    .studio
+                    .delete_chat_command(&command.id, &command.name)
+                    .await;
+            }
+        }
+
+        let details = self.studio.details_now();
+        let platforms = self.studio.platforms_now();
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "accountCount": platforms.accounts.len(),
+            "hasCategorySearchSeed": details.smoke_category_search.is_some(),
+            "thumbnailAssetId": details.draft.as_ref().and_then(|d| d.thumbnail_asset_id.clone()),
+            "thumbnailError": details.smoke_thumbnail_error,
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1527,6 +1671,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-notices-seed" => self.notices_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-screen-privacy-seed" => self.screen_privacy_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-destinations-parity-seed" => self.destinations_parity_seed(params).await,
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

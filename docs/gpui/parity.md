@@ -1106,10 +1106,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P730 | Dialog "Connect YouTube to Videorc" | Google-reviewed consent before OAuth | `renderer/components/streaming/destination-card.tsx:893` | [ ] | [ ] | [ ] |
-| P731 | "Privacy Policy" / "Videorc Terms" / "YouTube Terms" / "Google Privacy" | Open policy pages externally | `renderer/components/streaming/destination-card.tsx:902` | [ ] | [ ] | [ ] |
-| P732 | "I agree to the Videorc and YouTube terms…" checkbox | Gates Continue; resets each open | `renderer/components/streaming/destination-card.tsx:912` | [ ] | [ ] | [ ] |
-| P733 | "Cancel" / "Continue to Google" | Close / start Google sign-in | `renderer/components/streaming/destination-card.tsx:922,925` | [ ] | [ ] | [ ] |
+| P730 | Dialog "Connect YouTube to Videorc" | Google-reviewed consent before OAuth | `renderer/components/streaming/destination-card.tsx:893` | [x] | [ ] | [ ] |
+| P731 | "Privacy Policy" / "Videorc Terms" / "YouTube Terms" / "Google Privacy" | Open policy pages externally | `renderer/components/streaming/destination-card.tsx:902` | [x] | [ ] | [ ] |
+| P732 | "I agree to the Videorc and YouTube terms…" checkbox | Gates Continue; resets each open | `renderer/components/streaming/destination-card.tsx:912` | [x] | [ ] | [ ] |
+| P733 | "Cancel" / "Continue to Google" | Close / start Google sign-in | `renderer/components/streaming/destination-card.tsx:922,925` | [x] | [ ] | [ ] |
 
 ### Stream details (streaming-tab.tsx MetadataEditor)
 
@@ -1144,22 +1144,22 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P753 | Trigger "Choose a category…" | Opens category search popover | `renderer/components/streaming/category-combobox.tsx:110` | [ ] | [ ] | [ ] |
-| P754 | "Search categories…" input | Debounced (300 ms, ≥2 chars) platform search | `renderer/components/streaming/category-combobox.tsx:136` | [ ] | [ ] | [ ] |
-| P755 | Result items | Pick a category; closes popover | `renderer/components/streaming/category-combobox.tsx:146` | [ ] | [ ] | [ ] |
-| P756 | "Clear category" | Removes chosen category | `renderer/components/streaming/category-combobox.tsx:158` | [ ] | [ ] | [ ] |
-| P757 | Status lines ("Type 2 or more letters…", "Searching…", "No categories match.") | Search state | `renderer/components/streaming/category-combobox.tsx:35` | [ ] | [ ] | [ ] |
+| P753 | Trigger "Choose a category…" | Opens category search popover | `renderer/components/streaming/category-combobox.tsx:110` | [x] | [ ] | [ ] |
+| P754 | "Search categories…" input | Debounced (300 ms, ≥2 chars) platform search | `renderer/components/streaming/category-combobox.tsx:136` | [x] | [ ] | [ ] |
+| P755 | Result items | Pick a category; closes popover | `renderer/components/streaming/category-combobox.tsx:146` | [x] | [ ] | [ ] |
+| P756 | "Clear category" | Removes chosen category | `renderer/components/streaming/category-combobox.tsx:158` | [x] | [ ] | [ ] |
+| P757 | Status lines ("Type 2 or more letters…", "Searching…", "No categories match.") | Search state | `renderer/components/streaming/category-combobox.tsx:35` | [x] | [ ] | [ ] |
 
 ### Thumbnail field (thumbnail-field.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P758 | Thumbnail preview image | Shows chosen 16:9 thumbnail | `renderer/components/streaming/thumbnail-field.tsx:64` | [ ] | [ ] | [ ] |
-| P759 | "Choose thumbnail…" / "Replace thumbnail…" | Native file picker import | `renderer/components/streaming/thumbnail-field.tsx:88` | [ ] | [ ] | [ ] |
-| P760 | "Remove thumbnail" | Clears thumbnail | `renderer/components/streaming/thumbnail-field.tsx:92` | [ ] | [ ] | [ ] |
-| P761 | "The thumbnail file is missing. Choose it again." | Broken-preview notice | `renderer/components/streaming/thumbnail-field.tsx:80` | [ ] | [ ] | [ ] |
-| P762 | "This image isn't 16:9. YouTube will add bars." | Aspect warning | `renderer/components/streaming/thumbnail-field.tsx:105` | [ ] | [ ] | [ ] |
-| P763 | Import error line | Picker failure message | `renderer/components/streaming/thumbnail-field.tsx:103` | [ ] | [ ] | [ ] |
+| P758 | Thumbnail preview image | Shows chosen 16:9 thumbnail | `renderer/components/streaming/thumbnail-field.tsx:64` | [x] | [ ] | [ ] |
+| P759 | "Choose thumbnail…" / "Replace thumbnail…" | Native file picker import | `renderer/components/streaming/thumbnail-field.tsx:88` | [x] | [ ] | [ ] |
+| P760 | "Remove thumbnail" | Clears thumbnail | `renderer/components/streaming/thumbnail-field.tsx:92` | [x] | [ ] | [ ] |
+| P761 | "The thumbnail file is missing. Choose it again." | Broken-preview notice | `renderer/components/streaming/thumbnail-field.tsx:80` | [x] | [ ] | [ ] |
+| P762 | "This image isn't 16:9. YouTube will add bars." | Aspect warning | `renderer/components/streaming/thumbnail-field.tsx:105` | [x] | [ ] | [ ] |
+| P763 | Import error line | Picker failure message | `renderer/components/streaming/thumbnail-field.tsx:103` | [x] | [ ] | [ ] |
 
 ### Stream quality (stream-quality-control.tsx)
 
@@ -1239,12 +1239,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P808 | Title "Add command" / "Edit !{name}" | Dialog title | `renderer/components/streaming/chat-command-dialog.tsx:132` | [ ] | [ ] | [ ] |
-| P809 | "Name" (with "!" prefix) | Command name; leading ! stripped | `renderer/components/streaming/chat-command-dialog.tsx:137` | [ ] | [ ] | [ ] |
-| P810 | "Description" | Shown after name in !commands | `renderer/components/streaming/chat-command-dialog.tsx:161` | [ ] | [ ] | [ ] |
-| P811 | "Reply" (one line, room counter, "X gets this in 2 posts.") | Reply text; ⌘/Ctrl+Enter saves | `renderer/components/streaming/chat-command-dialog.tsx:179,200` | [ ] | [ ] | [ ] |
-| P812 | "Preview" | "@viewer" + reply preview | `renderer/components/streaming/chat-command-dialog.tsx:227` | [ ] | [ ] | [ ] |
-| P813 | "Cancel" / "Save" | Close / save command | `renderer/components/streaming/chat-command-dialog.tsx:241,244` | [ ] | [ ] | [ ] |
+| P808 | Title "Add command" / "Edit !{name}" | Dialog title | `renderer/components/streaming/chat-command-dialog.tsx:132` | [x] | [ ] | [ ] |
+| P809 | "Name" (with "!" prefix) | Command name; leading ! stripped | `renderer/components/streaming/chat-command-dialog.tsx:137` | [x] | [ ] | [ ] |
+| P810 | "Description" | Shown after name in !commands | `renderer/components/streaming/chat-command-dialog.tsx:161` | [x] | [ ] | [ ] |
+| P811 | "Reply" (one line, room counter, "X gets this in 2 posts.") | Reply text; ⌘/Ctrl+Enter saves | `renderer/components/streaming/chat-command-dialog.tsx:179,200` | [x] | [ ] | [ ] |
+| P812 | "Preview" | "@viewer" + reply preview | `renderer/components/streaming/chat-command-dialog.tsx:227` | [x] | [ ] | [ ] |
+| P813 | "Cancel" / "Save" | Close / save command | `renderer/components/streaming/chat-command-dialog.tsx:241,244` | [x] | [ ] | [ ] |
 
 ### Go Live dialog (go-live-dialog.tsx)
 
