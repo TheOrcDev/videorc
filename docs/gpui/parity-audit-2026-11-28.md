@@ -100,27 +100,6 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P1562 | Category select in Go Live and Schedule dialogs (X) | partial | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | Go Live X Category select is wired and proven on macOS; Schedule dialog X Category in schedule.rs remains for #2651. |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - chat pane filters and list (chat-pane.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P957 | Platform filter "All" + per-platform icon chips ("Only {platform}") | partial | apps/videorc/src/screens/stream_manager/chat.rs:1093-1127 | All + per-platform mark chips (>=2 platforms) exist; 'Only {platform}' tooltip (pane::only_platform) is never used |
-| P958 | "Questions" / "Mentions" toggles | partial | apps/videorc/src/screens/stream_manager/chat.rs:1062-1091 | Mentions toggle works; Questions chip only shows while already on (pane doesn't read Sidekick's open questions), so it can't be turned on |
-| P960 | "Search chat…" (⌘F chip; Esc clears) | partial | apps/videorc/src/screens/stream_manager/chat.rs:1152-1166 | Search input, 'Search chat…' and cmd-F chip present; Esc-to-clear not wired |
-| P961 | "Chat on stream" switch | partial | apps/videorc/src/screens/stream_manager/chat.rs:998-1000,1174-1191 | Switch with 'Chat on stream' label exists but only stores local state; not wired to the chat overlay (studio/chat_overlay.rs unused here) |
-| P963 | Chat command failure rows + "Dismiss" | missing | crates/videorc-app-core/src/livestream/chat_commands.rs:129 | Only the failure-list logic exists in core; no failure rows or Dismiss in the chat pane |
-| P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | partial | apps/videorc/src/screens/stream_manager/chat.rs:1392-1406 | 'Start a livestream to see chat here.' shown; 'Chat is connected…' and 'No destination…' copy constants are never used by the pane |
-| P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | missing | apps/videorc/src/screens/stream_manager/rows.rs | No roving row focus or keys (arrows, Home/End, R, C, Shift+Backspace, Esc) in chat rows; only the Sidekick list has keys |
-| P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Cop | partial | apps/videorc/src/screens/stream_manager/rows.rs:83-117 | Menu items/labels come from row_menu; Reply, Open link, Copy link and Copy handlers are no-ops (only Highlight and Remove act) |
-| P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | partial | apps/videorc/src/screens/stream_manager/rows.rs:131-143 | Right-click menu with About/Same person as…/Mark as bot (X disabled) drawn, but every item's on_select is a no-op |
-| P969 | "Mark as bot" toast + "Undo" | missing | apps/videorc/src/screens/stream_manager/rows.rs:36 | Mark as bot does nothing, so no toast or Undo |
-
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - activity pane (activity-pane.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | partial | apps/videorc/src/screens/stream_manager/activity.rs; crates/videorc-app-core/src/stream_manager/activity.rs | Show on stream/Take off stream (with On stream badge), Reconnect Twitch, Copy, icons, thank_you_draft, and ActivityEvent::PrefillChat are wired and proven; subscribing ActivityEvent::PrefillChat into ChatPane composer in stream_manager/window.rs remains for #2647. |
-
 ### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - status bar (stream-manager-status-bar.tsx)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -160,6 +139,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Stream Manager Sounds popover (`P1023`, `P1024`, `P1025`) moved from `partial` to `present` and proven on macOS alongside Studio Soundboard (`P341` to `P346`, completing `Studio ⌘1 and Sources ⌘2` at 303/303) and `#2651` `DropdownMenu` per-item focus (`videorc-ui#119`, `videorc-ui#123`).
 - Stream Manager Sidekick cards, composer, panes, OS window fixes, and Co-host accessibility (`feat/gpui-stream-manager-cards-composer`, superseding `#2647`): built and proven on macOS (39 rows ticked `[x]`, removing 29 audit rows: `P952`, `P954`, `P956`, `P972` to `P974`, `P976` to `P980`, `P982`, `P992` to `P1000`, `P1003`, `P1006`, `P1259`, `P1261`, `P1262`, `P1268`, `P1551`, and `P1559`). This completes `Avatar, Sidekick, Images, Sounds, Library & Settings` at 379/379 (100%) and lifts macOS `OS` to 54/55 (98.2%). `P1004` ("Let {name} post as you?" posting-consent dialog) remains unticked pending a dedicated modal sweep.
 - Go Live X Category (`P1562` Go Live half), Stream Manager `stats.rs` (`P946`, `P949`, plus `P945` ON AIR/Recording and `StatsView::apply_history`), and `activity.rs` (`P988` Show on stream/Take off stream + `thank_you_draft` + `ActivityEvent::PrefillChat`, `P985` narrow trigger polish): `P946` and `P949` are proven `[x]` on macOS and removed from the gaps table; `P1562` narrowed from `missing` to `partial` (Schedule dialog half remains in `schedule.rs` for `#2651`); `P988` narrowed to its 2-line `ActivityEvent::PrefillChat` subscription in `stream_manager/window.rs` (`#2647`).
+- Stream Manager Chat Filters, List & Cross-Pane Hooks (`feat/gpui-sm-chat-filters-list-parity`): built and proven on macOS across all 17 remaining Stream Manager rows (`P945`, `P957` to `P970`, `P985`, `P988`) with 17/17 `--keywalk` and 13/13 interactive smoke passes, ticking all 17 `[x]` on macOS and removing the remaining 11 Chat & Activity rows (`P957`, `P958`, `P960`, `P961`, `P963`, `P965` to `P969`, `P988`) from the gaps table.
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 

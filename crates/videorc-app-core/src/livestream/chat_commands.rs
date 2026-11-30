@@ -148,6 +148,23 @@ pub fn next_failures(
     Some(same_session.split_off(keep))
 }
 
+/// `!go couldn't answer on YouTube: Chat is off.` (`ChatCommandFailureRows`, P963).
+pub fn reply_failed_line(failure: &ChatCommandReplyFailed) -> String {
+    let platform = crate::chat::view::platform_label(&failure.platform);
+    format!(
+        "!{} couldn't answer on {platform}: {}",
+        failure.command, failure.reason
+    )
+}
+
+/// Stable dismiss key for one chat command failure row (`session + destination + reason`).
+pub fn failure_key(failure: &ChatCommandReplyFailed) -> String {
+    format!(
+        "{}\0{}\0{}",
+        failure.session_id, failure.destination_id, failure.reason
+    )
+}
+
 /// Length the way both languages count it: Unicode code points.
 pub fn text_length(text: &str) -> usize {
     text.chars().count()
@@ -655,6 +672,15 @@ mod tests {
         assert_eq!(
             list.last().map(|f| f.reason.clone()),
             Some(format!("reason {}", FAILURES_MAX + 4))
+        );
+        let sample = failed("s1", "yt", "Chat is off.");
+        assert_eq!(
+            reply_failed_line(&sample),
+            "!go couldn't answer on YouTube: Chat is off."
+        );
+        assert_ne!(
+            failure_key(&sample),
+            failure_key(&failed("s1", "twitch", "Chat is off."))
         );
     }
 }

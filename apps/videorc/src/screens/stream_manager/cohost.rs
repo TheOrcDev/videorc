@@ -129,6 +129,9 @@ pub enum SidekickEvent {
     /// A milestone welcome's card goes on stream, never the message text
     /// (plan 225 B6).
     ShowMilestone(videorc_app_core::stream_manager::buddy::CohostUtteranceMilestone),
+    /// Open question message ids currently held by Sidekick (P958: Chat's
+    /// `Questions` filter chip + menu item).
+    QuestionMessages(Vec<String>),
 }
 
 impl EventEmitter<SidekickEvent> for SidekickPane {}
@@ -159,6 +162,8 @@ pub struct Cohost {
     pub(super) highlighted: Option<String>,
     /// "grouped 2 questions" for two seconds after a pass added some.
     pub(super) flash: Option<String>,
+    /// Last question message ids emitted to Chat (P958).
+    last_question_messages: Vec<String>,
     flash_mark: u64,
     /// "+2" under Answered on air is open.
     pub(super) answered_open: bool,
@@ -197,6 +202,7 @@ impl Cohost {
             packs: None,
             highlighted: None,
             flash: None,
+            last_question_messages: Vec::new(),
             flash_mark: 0,
             answered_open: false,
             nudge_dismissed_session: None,
@@ -323,6 +329,18 @@ impl SidekickPane {
             .detach();
         }
         self.state = apply_cohost_state(Some(&self.state), next);
+        let mut question_ids: Vec<String> = Vec::new();
+        for question in &self.state.questions {
+            for id in &question.message_ids {
+                if !question_ids.contains(id) {
+                    question_ids.push(id.clone());
+                }
+            }
+        }
+        if self.cohost.last_question_messages != question_ids {
+            self.cohost.last_question_messages = question_ids.clone();
+            cx.emit(SidekickEvent::QuestionMessages(question_ids));
+        }
         cx.notify();
     }
 

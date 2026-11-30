@@ -1442,7 +1442,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P945 | "ON AIR" / "Recording" / "History" chip | Session state | `renderer/components/stream-manager/stats-bar.tsx:114` | [ ] | [ ] | [ ] |
+| P945 | "ON AIR" / "Recording" / "History" chip | Session state | `renderer/components/stream-manager/stats-bar.tsx:114` | [x] | [ ] | [ ] |
 | P946 | Watchdog alert chip + hover card (fix relayed to Studio) | Open alert summary | `renderer/components/stream-manager/stats-bar.tsx:46` | [x] | [ ] | [ ] |
 | P947 | Stat cells: Clock, Viewers, Followers, Subs and members, Tips, Chat pace | Live stats; details hover card on hover/focus | `renderer/components/stream-manager/stats-bar.tsx:178` | [x] | [ ] | [ ] |
 | P948 | Sparklines | Trend graphs at Wide only | `renderer/components/stream-manager/stats-bar.tsx:238` | [x] | [ ] | [ ] |
@@ -1464,20 +1464,20 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P957 | Platform filter "All" + per-platform icon chips ("Only {platform}") | Filters chat by platform (≥2 platforms) | `renderer/components/stream-manager/platform-filter.tsx:33` | [ ] | [ ] | [ ] |
-| P958 | "Questions" / "Mentions" toggles | Filter to Sidekick questions / @mentions | `renderer/components/stream-manager/chat-pane.tsx:461` | [ ] | [ ] | [ ] |
-| P959 | "Filters" menu (Narrow): "Every platform"/platforms, Questions, Mentions | Same filters folded <640 px | `renderer/components/stream-manager/chat-pane.tsx:491` | [ ] | [ ] | [ ] |
-| P960 | "Search chat…" (⌘F chip; Esc clears) | Searches chat | `renderer/components/stream-manager/chat-pane.tsx:550` | [ ] | [ ] | [ ] |
-| P961 | "Chat on stream" switch | Chat overlay on stream | `renderer/components/stream-manager/chat-on-stream-switch.tsx:28` | [ ] | [ ] | [ ] |
-| P962 | Sign-in rows "Use Sign in" / "Sign in to Videorc" | Fix chat needing sign-in | `renderer/components/stream-manager/chat-sign-in-rows.tsx:93,105` | [ ] | [ ] | [ ] |
-| P963 | Chat command failure rows + "Dismiss" | Replies that couldn't post | `renderer/components/stream-manager/chat-command-failures.tsx:51` | [ ] | [ ] | [ ] |
-| P964 | "No messages match these filters." | Filtered empty state | `renderer/components/stream-manager/chat-pane.tsx:603` | [ ] | [ ] | [ ] |
-| P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | Empty chat | `renderer/components/stream-manager/chat-pane.tsx:1452` | [ ] | [ ] | [ ] |
-| P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | Roving-focus row actions | `renderer/components/stream-manager/chat-pane.tsx:403; renderer/lib/chat-list-keys.ts:23` | [ ] | [ ] | [ ] |
-| P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions | `renderer/components/comment-row.tsx:941` | [ ] | [ ] | [ ] |
-| P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | Community person actions | `renderer/components/stream-manager/chat-pane.tsx:1489` | [ ] | [ ] | [ ] |
-| P969 | "Mark as bot" toast + "Undo" | Marks bot with undo | `renderer/components/stream-manager/stream-manager.tsx:1549` | [ ] | [ ] | [ ] |
-| P970 | Jump chip ("N new"/"New chat"/"Latest") | Return to newest message | `renderer/components/chat-jump-chip.tsx:30` | [ ] | [ ] | [ ] |
+| P957 | Platform filter "All" + per-platform icon chips ("Only {platform}") | Filters chat by platform (≥2 platforms) | `renderer/components/stream-manager/platform-filter.tsx:33` | [x] | [ ] | [ ] |
+| P958 | "Questions" / "Mentions" toggles | Filter to Sidekick questions / @mentions | `renderer/components/stream-manager/chat-pane.tsx:461` | [x] | [ ] | [ ] |
+| P959 | "Filters" menu (Narrow): "Every platform"/platforms, Questions, Mentions | Same filters folded <640 px | `renderer/components/stream-manager/chat-pane.tsx:491` | [x] | [ ] | [ ] |
+| P960 | "Search chat…" (⌘F chip; Esc clears) | Searches chat | `renderer/components/stream-manager/chat-pane.tsx:550` | [x] | [ ] | [ ] |
+| P961 | "Chat on stream" switch | Chat overlay on stream | `renderer/components/stream-manager/chat-on-stream-switch.tsx:28` | [x] | [ ] | [ ] |
+| P962 | Sign-in rows "Use Sign in" / "Sign in to Videorc" | Fix chat needing sign-in | `renderer/components/stream-manager/chat-sign-in-rows.tsx:93,105` | [x] | [ ] | [ ] |
+| P963 | Chat command failure rows + "Dismiss" | Replies that couldn't post | `renderer/components/stream-manager/chat-command-failures.tsx:51` | [x] | [ ] | [ ] |
+| P964 | "No messages match these filters." | Filtered empty state | `renderer/components/stream-manager/chat-pane.tsx:603` | [x] | [ ] | [ ] |
+| P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | Empty chat | `renderer/components/stream-manager/chat-pane.tsx:1452` | [x] | [ ] | [ ] |
+| P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | Roving-focus row actions | `renderer/components/stream-manager/chat-pane.tsx:403; renderer/lib/chat-list-keys.ts:23` | [x] | [ ] | [ ] |
+| P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions | `renderer/components/comment-row.tsx:941` | [x] | [ ] | [ ] |
+| P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | Community person actions | `renderer/components/stream-manager/chat-pane.tsx:1489` | [x] | [ ] | [ ] |
+| P969 | "Mark as bot" toast + "Undo" | Marks bot with undo | `renderer/components/stream-manager/stream-manager.tsx:1549` | [x] | [ ] | [ ] |
+| P970 | Jump chip ("N new"/"New chat"/"Latest") | Return to newest message | `renderer/components/chat-jump-chip.tsx:30` | [x] | [ ] | [ ] |
 
 ### Stream Manager — composer (chat-pane.tsx Composer)
 
@@ -1502,10 +1502,10 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P983 | Platform filter ("Show activity from") | Filter activity by platform | `renderer/components/stream-manager/activity-pane.tsx:478` | [x] | [ ] | [ ] |
 | P984 | Kind chips with counts: Follows, Subs, Tips, Rewards, Raids, Streaks, Destinations | Filter activity kind | `renderer/components/stream-manager/activity-pane.tsx:485; renderer/lib/stream-activity.ts:45` | [x] | [ ] | [ ] |
-| P985 | "Filters" menu (Narrow): "Everything"/kinds + platforms | Same filters <640 px | `renderer/components/stream-manager/activity-pane.tsx:507` | [ ] | [ ] | [ ] |
+| P985 | "Filters" menu (Narrow): "Everything"/kinds + platforms | Same filters <640 px | `renderer/components/stream-manager/activity-pane.tsx:507` | [x] | [ ] | [ ] |
 | P986 | "Auto-show" switch | Auto-highlights new events on stream | `renderer/components/stream-manager/activity-pane.tsx:567` | [x] | [ ] | [ ] |
 | P987 | Power-ups banner + "Reconnect Twitch" | Requests Twitch bits/points scope | `renderer/components/stream-manager/activity-pane.tsx:585` | [x] | [ ] | [ ] |
-| P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | Activity row actions | `renderer/components/stream-manager/activity-pane.tsx:205` | [ ] | [ ] | [ ] |
+| P988 | Row ⋯: "Show on stream"/"Take off stream", "Thank in chat", "Reconnect Twitch", "Copy" | Activity row actions | `renderer/components/stream-manager/activity-pane.tsx:205` | [x] | [ ] | [ ] |
 | P989 | Empty: "Follows, subs, gifts…" / "Nothing matches this filter." + "Reconnect Twitch" | Empty state + follow-names fix | `renderer/components/stream-manager/activity-pane.tsx:620` | [x] | [ ] | [ ] |
 
 ### Stream Manager — Sidekick pane and cards
