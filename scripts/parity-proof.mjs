@@ -600,7 +600,9 @@ try {
   const walkKeys = async (scenarioId, tree, result) => {
     const maxTabs = Number(values['max-tabs'])
     const focusable = collectNodes(tree).filter((node) => node.focus && node.role !== 'window')
-    const walk = []
+    const initial = focusedStop(tree)
+    const walk = initial && initial !== '(none)' ? [initial] : []
+    let firstAfterTab = null
     for (let i = 0; i < maxTabs; i++) {
       await pressKey('Tab')
       await sleep(200)
@@ -608,6 +610,8 @@ try {
         await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null)
       )
       if (walk.length > 0 && here === walk[0]) break
+      if (firstAfterTab && here === firstAfterTab) break
+      if (i === 0 && here !== '(none)') firstAfterTab = here
       walk.push(here)
     }
     result.tabWalk = walk

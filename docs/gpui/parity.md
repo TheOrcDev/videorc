@@ -931,7 +931,7 @@ until the runtime, visual and accessibility checks above can run.
 | P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [x] | [ ] | [ ] |
 | P611 | (Images page) "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106-135` | [x] | [ ] | [ ] |
 | P612 | (Images page) row menu: "Show/Hide", "Place on Scene", "Rename…", "Move earlier" (⌥←), "Move later" (⌥→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305-337; renderer/lib/takeover-order.ts:6-7` | [x] | [ ] | [ ] |
-| P613 | (Images page) drag reorder; inline rename (Enter / Escape) | Reorders and renames banners | `renderer/components/banners-section.tsx:165-177, 380-405` | [ ] | [ ] | [ ] |
+| P613 | (Images page) drag reorder; inline rename (Enter / Escape) | Reorders and renames banners | `renderer/components/banners-section.tsx:165-177, 380-405` | [x] | [ ] | [ ] |
 | P614 | (Images page) "Delete banner?" confirm ("Delete banner" / "Deleting…") | Deletes the banner | `renderer/components/banners-section.tsx:215-237` | [x] | [ ] | [ ] |
 | P615 | (Images page) empty "No banners yet" / "Loading banners…" | Empty states | `renderer/components/banners-section.tsx:204-212` | [x] | [ ] | [ ] |
 
