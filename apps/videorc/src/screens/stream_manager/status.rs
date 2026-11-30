@@ -28,7 +28,7 @@ use videorc_kit::{
     hover_card::HoverCard,
     icon::{IconName, icon},
     label::static_text_with_id,
-    pin_window_button::PinWindowButton,
+    pin_window_button::{PIN_WINDOW_LABEL, PinWindowButton},
     platform_glyph::PlatformMark,
     popover::Popover,
     shortcut_keys::ShortcutKeys,
@@ -44,6 +44,7 @@ use super::layout::{Tier, full_labels, wide_labels};
 use crate::screens::studio::soundboard::{self, SoundboardSection};
 
 type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type ToggleClickAction = Rc<dyn Fn(bool, &ClickEvent, &mut Window, &mut App)>;
 type ClipAction = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 type ScreenAction = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type BannerAction = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
@@ -66,6 +67,24 @@ const IMPORT_BANNERS: &str = "Import banners in Images";
 const LOADING_SOUNDS: &str = soundboard_words::LOADING;
 const NO_SOUNDS_YET: &str = "No sounds yet. Add them in Sounds.";
 const NOTIFICATIONS_LABEL: &str = "Notifications";
+/// Electron `notificationsMenuLabel` (`stream-manager-status-bar.tsx:91`).
+fn notifications_menu_label(unread: u32) -> String {
+    if unread == 0 {
+        NOTIFICATIONS_LABEL.to_string()
+    } else if unread > 9 {
+        format!("{NOTIFICATIONS_LABEL} (9+)")
+    } else {
+        format!("{NOTIFICATIONS_LABEL} ({unread})")
+    }
+}
+/// Synthetic keyboard click for Narrow menu checkboxes that forward to
+/// `status_bar`'s `on_pin` / `on_hide` callbacks without changing `status_bar`'s signature.
+fn menu_toggle_click_event() -> ClickEvent {
+    ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: gpui::KeyboardButton::Enter,
+        bounds: Default::default(),
+    })
+}
 /// Electron `w-[26rem] max-w-[calc(100vw-1rem)]` (`stream-manager-status-bar.tsx:910`).
 const SOUNDS_POPOVER_MAX_WIDTH: f32 = 416.0;
 const SOUNDS_POPOVER_MIN_WIDTH: f32 = 200.0;
@@ -364,51 +383,35 @@ pub fn status_bar(
         let clip_long_menu = format!("Clip {}", clip_length_label(60));
         let preview_menu = open_preview();
         let notices_for_menu = notices.clone();
-        bar = bar
-            .child(
-                PinWindowButton::new("keep-on-top")
-                    .status_bar()
-                    .pinned(pinned)
-                    .on_pinned_change(on_pin),
-            )
-            .child(
-                StatusBarAction::new("hide-from-stream", HIDE_FROM_STREAM)
-                    .icon(action_icon(
-                        t,
-                        if hidden {
-                            IconName::EyeClosedFill
-                        } else {
-                            IconName::EyeClosed
-                        },
-                        hidden,
-                    ))
-                    .hint(hide_hint)
-                    .pressed(hidden)
-                    .disabled(unsupported)
-                    .on_click(move |ev, window, app| on_hide(!hidden, ev, window, app)),
-            )
-            .child(NarrowMoreAndSounds {
-                width,
-                clip_available,
-                clip_short_menu,
-                clip_long_menu,
-                preview_menu,
-                screen_item: screen_label.to_string(),
-                screen_hidden,
-                screen_disabled,
-                anchor,
-                banners,
-                sounds,
-                notices: notices_for_menu,
-                on_clear,
-                on_clip,
-                on_screen,
-                on_anchor,
-                on_banner,
-                on_banner_hide_all,
-                on_sound,
-                on_sound_stop_all,
-            });
+        let on_pin: ToggleClickAction = Rc::new(on_pin);
+        let on_hide: ToggleClickAction = Rc::new(on_hide);
+        bar = bar.child(NarrowMoreAndSounds {
+            width,
+            pinned,
+            hidden,
+            hide_unsupported: unsupported,
+            clip_available,
+            clip_short_menu,
+            clip_long_menu,
+            preview_menu,
+            screen_item: screen_label.to_string(),
+            screen_hidden,
+            screen_disabled,
+            anchor,
+            banners,
+            sounds,
+            notices: notices_for_menu,
+            on_pin,
+            on_hide,
+            on_clear,
+            on_clip,
+            on_screen,
+            on_anchor,
+            on_banner,
+            on_banner_hide_all,
+            on_sound,
+            on_sound_stop_all,
+        });
     }
 
     bar.child(notices).into_any_element()
@@ -692,6 +695,9 @@ impl RenderOnce for SoundsPopover {
 #[derive(IntoElement)]
 struct NarrowMoreAndSounds {
     width: f32,
+    pinned: bool,
+    hidden: bool,
+    hide_unsupported: bool,
     clip_available: bool,
     clip_short_menu: String,
     clip_long_menu: String,
@@ -703,6 +709,8 @@ struct NarrowMoreAndSounds {
     banners: Option<Vec<BannerRow>>,
     sounds: Option<Vec<SoundRow>>,
     notices: Entity<crate::screens::notifications::Centre>,
+    on_pin: ToggleClickAction,
+    on_hide: ToggleClickAction,
     on_clear: WindowAction,
     on_clip: ClipAction,
     on_screen: ScreenAction,
@@ -744,6 +752,11 @@ impl RenderOnce for NarrowMoreAndSounds {
                     .accessibility_label(MORE_ACTIONS),
             )
             .menu({
+                let pinned = self.pinned;
+                let hidden = self.hidden;
+                let hide_unsupported = self.hide_unsupported;
+                let on_pin = self.on_pin;
+                let on_hide = self.on_hide;
                 let clear = self.on_clear;
                 let clip = self.on_clip;
                 let screen = self.on_screen;
@@ -760,12 +773,15 @@ impl RenderOnce for NarrowMoreAndSounds {
                 let clip_short_menu = self.clip_short_menu;
                 let clip_long_menu = self.clip_long_menu;
                 let preview_menu = self.preview_menu;
-                move |_, _| {
+                move |_, app| {
+                    let on_pin = on_pin.clone();
+                    let on_hide = on_hide.clone();
                     let clear = clear.clone();
                     let clip30 = clip.clone();
                     let clip60 = clip.clone();
                     let screen = screen.clone();
                     let notices_menu = notices_for_menu.clone();
+                    let unread_notices = notices_for_menu.read(app).unread_count(app);
                     let open_sounds = open_sounds.clone();
                     let mut menu = Menu::new()
                         .item(
@@ -797,13 +813,23 @@ impl RenderOnce for NarrowMoreAndSounds {
                         .separator()
                         .item(
                             MenuItem::new(screen_item.clone())
+                                .shortcut(MenuShortcut::Keys("ctrl-alt-h"))
                                 .disabled(screen_off)
                                 .on_select(move |window, app| screen(!screen_hidden, window, app)),
                         )
                         .submenu(
                             HIGHLIGHT_POSITION,
                             highlight_anchor_menu(anchor, on_anchor.clone()),
-                        );
+                        )
+                        .checkbox(PIN_WINDOW_LABEL, pinned, move |next, window, app| {
+                            let event = menu_toggle_click_event();
+                            on_pin(next, &event, window, app);
+                        })
+                        .checkbox(HIDE_FROM_STREAM, hidden, move |next, window, app| {
+                            let event = menu_toggle_click_event();
+                            on_hide(next, &event, window, app);
+                        })
+                        .disabled(hide_unsupported);
                     if clip_available {
                         menu = menu
                             .item(
@@ -837,7 +863,7 @@ impl RenderOnce for NarrowMoreAndSounds {
                         crate::app::shell::open_preview_in_main(app);
                     }))
                     .item(
-                        MenuItem::new(NOTIFICATIONS_LABEL)
+                        MenuItem::new(notifications_menu_label(unread_notices))
                             .shortcut(MenuShortcut::Keys("secondary-shift-b"))
                             .on_select(move |_, app| {
                                 notices_menu.update(app, |centre, cx| centre.toggle(cx));
@@ -1053,5 +1079,13 @@ mod tests {
         assert_eq!(sounds_popover_width(1200.0), 416.0);
         assert_eq!(sounds_popover_width(400.0), 384.0);
         assert_eq!(sounds_popover_width(180.0), 200.0);
+    }
+
+    #[test]
+    fn notifications_menu_label_matches_electron_counts() {
+        assert_eq!(notifications_menu_label(0), "Notifications");
+        assert_eq!(notifications_menu_label(1), "Notifications (1)");
+        assert_eq!(notifications_menu_label(9), "Notifications (9)");
+        assert_eq!(notifications_menu_label(10), "Notifications (9+)");
     }
 }

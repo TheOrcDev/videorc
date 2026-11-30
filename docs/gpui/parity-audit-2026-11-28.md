@@ -104,7 +104,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 | # | Control | Status | In GPUI | What is missing |
 | --- | --- | --- | --- | --- |
-| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on  | partial | apps/videorc/src/screens/stream_manager/status.rs:344-407 | #2743 wired Chat commands…, Open Preview, and Highlight position; hints, Notifications (n), and 'Show or hide stats' still remain outside the Narrow More menu. |
+| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on  | partial | apps/videorc/src/screens/stream_manager/status.rs:730-865 | All Narrow More menu items except 'Show or hide stats' are wired and proven (hints, Hide screen with shortcut, Highlight position, Keep on top + Hide from stream checkboxes, Clips, Banners, Sounds…, Chat commands…, Open Preview, Notifications (n), Clear view); 'Show or hide stats' awaits StreamManager.stats_layout plumbing in window.rs/stats.rs. |
 
 ### Dialogs › Global dialogs (not owned by one page)
 
