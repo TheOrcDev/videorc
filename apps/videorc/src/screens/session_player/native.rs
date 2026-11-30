@@ -155,7 +155,16 @@ impl Player {
         self.opening_from = view.status.playback_id;
         self.need_open = false;
         self.resume_in_flight = None;
-        self.status = PlaybackStatus::closed(String::new());
+        #[cfg(debug_assertions)]
+        let seeded_ready = self
+            .smoke_seed
+            .as_ref()
+            .is_some_and(|seed| seed.ready == Some(true));
+        #[cfg(not(debug_assertions))]
+        let seeded_ready = false;
+        if !seeded_ready {
+            self.status = PlaybackStatus::closed(String::new());
+        }
         element.open(&session.session_id, Some(1920), Some(1080));
     }
     fn note_playback(&mut self, view: PlaybackView, cx: &mut Context<Self>) {
@@ -167,8 +176,15 @@ impl Player {
             native.last_status = Some(view.status.clone());
             changed
         });
+        #[cfg(debug_assertions)]
+        let seeded_ready = self
+            .smoke_seed
+            .as_ref()
+            .is_some_and(|seed| seed.ready == Some(true));
+        #[cfg(not(debug_assertions))]
+        let seeded_ready = false;
         let was_connected = self.connected;
-        self.connected = view.connected;
+        self.connected = seeded_ready || view.connected;
         if !self.active {
             return;
         }
@@ -247,12 +263,13 @@ impl Player {
             || self.status.muted != view.status.muted
             || self.status.refusal != view.status.refusal
             || self.connected != was_connected;
-        if fresh
-            || (new_status
-                && matches!(
-                    view.status.state,
-                    PlaybackState::Failed | PlaybackState::Closed
-                ))
+        if !seeded_ready
+            && (fresh
+                || (new_status
+                    && matches!(
+                        view.status.state,
+                        PlaybackState::Failed | PlaybackState::Closed
+                    )))
         {
             self.status = view.status;
         }

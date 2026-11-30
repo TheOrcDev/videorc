@@ -1087,6 +1087,8 @@ pub struct Studio<B: StudioBackend> {
     live_chat_tx: watch::Sender<crate::chat::LiveChat>,
     #[cfg(debug_assertions)]
     smoke_chat_highlight_tx: watch::Sender<Option<live_chat::SmokeChatHighlightSeed>>,
+    #[cfg(debug_assertions)]
+    smoke_library_cloud_tx: watch::Sender<Option<cloud_clips::SmokeLibraryCloudSeed>>,
     /// Chat removals (`liveChat.moderationOperation` ledger).
     moderation_tx: watch::Sender<Vec<crate::stream_manager::removal::ModerationOperation>>,
     /// The remote-control surface's publisher and the intents waiting
@@ -1215,6 +1217,8 @@ impl<B: StudioBackend> Studio<B> {
         let (live_chat_tx, _) = watch::channel(crate::chat::LiveChat::default());
         #[cfg(debug_assertions)]
         let (smoke_chat_highlight_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_library_cloud_tx, _) = watch::channel(None);
         let (moderation_tx, _) = watch::channel(Vec::new());
         Self {
             backend,
@@ -1255,6 +1259,8 @@ impl<B: StudioBackend> Studio<B> {
             live_chat_tx,
             #[cfg(debug_assertions)]
             smoke_chat_highlight_tx,
+            #[cfg(debug_assertions)]
+            smoke_library_cloud_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
             remote_publish_kick: Notify::new(),

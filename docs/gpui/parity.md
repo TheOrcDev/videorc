@@ -1996,42 +1996,42 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1352 | Dialog "Markers · {title}" | Lists markers with a player | `renderer/components/session-markers-dialog.tsx:255` | [ ] | [ ] | [ ] |
-| P1353 | "Recording player" video | In-app playback | `renderer/components/media/session-player.tsx:379` | [ ] | [ ] | [ ] |
-| P1354 | "Play" / "Pause" (Space) | Toggles playback | `renderer/components/media/session-player.tsx:562` | [ ] | [ ] | [ ] |
-| P1355 | "Playhead" slider | Seeks | `renderer/components/media/session-player.tsx:583` | [ ] | [ ] | [ ] |
-| P1356 | "Mute" / "Unmute" (M) | Toggles audio | `renderer/components/media/session-player.tsx:609` | [ ] | [ ] | [ ] |
-| P1357 | Keys ←/→ seek, Home/End | Player keyboard control | `renderer/lib/session-player-view.ts:97` | [ ] | [ ] | [ ] |
-| P1358 | Player error: "Try again", "Open in default player", Show in Finder/Explorer | Recovery when the video won't play *(Reveal label varies by OS)* | `renderer/components/media/session-player.tsx:507` | [ ] | [ ] | [ ] |
-| P1359 | "Marker timeline" pins (tooltip) and cluster dropdown | Jumps to a marker | `renderer/components/media/marker-pins.tsx:63` | [ ] | [ ] | [ ] |
-| P1360 | "Saved markers" list: rename (inline input, Enter) / delete (toast "Undo") | Edits markers | `renderer/components/session-markers-dialog.tsx:302` | [ ] | [ ] | [ ] |
-| P1361 | Markers error + retry / "No markers yet" / "Load more markers" | List states | `renderer/components/session-markers-dialog.tsx:291` | [ ] | [ ] | [ ] |
-| P1362 | "Show markers" button + dialog | Cloud show markers | `renderer/components/cloud-markers-dialog.tsx:28` | [ ] | [ ] | [ ] |
-| P1363 | Cloud marker "Save clip" / "Remove" / refresh | Saves clips from server markers | `renderer/components/cloud-markers-dialog.tsx:139` | [ ] | [ ] | [ ] |
+| P1352 | Dialog "Markers · {title}" | Lists markers with a player | `renderer/components/session-markers-dialog.tsx:255` | [x] | [ ] | [ ] |
+| P1353 | "Recording player" video | In-app playback | `renderer/components/media/session-player.tsx:379` | [x] | [ ] | [ ] |
+| P1354 | "Play" / "Pause" (Space) | Toggles playback | `renderer/components/media/session-player.tsx:562` | [x] | [ ] | [ ] |
+| P1355 | "Playhead" slider | Seeks | `renderer/components/media/session-player.tsx:583` | [x] | [ ] | [ ] |
+| P1356 | "Mute" / "Unmute" (M) | Toggles audio | `renderer/components/media/session-player.tsx:609` | [x] | [ ] | [ ] |
+| P1357 | Keys ←/→ seek, Home/End | Player keyboard control | `renderer/lib/session-player-view.ts:97` | [x] | [ ] | [ ] |
+| P1358 | Player error: "Try again", "Open in default player", Show in Finder/Explorer | Recovery when the video won't play *(Reveal label varies by OS)* | `renderer/components/media/session-player.tsx:507` | [x] | [ ] | [ ] |
+| P1359 | "Marker timeline" pins (tooltip) and cluster dropdown | Jumps to a marker | `renderer/components/media/marker-pins.tsx:63` | [x] | [ ] | [ ] |
+| P1360 | "Saved markers" list: rename (inline input, Enter) / delete (toast "Undo") | Edits markers | `renderer/components/session-markers-dialog.tsx:302` | [x] | [ ] | [ ] |
+| P1361 | Markers error + retry / "No markers yet" / "Load more markers" | List states | `renderer/components/session-markers-dialog.tsx:291` | [x] | [ ] | [ ] |
+| P1362 | "Show markers" button + dialog | Cloud show markers | `renderer/components/cloud-markers-dialog.tsx:28` | [x] | [ ] | [ ] |
+| P1363 | Cloud marker "Save clip" / "Remove" / refresh | Saves clips from server markers | `renderer/components/cloud-markers-dialog.tsx:139` | [x] | [ ] | [ ] |
 
 ### Library → Cloud (library-cloud-recordings.tsx, library-cloud-iso.tsx, library-cloud-archive.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1364 | Header "Cloud recordings" + "Refresh" + "Show markers" | Lists cloud recordings | `renderer/components/tabs/library-cloud-recordings.tsx:247` | [ ] | [ ] | [ ] |
-| P1365 | Sign-in lock "Sign in to see your cloud recordings." | Signed-out state | `renderer/components/tabs/library-cloud-recordings.tsx:278` | [ ] | [ ] | [ ] |
-| P1366 | Error + "Try again" / loading / "No cloud recordings yet" | List states | `renderer/components/tabs/library-cloud-recordings.tsx:285` | [ ] | [ ] | [ ] |
-| P1367 | "Cloud recordings" grid (↑/↓/Home/End) | Rows with deletion date | `renderer/components/tabs/library-cloud-recordings.tsx:317` | [ ] | [ ] | [ ] |
-| P1368 | Row primary button (Download / Open in Library / reveal / Try again / Cancel download) | Context action, with tooltip | `renderer/components/tabs/library-cloud-recordings.tsx:628` | [ ] | [ ] | [ ] |
-| P1369 | "Cloud recording actions" menu: "Open in Library", reveal, "Open on videorc.com", "Download to Library"/"Try the download again", "Cancel download", "Show markers" | Row actions *(Reveal label varies by OS)* | `renderer/components/tabs/library-cloud-recordings.tsx:515` | [ ] | [ ] | [ ] |
-| P1370 | Footer count and size | Totals | `renderer/components/tabs/library-cloud-recordings.tsx:374` | [ ] | [ ] | [ ] |
-| P1371 | ISO "Separate files": "Import separate files"/"Import again", "Cancel" | Imports per-guest ISO files | `renderer/components/tabs/library-cloud-iso.tsx:280` | [ ] | [ ] | [ ] |
-| P1372 | ISO file rows + "Open in Library" / status dot | Per-file state | `renderer/components/tabs/library-cloud-iso.tsx:360` | [ ] | [ ] | [ ] |
-| P1373 | "Local program archive": "Horizontal"/"Vertical" + "Enable local archive" | Opt-in local archive of the cloud program | `renderer/components/tabs/library-cloud-archive.tsx:102` | [ ] | [ ] | [ ] |
-| P1374 | "Stop archive", "Cancel archive", "Resume archive", "Discard staging files" | Archive lifecycle | `renderer/components/tabs/library-cloud-archive.tsx:142` | [ ] | [ ] | [ ] |
+| P1364 | Header "Cloud recordings" + "Refresh" + "Show markers" | Lists cloud recordings | `renderer/components/tabs/library-cloud-recordings.tsx:247` | [x] | [ ] | [ ] |
+| P1365 | Sign-in lock "Sign in to see your cloud recordings." | Signed-out state | `renderer/components/tabs/library-cloud-recordings.tsx:278` | [x] | [ ] | [ ] |
+| P1366 | Error + "Try again" / loading / "No cloud recordings yet" | List states | `renderer/components/tabs/library-cloud-recordings.tsx:285` | [x] | [ ] | [ ] |
+| P1367 | "Cloud recordings" grid (↑/↓/Home/End) | Rows with deletion date | `renderer/components/tabs/library-cloud-recordings.tsx:317` | [x] | [ ] | [ ] |
+| P1368 | Row primary button (Download / Open in Library / reveal / Try again / Cancel download) | Context action, with tooltip | `renderer/components/tabs/library-cloud-recordings.tsx:628` | [x] | [ ] | [ ] |
+| P1369 | "Cloud recording actions" menu: "Open in Library", reveal, "Open on videorc.com", "Download to Library"/"Try the download again", "Cancel download", "Show markers" | Row actions *(Reveal label varies by OS)* | `renderer/components/tabs/library-cloud-recordings.tsx:515` | [x] | [ ] | [ ] |
+| P1370 | Footer count and size | Totals | `renderer/components/tabs/library-cloud-recordings.tsx:374` | [x] | [ ] | [ ] |
+| P1371 | ISO "Separate files": "Import separate files"/"Import again", "Cancel" | Imports per-guest ISO files | `renderer/components/tabs/library-cloud-iso.tsx:280` | [x] | [ ] | [ ] |
+| P1372 | ISO file rows + "Open in Library" / status dot | Per-file state | `renderer/components/tabs/library-cloud-iso.tsx:360` | [x] | [ ] | [ ] |
+| P1373 | "Local program archive": "Horizontal"/"Vertical" + "Enable local archive" | Opt-in local archive of the cloud program | `renderer/components/tabs/library-cloud-archive.tsx:102` | [x] | [ ] | [ ] |
+| P1374 | "Stop archive", "Cancel archive", "Resume archive", "Discard staging files" | Archive lifecycle | `renderer/components/tabs/library-cloud-archive.tsx:142` | [x] | [ ] | [ ] |
 
 ### Cloud clips (tabs/cloud-clips-section.tsx; rendered on the Output page, not Library)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1375 | Section "Clips": "Horizontal"/"Vertical" | Clip orientation | `renderer/components/tabs/cloud-clips-section.tsx:61 (used recording-tab.tsx:106)` | [ ] | [ ] | [ ] |
-| P1376 | "Enable cloud Clips" / "Disable Clips" | Turns the cloud clip buffer on or off | `renderer/components/tabs/cloud-clips-section.tsx:84` | [ ] | [ ] | [ ] |
-| P1377 | Clip status alert "Cancel clip" / "Retry clip" | Clip job control | `renderer/components/tabs/cloud-clips-section.tsx:134` | [ ] | [ ] | [ ] |
+| P1375 | Section "Clips": "Horizontal"/"Vertical" | Clip orientation | `renderer/components/tabs/cloud-clips-section.tsx:61 (used recording-tab.tsx:106)` | [x] | [ ] | [ ] |
+| P1376 | "Enable cloud Clips" / "Disable Clips" | Turns the cloud clip buffer on or off | `renderer/components/tabs/cloud-clips-section.tsx:84` | [x] | [ ] | [ ] |
+| P1377 | Clip status alert "Cancel clip" / "Retry clip" | Clip job control | `renderer/components/tabs/cloud-clips-section.tsx:134` | [x] | [ ] | [ ] |
 
 ### Settings (⌘,): shell and General (tabs/settings-tab.tsx, settings/general-settings.tsx)
 

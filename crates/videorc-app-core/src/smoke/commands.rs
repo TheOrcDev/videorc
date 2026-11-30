@@ -88,6 +88,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     #[cfg(debug_assertions)]
     "studio-discord-parity-seed",
     "studio-go-live",
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
     "studio-live-audio-hold",
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
@@ -955,6 +957,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_stream_manager_parity_seed_command() {
         let name = "studio-stream-manager-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_library_cloud_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-library-cloud-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_library_cloud_parity_seed_command() {
+        let name = "studio-library-cloud-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

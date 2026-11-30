@@ -110,6 +110,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-discord-parity-seed",
     #[cfg(debug_assertions)]
     "studio-stream-manager-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1547,6 +1549,29 @@ impl StudioSmoke {
             "clipAvailable": self.studio.clip_available_now(),
         }))
     }
+
+    /// Debug-only smoke seam (`studio-library-cloud-parity-seed`): seeds or
+    /// clears Library player/markers, Library Cloud recordings/markers/ISO/
+    /// archive, and Output Cloud Clips states for parity proofs (`P1352`-`P1377`).
+    #[cfg(debug_assertions)]
+    fn library_cloud_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::cloud_clips::SmokeLibraryCloudSeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-library-cloud-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        let has_player = seed.player.is_some();
+        let has_cloud = seed.cloud.is_some();
+        let has_cloud_clips = seed.cloud_clips.is_some();
+        self.studio.seed_library_cloud_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasPlayer": has_player,
+            "hasCloud": has_cloud,
+            "hasCloudClips": has_cloud_clips,
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1784,6 +1809,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-discord-parity-seed" => self.discord_parity_seed(params).await,
                 #[cfg(debug_assertions)]
                 "studio-stream-manager-parity-seed" => self.stream_manager_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-library-cloud-parity-seed" => self.library_cloud_parity_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

@@ -351,7 +351,7 @@ impl Render for LibraryScreen {
         let t = theme::current(window, cx).theme();
         // The title is the shell's toolbar band (#2206), not the page's.
         if self.cloud_shown {
-            let cloud = self.cloud_body(cx);
+            let cloud = self.cloud_body(t, cx);
             let tabs = self.tabs(cx).child(
                 div()
                     .flex_1()

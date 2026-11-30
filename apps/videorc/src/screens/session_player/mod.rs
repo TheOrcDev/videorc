@@ -126,6 +126,8 @@ pub struct Player {
     /// The slot the layer was last placed in (the player's own points), for
     /// the smokes' geometry read.
     smoke_slot: Option<gpui::Bounds<gpui::Pixels>>,
+    #[cfg(debug_assertions)]
+    smoke_seed: Option<videorc_app_core::studio::cloud_clips::SmokePlayerSeed>,
 }
 
 /// The live players, for the smoke driver's `session-player-geometry`.
@@ -174,7 +176,7 @@ impl Player {
             cx.notify();
         })
         .detach();
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if let Some(markers) = this.markers.as_mut()
                 && matches!(event, InputEvent::Change)
             {
@@ -182,7 +184,7 @@ impl Player {
             }
 
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.rename_marker(cx);
+                this.rename_marker(window, cx);
             }
             cx.notify();
         })
@@ -220,6 +222,29 @@ impl Player {
             async {}
         })
         .detach();
+        #[cfg(debug_assertions)]
+        {
+            let mut seed_rx = studio.smoke_library_cloud();
+            cx.spawn(async move |entity, cx| {
+                while seed_rx.changed().await.is_ok() {
+                    let seed = seed_rx
+                        .borrow_and_update()
+                        .as_ref()
+                        .and_then(|s| s.player.clone());
+                    if entity
+                        .update(cx, |this, cx| {
+                            this.apply_smoke_seed(seed, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_library_cloud_now().and_then(|s| s.player);
         Self {
             mode: Mode::Dialog,
             skip: Vec::new(),
@@ -253,6 +278,71 @@ impl Player {
             delete_flushes: Default::default(),
             native: None,
             smoke_slot: None,
+            #[cfg(debug_assertions)]
+            smoke_seed: initial_smoke_seed,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_smoke_seed(
+        &mut self,
+        seed: Option<videorc_app_core::studio::cloud_clips::SmokePlayerSeed>,
+        cx: &mut Context<Self>,
+    ) {
+        self.smoke_seed = seed.clone();
+        if let Some(seed) = seed {
+            if let Some(error) = seed.error {
+                self.error = Some(error);
+            } else {
+                self.error = None;
+            }
+            if seed.ready == Some(true) {
+                self.connected = true;
+                self.playable = true;
+                self.status.duration_ms = seed.duration_ms.unwrap_or(120_000);
+                self.status.position_ms = seed.position_ms.unwrap_or(15_000);
+                self.status.state = if seed.playing.unwrap_or(false) {
+                    PlaybackState::Playing
+                } else {
+                    PlaybackState::Paused
+                };
+                self.status.muted = seed.muted.unwrap_or(false);
+                self.desired_muted = self.status.muted;
+            }
+            self.apply_smoke_markers();
+        } else {
+            self.error = None;
+        }
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn apply_smoke_markers(&mut self) {
+        let Some(seed) = self.smoke_seed.as_ref() else {
+            return;
+        };
+        let Some(markers) = self.markers.as_mut() else {
+            return;
+        };
+        markers.loading = false;
+        markers.editing = None;
+        markers.hidden.clear();
+        if let Some(err) = &seed.markers_error {
+            markers.markers.clear();
+            markers.cursor = None;
+            markers.failure = Some(videorc_app_core::library::markers::MarkerFailure {
+                title: videorc_app_core::library::copy::COULDNT_LOAD_MARKERS,
+                detail: err.clone(),
+                retry: videorc_app_core::library::markers::MarkerRetry::Load { after: None },
+            });
+        } else if seed.markers_empty {
+            markers.markers.clear();
+            markers.cursor = None;
+            markers.failure = None;
+        } else if let Some(rows) = &seed.markers {
+            markers.markers = rows.clone();
+            markers.cursor = seed.markers_has_more.then(|| "smoke-cursor".to_string());
+            markers.failure = None;
         }
     }
     pub fn open(&mut self, session: &SessionListItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,6 +385,14 @@ impl Player {
         }
         if self.mode == Mode::Dialog {
             self.dialog.open(window, cx);
+            #[cfg(debug_assertions)]
+            if self.smoke_seed.is_some() {
+                let seed = self.smoke_seed.clone();
+                self.apply_smoke_seed(seed, cx);
+            } else {
+                self.load_markers(false, cx);
+            }
+            #[cfg(not(debug_assertions))]
             self.load_markers(false, cx);
             cx.on_next_frame(window, |this, window, cx| this.focus.focus(window, cx));
         }
@@ -340,15 +438,15 @@ impl Player {
         self.skipping_to = None;
     }
     /// `togglePlayback`: play or pause, once the recording is ready.
-    pub fn toggle_playback(&self) {
+    pub fn toggle_playback(&mut self) {
         self.toggle();
     }
     /// `seekTo`: clamped to the recording.
-    pub fn seek_to(&self, ms: f64) {
+    pub fn seek_to(&mut self, ms: f64) {
         self.seek(ms);
     }
     /// `seekBy`: from the playhead.
-    pub fn seek_by(&self, delta_ms: f64) {
+    pub fn seek_by(&mut self, delta_ms: f64) {
         self.seek(self.status.position_ms as f64 + delta_ms);
     }
     /// Stops playback (the host stopped showing the player).
@@ -421,16 +519,39 @@ impl Player {
             )
             && self.status.duration_ms > 0
     }
-    fn seek(&self, ms: f64) {
+    fn seek(&mut self, ms: f64) {
         if !self.ready() {
             return;
         }
+        let target = p::clamp_seek_ms(ms, self.status.duration_ms as f64).round() as u64;
+        #[cfg(debug_assertions)]
+        if self
+            .smoke_seed
+            .as_ref()
+            .is_some_and(|s| s.ready == Some(true))
+        {
+            self.status.position_ms = target;
+            return;
+        }
         if let Some(element) = self.native.as_ref().and_then(|n| n.element.as_ref()) {
-            element.seek(p::clamp_seek_ms(ms, self.status.duration_ms as f64).round() as u64);
+            element.seek(target);
         }
     }
-    fn toggle(&self) {
+    fn toggle(&mut self) {
         if !self.ready() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self
+            .smoke_seed
+            .as_ref()
+            .is_some_and(|s| s.ready == Some(true))
+        {
+            self.status.state = if self.status.state == PlaybackState::Playing {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Playing
+            };
             return;
         }
         if let Some(element) = self.native.as_ref().and_then(|n| n.element.as_ref()) {
@@ -446,12 +567,34 @@ impl Player {
             return;
         }
         self.desired_muted = !self.status.muted;
+        #[cfg(debug_assertions)]
+        if self
+            .smoke_seed
+            .as_ref()
+            .is_some_and(|s| s.ready == Some(true))
+        {
+            self.status.muted = self.desired_muted;
+            return;
+        }
         if let Some(element) = self.native.as_ref().and_then(|n| n.element.as_ref()) {
             element.set_muted(self.desired_muted);
         }
     }
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.active {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.smoke_seed.is_some() {
+            self.error = None;
+            self.connected = true;
+            self.playable = true;
+            if self.status.duration_ms == 0 {
+                self.status.duration_ms = 120_000;
+                self.status.position_ms = 15_000;
+                self.status.state = PlaybackState::Paused;
+            }
+            cx.notify();
             return;
         }
         self.resume = self.session.as_mut().map(p::PlayerSession::retry);

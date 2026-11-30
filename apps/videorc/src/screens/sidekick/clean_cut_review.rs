@@ -959,14 +959,14 @@ impl SidekickScreen {
             && let Some(removal) = derived.by_id.get(&id)
             && let Some(player) = review.player.as_ref()
         {
-            player.read(cx).seek_to(model::preroll_ms(removal) as f64);
+            player.update(cx, |p, _| p.seek_to(model::preroll_ms(removal) as f64));
         }
         cx.notify();
     }
 
     fn review_seek(&self, ms: u64, cx: &mut Context<Self>) {
         if let Some(player) = self.review().and_then(|review| review.player.as_ref()) {
-            player.read(cx).seek_to(ms as f64);
+            player.update(cx, |p, _| p.seek_to(ms as f64));
         }
     }
 
@@ -1408,7 +1408,7 @@ impl SidekickScreen {
             "space" if on_body => {
                 cx.stop_propagation();
                 if let Some(player) = player {
-                    player.read(cx).toggle_playback();
+                    player.update(cx, |p, _| p.toggle_playback());
                 }
             }
             "left" | "right" if on_body => {
@@ -1419,7 +1419,7 @@ impl SidekickScreen {
                     } else {
                         SEEK_STEP_MS
                     };
-                    player.read(cx).seek_by(delta);
+                    player.update(cx, |p, _| p.seek_by(delta));
                 }
             }
             "up" | "down" if on_body => {
