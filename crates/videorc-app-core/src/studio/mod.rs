@@ -2907,6 +2907,7 @@ impl<B: StudioBackend> Studio<B> {
     /// `requestStopSession`: a recording stops now; a livestream asks (the
     /// confirmation lands in the snapshot) or arms the hotkey.
     pub async fn request_stop(&self, origin: StopOrigin) -> StopOutcome {
+        let talk_show_live = cloud::talk_show_live_session_id(self.cloud_now().status.as_ref());
         let request = {
             let mut inner = self.lock();
             // `requestStopSession` names the saved destinations that are on
@@ -2917,9 +2918,12 @@ impl<B: StudioBackend> Studio<B> {
                 .streaming
                 .map(|streaming| stop_destination_labels(&streaming))
                 .unwrap_or_default();
-            inner
-                .session
-                .request_stop(origin, platforms, Instant::now())
+            inner.session.request_stop_with_talk_show(
+                origin,
+                platforms,
+                talk_show_live,
+                Instant::now(),
+            )
         };
         self.publish();
         self.post(SessionNotices::stop_requested(&request));
@@ -3018,6 +3022,18 @@ impl<B: StudioBackend> Studio<B> {
     async fn stop_once(&self) -> bool {
         let _after_start = self.start_lock.lock().await;
         let _one_at_a_time = self.stop_lock.lock().await;
+        if cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some() {
+            {
+                let mut inner = self.lock();
+                inner.end_live_audio();
+                inner.last_error = None;
+            }
+            self.publish();
+            let ok = self.end_talk_show_livestream().await;
+            self.lock().session.end_stop();
+            self.publish();
+            return ok;
+        }
         let requested_at_ms = {
             let mut inner = self.lock();
             if !inner.session.is_active() {

@@ -366,6 +366,12 @@ impl Shell {
                     this.open_studio_audio(window, cx);
                     window.activate_window();
                 }
+                NoticeNavigate::DestinationsCloud => {
+                    this.open_page(PageId::Live, window, cx);
+                    this.destinations
+                        .update(cx, |destinations, cx| destinations.reveal_cloud(cx));
+                    window.activate_window();
+                }
                 NoticeNavigate::Action(NoticeAction::OpenLibrary { session_id }) => {
                     this.open_page(PageId::Library, window, cx);
                     this.library.update(cx, |library, cx| {

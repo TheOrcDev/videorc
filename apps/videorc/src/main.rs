@@ -459,6 +459,27 @@ fn main() -> Result<()> {
     // ("Waiting for the screen preview to start."), as in Electron with
     // VIDEORC_DISABLE_AUTO_PREVIEW=1.
     studio.set_clips_auto_preview(false);
+    // Keep the Clips ring's start gates in step with `StartGates::of_snapshot`
+    // (entitlements + destination readiness) whenever Studio snapshots change.
+    {
+        let initial_gates =
+            videorc_app_core::studio::inspector::StartGates::of_snapshot(&studio.snapshot());
+        studio.set_clips_start_gates(initial_gates.clone());
+        let clips_studio = studio.clone();
+        let mut snapshots = studio.watch();
+        runtime.handle().spawn(async move {
+            let mut last = initial_gates;
+            while snapshots.changed().await.is_ok() {
+                let next = videorc_app_core::studio::inspector::StartGates::of_snapshot(
+                    &snapshots.borrow_and_update(),
+                );
+                if next != last {
+                    last = next.clone();
+                    clips_studio.set_clips_start_gates(next);
+                }
+            }
+        });
+    }
     // The bundled pictures, registered with the backend at every READY.
     app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
     // Videorc Camera's extension: activated when the backend's switch is on.

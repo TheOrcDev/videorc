@@ -404,11 +404,12 @@ impl<B: StudioBackend> Studio<B> {
             Err(message) => return refused(message),
         };
         let replay_on = self.snapshot().clips.state == ReplayBufferState::On;
-        // No talk show room in app-core yet (plan 249): its open room is
-        // never a target here.
-        if let Some(refusal) =
-            clips::clip_action_refusal(seconds, self.session_owns_transport(), replay_on, false)
-        {
+        if let Some(refusal) = clips::clip_action_refusal(
+            seconds,
+            self.session_owns_transport(),
+            replay_on,
+            self.clips_room_open(),
+        ) {
             return refused(refusal);
         }
         match self.request_clip_mark(seconds).await {

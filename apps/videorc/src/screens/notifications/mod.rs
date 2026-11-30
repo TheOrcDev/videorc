@@ -47,6 +47,10 @@ pub enum Navigate {
     /// Open Audio (P172 / P180): the Studio with its Microphone strip
     /// focused and in view (`StudioPage::reveal_audio`), not only the page.
     StudioAudio,
+    /// Open Destinations from a Videorc Cloud notification (`cloud-section-focus`,
+    /// plan 260 S1.6c C5): Destinations on Setup with Videorc Cloud scrolled
+    /// into view and focused.
+    DestinationsCloud,
 }
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
@@ -439,6 +443,13 @@ impl Hub {
             {
                 cx.emit(Navigate::EnableRoomDevices)
             }
+            _ if matches!(
+                videorc_app_core::notices::sources::cloud::cloud_press(key, id),
+                Some(videorc_app_core::notices::sources::cloud::CloudPress::OpenCloud)
+            ) =>
+            {
+                cx.emit(Navigate::DestinationsCloud)
+            }
             _ => {
                 if let Some(job) = self.watchdog_job(key, id) {
                     self.run_watchdog(job, key, cx);
@@ -802,5 +813,19 @@ mod tests {
             "open-audio",
             &NoticeAction::OpenPage(PageId::Sources)
         ));
+    }
+
+    #[test]
+    fn open_destinations_on_cloud_notice_targets_cloud_section() {
+        use videorc_app_core::notices::sources::cloud::{CloudPress, cloud_press};
+        assert_eq!(
+            cloud_press("cloud-status", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(
+            cloud_press("cloud-announce", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(cloud_press("stream-target:tw", "open-destinations"), None);
     }
 }
