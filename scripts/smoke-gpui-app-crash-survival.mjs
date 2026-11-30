@@ -497,8 +497,93 @@ try {
   }
   observed.take = take
 
+  // M-CRASH-LIVE: verify the finalized take appears in the relaunched GPUI
+  // app's Library UI (not just on disk).
+  const collectUiNodes = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    out.push(node)
+    for (const child of node.children ?? []) collectUiNodes(child, out)
+    return out
+  }
+  observed.library = {
+    checked: false,
+    sessionFoundInBackend: false,
+    visibleInUi: false,
+    sessionActionsCount: 0,
+    sampleLabels: [],
+    error: null
+  }
+  if (second && observed.stop.route === 'app' && !observed.stop.error && take.pass) {
+    observed.library.checked = true
+    try {
+      const deadline = Date.now() + 20_000
+      while (Date.now() < deadline) {
+        const listed = await request(ws, 15_000, 'sessions.list', { limit: 50 })
+        const items = listed?.items ?? listed?.sessions ?? (Array.isArray(listed) ? listed : [])
+        if (
+          items.some(
+            (item) => item?.id === started.sessionId || item?.sessionId === started.sessionId
+          )
+        ) {
+          observed.library.sessionFoundInBackend = true
+          break
+        }
+        await sleep(400)
+      }
+      await requestSmokeCommand(second.smoke, 'open-tab', { tab: 'library' }, { timeoutMs: 15_000 })
+      const uiDeadline = Date.now() + 20_000
+      while (Date.now() < uiDeadline) {
+        try {
+          const tree = await requestSmokeCommand(
+            second.smoke,
+            'ui-tree',
+            { depth: 30, window: 'main' },
+            { timeoutMs: 15_000 }
+          )
+          const nodes = collectUiNodes(tree?.root ?? tree)
+          const actionButtons = nodes.filter(
+            (n) => n.role === 'button' && n.label === 'Session actions'
+          )
+          observed.library.sessionActionsCount = actionButtons.length
+          if (actionButtons.length >= 1) {
+            observed.library.visibleInUi = true
+            observed.library.sampleLabels = nodes
+              .filter((n) => typeof n.label === 'string' && n.label.trim().length > 0)
+              .map((n) => `${n.role}:${n.label}`)
+              .slice(0, 25)
+            break
+          }
+        } catch {
+          // AccessKit tree may still be waking up on first query.
+        }
+        await sleep(500)
+      }
+      log(
+        `library check: backend=${observed.library.sessionFoundInBackend}, ui=${observed.library.visibleInUi} (Session actions buttons=${observed.library.sessionActionsCount})`
+      )
+    } catch (error) {
+      observed.library.error = String(error?.message ?? error)
+    }
+  }
+
   observed.relaunch.connectedBackendPid = studioBackendPid(observed.relaunch.studioState)
   report.gaps = crashSurvivalGaps(observed)
+  if (observed.library.checked) {
+    if (!observed.library.sessionFoundInBackend) {
+      report.gaps.push({
+        name: 'take-not-in-library-backend',
+        detail: `session ${started.sessionId} did not appear in session.list after Stop`
+      })
+    }
+    if (!observed.library.visibleInUi) {
+      report.gaps.push({
+        name: 'take-not-in-library-ui',
+        detail: observed.library.error
+          ? `Library UI check failed: ${observed.library.error}`
+          : 'relaunched GPUI Library screen did not show a finalized take row (Session actions)'
+      })
+    }
+  }
   if (crashMode === 'panic') {
     const notice = observed.crashNotice
     if (!notice)
