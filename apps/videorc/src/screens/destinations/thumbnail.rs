@@ -55,7 +55,7 @@ pub(crate) fn scheduled_thumbnail_path(user_data_dir: &Path, asset_id: &str) -> 
 /// `P758` and `P762` exercise the real file-resolution, `image_dimensions`,
 /// and `gpui::img` preview pipeline.
 #[cfg(debug_assertions)]
-fn ensure_smoke_thumbnail_fixture(user_data_dir: &Path, asset_id: &str) {
+pub(super) fn ensure_smoke_thumbnail_fixture(user_data_dir: &Path, asset_id: &str) {
     if std::env::var_os("VIDEORC_SMOKE_STATE_DIR").is_none() {
         return;
     }

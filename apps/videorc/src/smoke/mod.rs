@@ -144,6 +144,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
+    /// Destinations -> Upcoming parity verification (`P842`, `P844`, `P846`-`P859`).
+    #[cfg(debug_assertions)]
+    fn destinations_upcoming_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -267,6 +275,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
+            || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -367,6 +376,13 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "destinations-upcoming-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.destinations_upcoming_parity_seed(&params, cx))
                     .await?;
             }
             if command == "permissions-state" {

@@ -212,6 +212,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "os-integration-2-parity-seed",
+    // Debug-only parity seed for Destinations -> Upcoming view (`P842`, `P844`,
+    // `P846`-`P859`: loading, error, refreshing, capabilities, event states,
+    // local recovery candidates, and Go Live destination target matching).
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "destinations-upcoming-parity-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

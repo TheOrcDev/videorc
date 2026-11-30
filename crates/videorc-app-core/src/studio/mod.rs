@@ -547,8 +547,9 @@ pub struct SmokeSceneBannersParitySeed {
     pub screen_crop_left: Option<f64>,
     /// Clear scene sources and selection so P543 Empty "Inspector" renders.
     pub empty_scene: Option<bool>,
-    /// `"locked"` (accepts_live_scene_edits = None) or `"unavailable"`
-    /// (Some(false)) while simulating an active session (P548).
+    /// `"locked"` (accepts_live_scene_edits = None), `"unavailable"`
+    /// (Some(false)), or `"live"` (Some(true)) while simulating an active
+    /// session (P542, P548).
     pub live_edit_mode: Option<String>,
     /// Keep camera source on scene while clearing camera_id so P573/P580
     /// "Choose a camera..." disabled reasons render.
