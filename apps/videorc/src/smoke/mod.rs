@@ -273,6 +273,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "scene-stage-select"
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
+            || (cfg!(debug_assertions) && command == "studio-soundboard-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
@@ -362,6 +363,20 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.room_picker_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "studio-soundboard-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let soundboard = crate::screens::studio::soundboard::shared(cx)
+                            .ok_or("studio-soundboard-parity-seed: soundboard is not mounted.")?;
+                        let result = soundboard
+                            .update(cx, |section, cx| section.smoke_seed_soundboard(&params, cx));
+                        cx.refresh_windows();
+                        result
+                    })
                     .await?;
             }
             #[cfg(debug_assertions)]

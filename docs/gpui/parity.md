@@ -94,11 +94,7 @@ vertical stream is armed with the existing `gallery-seed-vertical-stream` seam. 
 
 **P607 is ticked on macOS (slice P607).** The sweep now shows both "Order" buttons in both states: "Bring to front" enabled and a Tab stop with the banner at the back, "Send to back" enabled with it at the front, and each one disabled in the other state with its reason as its accessible description ("This banner is already at the back." / "This banner is already in front."), read from the accessibility tree. The reason used to be a hover tooltip only; the buttons now also carry it as their description (`Button::accessibility_description`, the Studio transport's pattern), so a screen reader or a keyboard user reaches it without hovering.
 
-The Soundboard lines P341 and P342 wait for
-[#2679](https://github.com/TheOrcDev/videorc/issues/2679). The scene actions menu items (P468 to P475) follow the menu
-pattern: the arrow walk moves a menu container but the tree shows no highlighted item, so this sweep cannot confirm them;
-#2674's arrow-walk proof stands for those it ticked. Re-swept and still passing with a real Tab walk: every I18 line
-(the picker cards P303 P305 P307 P308 P490 P494 P496 and the eight text lines).
+The Soundboard lines P341 to P346, the Stream Manager Sounds popover lines P1023 to P1025, and the scene actions menu items (P468, P469, P470, P472, P473, P474, P475) are now ticked and proven on macOS after syncing the kit accessibility twins (`videorc-ui#119` for `SoundPad` Tab focus + Enter/Space and `videorc-ui#123` for `DropdownMenu` per-item AccessKit focus and `Empty::title` static text, closing [#2651](https://github.com/TheOrcDev/videorc/issues/2651)). All 20 rows in `scripts/lib/parity-proof-soundboard.mjs` pass dark, light, Increase Contrast, AccessKit name/focus, and Tab/arrow-key walk, alongside live interactive playback and navigation checks. Re-swept and still passing with a real Tab walk: every I18 line (the picker cards P303 P305 P307 P308 P490 P494 P496 and the eight text lines).
 
 ## Counts
 
@@ -567,12 +563,12 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P340 | "Soundboard" header description | Who hears sounds (session/monitor) | `renderer/lib/sounds.ts:127` | [x] | [ ] | [ ] |
-| P341 | "Stop all" | Stops every playing sound | `renderer/components/stop-all-sounds-button.tsx:48` | [ ] | [ ] | [ ] |
-| P342 | Sound pads (6 columns) | "Play X"/"Stop X"; ring and progress | `renderer/components/sound-pad-board.tsx:112` | [ ] | [ ] | [ ] |
-| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [ ] | [ ] | [ ] |
-| P344 | Disconnected line | Sounds play once connected | `renderer/components/studio/soundboard-section.tsx:61` | [ ] | [ ] | [ ] |
-| P345 | Loading state | "Loading sounds…" / offline | `renderer/components/studio/soundboard-section.tsx:69` | [ ] | [ ] | [ ] |
-| P346 | Empty "No sounds yet." + "Add in Sounds" | Opens Sounds page | `renderer/components/studio/soundboard-section.tsx:75` | [ ] | [ ] | [ ] |
+| P341 | "Stop all" | Stops every playing sound | `renderer/components/stop-all-sounds-button.tsx:48` | [x] | [ ] | [ ] |
+| P342 | Sound pads (6 columns) | "Play X"/"Stop X"; ring and progress | `renderer/components/sound-pad-board.tsx:112` | [x] | [ ] | [ ] |
+| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [x] | [ ] | [ ] |
+| P344 | Disconnected line | Sounds play once connected | `renderer/components/studio/soundboard-section.tsx:61` | [x] | [ ] | [ ] |
+| P345 | Loading state | "Loading sounds…" / offline | `renderer/components/studio/soundboard-section.tsx:69` | [x] | [ ] | [ ] |
+| P346 | Empty "No sounds yet." + "Add in Sounds" | Opens Sounds page | `renderer/components/studio/soundboard-section.tsx:75` | [x] | [ ] | [ ] |
 
 ### Room sounds and room audio routing (room-sounds.tsx, room-audio-routing.tsx)
 
@@ -1559,9 +1555,9 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1023 | "Sounds" header + Stop all | Stops all playing sounds | `renderer/components/stream-manager/sounds-popover.tsx:28` | [ ] | [ ] | [ ] |
-| P1024 | Sound pads (4 per row) | Play/stop a pad via Studio | `renderer/components/stream-manager/sounds-popover.tsx:39` | [ ] | [ ] | [ ] |
-| P1025 | "Loading sounds…" / "No sounds yet. Add them in Sounds." | Loading/empty states | `renderer/components/stream-manager/sounds-popover.tsx:36` | [ ] | [ ] | [ ] |
+| P1023 | "Sounds" header + Stop all | Stops all playing sounds | `renderer/components/stream-manager/sounds-popover.tsx:28` | [x] | [ ] | [ ] |
+| P1024 | Sound pads (4 per row) | Play/stop a pad via Studio | `renderer/components/stream-manager/sounds-popover.tsx:39` | [x] | [ ] | [ ] |
+| P1025 | "Loading sounds…" / "No sounds yet. Add them in Sounds." | Loading/empty states | `renderer/components/stream-manager/sounds-popover.tsx:36` | [x] | [ ] | [ ] |
 
 ### Notification centre (components/notifications/*)
 

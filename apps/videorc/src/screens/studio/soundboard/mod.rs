@@ -4,14 +4,16 @@
 //! module draws them and talks to the backend. Pad chrome is kit
 //! `SoundPad` / `SoundPadGrid`.
 
-mod pads;
+pub(crate) mod pads;
 mod room;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, Entity, EventEmitter, KeyDownEvent, KeyUpEvent, Window, div, prelude::*};
+use gpui::{
+    Context, Entity, EventEmitter, Global, KeyDownEvent, KeyUpEvent, Window, div, prelude::*,
+};
 use serde_json::json;
 use tokio::sync::watch;
 use videorc_app_core::BackendEvent;
@@ -28,6 +30,7 @@ use videorc_app_core::studio::{Connection, StudioSnapshot, connection_blocked_re
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
@@ -37,6 +40,17 @@ use crate::app::bridge::Mirror;
 
 /// Backend events this section follows; `main.rs` adds them to the filter.
 pub const EVENTS: [&str; 2] = ["sounds.changed", "sounds.playback"];
+
+/// Shared handle to Studio's `SoundboardSection`, so the Stream Manager's
+/// Sounds popover (and debug-only parity seeds) read live board/voice state
+/// and relay play/stop/stop-all through Studio.
+pub(crate) struct SharedSoundboard(pub(crate) Entity<SoundboardSection>);
+
+impl Global for SharedSoundboard {}
+
+pub(crate) fn shared(cx: &gpui::App) -> Option<Entity<SoundboardSection>> {
+    cx.try_global::<SharedSoundboard>().map(|g| g.0.clone())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoardState {
@@ -66,6 +80,10 @@ pub struct SoundboardSection {
     room_sliders: room::RoomSliders,
     /// Cancels a stale progress-notify loop when playback changes.
     progress_epoch: u64,
+    /// Debug-only parity seed override: prevents background snapshot/event
+    /// updates from overwriting a deterministically seeded parity state.
+    #[cfg(debug_assertions)]
+    seed_override: bool,
 }
 
 impl EventEmitter<OpenPage> for SoundboardSection {}
@@ -138,7 +156,10 @@ impl SoundboardSection {
             room_routing: RoomAudioRouting::default(),
             room_sliders,
             progress_epoch: 0,
+            #[cfg(debug_assertions)]
+            seed_override: false,
         };
+        cx.set_global(SharedSoundboard(cx.entity()));
         section.apply_snapshot(&initial, cx);
         let open = section.talk_show.read(cx).value().open;
         section.on_room_open(open, cx);
@@ -146,6 +167,10 @@ impl SoundboardSection {
     }
 
     fn apply_snapshot(&mut self, snapshot: &StudioSnapshot, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.seed_override {
+            return;
+        }
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
         let disconnected = connection_blocked_reason(&snapshot.connection);
         let session = session_active(snapshot);
@@ -190,6 +215,10 @@ impl SoundboardSection {
     }
 
     fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.seed_override {
+            return;
+        }
         match event {
             BackendEvent::Untyped { event, payload } if event == "sounds.changed" => {
                 if let Ok(board) = serde_json::from_value::<SoundboardState>(payload) {
@@ -273,6 +302,18 @@ impl SoundboardSection {
         .detach();
     }
 
+    pub(crate) fn board(&self) -> Option<&SoundboardState> {
+        self.board.as_ref()
+    }
+
+    pub(crate) fn voices(&self) -> &[SoundVoice] {
+        &self.voices
+    }
+
+    pub(crate) fn disconnected(&self) -> Option<&'static str> {
+        self.disconnected
+    }
+
     fn sounds(&self) -> &[Sound] {
         self.board
             .as_ref()
@@ -303,7 +344,7 @@ impl SoundboardSection {
         self.action("sounds.stop", Some(id), cx);
     }
 
-    fn stop_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_all(&mut self, cx: &mut Context<Self>) {
         self.action("sounds.stop", None, cx);
     }
 
@@ -451,6 +492,181 @@ impl SoundboardSection {
         self.studio.smoke_set_live_session_for_stop_test(live);
     }
 
+    /// Debug-only parity seed (`studio-soundboard-parity-seed`): inspects live
+    /// soundboard state (empty params) or seeds loading, empty, disconnected,
+    /// or playing-voice states for Studio Soundboard (`P341`-`P346`) and Stream
+    /// Manager Sounds popover (`P1023`-`P1025`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_soundboard(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        for key in params.keys() {
+            if !matches!(
+                key.as_str(),
+                "reset" | "loading" | "failed" | "empty" | "disconnected" | "playingSoundIds"
+            ) {
+                return Err(format!(
+                    "studio-soundboard-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+        let reset = params
+            .get("reset")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if reset {
+            self.seed_override = false;
+            self.voices.clear();
+            self.kick_progress_tick(cx);
+            let snap = self.studio.snapshot();
+            self.connected = matches!(snap.connection, Connection::Connected { .. });
+            self.disconnected = connection_blocked_reason(&snap.connection);
+            self.session_active = session_active(&snap);
+            if self.connected {
+                self.load_failures = 0;
+                self.refresh(cx);
+            } else {
+                self.board_state = BoardState::Loading;
+            }
+            cx.notify();
+            return Ok(self.smoke_soundboard_state());
+        }
+
+        let mut mutated = false;
+        if params
+            .get("loading")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.seed_override = true;
+            self.board = None;
+            self.board_state = BoardState::Loading;
+            self.voices.clear();
+            self.disconnected = None;
+            mutated = true;
+        }
+        if params
+            .get("failed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.seed_override = true;
+            self.board = None;
+            self.board_state = BoardState::Failed;
+            self.voices.clear();
+            self.disconnected = None;
+            mutated = true;
+        }
+        if params
+            .get("empty")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.seed_override = true;
+            self.board = Some(SoundboardState {
+                sounds: Vec::new(),
+                volume_db: 0,
+                monitor: true,
+                starters_seeded: true,
+            });
+            self.board_state = BoardState::Ready;
+            self.voices.clear();
+            self.disconnected = None;
+            mutated = true;
+        }
+        if let Some(value) = params.get("disconnected") {
+            self.seed_override = true;
+            self.disconnected = match value {
+                serde_json::Value::Null | serde_json::Value::Bool(false) => None,
+                serde_json::Value::Bool(true) => Some("Videorc is reconnecting."),
+                serde_json::Value::String(s) if s == "starting" => Some("Videorc is starting."),
+                serde_json::Value::String(s) if s == "offline" => Some("Videorc is offline."),
+                serde_json::Value::String(_) => Some("Videorc is reconnecting."),
+                _ => {
+                    return Err(
+                        "studio-soundboard-parity-seed: disconnected must be bool, string, or null."
+                            .into(),
+                    );
+                }
+            };
+            mutated = true;
+        }
+        if let Some(value) = params.get("playingSoundIds") {
+            let Some(list) = value.as_array() else {
+                return Err(
+                    "studio-soundboard-parity-seed: playingSoundIds must be an array.".into(),
+                );
+            };
+            self.seed_override = true;
+            let now = pads::wall_now_ms();
+            let mut voices = Vec::with_capacity(list.len());
+            for (ix, entry) in list.iter().enumerate() {
+                let Some(raw) = entry.as_str() else {
+                    return Err(
+                        "studio-soundboard-parity-seed: playingSoundIds entries must be strings."
+                            .into(),
+                    );
+                };
+                let resolved_id = if raw == "__first__" {
+                    self.sounds().first().map(|s| s.id.clone()).ok_or_else(|| {
+                        "studio-soundboard-parity-seed: no sounds available for __first__."
+                            .to_string()
+                    })?
+                } else {
+                    raw.to_string()
+                };
+                voices.push(SoundVoice {
+                    voice_id: format!("seed-voice-{ix}"),
+                    sound_id: resolved_id,
+                    started_at_ms: now.saturating_sub(15_000),
+                    duration_ms: 60_000,
+                    r#loop: false,
+                    on_air: false,
+                });
+            }
+            self.voices = voices;
+            mutated = true;
+        }
+        if mutated {
+            self.kick_progress_tick(cx);
+            cx.notify();
+        }
+        Ok(self.smoke_soundboard_state())
+    }
+
+    #[cfg(debug_assertions)]
+    fn smoke_soundboard_state(&self) -> serde_json::Value {
+        let board_state = match self.board_state {
+            BoardState::Loading => "loading",
+            BoardState::Ready => "ready",
+            BoardState::Failed => "failed",
+        };
+        let sounds: Vec<serde_json::Value> = self
+            .sounds()
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "hotkey": s.hotkey,
+                    "mode": format!("{:?}", s.mode),
+                })
+            })
+            .collect();
+        let voice_sound_ids: Vec<&str> = self.voices.iter().map(|v| v.sound_id.as_str()).collect();
+        json!({
+            "boardState": board_state,
+            "loaded": self.board.is_some(),
+            "soundCount": sounds.len(),
+            "voiceCount": self.voices.len(),
+            "voiceSoundIds": voice_sound_ids,
+            "disconnected": self.disconnected,
+            "sounds": sounds,
+        })
+    }
+
     pub(crate) fn toggle_room_sounds(&mut self, cx: &mut Context<Self>) {
         let Some(aux) = self.room_aux.as_mut() else {
             return;
@@ -594,12 +810,19 @@ impl Render for SoundboardSection {
         );
         let playing = !self.voices.is_empty();
         let stop_all = entity.clone();
+        let stop_tooltip = self
+            .disconnected
+            .filter(|_| playing)
+            .unwrap_or(words::STOP_ALL);
         // An outlined button, not ghost: it has to read as a button.
         let stop_button = Button::new("soundboard-stop-all")
             .variant(ButtonVariant::Outline)
             .size(ButtonSize::Xs)
             .disabled(!playing || self.disconnected.is_some())
-            .tooltip(words::STOP_ALL)
+            .tooltip(stop_tooltip)
+            // Named by its words: the kit button names itself from `label`,
+            // not from a child, so this read as an unnamed button (P341).
+            .accessibility_label(words::STOP_ALL)
             .child(icon(IconName::Stop, 14., ink))
             .child(words::STOP_ALL)
             .on_click(move |_, _, cx| {
@@ -639,12 +862,12 @@ impl Render for SoundboardSection {
                 weak.clone(),
             ));
             if let Some(reason) = self.disconnected {
-                section = section.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(muted)
-                        .child(soundboard::disconnected_line(reason)),
-                );
+                section = section.child(div().type_scale(text::META).text_color(muted).child(
+                    static_text_with_id(
+                        "soundboard-disconnected-line",
+                        soundboard::disconnected_line(reason),
+                    ),
+                ));
             }
         } else if !loaded {
             if self.disconnected.is_none() {

@@ -200,6 +200,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "studio-room-picker-parity-seed",
+    // Debug-only parity seed for Studio Soundboard (P341-P346) and Stream Manager
+    // Sounds popover (P1023-P1025): inspects live board/voices or seeds loading,
+    // empty, disconnected, or playing-voice states. Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-soundboard-parity-seed",
     // Debug-only parity seed for macOS OS integration (menu URL capture, live exit guard, dynamic Guests
     // menu toggle, Dock reopen/close, global shortcut registration notices). Compiled out of release
     // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.

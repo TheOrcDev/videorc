@@ -359,10 +359,11 @@ impl Menu {
     }
 }
 
-/// What a menu keeps between frames: its focus, the highlighted row and
-/// the open submenu.
+/// What a menu keeps between frames: its focus, per-row focus handles for
+/// AccessKit and arrow navigation, the highlighted row and the open submenu.
 pub(crate) struct MenuNav {
     pub(crate) focus: FocusHandle,
+    item_focuses: Vec<FocusHandle>,
     highlighted: Option<usize>,
     submenu: Option<usize>,
 }
@@ -376,11 +377,36 @@ impl MenuNav {
     pub(crate) fn has_submenu(&self) -> bool {
         self.submenu.is_some()
     }
+
+    /// Ensures each entry index has a non-tab-stop focus handle so enabled
+    /// menu items expose AccessKit's `focus` action and hold real focus as
+    /// arrow keys move through the menu (WAI-ARIA menu pattern).
+    fn ensure_items(&mut self, count: usize, cx: &mut gpui::Context<Self>) -> Vec<FocusHandle> {
+        while self.item_focuses.len() < count {
+            self.item_focuses.push(cx.focus_handle().tab_stop(false));
+        }
+        self.item_focuses[..count].to_vec()
+    }
+
+    fn focused_index(&self, menu: &Menu, window: &Window) -> Option<usize> {
+        self.item_focuses
+            .iter()
+            .take(menu.len())
+            .enumerate()
+            .find_map(|(index, handle)| {
+                (menu.can_highlight(index) && handle.is_focused(window)).then_some(index)
+            })
+    }
+
+    fn focus_for(&self, index: Option<usize>) -> Option<FocusHandle> {
+        index.and_then(|index| self.item_focuses.get(index).cloned())
+    }
 }
 
 pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> Entity<MenuNav> {
     window.use_keyed_state(key, cx, |_, cx| MenuNav {
         focus: cx.focus_handle(),
+        item_focuses: Vec::new(),
         highlighted: None,
         submenu: None,
     })
@@ -490,26 +516,39 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         progress,
     } = panel;
     let width = menu.width;
-    let (focus, highlighted, open_submenu) = {
-        let state = nav.read(cx);
-        (state.focus.clone(), state.highlighted, state.submenu)
-    };
-    let hover = |index: usize, opens: bool| {
+    let (focus, item_focuses, highlighted, open_submenu) = nav.update(cx, |state, cx| {
+        let items = state.ensure_items(menu.len(), cx);
+        (state.focus.clone(), items, state.highlighted, state.submenu)
+    });
+    let focused_index = item_focuses.iter().enumerate().find_map(|(index, handle)| {
+        (menu.can_highlight(index) && handle.is_focused(window)).then_some(index)
+    });
+    let active = focused_index.or(highlighted);
+    let hover = |index: usize, opens: bool, can_focus: bool| {
         let nav = nav.clone();
-        move |hovered: &bool, _: &mut Window, cx: &mut App| {
+        move |hovered: &bool, window: &mut Window, cx: &mut App| {
             if *hovered {
-                nav.update(cx, |nav, cx| {
+                let next_focus = nav.update(cx, |nav, cx| {
                     nav.highlighted = Some(index);
                     nav.submenu = opens.then_some(index);
                     cx.notify();
+                    if can_focus && nav.focus.contains_focused(window, cx) {
+                        nav.focus_for(Some(index))
+                    } else {
+                        None
+                    }
                 });
+                if let Some(handle) = next_focus {
+                    handle.focus(window, cx);
+                }
             }
         }
     };
 
     let mut rows: Vec<AnyElement> = Vec::with_capacity(menu.len());
     for (index, entry) in menu.entries.iter().enumerate() {
-        let lit = highlighted == Some(index);
+        let lit = active == Some(index);
+        let row_focus = &item_focuses[index];
         let row_id = ElementId::from(SharedString::from(format!("{key}/row/{index}")));
         match entry {
             Entry::Label(label) => rows.push(
@@ -580,7 +619,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                         // names no node from its child text, so without this
                         // a screen reader heard an unnamed item.
                         .aria_label(item.label.clone())
-                        .on_hover(hover(index, false))
+                        .when(!disabled, |row| row.track_focus(row_focus))
+                        .on_hover(hover(index, false, !disabled))
                         .when(!disabled, |row| {
                             let menu = menu.clone();
                             let nav = nav.clone();
@@ -634,7 +674,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                         } else {
                             Toggled::False
                         })
-                        .on_hover(hover(index, false))
+                        .when(!disabled, |row| row.track_focus(row_focus))
+                        .on_hover(hover(index, false, !disabled))
                         .when(!disabled, |row| {
                             let menu = menu.clone();
                             let nav = nav.clone();
@@ -671,11 +712,14 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                 let sub_focus = sub_nav.read(cx).focus.clone();
                 let close_self: MenuHandler = {
                     let nav = nav.clone();
-                    Rc::new(move |_, cx| {
-                        nav.update(cx, |nav, cx| {
+                    Rc::new(move |window, cx| {
+                        let return_focus = nav.update(cx, |nav, cx| {
                             nav.submenu = None;
                             cx.notify();
-                        })
+                            nav.focus_for(nav.highlighted)
+                                .unwrap_or_else(|| nav.focus.clone())
+                        });
+                        return_focus.focus(window, cx);
                     })
                 };
                 let sub_exits = PanelExits {
@@ -687,6 +731,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                 let trigger = gpui_base::Button::new(row_id)
                     .role(Role::MenuItem)
                     .aria_label(label.clone())
+                    .tab_stop(false)
+                    .track_focus(row_focus)
                     .w_full()
                     .flex()
                     .items_center()
@@ -700,7 +746,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .line_height(px(20.0))
                     .text_color(text)
                     .when(lit || open, |row| row.bg(fill))
-                    .on_hover(hover(index, true))
+                    .on_hover(hover(index, true, true))
                     .children(glyph.as_ref().map(|icon| icon(text)))
                     .child(label.clone())
                     .child(div().ml_auto().pl(px(16.0)).child(icon(
@@ -754,7 +800,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         let menu = menu.clone();
         let nav = nav.clone();
         move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
-            let current = nav.read(cx).highlighted;
+            let current = {
+                let state = nav.read(cx);
+                state.focused_index(&menu, window).or(state.highlighted)
+            };
             let next = match event.keystroke.key.as_str() {
                 "down" => menu.step(current, true),
                 "up" => menu.step(current, false),
@@ -790,10 +839,14 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                 }
                 _ => return,
             };
-            nav.update(cx, |nav, cx| {
+            let next_focus = nav.update(cx, |nav, cx| {
                 nav.highlighted = next;
                 cx.notify();
+                nav.focus_for(next)
             });
+            if let Some(handle) = next_focus {
+                handle.focus(window, cx);
+            }
             cx.stop_propagation();
         }
     };
