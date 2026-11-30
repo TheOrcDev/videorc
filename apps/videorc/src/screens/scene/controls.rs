@@ -787,6 +787,49 @@ impl ScenePage {
     /// `runPreciseEdit(setSceneSourceTransform)`: one at a time; input
     /// while one lands is dropped.
     fn precise_commit(&mut self, source_id: String, patch: Value, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if source_id == "smoke-screen-1" {
+            let tf = self.editor_state.smoke_screen_transform.get_or_insert(
+                videorc_protocol::SceneTransform {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    crop_left: 0.0,
+                    crop_top: 0.0,
+                    crop_right: 0.0,
+                    crop_bottom: 0.0,
+                },
+            );
+            if let Some(obj) = patch.as_object() {
+                if let Some(v) = obj.get("x").and_then(Value::as_f64) {
+                    tf.x = v;
+                }
+                if let Some(v) = obj.get("y").and_then(Value::as_f64) {
+                    tf.y = v;
+                }
+                if let Some(v) = obj.get("width").and_then(Value::as_f64) {
+                    tf.width = v;
+                }
+                if let Some(v) = obj.get("height").and_then(Value::as_f64) {
+                    tf.height = v;
+                }
+                if let Some(v) = obj.get("cropLeft").and_then(Value::as_f64) {
+                    tf.crop_left = v;
+                }
+                if let Some(v) = obj.get("cropTop").and_then(Value::as_f64) {
+                    tf.crop_top = v;
+                }
+                if let Some(v) = obj.get("cropRight").and_then(Value::as_f64) {
+                    tf.crop_right = v;
+                }
+                if let Some(v) = obj.get("cropBottom").and_then(Value::as_f64) {
+                    tf.crop_bottom = v;
+                }
+            }
+            self.refresh_editor(cx);
+            return;
+        }
         let studio = self.studio.clone();
         self.precise(cx, async move {
             studio.commit_source_transform(&source_id, patch).await;

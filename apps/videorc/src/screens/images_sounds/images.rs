@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, ImageSource, ObjectFit, PathPromptOptions, SharedString, WeakEntity, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Context, Entity, ImageSource, ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use gpui_base::input::InputEvent;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -35,6 +36,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
+use videorc_kit::dropdown_menu::MenuShortcut;
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
@@ -71,6 +73,7 @@ enum RenameKind {
     Background,
 }
 
+#[derive(Clone)]
 enum PendingDelete {
     Banner {
         id: String,
@@ -127,10 +130,15 @@ pub struct ImagesPanel {
     rename_input: Option<Entity<InputState>>,
     delete: DialogHandle,
     pending_delete: Option<PendingDelete>,
+    deleting_banner: bool,
     pub(super) replace_dialog: DialogHandle,
     pub(super) pending_replace: Option<PendingBackgroundReplace>,
     pub(super) style_sliders: Option<BackgroundStyleSliders>,
     shell: Option<WeakEntity<Shell>>,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+    #[cfg(debug_assertions)]
+    smoke_open_replace_pending: bool,
 }
 
 impl ImagesPanel {
@@ -152,6 +160,27 @@ impl ImagesPanel {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        {
+            let smoke_studio = studio.clone();
+            cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
+                while seeds.changed().await.is_ok() {
+                    let seed = seeds.borrow_and_update().clone();
+                    if this
+                        .update(cx, |panel, cx| {
+                            panel.apply_smoke_scene_banners_seed(seed, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_scene_banners_parity_now();
         let mut panel = Self {
             studio,
             runtime,
@@ -179,14 +208,42 @@ impl ImagesPanel {
             rename_input: None,
             delete: DialogHandle::new(false),
             pending_delete: None,
+            deleting_banner: false,
             replace_dialog: DialogHandle::new(false),
             pending_replace: None,
             style_sliders: None,
             shell: None,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_seed: initial_smoke_seed.clone(),
+            #[cfg(debug_assertions)]
+            smoke_open_replace_pending: initial_smoke_seed
+                .as_ref()
+                .and_then(|s| s.open_replace_background)
+                == Some(true),
         };
         panel.rebuild(cx);
         panel.refresh(cx);
         panel
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_smoke_scene_banners_seed(
+        &mut self,
+        seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+        cx: &mut Context<Self>,
+    ) {
+        let open_replace = seed.as_ref().and_then(|s| s.open_replace_background) == Some(true);
+        self.smoke_scene_banners_seed = seed;
+        self.smoke_open_replace_pending = open_replace;
+        if !open_replace
+            && self
+                .pending_replace
+                .as_ref()
+                .is_some_and(|p| p.asset.id == "smoke-bg-new")
+        {
+            self.pending_replace = None;
+        }
+        cx.notify();
     }
 
     fn rename_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -194,6 +251,16 @@ impl ImagesPanel {
             return input.clone();
         }
         let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &input,
+            window,
+            |panel, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    panel.save_rename(window, cx);
+                }
+            },
+        )
+        .detach();
         self.rename_input = Some(input.clone());
         input
     }
@@ -455,18 +522,44 @@ impl ImagesPanel {
     }
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_delete.take() else {
+        if self.deleting_banner {
+            return;
+        }
+        let Some(pending) = self.pending_delete.clone() else {
             return;
         };
-        self.delete.close(window, cx);
         match pending {
             PendingDelete::Banner { id } => {
-                self.banner_request("banners.delete", json!({ "id": id }), cx);
+                self.deleting_banner = true;
+                cx.notify();
+                let studio = self.studio.clone();
+                let runtime = self.runtime.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ = runtime
+                        .spawn(async move {
+                            let _ = studio
+                                .backend()
+                                .scene_request("banners.delete", json!({ "id": id }))
+                                .await;
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |panel, window, cx| {
+                        panel.deleting_banner = false;
+                        panel.pending_delete = None;
+                        panel.delete.close(window, cx);
+                        panel.refresh(cx);
+                    });
+                })
+                .detach();
             }
             PendingDelete::Takeover { id, .. } => {
+                self.pending_delete = None;
+                self.delete.close(window, cx);
                 self.screens_request("screens.delete", json!({ "screenId": id }), cx);
             }
             PendingDelete::BackgroundSlot { slot_id, .. } => {
+                self.pending_delete = None;
+                self.delete.close(window, cx);
                 self.remove_background_slot(slot_id, cx);
             }
         }
@@ -1153,6 +1246,36 @@ fn style_from_scene_background(raw: &Value) -> BackgroundStyle {
 impl Render for ImagesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
+        #[cfg(debug_assertions)]
+        let smoke_seed = self.smoke_scene_banners_seed.clone();
+        #[cfg(debug_assertions)]
+        if self.smoke_open_replace_pending {
+            self.smoke_open_replace_pending = false;
+            let first_slot = self
+                .registry
+                .slots
+                .first()
+                .map(|slot| slot.id.clone())
+                .unwrap_or_else(|| "slot-1".into());
+            self.pending_replace = Some(PendingBackgroundReplace {
+                asset: create_imported_asset(
+                    "smoke-bg-new",
+                    "Neon Studio",
+                    "videorc-asset://backgrounds/smoke-bg-new.png",
+                    None,
+                    "2026-11-30T00:00:00Z",
+                ),
+                chosen_slot_id: first_slot,
+            });
+            self.replace_dialog.open(window, cx);
+        }
+        #[cfg(debug_assertions)]
+        let offline = if smoke_seed.as_ref().and_then(|s| s.offline) == Some(true) {
+            true
+        } else {
+            !self.connected
+        };
+        #[cfg(not(debug_assertions))]
         let offline = !self.connected;
         let entity = cx.entity();
         let session_lock = self.session_active;
@@ -1408,17 +1531,15 @@ impl Render for ImagesPanel {
             } else {
                 Some(icon(IconName::Code, 16., hsla(t.foreground)).into_any_element())
             };
+            let label = assets::banner_import_label(self.banner_import, kind, self.banner_kind);
             let mut button = Button::new(id)
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(label)
                 .disabled(reason.is_some())
                 .children(glyph)
-                .child(assets::banner_import_label(
-                    self.banner_import,
-                    kind,
-                    self.banner_kind,
-                ));
+                .child(label);
             if let Some(reason) = reason {
-                button = button.tooltip(reason);
+                button = button.tooltip(reason).accessibility_description(reason);
             }
             button.on_click(move |_, _, cx| {
                 if reason.is_none() {
@@ -1441,19 +1562,32 @@ impl Render for ImagesPanel {
         let mut banners_section = PanelSection::new("images-banners")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
             .title(assets::BANNERS)
-            .description(assets::BANNERS_DESCRIPTION)
+            .description_text(assets::BANNERS_DESCRIPTION)
             .action(banner_actions);
+        #[cfg(debug_assertions)]
+        let (banners_for_view, banners_state_for_view): (&[Banner], LoadState) =
+            match smoke_seed.as_ref().and_then(|s| s.banners_mode.as_deref()) {
+                Some("loading") => (&[], LoadState::Loading),
+                Some("empty") => (&[], LoadState::Ready),
+                _ => (&self.banners, self.banners_state),
+            };
+        #[cfg(not(debug_assertions))]
+        let (banners_for_view, banners_state_for_view): (&[Banner], LoadState) =
+            (&self.banners, self.banners_state);
         if offline {
             // Alert already shown above.
-        } else if !self.banners.is_empty() {
-            let shown_count = self.banners.iter().filter(|banner| banner.shown).count();
+        } else if !banners_for_view.is_empty() {
+            let shown_count = banners_for_view
+                .iter()
+                .filter(|banner| banner.shown)
+                .count();
             // Electron names the list for assistive tech only.
             let mut list = GroupedList::new();
-            for (index, banner) in self.banners.iter().enumerate() {
+            for (index, banner) in banners_for_view.iter().enumerate() {
                 let id = banner.id.clone();
                 let shown = banner.shown;
                 let first = index == 0;
-                let last = index + 1 == self.banners.len();
+                let last = index + 1 == banners_for_view.len();
                 let show_blocked = !shown && shown_count >= assets::BANNER_MAX_SHOWN;
 
                 // `BannerTile`'s menu: Show or Hide and Place on Scene, then
@@ -1497,6 +1631,7 @@ impl Render for ImagesPanel {
                         entity.update(cx, |panel, cx| panel.move_banner(id.clone(), true, cx))
                     }
                 })
+                .shortcut(MenuShortcut::Keys("alt-left"))
                 .group("order");
                 if first {
                     earlier = earlier
@@ -1510,6 +1645,7 @@ impl Render for ImagesPanel {
                         entity.update(cx, |panel, cx| panel.move_banner(id.clone(), false, cx))
                     }
                 })
+                .shortcut(MenuShortcut::Keys("alt-right"))
                 .group("order");
                 if last {
                     later = later
@@ -1556,8 +1692,7 @@ impl Render for ImagesPanel {
             }
             // An HTML banner has no page host in this app yet: say so, never
             // a banner that shows and draws nothing.
-            if self
-                .banners
+            if banners_for_view
                 .iter()
                 .any(|banner| banner.kind == videorc_app_core::protocol::BannerKind::Html)
             {
@@ -1570,43 +1705,62 @@ impl Render for ImagesPanel {
             }
             banners_section = banners_section.child(list);
         } else {
-            match self.banners_state {
+            match banners_state_for_view {
                 LoadState::Loading => {
-                    banners_section =
-                        banners_section.child(Empty::new().title(assets::LOADING_BANNERS));
+                    banners_section = banners_section.child(
+                        div()
+                            .id("images-banners-loading")
+                            .role(Role::Status)
+                            .aria_label(assets::LOADING_BANNERS)
+                            .child(Empty::new().title(assets::LOADING_BANNERS)),
+                    );
                 }
                 LoadState::Failed => {
                     banners_section = banners_section.child(
-                        Empty::new().title(assets::LOADING_BANNERS).child(
-                            Button::new("banners-retry")
-                                .label(videorc_app_core::soundboard::RETRY)
-                                .variant(ButtonVariant::Outline)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, _, cx| entity.update(cx, |panel, cx| panel.refresh(cx))
-                                }),
-                        ),
+                        div()
+                            .id("images-banners-failed")
+                            .role(Role::Status)
+                            .aria_label(assets::LOADING_BANNERS)
+                            .child(
+                                Empty::new().title(assets::LOADING_BANNERS).child(
+                                    Button::new("banners-retry")
+                                        .label(videorc_app_core::soundboard::RETRY)
+                                        .variant(ButtonVariant::Outline)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |panel, cx| panel.refresh(cx))
+                                            }
+                                        }),
+                                ),
+                            ),
                     );
                 }
                 LoadState::Ready => {
                     // Both imports, as in the section's header.
                     banners_section = banners_section.child(
-                        Empty::new().title(assets::NO_BANNERS).child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .child(banner_import(
-                                    "banner-import-empty",
-                                    BannerImportKind::Image,
-                                ))
-                                .child(banner_import(
-                                    "banner-import-html-empty",
-                                    BannerImportKind::Html,
-                                )),
-                        ),
+                        div()
+                            .id("images-banners-empty")
+                            .role(Role::Group)
+                            .aria_label(assets::NO_BANNERS)
+                            .child(
+                                Empty::new().title(assets::NO_BANNERS).child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.))
+                                        .child(banner_import(
+                                            "banner-import-empty",
+                                            BannerImportKind::Image,
+                                        ))
+                                        .child(banner_import(
+                                            "banner-import-html-empty",
+                                            BannerImportKind::Html,
+                                        )),
+                                ),
+                            ),
                     );
                 }
             }
@@ -1753,10 +1907,7 @@ impl Render for ImagesPanel {
                 videorc_app_core::soundboard::SAVE,
             ),
         };
-        let rename_input = self
-            .rename_input
-            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
-            .clone();
+        let rename_input = self.rename_input(window, cx);
         let rename_dialog = Dialog::new("images-rename", &self.rename, rename_title)
             .size(DialogSize::Sm)
             .child(
@@ -1788,7 +1939,11 @@ impl Render for ImagesPanel {
             Some(PendingDelete::Banner { .. }) => (
                 assets::DELETE_BANNER_TITLE.to_string(),
                 None,
-                assets::DELETE_BANNER,
+                if self.deleting_banner {
+                    assets::DELETING
+                } else {
+                    assets::DELETE_BANNER
+                },
             ),
             Some(PendingDelete::Takeover { name, .. }) => (
                 format!(
@@ -1838,6 +1993,7 @@ impl Render for ImagesPanel {
                 Button::new("images-delete-cancel")
                     .label(assets::CANCEL)
                     .variant(ButtonVariant::Ghost)
+                    .disabled(self.deleting_banner)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1852,6 +2008,7 @@ impl Render for ImagesPanel {
                 Button::new("images-delete-confirm")
                     .label(delete_confirm_label)
                     .variant(ButtonVariant::Destructive)
+                    .disabled(self.deleting_banner)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {

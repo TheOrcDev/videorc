@@ -103,6 +103,9 @@ pub struct ScenePage {
     /// first), and a reveal waiting for the section's next paint.
     background_focus: FocusHandle,
     background_reveal: Rc<Cell<bool>>,
+    background_focus_pending: bool,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
     model: SceneModel,
     /// The scene dialogs, shared with the Studio's Scenes section.
     dialogs: Entity<SceneDialogs>,
@@ -172,6 +175,9 @@ impl ScenePage {
         let add_app_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(model::copy::SEARCH_OPEN_APPS));
         cx.observe(&add_app_search, |_, _, cx| cx.notify()).detach();
+        #[cfg(debug_assertions)]
+        let mut editor_state = EditorState::default();
+        #[cfg(not(debug_assertions))]
         let editor_state = EditorState::default();
         let editor = EditorModel::of(
             &studio.watch().borrow(),
@@ -205,6 +211,36 @@ impl ScenePage {
         })
         .detach();
 
+        #[cfg(debug_assertions)]
+        {
+            let smoke_studio = studio.clone();
+            cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
+                while seeds.changed().await.is_ok() {
+                    let seed = seeds.borrow_and_update().clone();
+                    if this
+                        .update(cx, |page, cx| {
+                            page.smoke_scene_banners_seed = seed.clone();
+                            page.editor_state.smoke_seed = seed;
+                            if page.editor_state.smoke_seed.is_none() {
+                                page.editor_state.smoke_screen_transform = None;
+                            }
+                            page.refresh_editor(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_scene_banners_parity_now();
+        #[cfg(debug_assertions)]
+        {
+            editor_state.smoke_seed = initial_smoke_seed.clone();
+        }
         let mut page = Self {
             studio,
             runtime,
@@ -215,8 +251,11 @@ impl ScenePage {
             user_data_dir,
             avatar_picture: None,
             scroll: ScrollHandle::new(),
-            background_focus: cx.focus_handle(),
+            background_focus: cx.focus_handle().tab_stop(true),
             background_reveal: Rc::new(Cell::new(false)),
+            background_focus_pending: false,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_seed: initial_smoke_seed,
             model,
             dialogs,
             hotkeys,
@@ -375,6 +414,13 @@ impl ScenePage {
 
 impl Render for ScenePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.background_focus_pending {
+            self.background_focus_pending = false;
+            let focus = self.background_focus.clone();
+            window.defer(cx, move |window, cx| {
+                window.focus(&focus, cx);
+            });
+        }
         // The inspector waits while a stage gesture runs.
         let dragging = self.stage.phase() == stage::StagePhase::Dragging;
         if dragging != self.editor_state.stage_dragging {

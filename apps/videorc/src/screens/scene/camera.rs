@@ -6,7 +6,10 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, KeyDownEvent, SharedString, Window, div, point, prelude::*, px};
+use gpui::{
+    AnyElement, Context, KeyDownEvent, Role, SharedString, Toggled, Window, div, point, prelude::*,
+    px,
+};
 use serde_json::json;
 use videorc_app_core::editor::inspector::{
     InspectorSelection, InspectorView, camera_settings_defaults, camera_shape_patch,
@@ -16,9 +19,10 @@ use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::camera_background_art::{Art, choice_art};
 use videorc_app_core::studio::camera_background_view::{
     BLUR_STRENGTH_LABEL, BackgroundSectionView, CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY,
-    CHOOSE_IMAGE_LABEL, CHOOSE_IMAGE_TITLE, Choice, ChoiceId, DONE_LABEL, KEY_EDGES,
-    OPEN_IMAGES_LABEL, background_for_choice, key_edges_of, key_edges_set,
+    CHOOSE_IMAGE_LABEL, CHOOSE_IMAGE_TITLE, Choice, ChoiceId, ChoicesInput, DONE_LABEL, KEY_EDGES,
+    OPEN_IMAGES_LABEL, background_for_choice, bundled_images, choices, key_edges_of, key_edges_set,
 };
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::chrome::focus_ring;
 use videorc_kit::dialog::{Dialog, DialogSize};
@@ -36,7 +40,7 @@ use videorc_protocol::SceneSourceKind;
 
 use super::controls::{Field, Knob};
 use super::editor::copy;
-use super::inspector::{adjust_icon, meta_line};
+use super::inspector::{adjust_icon, meta_line, meta_line_id};
 use super::model::copy as list_copy;
 use super::{SceneNavigate, ScenePage};
 use crate::screens::studio::background::{image_tiles, tile_card, tile_label};
@@ -63,6 +67,7 @@ struct Tile {
     label: SharedString,
     selected: bool,
     disabled: bool,
+    disabled_reason: Option<SharedString>,
     /// Its picture (the Orc over the pick's layer); none for Choose image…,
     /// which shows the image icon.
     art: Option<Art>,
@@ -169,7 +174,7 @@ impl ScenePage {
 
         // P574–P585.
         if let Some(background) = self.editor.background.clone() {
-            sections.push(self.background_section(&background, t, cx));
+            sections.push(self.background_section(&background, t, window, cx));
         }
 
         // P557–P566: Placement.
@@ -179,7 +184,7 @@ impl ScenePage {
                 .title(copy::PLACEMENT)
                 .heading_level(3);
             if let Some(description) = placement.description.clone() {
-                section = section.description(description);
+                section = section.description_text(description);
             }
             if let Some(split) = rows.split {
                 section = section.child(self.camera_row(
@@ -287,7 +292,7 @@ impl ScenePage {
                 .title(copy::LENS)
                 .heading_level(3);
             if let Some(description) = lens.description {
-                section = section.description(description);
+                section = section.description_text(description);
             }
             if let Some(fit) = lens.fit {
                 section = section.child(self.camera_row(
@@ -328,7 +333,7 @@ impl ScenePage {
                 PanelSection::new("scene-camera-look")
                     .title(copy::CAMERA_LOOK)
                     .heading_level(3)
-                    .description(copy::CAMERA_LOOK_DESCRIPTION)
+                    .description_text(copy::CAMERA_LOOK_DESCRIPTION)
                     .action(
                         Button::new("scene-camera-look-reset")
                             .label(copy::RESET)
@@ -338,27 +343,13 @@ impl ScenePage {
                             .disabled(!lens.look_reset_enabled)
                             .on_click(cx.listener(|this, _, _, cx| this.reset_camera_look(cx))),
                     )
-                    .child(self.knob_row(
-                        Knob::Brightness,
-                        copy::BRIGHTNESS,
-                        disabled,
-                        lens.look_reason,
-                        cx,
-                    ))
-                    .child(self.knob_row(
-                        Knob::Contrast,
-                        copy::CONTRAST,
-                        disabled,
-                        lens.look_reason,
-                        cx,
-                    ))
-                    .child(self.knob_row(
-                        Knob::Saturation,
-                        copy::SATURATION,
-                        disabled,
-                        lens.look_reason,
-                        cx,
-                    ))
+                    .child(self.knob_row(Knob::Brightness, copy::BRIGHTNESS, disabled, None, cx))
+                    .child(self.knob_row(Knob::Contrast, copy::CONTRAST, disabled, None, cx))
+                    .child(self.knob_row(Knob::Saturation, copy::SATURATION, disabled, None, cx))
+                    .children(
+                        lens.look_reason
+                            .map(|reason| meta_line_id("scene-camera-look-reason", reason, t)),
+                    )
                     .into_any_element(),
             );
         }
@@ -366,14 +357,14 @@ impl ScenePage {
     }
 
     /// One background tile (`camera-background-tiles.tsx`): the kit's
-    /// `MediaCard` with the Orc art and its name under it, as the Studio
-    /// popover draws them (`tile_card`, `tile_label`).
-    // TODO(kit): radio semantics and the roving focus of the tiles (Arrow
-    // keys).
+    /// `MediaCard` with the Orc art and its name under it, exposed to
+    /// AccessKit as a radio tile (or button for Choose image…) and reachable
+    /// by Tab, Arrow keys, Enter and Space.
     fn background_tile(
         &self,
         tile: Tile,
         t: &Theme,
+        window: &mut Window,
         on_pick: impl Fn(&mut ScenePage, &mut Window, &mut Context<ScenePage>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -382,54 +373,111 @@ impl ScenePage {
             label,
             selected,
             disabled,
+            disabled_reason,
             art,
             focus,
         } = tile;
         let choose = art.is_none();
         let ring = focus_ring(t);
-        let mut picture = div()
+        let focus_handle = if focus {
+            self.background_focus.clone()
+        } else {
+            let focus_id = SharedString::from(format!("{id}-focus"));
+            window
+                .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+                .read(cx)
+                .clone()
+        };
+        let focused = !disabled && focus_handle.is_focused(window);
+        let picture = div()
             .id(SharedString::from(format!("{id}-picture")))
             .w_full()
-            .rounded(px(radius::ROW));
-        if focus {
-            picture = picture
-                .track_focus(&self.background_focus)
-                .focus(move |style| style.shadow(vec![ring]));
-        }
+            .rounded(px(radius::ROW))
+            .when(focused, move |style| style.shadow(vec![ring]))
+            .child(tile_card(
+                SharedString::from(format!("{id}-card")),
+                art.as_ref(),
+                selected,
+                disabled,
+                id.clone(),
+                t,
+            ));
         let mut tile = div()
             .id(id.clone())
+            .role(if choose {
+                Role::Button
+            } else {
+                Role::RadioButton
+            })
+            .aria_label(label.clone())
+            .when(!choose, |el| {
+                el.aria_toggled(if selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            })
+            .when_some(disabled_reason, |el, reason| el.aria_description(reason))
             .group(id.clone())
             .flex()
             .flex_col()
             .gap(px(4.))
             .min_w_0()
-            .child(picture.child(tile_card(
-                SharedString::from(format!("{id}-card")),
-                art.as_ref(),
-                selected,
-                disabled,
-                id,
-                t,
-            )))
+            .rounded(px(radius::ROW))
+            .child(picture)
             .child(tile_label(label, selected, disabled, choose, t));
         if !disabled {
             let on_pick = Rc::new(on_pick);
             let on_key = on_pick.clone();
             tile = tile
+                .track_focus(&focus_handle)
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| on_pick(this, window, cx)))
-                // The focused tile picks with Return or Space, as a radio.
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
-                    if focus
-                        && event.keystroke.modifiers.number_of_modifiers() == 0
-                        && (key == "enter" || key == "space")
-                    {
+                    if event.keystroke.modifiers.number_of_modifiers() != 0 {
+                        return;
+                    }
+                    if key == "enter" || key == "space" {
                         cx.stop_propagation();
                         on_key(this, window, cx);
+                    } else if !choose
+                        && (key == "left" || key == "up" || key == "right" || key == "down")
+                    {
+                        let step: isize = if key == "left" || key == "up" { -1 } else { 1 };
+                        this.step_background_choice(step, cx);
+                        window.focus(&this.background_focus, cx);
+                        cx.stop_propagation();
                     }
                 }));
         }
         tile.into_any_element()
+    }
+
+    /// Moves the active background choice by `step` across enabled choices
+    /// for Arrow-key radio navigation.
+    fn step_background_choice(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.editor.background.as_ref() else {
+            return;
+        };
+        let enabled: Vec<ChoiceId> = view
+            .tiles
+            .iter()
+            .filter(|choice| choice.disabled_reason.is_none())
+            .map(|choice| choice.id.clone())
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = view
+            .selected
+            .as_ref()
+            .and_then(|sel| enabled.iter().position(|id| id == sel))
+            .unwrap_or(0);
+        let len = enabled.len() as isize;
+        let next = ((current as isize + step).rem_euclid(len)) as usize;
+        let pick = enabled[next].clone();
+        self.choose_background(&pick, cx);
     }
 
     /// P574–P585: the camera's Background.
@@ -437,6 +485,7 @@ impl ScenePage {
         &self,
         view: &BackgroundSectionView,
         t: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Off, the blurs and the pictures; Choose image…; the screens.
@@ -444,7 +493,13 @@ impl ScenePage {
             .tiles
             .iter()
             .partition(|choice| matches!(choice.id, ChoiceId::Green | ChoiceId::Blue));
-        let mut grid = div().grid().grid_cols(4).gap(px(6.));
+        let mut grid = div()
+            .id("scene-background-tiles")
+            .role(Role::RadioGroup)
+            .aria_label(view.label)
+            .grid()
+            .grid_cols(4)
+            .gap(px(6.));
         // The pick that takes focus: the chosen tile, else the first one
         // that can be chosen (`[role="radio"][tabindex="0"]`).
         let focus_id = view
@@ -463,7 +518,10 @@ impl ScenePage {
                     .find(|choice| choice.disabled_reason.is_none())
                     .map(|choice| choice.id.clone())
             });
-        let tile = |page: &ScenePage, choice: &Choice, cx: &mut Context<ScenePage>| {
+        let tile = |page: &ScenePage,
+                    choice: &Choice,
+                    window: &mut Window,
+                    cx: &mut Context<ScenePage>| {
             let id = choice.id.clone();
             page.background_tile(
                 Tile {
@@ -471,16 +529,18 @@ impl ScenePage {
                     label: SharedString::from(choice.label.clone()),
                     selected: view.selected.as_ref() == Some(&choice.id),
                     disabled: choice.disabled_reason.is_some(),
+                    disabled_reason: choice.disabled_reason.map(SharedString::from),
                     art: Some(choice_art(&choice.id, choice.picture.as_deref())),
                     focus: focus_id.as_ref() == Some(&choice.id),
                 },
                 t,
+                window,
                 move |page, _, cx| page.choose_background(&id, cx),
                 cx,
             )
         };
         for choice in others {
-            grid = grid.child(tile(self, choice, cx));
+            grid = grid.child(tile(self, choice, window, cx));
         }
         // P578: Choose image… opens Choose an image (P586).
         if view.choose_image {
@@ -490,10 +550,12 @@ impl ScenePage {
                     label: SharedString::from(CHOOSE_IMAGE_LABEL),
                     selected: false,
                     disabled: false,
+                    disabled_reason: None,
                     art: None,
                     focus: false,
                 },
                 t,
+                window,
                 |page, window, cx| {
                     page.controls.choose_image.open(window, cx);
                     cx.notify();
@@ -502,15 +564,18 @@ impl ScenePage {
             ));
         }
         for choice in screens {
-            grid = grid.child(tile(self, choice, cx));
+            grid = grid.child(tile(self, choice, window, cx));
         }
 
         let mut section = PanelSection::new("scene-camera-background")
             .title(view.label)
             .heading_level(3)
-            .description(view.description)
+            .description_text(view.description)
             .child(grid)
-            .children(view.reason.map(|reason| meta_line(reason, t)));
+            .children(
+                view.reason
+                    .map(|reason| meta_line_id("scene-background-reason", reason, t)),
+            );
 
         // P581: Blur strength, its marks under the track.
         if view.blur_pct.is_some() {
@@ -562,7 +627,11 @@ impl ScenePage {
         }
 
         // P585: the hint.
-        let section = section.children(view.hint.clone().map(|hint| meta_line(hint, t)));
+        let section = section.children(
+            view.hint
+                .clone()
+                .map(|hint| meta_line_id("scene-background-hint", hint, t)),
+        );
         div()
             .relative()
             .child(section)
@@ -589,6 +658,7 @@ impl ScenePage {
         self.editor_state.selection = Some(InspectorSelection::Source(camera));
         self.update_editor(&snapshot, cx);
         self.background_reveal.set(true);
+        self.background_focus_pending = true;
         window.focus(&self.background_focus, cx);
         cx.notify();
     }
@@ -654,21 +724,35 @@ impl ScenePage {
             return div().into_any_element();
         }
         let t = theme::resolve(None, window, cx);
-        let (images, selected): (Vec<Choice>, Option<ChoiceId>) = self
+        let selected = self
             .editor
             .background
             .as_ref()
-            .map(|view| {
-                (
-                    view.tiles
-                        .iter()
-                        .filter(|choice| matches!(choice.id, ChoiceId::Image(_)))
-                        .cloned()
-                        .collect(),
-                    view.selected.clone(),
-                )
+            .and_then(|view| view.selected.clone());
+        #[cfg(debug_assertions)]
+        let empty_for_smoke = self
+            .smoke_scene_banners_seed
+            .as_ref()
+            .and_then(|seed| seed.choose_image_empty)
+            == Some(true);
+        #[cfg(not(debug_assertions))]
+        let empty_for_smoke = false;
+        let images: Vec<Choice> = if empty_for_smoke {
+            Vec::new()
+        } else {
+            let catalog = bundled_images(&videorc_app_core::bundled::current().backgrounds);
+            let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
+            choices(&ChoicesInput {
+                images: &catalog,
+                camera_selected: self.editor.camera_id.is_some(),
+                room_open,
+                platform: self.model.platform,
+                image_limit: None,
             })
-            .unwrap_or_default();
+            .into_iter()
+            .filter(|choice| matches!(choice.id, ChoiceId::Image(_)))
+            .collect()
+        };
         let body: AnyElement = if images.is_empty() {
             Empty::new()
                 .description(CHOOSE_IMAGE_EMPTY)

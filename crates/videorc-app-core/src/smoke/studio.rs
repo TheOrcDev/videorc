@@ -114,6 +114,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-library-cloud-parity-seed",
     #[cfg(debug_assertions)]
     "studio-avatar-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1595,6 +1597,23 @@ impl StudioSmoke {
             "hasCreator": has_creator,
         }))
     }
+
+    /// Debug-only smoke seam (`studio-scene-banners-parity-seed`): seeds or
+    /// clears Scene inspector, Camera Background, Overlay inspector, and
+    /// Banners/Images edge states (`P543`-`P615`).
+    #[cfg(debug_assertions)]
+    fn scene_banners_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::SmokeSceneBannersParitySeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-scene-banners-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        self.studio.seed_scene_banners_parity_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1836,6 +1855,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-library-cloud-parity-seed" => self.library_cloud_parity_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-avatar-parity-seed" => self.avatar_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-scene-banners-parity-seed" => self.scene_banners_parity_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })
