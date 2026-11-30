@@ -6748,6 +6748,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "resource.admin.resolve_session_path"
         | "resource.admin.resolve_screen_path"
         | "resource.admin.resolve_background_path"
+        | "resource.admin.resolve_output_directory"
         | "resource.admin.resolve_cloud_download_path"
         | "health.ping"
         | "youtube.quota.status"
@@ -10974,14 +10975,26 @@ async fn import_scheduled_thumbnail(
 
 /// Plan 260 S1.5b: copy into the managed folder and write the Assets tile,
 /// then register the copy as a scene background.
-async fn import_background(
+pub(crate) async fn import_background(
     state: &AppState,
     params: thumbnails::ImportImageParams,
 ) -> Result<thumbnails::BackgroundImport> {
-    let directory = thumbnails::configured_dir(thumbnails::BACKGROUND_IMPORT_DIR_ENV)?;
+    import_background_into_dir(state, &params.path, None).await
+}
+
+pub(crate) async fn import_background_into_dir(
+    state: &AppState,
+    source_path: &str,
+    directory_override: Option<&std::path::Path>,
+) -> Result<thumbnails::BackgroundImport> {
+    let directory = match directory_override {
+        Some(dir) => dir.to_path_buf(),
+        None => thumbnails::configured_dir(thumbnails::BACKGROUND_IMPORT_DIR_ENV)?,
+    };
     let asset_directory = directory.clone();
+    let owned_source = source_path.to_string();
     let imported = tokio::task::spawn_blocking(move || {
-        thumbnails::import_background(std::path::Path::new(&params.path), &asset_directory)
+        thumbnails::import_background(std::path::Path::new(&owned_source), &asset_directory)
     })
     .await
     .map_err(|error| anyhow::anyhow!("Background import worker failed: {error}"))??;
@@ -11759,6 +11772,32 @@ async fn handle_text_message_with_role(
                     "managed-background-path-missing",
                     error.to_string(),
                 ),
+            }
+        }
+        "resource.admin.resolve_output_directory" => {
+            let handle_id = command
+                .params
+                .get("directoryHandleId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            match state.database.resolve_output_directory(handle_id) {
+                Ok(resolved) => ServerResponse::ok(
+                    command.id,
+                    serde_json::json!({
+                        "path": resolved.path,
+                        "displayName": resolved.display_name,
+                    }),
+                ),
+                Err(error @ storage::OutputDirectoryResolveError::Unavailable { .. }) => {
+                    ServerResponse::error(
+                        command.id,
+                        "output-directory-unavailable",
+                        error.to_string(),
+                    )
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "output-directory-invalid", error.to_string())
+                }
             }
         }
         "health.ping" => {
@@ -16407,7 +16446,7 @@ async fn handle_text_message_with_role(
         }
         "obs.discover" => ServerResponse::ok(command.id, obs_import::discover_for_rpc().await),
         "obs.read" => match serde_json::from_value::<obs_import::ObsReadParams>(command.params) {
-            Ok(params) => match obs_import::read_setup_for_rpc(params).await {
+            Ok(params) => match obs_import::read_setup_for_rpc(state, params).await {
                 Ok(setup) => ServerResponse::ok(command.id, setup),
                 Err(error) => ServerResponse::error(command.id, "obs-read-failed", error),
             },

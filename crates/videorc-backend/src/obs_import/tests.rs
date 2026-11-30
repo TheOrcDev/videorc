@@ -605,3 +605,151 @@ fn windows_profile_junctions_that_escape_the_obs_root_are_not_discovered() {
     );
     assert_eq!(read_obs_stream_key("Linked Profile", &root), None);
 }
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([24, 120, 210, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn prepare_setup_for_renderer_imports_images_authorizes_folder_and_strips_raw_paths() {
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let state = crate::state::AppState::new(
+        "test-token".to_string(),
+        0,
+        events,
+        crate::storage::Database::open_in_memory_for_tests(),
+    );
+
+    let temp = TestTempDir::new("obs-prepare-renderer");
+    let rec_dir = temp.join("Recordings");
+    let bg_dir = temp.join("managed-backgrounds");
+    fs::create_dir_all(&rec_dir).unwrap();
+    fs::create_dir_all(&bg_dir).unwrap();
+
+    let good_png = temp.join("Studio Backdrop.png");
+    fs::write(&good_png, tiny_png_bytes()).unwrap();
+    let missing_png = temp.join("Missing.png");
+    let unsupported = temp.join("Unsupported.bmp");
+    fs::write(&unsupported, b"not-a-supported-ext").unwrap();
+
+    let mut good_source = ObsSource::new(
+        "Backdrop".into(),
+        ObsSourceKind::Image,
+        "image_source".into(),
+    );
+    good_source.file_path = Some(good_png.to_string_lossy().into_owned());
+    let mut missing_source =
+        ObsSource::new("Gone".into(), ObsSourceKind::Image, "image_source".into());
+    missing_source.file_path = Some(missing_png.to_string_lossy().into_owned());
+    let mut bad_ext_source =
+        ObsSource::new("Bmp".into(), ObsSourceKind::Image, "image_source".into());
+    bad_ext_source.file_path = Some(unsupported.to_string_lossy().into_owned());
+
+    let mut setup = ObsSetup {
+        collection_name: "Test".into(),
+        canvas_width: 1920.0,
+        canvas_height: 1080.0,
+        output_width: 1920.0,
+        output_height: 1080.0,
+        fps: 60,
+        recording_path: Some(rec_dir.to_string_lossy().into_owned()),
+        recording_directory: None,
+        sources: vec![good_source, missing_source, bad_ext_source],
+        scenes: Vec::new(),
+        global_mic_device_name: None,
+        has_desktop_audio: false,
+        service: None,
+    };
+
+    prepare_setup_for_renderer(&state, &mut setup, Some(&bg_dir)).await;
+
+    assert!(setup.recording_path.is_none());
+    let dir = setup
+        .recording_directory
+        .as_ref()
+        .expect("real recording folder is authorized");
+    assert_eq!(dir.display_name, "Recordings");
+    assert_eq!(
+        dir.kind,
+        crate::resource_authority::ResourceCapabilityKind::OutputDirectory
+    );
+    assert!(dir.directory_handle_id.starts_with("backend-directory:"));
+    let expected_rec_dir = crate::resource_authority::canonicalize_resource_path(
+        rec_dir.to_str().unwrap(),
+        crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+    )
+    .unwrap();
+    let resolved = state
+        .database
+        .resolve_output_directory(&dir.directory_handle_id)
+        .unwrap();
+    assert_eq!(resolved.path, expected_rec_dir.to_string_lossy());
+    let consumed = state
+        .resource_authority
+        .consume(
+            &dir.capability_id,
+            crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+        )
+        .unwrap();
+    assert_eq!(consumed, expected_rec_dir);
+
+    assert!(
+        setup
+            .sources
+            .iter()
+            .all(|source| source.file_path.is_none())
+    );
+    let managed = setup.sources[0]
+        .managed_background
+        .as_ref()
+        .expect("supported image source is imported");
+    assert_eq!(managed.name, "Studio Backdrop");
+    assert_eq!(managed.file_name, "Studio Backdrop.png");
+    assert!(
+        managed
+            .asset_path
+            .starts_with("videorc-asset://background/")
+    );
+    assert!(
+        managed
+            .thumbnail_path
+            .starts_with("videorc-asset://background/")
+    );
+    assert!(
+        state
+            .resource_authority
+            .resolve_managed_background(&managed.id)
+            .is_ok()
+    );
+
+    assert!(setup.sources[1].managed_background.is_none());
+    assert!(setup.sources[2].managed_background.is_none());
+
+    // A stale OBS recording folder is stripped cleanly without failing the read.
+    let mut stale = ObsSetup {
+        collection_name: "Stale".into(),
+        canvas_width: 1920.0,
+        canvas_height: 1080.0,
+        output_width: 1920.0,
+        output_height: 1080.0,
+        fps: 30,
+        recording_path: Some(temp.join("DoesNotExist").to_string_lossy().into_owned()),
+        recording_directory: None,
+        sources: Vec::new(),
+        scenes: Vec::new(),
+        global_mic_device_name: None,
+        has_desktop_audio: false,
+        service: None,
+    };
+    prepare_setup_for_renderer(&state, &mut stale, Some(&bg_dir)).await;
+    assert!(stale.recording_path.is_none());
+    assert!(stale.recording_directory.is_none());
+}

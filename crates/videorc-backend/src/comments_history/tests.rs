@@ -194,3 +194,22 @@ fn the_cache_holds_eight_sessions_and_two_thousand_messages_in_all() {
     assert!(bytes <= MAX_BYTES);
     assert!(cache.get("full").is_some());
 }
+
+#[test]
+fn reading_a_session_refreshes_its_lru_position() {
+    let database = Database::open_in_memory_for_tests();
+    let cache = CommentsHistoryCache::default();
+    for index in 0..MAX_SESSIONS {
+        let session_id = format!("session-{index}");
+        seed(&database, &session_id, 1);
+        history(&cache, &database, &session_id, false).unwrap();
+    }
+    // Reading session-0 refreshes it to most-recently-used so session-1 evicts next.
+    assert!(history(&cache, &database, "session-0", false).is_ok());
+    seed(&database, "session-next", 1);
+    history(&cache, &database, "session-next", false).unwrap();
+
+    assert!(cache.get("session-0").is_some());
+    assert!(cache.get("session-1").is_none());
+    assert!(cache.get("session-next").is_some());
+}
