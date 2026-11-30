@@ -1,5 +1,7 @@
 //! Schedule / Edit dialog (`ScheduleStreamDialog`, P860–P876).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::livestream::scheduled::{self, Event, Requested};
 use videorc_app_core::livestream::scheduled_copy as copy;
@@ -15,6 +17,50 @@ use videorc_kit::tokens::text;
 
 use super::DestinationsPanel;
 use crate::screens::dialogs::after_open_change;
+
+/// Each submit's token, unique for the process: a finished save answers only
+/// the editor still waiting on that token, even after the same event was
+/// closed and opened again.
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(1);
+
+/// What a finished submit does to the dialog.
+#[derive(Debug, PartialEq)]
+enum SubmitOutcome {
+    /// Its dialog closed, or a newer submit or dialog took its place.
+    Stale,
+    /// Saved and scheduled: the dialog closes.
+    Saved,
+    /// The form's sentence, and the event's revision and published state as
+    /// the backend now holds them, when it could be read back.
+    Failed {
+        message: String,
+        saved: Option<(u64, bool)>,
+    },
+}
+
+/// A submit's answer: the form's sentence and, when it could be read back,
+/// the event's revision and published state.
+type SubmitResult = Result<(), (String, Option<(u64, bool)>)>;
+
+/// `waiting`: the token the open editor waits on, if any. `result`'s outer
+/// `Err` is a job the runtime lost (the backend went away).
+fn submit_outcome(
+    waiting: Option<u64>,
+    token: u64,
+    result: Result<SubmitResult, ()>,
+) -> SubmitOutcome {
+    if waiting != Some(token) {
+        return SubmitOutcome::Stale;
+    }
+    match result {
+        Ok(Ok(())) => SubmitOutcome::Saved,
+        Ok(Err((message, saved))) => SubmitOutcome::Failed { message, saved },
+        Err(()) => SubmitOutcome::Failed {
+            message: copy::RECONNECTING.to_string(),
+            saved: None,
+        },
+    }
+}
 
 /// `BroadcastInfoFields`' privacy choices, in Electron's order.
 const PRIVACY_ITEMS: [(&str, &str); 3] = [
@@ -61,6 +107,8 @@ pub(super) struct ScheduleEditor {
     pub start: Entity<InputState>,
     pub dialog: DialogHandle,
     pub saving: bool,
+    /// The submit this editor waits on ([`SUBMISSIONS`]).
+    pub submission: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -140,6 +188,7 @@ impl DestinationsPanel {
             start,
             dialog,
             saving: false,
+            submission: None,
             error: None,
         });
         cx.notify();
@@ -413,7 +462,7 @@ impl DestinationsPanel {
             made_for_kids: editor.made_for_kids.unwrap_or(false),
             ..editor.metadata.clone()
         };
-        let submitted_event_id = editor.event_id.clone();
+        let token = SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
         let submission = ScheduleSubmission {
             provider: editor.provider.clone(),
             account_id: editor.account_id.clone(),
@@ -423,6 +472,7 @@ impl DestinationsPanel {
             metadata,
         };
         editor.saving = true;
+        editor.submission = Some(token);
         editor.error = None;
         cx.notify();
         let studio = self.studio.clone();
@@ -433,7 +483,13 @@ impl DestinationsPanel {
                 // revision and, once published, updates it.
                 Err(failure) => {
                     let latest = studio.scheduled_event(&failure.event_id).await.ok();
-                    Err((failure.message, latest))
+                    let saved = latest.map(|event| {
+                        (
+                            event.revision.as_u64().unwrap_or(0),
+                            event.provider_event_id.is_some(),
+                        )
+                    });
+                    Err((failure.message, saved))
                 }
             }
         });
@@ -442,30 +498,21 @@ impl DestinationsPanel {
             let _ = this.update(cx, |this, cx| {
                 // Escape, the backdrop and the close button still dismiss the
                 // dialog during a save: a result belongs only to the editor
-                // still saving its event, never to one opened since.
-                let still_saving = this
-                    .schedule
-                    .as_ref()
-                    .is_some_and(|editor| editor.saving && editor.event_id == submitted_event_id);
-                if !still_saving {
-                    return;
-                }
-                match result {
-                    Ok(Ok(())) => this.schedule = None,
-                    Ok(Err((message, latest))) => {
+                // still waiting on its submit, never to one opened since,
+                // even for the same event.
+                let waiting = this.schedule.as_ref().and_then(|editor| editor.submission);
+                match submit_outcome(waiting, token, result.map_err(|_| ())) {
+                    SubmitOutcome::Stale => return,
+                    SubmitOutcome::Saved => this.schedule = None,
+                    SubmitOutcome::Failed { message, saved } => {
                         if let Some(editor) = this.schedule.as_mut() {
                             editor.saving = false;
+                            editor.submission = None;
                             editor.error = Some(message);
-                            if let Some(latest) = latest {
-                                editor.revision = latest.revision.as_u64().unwrap_or(0);
-                                editor.published = latest.provider_event_id.is_some();
+                            if let Some((revision, published)) = saved {
+                                editor.revision = revision;
+                                editor.published = published;
                             }
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(editor) = this.schedule.as_mut() {
-                            editor.saving = false;
-                            editor.error = Some(copy::RECONNECTING.to_string());
                         }
                     }
                 }
@@ -473,5 +520,49 @@ impl DestinationsPanel {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_submit_answers_only_the_editor_waiting_on_it() {
+        // The same event closed and opened again, and submitted again while
+        // the first save finished: the old success and the old failure both
+        // leave the newer editor alone.
+        assert_eq!(submit_outcome(Some(8), 7, Ok(Ok(()))), SubmitOutcome::Stale);
+        assert_eq!(
+            submit_outcome(
+                Some(8),
+                7,
+                Ok(Err(("Couldn't save.".into(), Some((3, true)))))
+            ),
+            SubmitOutcome::Stale
+        );
+        // Dismissed, or opened again without a submit yet.
+        assert_eq!(submit_outcome(None, 7, Ok(Ok(()))), SubmitOutcome::Stale);
+        assert_eq!(submit_outcome(None, 7, Err(())), SubmitOutcome::Stale);
+
+        assert_eq!(submit_outcome(Some(7), 7, Ok(Ok(()))), SubmitOutcome::Saved);
+        assert_eq!(
+            submit_outcome(
+                Some(7),
+                7,
+                Ok(Err(("Couldn't save.".into(), Some((3, true)))))
+            ),
+            SubmitOutcome::Failed {
+                message: "Couldn't save.".into(),
+                saved: Some((3, true)),
+            }
+        );
+        assert_eq!(
+            submit_outcome(Some(7), 7, Err(())),
+            SubmitOutcome::Failed {
+                message: copy::RECONNECTING.to_string(),
+                saved: None,
+            }
+        );
     }
 }
