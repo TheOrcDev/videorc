@@ -883,6 +883,10 @@ impl<B: StudioBackend> Studio<B> {
     /// `clipAvailable`).
     pub fn clip_available_now(&self) -> bool {
         let guard = self.lock();
+        #[cfg(debug_assertions)]
+        if let Some(available) = guard.smoke_clip_available_override {
+            return available;
+        }
         clips::clip_has_target(
             guard.clips.ring.replay().state,
             &guard.session.status().state,

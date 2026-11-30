@@ -1,10 +1,14 @@
-//! The status bar (P1007–P1022): hints, Keep on top, Hide from stream, and
-//! the remaining window actions as shells (Clip, Clear, Commands, Preview,
-//! Highlight position, Banners, Sounds, Hide screen, More).
+//! The status bar (P1007-P1022): per-platform chat state, Hidden from your
+//! stream footer, clickable shortcut hints, Hide screen, Keep on top, Hide
+//! from stream, Highlight position, Clip 30 s / 1 min, Banners, Sounds, Clear,
+//! Commands, Open Preview, notification bell, and Narrow (<640 px) More menu.
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, ClickEvent, IntoElement, Window, div, prelude::*};
+use gpui::{
+    Anchor, AnyElement, App, ClickEvent, FontWeight, IntoElement, Role, SharedString, Window, div,
+    prelude::*, px,
+};
 use videorc_app_core::chat::model::LiveChatProviderState;
 use videorc_app_core::chat::view::platform_label;
 use videorc_app_core::desktop::capture_protection::HideMethod;
@@ -17,8 +21,10 @@ use videorc_app_core::studio::clips::clip_length_label;
 use videorc_app_core::studio::sources::copy::{HIDE_SCREEN, SHOW_SCREEN};
 use videorc_kit::{
     button::{Button, ButtonSize, ButtonVariant},
-    dropdown_menu::{DropdownMenu, Menu, MenuItem},
+    dropdown_menu::{DropdownMenu, Menu, MenuItem, MenuShortcut},
+    hover_card::HoverCard,
     icon::{IconName, icon},
+    label::static_text_with_id,
     pin_window_button::PinWindowButton,
     platform_glyph::PlatformMark,
     shortcut_keys::ShortcutKeys,
@@ -34,12 +40,14 @@ use super::layout::{Tier, full_labels, wide_labels};
 type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 type BannerAction = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 type SoundAction = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type AnchorAction = Rc<dyn Fn(super::chat::HighlightAnchor, &mut Window, &mut App)>;
 
 const CLEAR: &str = "Clear";
 const CLEAR_VIEW: &str = "Clear view";
 const BANNERS: &str = "Banners";
 const SOUNDS: &str = "Sounds";
 const COMMANDS: &str = "Commands";
+const CHAT_COMMANDS_LABEL: &str = "Chat commands…";
 const COMMANDS_HINT: &str = "Add or change the !commands viewers type";
 const CLEAR_HINT: &str = "Clear view (keeps Library history)";
 const BANNERS_HINT: &str = "Show or hide your banners (or type /banner)";
@@ -50,6 +58,7 @@ const IMPORT_BANNERS: &str = "Import banners in Images";
 const STOP_ALL_SOUNDS: &str = "Stop all sounds";
 const LOADING_SOUNDS: &str = "Loading sounds…";
 const IMPORT_SOUNDS: &str = "Import sounds in Sounds";
+const NOTIFICATIONS_LABEL: &str = "Notifications";
 
 /// One banner row for the Banners menu (id, name, shown).
 #[derive(Clone, Debug)]
@@ -77,6 +86,17 @@ fn action_icon(t: &Theme, name: IconName, on: bool) -> gpui::Svg {
         ACTION_ICON,
         hsla(if on { t.foreground } else { t.muted_foreground }),
     )
+}
+
+fn highlight_anchor_menu(anchor: super::chat::HighlightAnchor, on_anchor: AnchorAction) -> Menu {
+    let mut menu = Menu::new().label(SHOW_HIGHLIGHTS_IN);
+    for corner in super::chat::HighlightAnchor::ALL {
+        let on_anchor = on_anchor.clone();
+        menu = menu.radio(corner.label(), corner == anchor, move |window, app| {
+            on_anchor(corner, window, app)
+        });
+    }
+    menu
 }
 
 /// The status bar under the panes. The actions are Electron's
@@ -121,19 +141,37 @@ pub fn status_bar(
     } else {
         hide_from_stream_hint(hide_method == HideMethod::ContentProtection)
     };
-    let footer = if hidden && !unsupported {
+    let footer = if hidden && !unsupported && tier != Tier::Narrow {
         Some(HIDDEN_FROM_STREAM_FOOTER)
     } else {
         None
     };
     let mut bar = StatusBar::new();
-    // `StreamManagerStatusBar` leading (`chat-states`): each chat platform's
-    // mark and status dot, with its words when chat can't read and send.
-    if !providers.is_empty() {
-        bar = bar.leading(chat_states(providers));
-    }
-    if let Some(words) = footer {
-        bar = bar.leading(div().child(words));
+    // `StreamManagerStatusBar` leading (`chat-states` + `hiddenFooter`): one
+    // shrinking container so trailing status-bar actions are never pushed off
+    // the right edge when both chat states and the hidden footer are shown.
+    if !providers.is_empty() || footer.is_some() {
+        bar = bar.leading(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .overflow_hidden()
+                .when(!providers.is_empty(), |row| {
+                    row.child(chat_states(t, providers, tier))
+                })
+                .when_some(footer, |row, words| {
+                    row.child(
+                        div()
+                            .id("stream-manager-capture-hidden")
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(static_text_with_id("stream-manager-hidden-footer", words)),
+                    )
+                }),
+        );
     }
 
     let clip_short = format!("Clip {}", clip_length_label(30));
@@ -143,6 +181,7 @@ pub fn status_bar(
     let on_clear = Rc::new(on_clear);
     let on_clip = Rc::new(on_clip);
     let on_screen = Rc::new(on_screen);
+    let on_anchor: AnchorAction = Rc::new(on_anchor);
     let on_banner = Rc::new(on_banner);
     let on_banner_hide_all = Rc::new(on_banner_hide_all);
     let on_sound = Rc::new(on_sound);
@@ -160,26 +199,33 @@ pub fn status_bar(
     let screen_disabled = screen_blocked.is_some();
     let screen_hint = screen_blocked.unwrap_or(screen_hint);
 
-    bar = bar
-        .child(
-            StatusBarHint::new("search", "Search", ShortcutKeys::keystrokes("secondary-f"))
-                .on_click(|_, _, _| {}),
-        )
-        .child(
-            StatusBarHint::new("write", "Write", ShortcutKeys::keystrokes("secondary-l"))
-                .on_click(|_, _, _| {}),
-        )
-        .child(
-            StatusBarHint::new(
-                "sidekick",
-                "Sidekick",
-                ShortcutKeys::keystrokes("secondary-j"),
-            )
-            .on_click(|_, _, _| {}),
-        );
-
     if actions_wide {
         bar = bar
+            .child(
+                StatusBarHint::new("search", "Search", ShortcutKeys::keystrokes("secondary-f"))
+                    .show_label(wide)
+                    .on_click(|_, window, app| {
+                        window.dispatch_action(Box::new(super::window::SearchChat), app);
+                    }),
+            )
+            .child(
+                StatusBarHint::new("write", "Write", ShortcutKeys::keystrokes("secondary-l"))
+                    .show_label(wide)
+                    .on_click(|_, window, app| {
+                        window.dispatch_action(Box::new(super::window::WriteInChat), app);
+                    }),
+            )
+            .child(
+                StatusBarHint::new(
+                    "sidekick",
+                    "Sidekick",
+                    ShortcutKeys::keystrokes("secondary-j"),
+                )
+                .show_label(wide)
+                .on_click(|_, window, app| {
+                    window.dispatch_action(Box::new(super::window::ShowSidekick), app);
+                }),
+            )
             .child(
                 StatusBarAction::new("hide-screen", screen_label)
                     .icon(action_icon(t, IconName::EyeSlash, screen_hidden))
@@ -215,26 +261,15 @@ pub fn status_bar(
                     .on_click(move |ev, window, app| on_hide(!hidden, ev, window, app)),
             )
             .child(
-                DropdownMenu::new("highlight-position")
+                DropdownMenu::new("highlight-position-menu")
                     .trigger(
                         StatusBarAction::new("highlight-position", HIGHLIGHT_POSITION)
                             .icon(action_icon(t, IconName::FrameCorners, false))
                             .hint(format!("{HIGHLIGHT_POSITION}: {}", anchor.label())),
                     )
                     .menu({
-                        let on_anchor = std::rc::Rc::new(on_anchor);
-                        move |_, _| {
-                            let mut menu = Menu::new().label(SHOW_HIGHLIGHTS_IN);
-                            for corner in super::chat::HighlightAnchor::ALL {
-                                let on_anchor = on_anchor.clone();
-                                menu = menu.radio(
-                                    corner.label(),
-                                    corner == anchor,
-                                    move |window, app| on_anchor(corner, window, app),
-                                );
-                            }
-                            menu
-                        }
+                        let on_anchor = on_anchor.clone();
+                        move |_, _| highlight_anchor_menu(anchor, on_anchor.clone())
                     }),
             );
         // Electron draws Clip only while a clip can be saved (`onMarkClip`
@@ -265,7 +300,7 @@ pub fn status_bar(
         }
         bar = bar
             .child(
-                DropdownMenu::new("banners")
+                DropdownMenu::new("banners-menu")
                     .trigger(
                         StatusBarAction::new("banners", BANNERS)
                             .text(BANNERS)
@@ -281,7 +316,7 @@ pub fn status_bar(
                     }),
             )
             .child(
-                DropdownMenu::new("sounds")
+                DropdownMenu::new("sounds-menu")
                     .trigger(
                         StatusBarAction::new("sounds", SOUNDS)
                             .text(SOUNDS)
@@ -305,23 +340,28 @@ pub fn status_bar(
             );
         if labels {
             bar = bar.child(
-                StatusBarAction::new("chat-commands", "Chat commands…")
+                StatusBarAction::new("chat-commands", CHAT_COMMANDS_LABEL)
                     .icon(action_icon(t, IconName::ChatCircleText, false))
                     .when(wide, |action| action.text(COMMANDS))
                     .hint(COMMANDS_HINT)
-                    .on_click(|_, _, _| {}),
+                    .on_click(|_, _, app| {
+                        crate::app::shell::open_chat_commands_in_main(app);
+                    }),
             );
         }
         bar = bar.child(
             StatusBarAction::new("open-preview", preview)
                 .icon(action_icon(t, IconName::Eye, false))
                 .hint(open_preview())
-                .on_click(|_, _, _| {}),
+                .on_click(|_, _, app| {
+                    crate::app::shell::open_preview_in_main(app);
+                }),
         );
     } else {
         let clip_short_menu = format!("Clip {}", clip_length_label(30));
         let clip_long_menu = format!("Clip {}", clip_length_label(60));
         let preview_menu = open_preview();
+        let notices_for_menu = notices.clone();
         bar = bar
             .child(
                 PinWindowButton::new("keep-on-top")
@@ -346,7 +386,7 @@ pub fn status_bar(
                     .on_click(move |ev, window, app| on_hide(!hidden, ev, window, app)),
             )
             .child(
-                DropdownMenu::new("more-actions")
+                DropdownMenu::new("more-actions-menu")
                     .trigger(
                         Button::new("more-actions")
                             .icon(IconName::DotsThreeBold)
@@ -358,6 +398,7 @@ pub fn status_bar(
                         let clear = on_clear.clone();
                         let clip = on_clip.clone();
                         let screen = on_screen.clone();
+                        let on_anchor = on_anchor.clone();
                         let banners = banners.clone();
                         let on_banner = on_banner.clone();
                         let hide_all = on_banner_hide_all.clone();
@@ -371,7 +412,39 @@ pub fn status_bar(
                             let clip30 = clip.clone();
                             let clip60 = clip.clone();
                             let screen = screen.clone();
+                            let notices_menu = notices_for_menu.clone();
                             let mut menu = Menu::new()
+                                .item(
+                                    MenuItem::new("Search chat")
+                                        .shortcut(MenuShortcut::Keys("secondary-f"))
+                                        .on_select(|window, app| {
+                                            window.dispatch_action(
+                                                Box::new(super::window::SearchChat),
+                                                app,
+                                            );
+                                        }),
+                                )
+                                .item(
+                                    MenuItem::new("Write in chat")
+                                        .shortcut(MenuShortcut::Keys("secondary-l"))
+                                        .on_select(|window, app| {
+                                            window.dispatch_action(
+                                                Box::new(super::window::WriteInChat),
+                                                app,
+                                            );
+                                        }),
+                                )
+                                .item(
+                                    MenuItem::new("Sidekick")
+                                        .shortcut(MenuShortcut::Keys("secondary-j"))
+                                        .on_select(|window, app| {
+                                            window.dispatch_action(
+                                                Box::new(super::window::ShowSidekick),
+                                                app,
+                                            );
+                                        }),
+                                )
+                                .separator()
                                 .item(
                                     MenuItem::new(screen_item.clone())
                                         .disabled(screen_off)
@@ -379,7 +452,10 @@ pub fn status_bar(
                                             screen(!screen_hidden, window, app)
                                         }),
                                 )
-                                .item(MenuItem::new(HIGHLIGHT_POSITION).on_select(|_, _| {}));
+                                .submenu(
+                                    HIGHLIGHT_POSITION,
+                                    highlight_anchor_menu(anchor, on_anchor.clone()),
+                                );
                             if clip_available {
                                 menu = menu
                                     .item(
@@ -399,8 +475,19 @@ pub fn status_bar(
                                 format!("{SOUNDS}…"),
                                 sounds_menu(sounds.as_ref(), on_sound.clone(), stop_all.clone()),
                             )
-                            .item(MenuItem::new("Chat commands…").on_select(|_, _| {}))
-                            .item(MenuItem::new(preview_menu.clone()).on_select(|_, _| {}))
+                            .item(MenuItem::new(CHAT_COMMANDS_LABEL).on_select(|_, app| {
+                                crate::app::shell::open_chat_commands_in_main(app);
+                            }))
+                            .item(MenuItem::new(preview_menu.clone()).on_select(|_, app| {
+                                crate::app::shell::open_preview_in_main(app);
+                            }))
+                            .item(
+                                MenuItem::new(NOTIFICATIONS_LABEL)
+                                    .shortcut(MenuShortcut::Keys("secondary-shift-b"))
+                                    .on_select(move |_, app| {
+                                        notices_menu.update(app, |centre, cx| centre.toggle(cx));
+                                    }),
+                            )
                             .separator()
                             .item(
                                 MenuItem::new(CLEAR_VIEW)
@@ -425,7 +512,9 @@ fn banners_menu(
             menu = menu.item(MenuItem::new(LOADING_BANNERS).disabled(true));
         }
         Some(list) if list.is_empty() => {
-            menu = menu.item(MenuItem::new(IMPORT_BANNERS).disabled(true));
+            menu = menu.item(MenuItem::new(IMPORT_BANNERS).on_select(|_, app| {
+                app.dispatch_action(&crate::app::menus::ShowImages);
+            }));
         }
         Some(list) => {
             let any_shown = list.iter().any(|b| b.shown);
@@ -458,7 +547,9 @@ fn sounds_menu(
             menu = menu.item(MenuItem::new(LOADING_SOUNDS).disabled(true));
         }
         Some(list) if list.is_empty() => {
-            menu = menu.item(MenuItem::new(IMPORT_SOUNDS).disabled(true));
+            menu = menu.item(MenuItem::new(IMPORT_SOUNDS).on_select(|_, app| {
+                app.dispatch_action(&crate::app::menus::ShowSounds);
+            }));
         }
         Some(list) => {
             for sound in list {
@@ -510,39 +601,151 @@ fn provider_problem(provider: &LiveChatProviderState) -> Option<String> {
         .or_else(|| Some(provider.message.trim().to_string()).filter(|m| !m.is_empty()))
 }
 
+/// Summary and detail lines for a chat state button's accessible label and
+/// hover card (`providerCapabilityTitle`).
+fn provider_capability_lines(provider: &LiveChatProviderState) -> Vec<String> {
+    let platform = platform_label(&provider.platform);
+    let state = chat_state_label(provider);
+    let mut lines = vec![format!("{platform}: {state}")];
+    if let Some(problem) = provider_problem(provider) {
+        lines.push(problem);
+    } else if provider.write != "ready" {
+        lines.push("Read-only chat".into());
+    }
+    lines
+}
+
+/// Inline status words beside a provider's mark and dot.
+fn provider_inline_words(provider: &LiveChatProviderState, tier: Tier) -> Option<String> {
+    let tone = provider_tone(provider);
+    let label = provider_capability_label(provider);
+    if tier == Tier::Narrow {
+        return (tone != StatusTone::Good && !label.is_empty()).then_some(label);
+    }
+    provider_problem(provider).or_else(|| {
+        (!label.is_empty()).then(|| format!("{} {label}", platform_label(&provider.platform)))
+    })
+}
+
 /// The leading chat states: mark, dot, then "{Platform} {label}" (or the
-/// provider's problem), as `StreamManagerStatusBar` draws them.
-fn chat_states(providers: &[LiveChatProviderState]) -> AnyElement {
+/// provider's problem), with a hover card on each platform (`P1007`).
+fn chat_states(t: &Theme, providers: &[LiveChatProviderState], tier: Tier) -> AnyElement {
+    let muted = hsla(t.muted_foreground);
     div()
-        .min_w(gpui::px(0.))
+        .min_w(px(0.))
         .flex()
         .items_center()
-        .gap(gpui::px(12.))
+        .gap(px(12.))
         .overflow_hidden()
         .children(providers.iter().map(|provider| {
-            let words = provider_problem(provider).or_else(|| {
-                let label = provider_capability_label(provider);
-                (!label.is_empty())
-                    .then(|| format!("{} {label}", platform_label(&provider.platform)))
-            });
-            div()
-                .min_w(gpui::px(0.))
+            let lines = provider_capability_lines(provider);
+            let accessible = lines
+                .first()
+                .cloned()
+                .unwrap_or_else(|| platform_label(&provider.platform).to_string());
+            let words = provider_inline_words(provider, tier);
+            let provider_id = provider.id.clone();
+            let trigger = div()
+                .id(SharedString::from(format!("chat-state-item-{provider_id}")))
+                .role(Role::Group)
+                .aria_label(accessible)
+                .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap(gpui::px(6.))
+                .gap(px(6.))
                 .child(
-                    PlatformMark::new(super::rows::chat_platform(&provider.platform)).id(
-                        gpui::SharedString::from(format!("chat-state-mark-{}", provider.id)),
-                    ),
+                    PlatformMark::new(super::rows::chat_platform(&provider.platform))
+                        .id(SharedString::from(format!("chat-state-mark-{provider_id}"))),
                 )
                 .child(
-                    StatusDot::new(gpui::SharedString::from(format!(
-                        "chat-state-{}",
-                        provider.id
-                    )))
-                    .tone(provider_tone(provider)),
+                    StatusDot::new(SharedString::from(format!("chat-state-{provider_id}")))
+                        .tone(provider_tone(provider)),
                 )
-                .children(words.map(|words| div().truncate().child(words)))
+                .children(words.map(|words| {
+                    div().truncate().child(static_text_with_id(
+                        SharedString::from(format!("chat-state-label-{provider_id}")),
+                        words,
+                    ))
+                }));
+            HoverCard::new(SharedString::from(format!("chat-state-card-{provider_id}")))
+                .anchor(Anchor::BottomLeft)
+                .width(256.0)
+                .padding(8.0)
+                .trigger(trigger)
+                .content(move |_, _| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(lines.iter().enumerate().map(|(ix, line)| {
+                            let id =
+                                SharedString::from(format!("chat-state-card-{provider_id}-{ix}"));
+                            if ix == 0 {
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(static_text_with_id(id, line.clone()))
+                            } else {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .child(static_text_with_id(id, line.clone()))
+                            }
+                        }))
+                })
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(
+        id: &str,
+        platform: &str,
+        state: &str,
+        write: &str,
+        message: &str,
+    ) -> LiveChatProviderState {
+        LiveChatProviderState {
+            id: id.into(),
+            platform: platform.into(),
+            state: state.into(),
+            read: "enabled".into(),
+            write: write.into(),
+            message: message.into(),
+            ..LiveChatProviderState::default()
+        }
+    }
+
+    #[test]
+    fn provider_inline_words_and_lines_cover_connected_readonly_and_failed() {
+        let ok = provider("tw", "twitch", "connected", "ready", "");
+        assert_eq!(provider_tone(&ok), StatusTone::Good);
+        assert_eq!(provider_inline_words(&ok, Tier::Wide), None);
+        assert_eq!(provider_capability_lines(&ok), vec!["Twitch: Connected"]);
+
+        let ro = provider("yt", "youtube", "connected", "read-only", "");
+        assert_eq!(
+            provider_inline_words(&ro, Tier::Wide).as_deref(),
+            Some("YouTube read-only")
+        );
+        assert_eq!(provider_inline_words(&ro, Tier::Narrow), None);
+
+        let err = provider("kk", "kick", "failed", "read-only", "Sign in again");
+        assert_eq!(provider_tone(&err), StatusTone::Error);
+        assert_eq!(
+            provider_inline_words(&err, Tier::Wide).as_deref(),
+            Some("Sign in again")
+        );
+        assert_eq!(
+            provider_inline_words(&err, Tier::Narrow).as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            provider_capability_lines(&err),
+            vec!["Kick: Failed", "Sign in again"]
+        );
+    }
 }

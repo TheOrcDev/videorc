@@ -341,6 +341,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // (`P877`-`P895`). Compiled out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-discord-parity-seed",
+    // Debug-only parity/smoke seam: seeds fake Stream Manager live dashboard,
+    // live chat providers/activity rows, and clip availability for parity
+    // proofs (`P945`-`P951`, `P983`-`P989`, `P1007`-`P1022`). Compiled out of
+    // release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-stream-manager-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,
@@ -796,6 +802,14 @@ impl UiWindow {
     }
 }
 
+/// Which mouse button `ui-click` presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiClickButton {
+    #[default]
+    Left,
+    Right,
+}
+
 /// How `ui-click` clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiClickVia {
@@ -949,6 +963,7 @@ pub enum UiDriverRequest {
         point: Option<(f64, f64)>,
         timeout_ms: u64,
         via: UiClickVia,
+        button: UiClickButton,
         modifiers: Vec<UiModifier>,
     },
     /// Pointer press at `from`, moves to `to`, release (`ui-drag`).
@@ -1169,12 +1184,18 @@ pub fn validate_ui_driver_request(
             })
         }
         "ui-click" => {
-            allow(&["timeoutMs", "via", "x", "y", "modifiers"], true)?;
+            allow(&["timeoutMs", "via", "button", "x", "y", "modifiers"], true)?;
             let via = match params.get("via") {
                 None | Some(Value::Null) => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "pointer" => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "action" => UiClickVia::Action,
                 Some(_) => return Err("ui-click's via is \"pointer\" or \"action\".".into()),
+            };
+            let button = match params.get("button") {
+                None | Some(Value::Null) => UiClickButton::Left,
+                Some(Value::String(btn)) if btn == "left" => UiClickButton::Left,
+                Some(Value::String(btn)) if btn == "right" => UiClickButton::Right,
+                Some(_) => return Err("ui-click's button is \"left\" or \"right\".".into()),
             };
             let selector = UiSelector::parse(params)?;
             let point = ui_point_pair(params, "x", "y")?;
@@ -1193,12 +1214,16 @@ pub fn validate_ui_driver_request(
                 }
                 _ => {}
             }
+            if button == UiClickButton::Right && via == UiClickVia::Action {
+                return Err("ui-click button: \"right\" is pointer-only.".into());
+            }
             Ok(UiDriverRequest::Click {
                 window,
                 selector,
                 point,
                 timeout_ms: timeout()?,
                 via,
+                button,
                 modifiers: ui_modifiers(params)?,
             })
         }

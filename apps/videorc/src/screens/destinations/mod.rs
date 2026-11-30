@@ -385,6 +385,10 @@ impl DestinationsPanel {
         }
     }
 
+    pub fn open_chat_commands(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(DestinationsTab::Setup, cx);
+    }
+
     fn set_tab(&mut self, tab: DestinationsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;

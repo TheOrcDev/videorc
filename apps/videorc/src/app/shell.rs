@@ -579,6 +579,21 @@ impl Shell {
         }
     }
 
+    /// The Stream Manager's "Chat commands…" (P1018): Destinations → Setup
+    /// (where Chat commands live), in this window.
+    pub fn open_chat_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page(PageId::Live, window, cx);
+        self.destinations
+            .update(cx, |destinations, cx| destinations.open_chat_commands(cx));
+    }
+
+    /// The Stream Manager's "Open Preview" (P1019): opens the Preview window
+    /// if closed or shows it when already open.
+    pub fn open_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview
+            .update(cx, |preview, cx| preview.open_or_show(cx));
+    }
+
     /// The Stream Manager's "Use Sign in" (P962): Destinations → Setup with
     /// that destination open, in this window.
     pub fn open_destination(
@@ -1476,4 +1491,32 @@ pub fn open_destination_in_main(target_id: String, cx: &mut gpui::App) {
         shell.open_destination(&target_id, window, cx)
     });
     cx.activate(true);
+}
+
+/// The Stream Manager's "Chat commands…" (P1018), from any window: switches
+/// the main window to Destinations → Setup (where Chat commands live).
+pub fn open_chat_commands_in_main(cx: &mut gpui::App) {
+    let Some(main) = super::exit::ExitGuard::main_window(cx) else {
+        return;
+    };
+    let Some(main) = main.downcast::<Shell>() else {
+        return;
+    };
+    let _ = main.update(cx, |shell, window, cx| {
+        shell.open_chat_commands(window, cx);
+    });
+}
+
+/// The Stream Manager's "Open Preview" (P1019), from any window: opens or
+/// shows the Preview window.
+pub fn open_preview_in_main(cx: &mut gpui::App) {
+    let Some(main) = super::exit::ExitGuard::main_window(cx) else {
+        return;
+    };
+    let Some(main) = main.downcast::<Shell>() else {
+        return;
+    };
+    let _ = main.update(cx, |shell, _, cx| {
+        shell.open_preview(cx);
+    });
 }

@@ -108,6 +108,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-destinations-parity-seed",
     #[cfg(debug_assertions)]
     "studio-discord-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-stream-manager-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1521,6 +1523,30 @@ impl StudioSmoke {
             "hasError": details.discord_error.is_some(),
         }))
     }
+
+    /// Debug-only smoke seam (`studio-stream-manager-parity-seed`): seeds or
+    /// clears Stream Manager live dashboard, live chat, and clip availability
+    /// for Stream Manager parity proofs (`P945`-`P951`, `P983`-`P989`,
+    /// `P1007`-`P1022`).
+    #[cfg(debug_assertions)]
+    fn stream_manager_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::dashboard::SmokeStreamManagerSeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-stream-manager-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        self.studio.seed_stream_manager_for_smoke(seed);
+        let board = self.studio.dashboard_now();
+        let chat = self.studio.live_chat_now();
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "session": board.session.as_str(),
+            "providerCount": chat.providers.len(),
+            "messageCount": chat.messages.len(),
+            "clipAvailable": self.studio.clip_available_now(),
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1756,6 +1782,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-destinations-parity-seed" => self.destinations_parity_seed(params).await,
                 #[cfg(debug_assertions)]
                 "studio-discord-parity-seed" => self.discord_parity_seed(params).await,
+                #[cfg(debug_assertions)]
+                "studio-stream-manager-parity-seed" => self.stream_manager_parity_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })
