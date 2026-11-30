@@ -907,6 +907,25 @@ pub(crate) fn resolve_fake_origin(
 // --- The cache -----------------------------------------------------------------------------
 
 type CacheFuture = Shared<BoxFuture<'static, Result<String, Rejection>>>;
+#[cfg(test)]
+type AfterInitialMissHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Removes an in-flight entry on completion, error, cancellation, or panic so
+/// a failed or aborted fetch can never wedge a subsequent retry.
+struct InFlightGuard {
+    images: Arc<ChatImages>,
+    file_name: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.images
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.file_name);
+    }
+}
 
 #[derive(Default)]
 struct PruneSchedule {
@@ -924,6 +943,8 @@ pub(crate) struct ChatImages {
     in_flight: StdMutex<HashMap<String, CacheFuture>>,
     logged: StdMutex<HashSet<String>>,
     prune: StdMutex<PruneSchedule>,
+    #[cfg(test)]
+    after_initial_miss: OnceLock<AfterInitialMissHook>,
 }
 
 impl ChatImages {
@@ -956,6 +977,8 @@ impl ChatImages {
             in_flight: StdMutex::new(HashMap::new()),
             logged: StdMutex::new(HashSet::new()),
             prune: StdMutex::new(PruneSchedule::default()),
+            #[cfg(test)]
+            after_initial_miss: OnceLock::new(),
         }
     }
 
@@ -964,6 +987,11 @@ impl ChatImages {
         let images = Self::new(dir, None);
         let _ = images.fetcher.set(Ok(Arc::new(fetcher)));
         images
+    }
+
+    #[cfg(test)]
+    fn set_after_initial_miss(&self, hook: AfterInitialMissHook) {
+        let _ = self.after_initial_miss.set(hook);
     }
 
     fn fetcher(&self) -> Result<Arc<ChatImageFetcher>, String> {
@@ -1018,6 +1046,10 @@ impl ChatImages {
         if cached_file_ready(&self.dir.join(&file_name)).await {
             return Ok(file_name);
         }
+        #[cfg(test)]
+        if let Some(hook) = self.after_initial_miss.get() {
+            hook().await;
+        }
         let shared = {
             let mut in_flight = self
                 .in_flight
@@ -1030,15 +1062,20 @@ impl ChatImages {
                 let task_file_name = file_name.clone();
                 let fallback_host = host.clone();
                 let task = tokio::spawn(async move {
-                    let result = images
-                        .fetch_and_store(kind, url, host, &task_file_name)
-                        .await;
+                    let _guard = InFlightGuard {
+                        images: Arc::clone(&images),
+                        file_name: task_file_name.clone(),
+                    };
+                    // Re-check disk inside the single-flight slot (#2723):
+                    // another task writes the file before its guard removes
+                    // the slot, so a caller delayed after its initial disk
+                    // miss either joins that slot or sees the file here.
+                    if cached_file_ready(&images.dir.join(&task_file_name)).await {
+                        return Ok(task_file_name);
+                    }
                     images
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&task_file_name);
-                    result
+                        .fetch_and_store(kind, url, host, &task_file_name)
+                        .await
                 });
                 let shared = async move {
                     task.await.unwrap_or_else(|error| {
