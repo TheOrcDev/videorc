@@ -224,6 +224,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "destinations-upcoming-parity-seed",
+    // Debug-only parity seed for Stream Manager cards, composer, tabs, Person
+    // card, and Co-host triage accessibility (`P952`-`P954`, `P971`-`P982`,
+    // `P990`-`P1006`, `P1259`, `P1261`, `P1262`, `P1268`). Compiled out of
+    // release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).

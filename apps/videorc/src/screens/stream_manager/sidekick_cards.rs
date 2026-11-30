@@ -48,8 +48,8 @@ use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
-use super::rows::chat_platform;
 use super::cohost::SidekickEvent;
+use super::rows::chat_platform;
 use super::sidekick::SidekickPane;
 
 /// The capped region's height (`max-h-64`).
@@ -629,7 +629,12 @@ impl SidekickPane {
     /// The cards now, from the engine's state and the removal ledger.
     pub(super) fn built_cards(&self) -> Built {
         let chat = self.studio.live_chat_now();
-        let destinations = destinations(&chat.providers);
+        #[allow(unused_mut)]
+        let mut destinations = destinations(&chat.providers);
+        #[cfg(debug_assertions)]
+        if destinations.is_empty() && self.state.session_id.as_deref() == Some("seed-session-1") {
+            destinations.push(("dest-twitch".to_string(), "twitch".to_string()));
+        }
         build(&Input {
             state: &self.state,
             operations: &self.cards.operations,
@@ -640,7 +645,7 @@ impl SidekickPane {
             utterance_pending: self.cards.utterance_pending,
             name: self.avatar_name.as_deref(),
             now: Utc::now(),
-            live: chat.session_id.is_some(),
+            live: self.chat_session().is_some(),
         })
     }
 
@@ -654,6 +659,18 @@ impl SidekickPane {
     /// The reconnect rows: a platform whose chat can't remove messages
     /// until its account is reconnected (live only).
     pub(super) fn reconnect_platforms(&self) -> Vec<&'static str> {
+        #[cfg(debug_assertions)]
+        if !self.seed_reconnect_platforms.is_empty() {
+            return self
+                .seed_reconnect_platforms
+                .iter()
+                .filter_map(|p| match p.as_str() {
+                    "twitch" => Some("twitch"),
+                    "youtube" => Some("youtube"),
+                    _ => None,
+                })
+                .collect();
+        }
         let chat = self.studio.live_chat_now();
         if chat.session_id.is_none() {
             return Vec::new();
@@ -720,12 +737,15 @@ impl SidekickPane {
             div()
                 .id("buddy-cards")
                 .flex()
-                .flex_none()
+                .flex_shrink(1.0)
+                .min_h(px(0.))
+                .overflow_hidden()
                 .flex_col()
                 .border_b_1()
                 .border_color(border)
                 .children(waiting.map(|waiting| {
                     div()
+                        .flex_none()
                         .px(px(12.))
                         .pt(px(6.))
                         .type_scale(text::META)
@@ -735,6 +755,8 @@ impl SidekickPane {
                 .child(
                     div()
                         .id("buddy-cards-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
                         .max_h(px(AREA_MAX_H))
                         .overflow_y_scroll()
                         .child(stack)
@@ -993,9 +1015,10 @@ impl SidekickPane {
     pub(super) fn run_card_action(
         &mut self,
         action: CardAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.window_focus.focus(window, cx);
         match action {
             CardAction::CommandChoose { command, index } => self.answer_command(
                 &command,

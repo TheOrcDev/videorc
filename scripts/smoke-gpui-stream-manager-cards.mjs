@@ -396,6 +396,7 @@ try {
     const operationId = card.payload.command.operationId
     expect(await treeHas('Remove from chat?'), 'the removal card is not drawn')
     await shoot('sidekick-removal')
+    const cancelSince = Date.now()
     await key('Escape')
     await waitForEvent(
       events,
@@ -404,7 +405,16 @@ try {
       'Esc cancelling the removal',
       COMMAND_DEADLINE_MS
     )
+    await stateAfter(
+      cancelSince,
+      (state) => state.command?.status === 'cancelled',
+      'cohost noting the cancelled removal'
+    )
     pass('D removal: shot in both looks; Esc kept the message (cancelled)')
+    // Wait out the voice detector's 10 s same-command dedupe window (`COMMAND_DEDUPE`)
+    // before repeating the identical removal phrase.
+    const dedupeWaitMs = Math.max(0, 10_500 - (Date.now() - removeSince))
+    if (dedupeWaitMs > 0) await sleep(dedupeWaitMs)
     const again = Date.now()
     await say(events, captionFake, BUDDY_COMMAND_FINALS.removeThisOne)
     const second = await stateAfter(

@@ -35,8 +35,7 @@ use videorc_kit::tooltip::tooltip;
 
 use super::cohost::{
     ANSWERED_KEY, DISMISS_KEY, DismissRow, LIST_CONTEXT, MarkRowAnswered, OPEN_KEY, OpenRow,
-    REMOVE_FLAGGED_KEY, REPLY_KEY, RemoveFlagged, ReplyToRow, SHOW_KEY, SelectNext, SelectPrevious,
-    ShowRowOnStream,
+    REPLY_KEY, RemoveFlagged, ReplyToRow, SHOW_KEY, SelectNext, SelectPrevious, ShowRowOnStream,
 };
 use super::sidekick::SidekickPane;
 
@@ -155,8 +154,20 @@ impl SidekickPane {
             t.muted_foreground
         };
         let opens = live && self.cohost.gate.is_some();
+        let unread_badge = (view.open_count > 0).then(|| {
+            if view.open_count > 99 {
+                "99+".to_string()
+            } else {
+                view.open_count.to_string()
+            }
+        });
         div()
             .id("cohost-status")
+            .role(if opens {
+                gpui::Role::Button
+            } else {
+                gpui::Role::Status
+            })
             .flex()
             .flex_shrink(1.)
             .min_w(px(0.))
@@ -181,8 +192,19 @@ impl SidekickPane {
                     .text_color(hsla(words))
                     .child(label),
             )
+            .when_some(unread_badge, |pill, count| {
+                pill.child(
+                    div()
+                        .id("cohost-status-unread")
+                        .role(gpui::Role::Status)
+                        .aria_label(format!("{count} new questions"))
+                        .child(Badge::new(count).variant(BadgeVariant::Outline)),
+                )
+            })
             .when(opens, |pill| {
-                pill.hover(|style| style.bg(hsla(t.accent)))
+                pill.track_focus(&self.cohost.status_focus)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hsla(t.accent)))
                     .on_click(cx.listener(|pane, _, window, cx| pane.focus_list(window, cx)))
             })
             .into_any_element()
@@ -248,6 +270,7 @@ impl SidekickPane {
             .id("cohost-pane")
             .flex_1()
             .min_h(px(0.))
+            .overflow_hidden()
             .flex()
             .flex_col();
         Some(match mode {
@@ -450,6 +473,7 @@ impl SidekickPane {
             active_spotlight(&self.state, now).and_then(|spot| spot.question_id.clone());
         let mut list = div()
             .id("cohost-list")
+            .role(gpui::Role::List)
             .key_context(LIST_CONTEXT)
             .track_focus(&self.cohost.list_focus)
             .aria_label(pane_words::LIST_LABEL)
@@ -541,6 +565,7 @@ impl SidekickPane {
         let from_notes = question.from_notes.then(|| {
             div()
                 .id(SharedString::from(format!("{key}-from-notes")))
+                .role(gpui::Role::Label)
                 .flex_none()
                 .aria_label(pane_words::FROM_NOTES)
                 .tooltip(tooltip(pane_words::FROM_NOTES))
@@ -560,8 +585,15 @@ impl SidekickPane {
                 )
         });
         let select = key.clone();
+        let row_label = if askers.is_empty() {
+            question.text.clone()
+        } else {
+            format!("{} · {askers}", question.text)
+        };
         div()
             .id(SharedString::from(key))
+            .role(gpui::Role::ListItem)
+            .aria_label(row_label)
             .w_full()
             .h(px(size::ROW))
             .flex_none()
@@ -637,8 +669,11 @@ impl SidekickPane {
         let high = flag.severity == "high";
         let select = key.clone();
         let detail = flag_detail(flag);
+        let flag_label = format!("{}: {}", flag_chip_label(flag), flag.reason);
         div()
             .id(SharedString::from(key))
+            .role(gpui::Role::ListItem)
+            .aria_label(flag_label)
             .w_full()
             .h(px(size::ROW))
             .flex_none()
@@ -763,7 +798,7 @@ impl SidekickPane {
                         .variant(ButtonVariant::Destructive)
                         .size(ButtonSize::Xs)
                         .tooltip(videorc_app_core::stream_manager::removal::REMOVE_FROM_CHAT)
-                        .child(ShortcutKeys::keystrokes(REMOVE_FLAGGED_KEY))
+                        .child(ShortcutKeys::keystrokes("shift-backspace"))
                         .disabled(pending)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             let _ = &id;

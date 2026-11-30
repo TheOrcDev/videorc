@@ -27,6 +27,7 @@ pub mod frame;
 mod image_proof;
 pub mod layout;
 pub mod panes;
+pub mod person_card;
 pub mod rows;
 pub mod sidekick;
 mod sidekick_cards;

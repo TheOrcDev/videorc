@@ -24,8 +24,13 @@ use videorc_app_core::chat::store::DeliveryCursor;
 use videorc_app_core::chat::view::{self, platform_label};
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::editor::inspector::{overlay_snap_rect, with_overlay_rect};
+use videorc_app_core::livestream::chat_commands::ChatCommandsSummary;
+use videorc_app_core::protocol::ScreenPrivacyReason;
 use videorc_app_core::stream_manager::completions::{
-    ComposerCompletion, EDIT_CHAT_COMMANDS, composer_completions,
+    BannerCommandAction, BannerRef, CompletionRow, ComposerCommand, DEFAULT_CLIP_SECONDS,
+    EDIT_CHAT_COMMANDS, MARKER_LABEL_MAX_CHARS, SoundCommandAction, SoundRef,
+    chat_command_post_notice, classify_composer_draft, clip_duration_words,
+    composer_completions_for, marker_time, mode_tag,
 };
 use videorc_app_core::stream_manager::copy::{
     CHAT_MESSAGES, CHAT_ON_STREAM, CHAT_PANE, START_A_LIVESTREAM,
@@ -38,9 +43,12 @@ use videorc_app_core::stream_manager::removal::{
     remove_from_chat_available,
 };
 use videorc_app_core::stream_manager::send::{
-    CHAT_SEND_MAX_CHARS, destination_notes, draft_length, pick_label, picked_send_providers,
-    target_platforms, validate_chat_draft, writable_providers,
+    CommentsSendOperation, chat_draft_max_chars, destination_notes, draft_length,
+    pending_send_operation, pick_label, picked_send_providers, reconcile_send_operation,
+    retry_plan, send_failures, target_platforms, validate_chat_draft, writable_providers,
 };
+use videorc_app_core::studio::StudioBackend;
+use videorc_app_core::studio::families;
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::user_error::{Failure, REMOVE_THE_MESSAGE, toast_user_error};
 use videorc_kit::theme::TypeScale as _;
@@ -57,11 +65,12 @@ use videorc_kit::{
     theme::{self, hsla},
     toast::{ToastData, ToastKind, Toaster},
     toggle_group::{ToggleGroup, ToggleItem},
+    tooltip::tooltip,
 };
 
 use super::SharedStudio;
-use super::layout::{Tier, full_labels};
-use super::rows::{OnHighlight, OnRemove, chat_row};
+use super::layout::{Tier, Unseen, full_labels};
+use super::rows::{OnHighlight, OnPerson, OnRemove, chat_row};
 use crate::screens::chat_media::{self, Picture};
 
 /// How many emote/GIF pictures to keep for the visible chat.
@@ -147,22 +156,61 @@ pub fn init_composer_keys(cx: &mut App) {
 /// Electron `chat-pane.tsx`: with completions showing, Enter accepts the
 /// selected completion only when the trimmed draft is not already that
 /// completion (case-insensitive); otherwise Enter submits the draft.
-fn should_accept_completion_on_enter(draft: &str, selected: &ComposerCompletion) -> bool {
-    !draft.trim().eq_ignore_ascii_case(selected.value)
+fn should_accept_completion_on_enter(draft: &str, selected: &CompletionRow) -> bool {
+    !draft.trim().eq_ignore_ascii_case(&selected.value)
 }
 
-fn completion_draft_value(row: &ComposerCompletion) -> Option<String> {
+fn completion_draft_value(row: &CompletionRow) -> Option<String> {
     if row.value == EDIT_CHAT_COMMANDS {
         return None;
     }
     if matches!(
-        row.value,
+        row.value.as_str(),
         "/marker" | "/banner" | "/sound" | "/sidekick" | "/buddy"
     ) {
         Some(format!("{} ", row.value))
     } else {
-        Some(row.value.to_string())
+        Some(row.value.clone())
     }
+}
+
+/// Sidekick voice-marker listening status shown under the composer (P977).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerVoiceStatus {
+    pub state: String,
+    pub message: Option<String>,
+}
+
+/// Offline and live marker / clip availability fed into the composer (P973, P977).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerContextState {
+    pub session_id: Option<String>,
+    pub cloud_show_id: Option<String>,
+    pub available: bool,
+    pub clip_available: bool,
+    pub clip_seconds: u32,
+    pub voice: Option<MarkerVoiceStatus>,
+}
+
+impl Default for MarkerContextState {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            cloud_show_id: None,
+            available: false,
+            clip_available: false,
+            clip_seconds: DEFAULT_CLIP_SECONDS,
+            voice: None,
+        }
+    }
+}
+
+/// The most recently saved marker, offered for one-click "Undo" (P978).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedMarker {
+    id: String,
+    session_id: Option<String>,
+    cloud_show_id: Option<String>,
 }
 
 /// The chat pane: filter bar, rows, empty body and composer.
@@ -188,15 +236,39 @@ pub struct ChatPane {
     search: Entity<InputState>,
     draft: Entity<InputState>,
     chat_on_stream: bool,
-    /// Show the composer chrome while live (or a marker context later).
+    /// Show the composer chrome whenever not in history (live or local commands, P973).
     composer: bool,
     sending: bool,
+    /// Local command (/marker, /clip, /banner, /sound, /sidekick, !cmd) in flight.
+    local_pending: bool,
     /// Clear the draft on the next render (after a successful send).
     clear_draft: bool,
     /// Replace the draft on the next render (after picking a completion).
     pending_draft: Option<String>,
     /// Selected row in the composer completion list.
     completion_index: usize,
+    /// Esc dismissed the completion list until the next edit.
+    completion_dismissed: bool,
+    /// Marker and clip availability + voice-marker status (P973, P977).
+    marker_context: MarkerContextState,
+    /// Banners known to the window for `/banner` commands and completions.
+    banners: Vec<BannerRef>,
+    /// Sounds known to the window for `/sound` commands and completions.
+    sounds: Vec<SoundRef>,
+    /// Configured chat commands (`!go`, …) from Studio's store (P976).
+    chat_commands: Option<ChatCommandsSummary>,
+    /// Result or error notice below the composer (P978).
+    notice: Option<String>,
+    /// Most recent marker available for "Undo" (P978).
+    saved_marker: Option<SavedMarker>,
+    /// True while the composer holds a Sidekick draft prefill (P979).
+    is_sidekick_draft: bool,
+    /// Latest outbound chat send operation for "Sending…" (P982) and Retry (P980).
+    send_operation: Option<CommentsSendOperation>,
+    /// Last submitted chat message and destination pick for Retry (P980).
+    last_send: Option<(String, Option<Vec<String>>)>,
+    /// Monotonic client send id for `pending_send_operation`.
+    send_seq: u64,
     /// Follow the newest message (Electron's pinned follow).
     following: bool,
     /// The composer's `To:` pick (provider ids); `None` = every writable
@@ -215,6 +287,9 @@ pub struct ChatPane {
     smoke_snapshot_override: bool,
     unread: usize,
     incomplete: bool,
+    /// Whether the Chat pane is visible in the current tier (for tab unseen badge, P954).
+    pane_visible: bool,
+    pane_unseen: Unseen,
     delivery_cursor: DeliveryCursor,
     scroll: ScrollHandle,
     /// The click in flight, the backend's card and a failure's reason.
@@ -228,6 +303,8 @@ pub struct ChatPane {
     /// Avatars, affiliation badges, emotes and GIFs, keyed by remote URL.
     pictures: Rc<HashMap<String, Picture>>,
     painted_images: super::image_proof::PaintedImages,
+    /// Person card opener hosted by the Stream Manager window (P1006).
+    on_person: OnPerson,
     _search: Subscription,
     _draft: Subscription,
 }
@@ -244,6 +321,7 @@ impl ChatPane {
         mut moderation: watch::Receiver<Vec<ModerationOperation>>,
         toaster: Entity<Toaster>,
         live: bool,
+        on_person: OnPerson,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -260,18 +338,22 @@ impl ChatPane {
         let draft_sub = cx.subscribe(&draft, |this, state, event: &InputEvent, cx| match event {
             InputEvent::Change => {
                 this.completion_index = 0;
+                this.completion_dismissed = false;
+                if state.read(cx).value().trim().is_empty() {
+                    this.is_sidekick_draft = false;
+                }
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
                 let draft = state.read(cx).value().to_string();
-                let completions = composer_completions(&draft);
+                let completions = this.current_completions(&draft);
                 if let Some(row) = completions
                     .get(this.completion_index)
                     .filter(|row| should_accept_completion_on_enter(&draft, row))
                 {
                     this.apply_completion(row, cx);
                 } else {
-                    this.send_draft(cx);
+                    this.submit_draft(cx);
                 }
             }
             _ => {}
@@ -288,6 +370,8 @@ impl ChatPane {
         // same way for later updates).
         let settle_scroll = if messages.is_empty() { 0 } else { 3 };
         let operations = moderation.borrow().clone();
+        let mut chat_commands_rx = studio.chat_commands();
+        let chat_commands = chat_commands_rx.borrow().summary();
         let mut events = studio.backend().subscribe();
         cx.spawn(async move |this, cx| {
             loop {
@@ -302,6 +386,19 @@ impl ChatPane {
                     .update(cx, |pane, cx| pane.on_event(event, cx))
                     .is_err()
                 {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while chat_commands_rx.changed().await.is_ok() {
+                let summary = chat_commands_rx.borrow().summary();
+                let alive = this.update(cx, |pane, cx| {
+                    pane.chat_commands = summary;
+                    cx.notify();
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -359,11 +456,24 @@ impl ChatPane {
             search,
             draft,
             chat_on_stream: false,
-            composer: live,
+            // P973: mount composer whenever not in history (live or local commands).
+            composer: true,
             sending: false,
+            local_pending: false,
             clear_draft: false,
             pending_draft: None,
             completion_index: 0,
+            completion_dismissed: false,
+            marker_context: MarkerContextState::default(),
+            banners: Vec::new(),
+            sounds: Vec::new(),
+            chat_commands,
+            notice: None,
+            saved_marker: None,
+            is_sidekick_draft: false,
+            send_operation: None,
+            last_send: None,
+            send_seq: 0,
             following: true,
             picked: None,
             placeholder_writable: None,
@@ -372,6 +482,8 @@ impl ChatPane {
             settle_scroll,
             unread: 0,
             incomplete: false,
+            pane_visible: true,
+            pane_unseen: Unseen::default(),
             delivery_cursor,
             scroll: ScrollHandle::new(),
             highlight: ChatHighlight::default(),
@@ -381,6 +493,7 @@ impl ChatPane {
             anchor: HighlightAnchor::default(),
             pictures: Rc::new(HashMap::new()),
             painted_images: super::image_proof::PaintedImages::for_smoke(),
+            on_person,
             _search: search_sub,
             _draft: draft_sub,
         };
@@ -398,6 +511,35 @@ impl ChatPane {
                     }
                 }
                 OVERLAY_LAYOUT_EVENT => self.overlay_layout = Some(payload),
+                "session.marker.created" | "cloud.marker.created" => {
+                    if payload.get("source").and_then(Value::as_str) == Some("voice") {
+                        self.note_created_marker(&payload);
+                        cx.notify();
+                    }
+                }
+                "session.marker.changed" => {
+                    if payload.get("deleted").and_then(Value::as_bool) == Some(true)
+                        && let Some(id) = payload.get("markerId").and_then(Value::as_str)
+                        && self.saved_marker.as_ref().is_some_and(|m| m.id == id)
+                    {
+                        self.saved_marker = None;
+                        cx.notify();
+                    }
+                }
+                "session.marker.voice.status" => {
+                    if let Some(state) = payload.get("state").and_then(Value::as_str) {
+                        let message = payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        self.marker_context.voice = Some(MarkerVoiceStatus {
+                            state: state.to_string(),
+                            message,
+                        });
+                        cx.notify();
+                    }
+                }
                 _ => {}
             },
             // A new connection, or events it missed: read the card and the
@@ -660,18 +802,252 @@ impl ChatPane {
                 reasons.insert(message.id.clone(), json!(reason));
             }
         }
+        if let Some(notice) = self.notice.as_deref() {
+            text.push_str(notice);
+            text.push('\n');
+        }
+        if let Some(voice) = self.marker_context.voice.as_ref()
+            && self.marker_context.available
+        {
+            if voice.state == "starting" {
+                text.push_str("Sidekick is connecting to hear marker commands…\n");
+            } else if let Some(msg) = voice.message.as_deref() {
+                text.push_str(msg);
+                text.push('\n');
+            }
+        }
         json!({
             "text": text,
             "rowImages": row_images,
             "highlightPhases": phases,
             "highlightReasons": reasons,
             "highlightAnchor": self.anchor.id(),
-            // Electron's `composerCount` (the composer element mounted): the
-            // composer as this pane shows it. GPUI shows it only while live
-            // (parity P973: Electron also shows it with a marker context,
-            // idle or recording, for local commands such as /sidekick).
             "composerCount": u8::from(self.composer),
         })
+    }
+
+    /// `comments-window-submit-message`: submits text through the composer's
+    /// real command/chat path (`smoke:buddy-act`, `smoke:session-markers`).
+    pub fn smoke_submit_message(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.composer {
+            return false;
+        }
+        self.submit_text(text.to_string(), cx)
+    }
+
+    /// Currently highlighted message id, for Activity's "On stream" tab dot (P954).
+    pub fn highlighted_message_id(&self) -> Option<&str> {
+        (self.highlight.state.phase == videorc_app_core::chat::model::CommentHighlightPhase::Live)
+            .then_some(self.highlight.state.message_id.as_deref())
+            .flatten()
+    }
+
+    /// Tracks Chat's visibility for its below-Wide tab unseen badge (P954).
+    pub fn set_pane_visible(&mut self, visible: bool) {
+        self.pane_visible = visible;
+        if visible {
+            self.pane_unseen = Unseen::default();
+        }
+    }
+
+    pub fn pane_unseen(&self) -> Unseen {
+        self.pane_unseen
+    }
+
+    pub fn set_marker_context(&mut self, next: MarkerContextState, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_snapshot_override {
+            return;
+        }
+        // Preserve voice status updated via backend events if caller didn't override it.
+        let merged = MarkerContextState {
+            voice: next.voice.or_else(|| self.marker_context.voice.clone()),
+            ..next
+        };
+        if self.marker_context != merged {
+            self.marker_context = merged;
+            cx.notify();
+        }
+    }
+
+    pub fn set_banners_and_sounds(
+        &mut self,
+        banners: Vec<BannerRef>,
+        sounds: Vec<SoundRef>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.banners != banners || self.sounds != sounds {
+            self.banners = banners;
+            self.sounds = sounds;
+            cx.notify();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn parity_seed(
+        &mut self,
+        clear: bool,
+        composer: Option<&serde_json::Map<String, Value>>,
+        tab_unseen: Option<&serde_json::Map<String, Value>>,
+        cx: &mut Context<Self>,
+    ) {
+        if clear {
+            self.smoke_snapshot_override = false;
+            self.clear_draft = true;
+            self.pending_draft = None;
+            self.is_sidekick_draft = false;
+            self.notice = None;
+            self.saved_marker = None;
+            self.send_operation = None;
+            self.last_send = None;
+            self.sending = false;
+            self.local_pending = false;
+            self.completion_dismissed = false;
+            self.completion_index = 0;
+            self.marker_context.voice = None;
+            self.pane_unseen = Unseen::default();
+            self.providers = self.studio.live_chat_now().providers;
+            self.chat_commands = self.studio.chat_commands_now().summary();
+        }
+        if let Some(unseen) = tab_unseen
+            .and_then(|u| u.get("chat"))
+            .and_then(Value::as_object)
+        {
+            self.pane_unseen = Unseen {
+                count: unseen.get("count").and_then(Value::as_u64).unwrap_or(0) as usize,
+                incomplete: unseen
+                    .get("incomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+        }
+        if let Some(cfg) = composer {
+            self.smoke_snapshot_override = true;
+            self.composer = true;
+            if let Some(list) = cfg.get("writableProviders").and_then(Value::as_array) {
+                self.providers = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .enumerate()
+                    .map(|(i, platform)| LiveChatProviderState {
+                        id: format!("seed-dest-{i}-{platform}"),
+                        platform: platform.to_string(),
+                        account_label: Some(format!("{platform}_streamer")),
+                        state: "connected".to_string(),
+                        write: "ready".to_string(),
+                        ..LiveChatProviderState::default()
+                    })
+                    .collect();
+                self.can_send = !self.providers.is_empty();
+            }
+            if let Some(avail) = cfg.get("markerAvailable").and_then(Value::as_bool) {
+                self.marker_context.available = avail;
+                self.marker_context.session_id = avail.then(|| "seed-session-1".to_string());
+            }
+            if let Some(draft) = cfg.get("draft").and_then(Value::as_str) {
+                self.clear_draft = false;
+                self.pending_draft = Some(draft.to_string());
+                self.completion_dismissed = false;
+            }
+            if let Some(is_draft) = cfg.get("sidekickDraft").and_then(Value::as_bool) {
+                self.is_sidekick_draft = is_draft;
+            }
+            if let Some(voice) = cfg.get("voiceStatus").and_then(Value::as_object) {
+                self.marker_context.voice = Some(MarkerVoiceStatus {
+                    state: voice
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("starting")
+                        .to_string(),
+                    message: voice
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+            if let Some(notice) = cfg.get("notice").and_then(Value::as_str) {
+                self.notice = Some(notice.to_string());
+            }
+            if cfg.get("savedMarker").and_then(Value::as_bool) == Some(true) {
+                self.saved_marker = Some(SavedMarker {
+                    id: "seed-marker-1".to_string(),
+                    session_id: Some("seed-session-1".to_string()),
+                    cloud_show_id: None,
+                });
+            }
+            if let Some(cmds) = cfg.get("chatCommands").and_then(Value::as_array) {
+                use videorc_app_core::livestream::chat_commands::{
+                    ChatCommandSummary, ChatCommandsSummary,
+                };
+                self.chat_commands = Some(ChatCommandsSummary {
+                    commands: cmds
+                        .iter()
+                        .filter_map(|row| {
+                            Some(ChatCommandSummary {
+                                name: row.get("name")?.as_str()?.to_string(),
+                                description: row
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            })
+                        })
+                        .collect(),
+                    list_enabled: true,
+                });
+            }
+            let sending_text = cfg.get("sendingText").and_then(Value::as_str);
+            let failed = cfg.get("failedSend").and_then(Value::as_object);
+            if sending_text.is_some() || failed.is_some() {
+                use videorc_app_core::stream_manager::send::DestinationDelivery;
+                let mut destinations = Vec::new();
+                if let Some(f) = failed {
+                    let platform = f
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("youtube");
+                    let reason = f
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Chat disconnected");
+                    let restore = f
+                        .get("restoreDraft")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    destinations.push(DestinationDelivery {
+                        destination_id: format!("seed-dest-failed-{platform}"),
+                        platform: platform.to_string(),
+                        phase: "failed".to_string(),
+                        provider_message_id: None,
+                        reason: Some(reason.to_string()),
+                    });
+                    if !restore {
+                        destinations.push(DestinationDelivery {
+                            destination_id: "seed-dest-ok-twitch".to_string(),
+                            platform: "twitch".to_string(),
+                            phase: "sent".to_string(),
+                            provider_message_id: Some("msg-ok".to_string()),
+                            reason: None,
+                        });
+                    }
+                    self.last_send = Some(("Hello stream!".to_string(), None));
+                }
+                self.send_operation = Some(CommentsSendOperation {
+                    id: "seed-send-1".to_string(),
+                    session_id: "seed-session-1".to_string(),
+                    text: sending_text.unwrap_or("Hello stream!").to_string(),
+                    phase: if sending_text.is_some() {
+                        "sending".to_string()
+                    } else {
+                        "partial".to_string()
+                    },
+                    destinations,
+                    created_at: "2026-11-30T16:00:00Z".to_string(),
+                    updated_at: "2026-11-30T16:00:00Z".to_string(),
+                });
+            }
+        }
+        cx.notify();
     }
 
     /// `comments-window-command-trace`: the clicks still in flight.
@@ -693,12 +1069,23 @@ impl ChatPane {
         // a chat with a session is live (composer, highlights, row actions,
         // times on hover), whether or not the stream is on air.
         self.live = !self.history && self.session_id.is_some();
-        self.composer = self.live && can_send;
+        // P973: composer mounts whenever not in history (live or local commands).
+        self.composer = !self.history;
         if session_changed {
             self.requesting.clear();
+            self.send_operation = None;
+            self.last_send = None;
         }
         let progress = chat.delivery.progress(Some(self.delivery_cursor));
         self.delivery_cursor = chat.delivery.cursor();
+        if progress.reset {
+            self.pane_unseen = Unseen::default();
+        } else if !self.pane_visible {
+            self.pane_unseen.count = self.pane_unseen.count.saturating_add(progress.count);
+            if progress.incomplete {
+                self.pane_unseen.incomplete = true;
+            }
+        }
         if progress.reset || self.following {
             self.unread = 0;
             self.incomplete = false;
@@ -978,7 +1365,7 @@ impl ChatPane {
             return;
         }
         self.live = live;
-        self.composer = live && self.can_send && !self.history;
+        self.composer = !self.history;
         cx.notify();
     }
 
@@ -987,9 +1374,31 @@ impl ChatPane {
         self.can_send
     }
 
-    fn apply_completion(&mut self, row: &ComposerCompletion, cx: &mut Context<Self>) {
+    fn current_completions(&self, draft: &str) -> Vec<CompletionRow> {
+        if self.completion_dismissed {
+            return Vec::new();
+        }
+        composer_completions_for(
+            draft,
+            &self.banners,
+            &self.sounds,
+            self.chat_commands.as_ref(),
+            self.marker_context.clip_seconds,
+        )
+    }
+
+    fn apply_completion(&mut self, row: &CompletionRow, cx: &mut Context<Self>) {
+        if row.value == EDIT_CHAT_COMMANDS {
+            self.clear_draft = true;
+            self.completion_dismissed = true;
+            self.completion_index = 0;
+            crate::app::shell::open_chat_commands_in_main(cx);
+            cx.notify();
+            return;
+        }
         if let Some(value) = completion_draft_value(row) {
             self.pending_draft = Some(value);
+            self.completion_dismissed = !matches!(row.value.as_str(), "/banner" | "/sound");
         }
         self.completion_index = 0;
         cx.notify();
@@ -997,51 +1406,618 @@ impl ChatPane {
 
     fn accept_selected_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.draft.read(cx).value().to_string();
-        let completions = composer_completions(&draft);
+        let completions = self.current_completions(&draft);
         let Some(row) = completions.get(self.completion_index) else {
             return;
         };
+        if row.value == EDIT_CHAT_COMMANDS {
+            self.pending_draft = None;
+            self.draft
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.completion_dismissed = true;
+            self.completion_index = 0;
+            crate::app::shell::open_chat_commands_in_main(cx);
+            cx.notify();
+            return;
+        }
         if let Some(value) = completion_draft_value(row) {
             self.pending_draft = None;
             self.draft
                 .update(cx, |state, cx| state.set_value(&value, window, cx));
+            self.completion_dismissed = !matches!(row.value.as_str(), "/banner" | "/sound");
         }
         self.completion_index = 0;
         cx.notify();
     }
 
-    fn send_draft(&mut self, cx: &mut Context<Self>) {
-        if self.sending || !self.can_send {
-            return;
-        }
-        let text = self.draft.read(cx).value().to_string();
-        let Some(text) = validate_chat_draft(&text, CHAT_SEND_MAX_CHARS) else {
+    fn note_created_marker(&mut self, payload: &Value) {
+        let Some(id) = payload.get("id").and_then(Value::as_str) else {
             return;
         };
+        let show_id = payload
+            .get("showId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let session_id = payload
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let at_seconds = payload
+            .get("atSeconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let label = payload
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled marker");
+        self.saved_marker = Some(SavedMarker {
+            id: id.to_string(),
+            session_id,
+            cloud_show_id: show_id.clone(),
+        });
+        self.notice = Some(if show_id.is_some() {
+            "Marker saved on the show timeline; no media to extract.".to_string()
+        } else {
+            format!("Marker saved at {} · {label}", marker_time(at_seconds))
+        });
+    }
+
+    fn undo_saved_marker(&mut self, cx: &mut Context<Self>) {
+        if self.local_pending {
+            return;
+        }
+        let Some(marker) = self.saved_marker.clone() else {
+            return;
+        };
+        self.local_pending = true;
+        cx.notify();
+        let backend = self.studio.backend().clone();
+        let job = self.runtime.spawn(async move {
+            if let Some(show_id) = marker.cloud_show_id {
+                backend
+                    .request(
+                        "cloud.marker.delete",
+                        json!({ "showId": show_id, "markerId": marker.id }),
+                    )
+                    .await
+            } else if let Some(session_id) = marker.session_id {
+                backend
+                    .request(
+                        "session.marker.delete",
+                        json!({ "sessionId": session_id, "markerId": marker.id }),
+                    )
+                    .await
+            } else {
+                Err(videorc_app_core::client::RpcError {
+                    method: "session.marker.delete".into(),
+                    code: "missing_session".into(),
+                    message: "Couldn't remove marker.".into(),
+                })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.local_pending = false;
+                match result {
+                    Ok(Ok(_)) => {
+                        pane.saved_marker = None;
+                        pane.notice = Some("Marker removed.".to_string());
+                    }
+                    Ok(Err(error)) => {
+                        pane.notice = Some(if error.message.is_empty() {
+                            "Couldn't remove marker.".to_string()
+                        } else {
+                            error.message
+                        });
+                    }
+                    Err(_) => {
+                        pane.notice = Some("Couldn't remove marker.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_draft(&mut self, cx: &mut Context<Self>) {
+        let draft = self.draft.read(cx).value().to_string();
+        self.submit_text(draft, cx);
+    }
+
+    fn submit_text(&mut self, draft: String, cx: &mut Context<Self>) -> bool {
+        if self.local_pending {
+            return false;
+        }
+        let command = classify_composer_draft(
+            &draft,
+            &self.banners,
+            &self.sounds,
+            self.chat_commands.as_ref(),
+        );
+        match command {
+            ComposerCommand::Error { message } => {
+                self.notice = Some(message);
+                self.saved_marker = None;
+                cx.notify();
+                true
+            }
+            ComposerCommand::Help => {
+                let short = clip_duration_words(self.marker_context.clip_seconds);
+                let long = clip_duration_words(60);
+                let mut help = format!(
+                    "/hide hides your screen and /show shows it again. /marker [title] saves a point on this recording or livestream. /clip saves the last {short} as a clip, and /clip 60 the last {long}. /banner [name] shows or hides a banner, and /banner off hides them all. /sound [name] plays a sound, and /sound stop stops them all. /sidekick [words] asks Sidekick to do something, like /sidekick switch to BRB."
+                );
+                if self
+                    .chat_commands
+                    .as_ref()
+                    .is_some_and(|c| !c.commands.is_empty())
+                {
+                    help.push_str(" !name posts that chat command's reply to every chat, and !!name sends it as typed.");
+                }
+                help.push_str(
+                    " // sends a literal slash to chat. Markers are in Library → Session actions → Markers.",
+                );
+                self.notice = Some(help);
+                self.saved_marker = None;
+                cx.notify();
+                true
+            }
+            ComposerCommand::Privacy { hidden } => {
+                let backend = self.studio.backend().clone();
+                let job = self.runtime.spawn(async move {
+                    if hidden {
+                        backend
+                            .request("screen.hide", json!({ "reason": ScreenPrivacyReason::You }))
+                            .await
+                    } else {
+                        backend.request("screen.show", Value::Null).await
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |pane, cx| {
+                        if matches!(result, Ok(Ok(_))) {
+                            pane.clear_draft = true;
+                            pane.notice = None;
+                        } else {
+                            pane.notice =
+                                Some("Couldn't change screen visibility. Try again.".to_string());
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Marker { label } => {
+                if !self.marker_context.available {
+                    self.notice =
+                        Some("Start a recording or livestream to make a marker.".to_string());
+                    cx.notify();
+                    return true;
+                }
+                self.saved_marker = None;
+                self.local_pending = true;
+                self.notice = Some("Saving marker…".to_string());
+                cx.notify();
+                let backend = self.studio.backend().clone();
+                let cloud_show_id = self.marker_context.cloud_show_id.clone();
+                let session_id = self.marker_context.session_id.clone();
+                let op_id = uuid::Uuid::new_v4().to_string();
+                let job = self.runtime.spawn(async move {
+                    if let Some(show_id) = cloud_show_id {
+                        let mut params = json!({
+                            "showId": show_id,
+                            "operationId": op_id,
+                        });
+                        if let Some(label) = label {
+                            params["label"] = Value::String(label);
+                        }
+                        backend.request("cloud.marker.create", params).await
+                    } else if let Some(session_id) = session_id {
+                        let mut params = json!({
+                            "operationId": op_id,
+                            "sessionId": session_id,
+                        });
+                        if let Some(label) = label {
+                            params["label"] = Value::String(label);
+                        }
+                        backend.request("session.marker.create", params).await
+                    } else {
+                        Err(videorc_app_core::client::RpcError {
+                            method: "session.marker.create".into(),
+                            code: "no_session".into(),
+                            message: "Start a recording or livestream to make a marker.".into(),
+                        })
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        match result {
+                            Ok(Ok(value)) => {
+                                pane.note_created_marker(&value);
+                                pane.clear_draft = true;
+                            }
+                            Ok(Err(error)) => {
+                                pane.notice = Some(if error.message.is_empty() {
+                                    "Couldn't save marker. Retry this command.".to_string()
+                                } else {
+                                    error.message
+                                });
+                            }
+                            Err(_) => {
+                                pane.notice =
+                                    Some("Couldn't save marker. Retry this command.".to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Clip { seconds } => {
+                if !self.marker_context.clip_available {
+                    self.notice =
+                        Some("Turn on Clips or start a recording to save a clip.".to_string());
+                    cx.notify();
+                    return true;
+                }
+                self.local_pending = true;
+                self.saved_marker = None;
+                self.notice = Some(format!(
+                    "Saving the last {} as a clip…",
+                    clip_duration_words(seconds)
+                ));
+                cx.notify();
+                let studio = self.studio.clone();
+                let job = self
+                    .runtime
+                    .spawn(async move { studio.mark_clip(Some(seconds)).await });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        if matches!(result, Ok(Some(_))) {
+                            pane.notice = Some(format!(
+                                "Saved the last {} as a clip.",
+                                clip_duration_words(seconds)
+                            ));
+                            pane.clear_draft = true;
+                        } else {
+                            pane.notice = Some("Couldn't save the clip.".to_string());
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Banner { action } => {
+                self.local_pending = true;
+                self.notice = None;
+                cx.notify();
+                let studio = self.studio.clone();
+                let banners = self.banners.clone();
+                let job = self.runtime.spawn(async move {
+                    match action {
+                        BannerCommandAction::Toggle { id, show } => {
+                            if show {
+                                studio.show_banner(&id).await
+                            } else {
+                                studio.hide_banner(&id).await
+                            }
+                        }
+                        BannerCommandAction::HideAll => {
+                            for banner in banners.into_iter().filter(|b| b.shown) {
+                                let _ = studio.hide_banner(&banner.id).await;
+                            }
+                            true
+                        }
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let done = job.await.unwrap_or(false);
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        if done {
+                            pane.clear_draft = true;
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Sound { action } => {
+                self.local_pending = true;
+                self.notice = None;
+                cx.notify();
+                let studio = self.studio.clone();
+                let job = self.runtime.spawn(async move {
+                    match action {
+                        SoundCommandAction::Play { id } => studio
+                            .backend()
+                            .sounds_request("sounds.play", json!({ "id": id }))
+                            .await
+                            .is_ok(),
+                        SoundCommandAction::StopAll => studio
+                            .backend()
+                            .sounds_request("sounds.stop", json!({}))
+                            .await
+                            .is_ok(),
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let done = job.await.unwrap_or(false);
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        if done {
+                            pane.clear_draft = true;
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Buddy { sentence } => {
+                self.local_pending = true;
+                self.saved_marker = None;
+                self.notice = Some("Asking Sidekick…".to_string());
+                cx.notify();
+                let consent = self.studio.read_ui_settings(families::ai_consent);
+                let backend = self.studio.backend().clone();
+                let act_id = format!("act-{}", uuid::Uuid::new_v4());
+                let job = self.runtime.spawn(async move {
+                    let mut events = backend.subscribe();
+                    let accepted = backend
+                        .request(
+                            "cohost.act",
+                            json!({
+                                "actId": act_id,
+                                "sentence": sentence,
+                                "consentToProcessChat": consent,
+                            }),
+                        )
+                        .await;
+                    match accepted {
+                        Ok(value) => {
+                            let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+                            if status != "accepted" && !status.is_empty() {
+                                Ok(value)
+                            } else {
+                                let deadline = std::time::Duration::from_secs(20);
+                                let awaited = tokio::time::timeout(deadline, async {
+                                    loop {
+                                        match events.recv().await {
+                                            Ok(BackendEvent::Untyped { event, payload })
+                                                if event == "cohost.act.result"
+                                                    && payload
+                                                        .get("actId")
+                                                        .and_then(Value::as_str)
+                                                        == Some(act_id.as_str()) =>
+                                            {
+                                                return Some(payload);
+                                            }
+                                            Ok(_) => {}
+                                            Err(
+                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
+                                            ) => {}
+                                            Err(_) => return None,
+                                        }
+                                    }
+                                })
+                                .await;
+                                match awaited {
+                                    Ok(Some(payload)) => Ok(payload),
+                                    _ => Ok(json!({
+                                        "status": "not-found",
+                                        "message": "Sidekick didn't answer in time."
+                                    })),
+                                }
+                            }
+                        }
+                        Err(error) => Err(error.message),
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        match result {
+                            Ok(Ok(value)) => {
+                                let status =
+                                    value.get("status").and_then(Value::as_str).unwrap_or("");
+                                let message = value
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Sidekick couldn't do that.")
+                                    .to_string();
+                                pane.notice = Some(message);
+                                if status == "done" {
+                                    pane.clear_draft = true;
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                pane.notice = Some(if error.is_empty() {
+                                    "Couldn't ask Sidekick.".to_string()
+                                } else {
+                                    error
+                                });
+                            }
+                            Err(_) => {
+                                pane.notice = Some("Couldn't ask Sidekick.".to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::ChatCommand { name } => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.notice = Some("Start a livestream to post chat commands.".to_string());
+                    cx.notify();
+                    return true;
+                };
+                self.local_pending = true;
+                self.saved_marker = None;
+                self.notice = Some(format!("Posting the !{name} reply…"));
+                cx.notify();
+                let studio = self.studio.clone();
+                let cmd_name = name.clone();
+                let job = self
+                    .runtime
+                    .spawn(async move { studio.post_chat_command(&session_id, &cmd_name).await });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.local_pending = false;
+                        match result {
+                            Ok(Ok(outcome)) => {
+                                pane.notice = Some(chat_command_post_notice(
+                                    &name,
+                                    outcome.sent,
+                                    outcome.failed,
+                                ));
+                                if outcome.sent > 0 {
+                                    pane.clear_draft = true;
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                pane.notice = Some(if error.is_empty() {
+                                    format!("Couldn't post the !{name} reply.")
+                                } else {
+                                    error
+                                });
+                            }
+                            Err(_) => {
+                                pane.notice = Some(format!("Couldn't post the !{name} reply."));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                true
+            }
+            ComposerCommand::Chat { text } => {
+                let targets = picked_send_providers(&self.providers, self.picked.as_deref());
+                let platforms = target_platforms(&targets);
+                let max_chars = chat_draft_max_chars(&platforms);
+                let Some(validated) = validate_chat_draft(&text, max_chars) else {
+                    return false;
+                };
+                if self.sending || !self.can_send || targets.is_empty() {
+                    return false;
+                }
+                let destination_ids = self.picked.as_ref().map(|_| {
+                    targets
+                        .iter()
+                        .map(|provider| provider.id.clone())
+                        .collect::<Vec<_>>()
+                });
+                self.send_chat_message(validated, destination_ids, cx);
+                true
+            }
+        }
+    }
+
+    fn send_chat_message(
+        &mut self,
+        text: String,
+        destination_ids: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
         self.sending = true;
+        self.is_sidekick_draft = false;
+        self.clear_draft = true;
+        self.send_seq = self.send_seq.wrapping_add(1);
+        let client_id = format!("send-{}", self.send_seq);
+        let session_id = self.session_id.clone().unwrap_or_default();
+        let now = chrono::Utc::now().to_rfc3339();
+        let target_providers = picked_send_providers(&self.providers, destination_ids.as_deref());
+        let pending_op =
+            pending_send_operation(&client_id, &session_id, &text, &target_providers, &now);
+        self.send_operation = Some(pending_op);
+        self.last_send = Some((text.clone(), destination_ids.clone()));
         cx.notify();
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
-        // A pick sends to its writable destinations (`destinationIds`).
-        let destination_ids = self.picked.as_ref().map(|picked| {
-            picked_send_providers(&self.providers, Some(picked.as_slice()))
-                .into_iter()
-                .map(|provider| provider.id.clone())
-                .collect::<Vec<_>>()
-        });
         cx.spawn(async move |this, cx| {
             let sent = runtime
                 .spawn(async move { studio.send_chat_to(&text, destination_ids).await })
                 .await;
             let _ = this.update(cx, |pane, cx| {
                 pane.sending = false;
-                if matches!(sent, Ok(Ok(Some(_)))) {
-                    pane.clear_draft = true;
+                match sent {
+                    Ok(Ok(Some(op))) => {
+                        let settled = reconcile_send_operation(pane.send_operation.as_ref(), op);
+                        pane.send_operation = Some(settled);
+                        let failures = send_failures(pane.send_operation.as_ref());
+                        if let Some(plan) = retry_plan(pane.send_operation.as_ref(), &failures)
+                            && plan.restore_draft
+                            && let Some((ref last_text, _)) = pane.last_send
+                        {
+                            pane.pending_draft = Some(last_text.clone());
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        pane.send_operation = None;
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(op) = pane.send_operation.as_mut() {
+                            op.phase = "failed".to_string();
+                            for dest in &mut op.destinations {
+                                if dest.phase == "pending" {
+                                    dest.phase = "failed".to_string();
+                                    dest.reason = Some(error.message.clone());
+                                }
+                            }
+                        }
+                        if let Some((ref last_text, _)) = pane.last_send {
+                            pane.pending_draft = Some(last_text.clone());
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(op) = pane.send_operation.as_mut() {
+                            op.phase = "failed".to_string();
+                            for dest in &mut op.destinations {
+                                if dest.phase == "pending" {
+                                    dest.phase = "failed".to_string();
+                                    dest.reason = Some("Couldn't send the message.".to_string());
+                                }
+                            }
+                        }
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn retry_last_send(&mut self, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
+        let failures = send_failures(self.send_operation.as_ref());
+        let Some(plan) = retry_plan(self.send_operation.as_ref(), &failures) else {
+            return;
+        };
+        let Some((text, original_ids)) = self.last_send.clone() else {
+            return;
+        };
+        let ids = plan.destination_ids.or(original_ids);
+        self.send_chat_message(text, ids, cx);
     }
 
     /// ⌘F: focus the search field.
@@ -1060,6 +2036,7 @@ impl ChatPane {
     /// draft is replaced on the next render.
     pub fn prefill(&mut self, text: String, cx: &mut Context<Self>) {
         self.pending_draft = Some(text);
+        self.is_sidekick_draft = true;
         cx.notify();
     }
 
@@ -1378,6 +2355,15 @@ impl Render for ChatPane {
             .collect();
         let targets = picked_send_providers(&self.providers, self.picked.as_deref());
         let platforms = target_platforms(&targets);
+        let max_chars = chat_draft_max_chars(&platforms);
+        let command = classify_composer_draft(
+            &draft,
+            &self.banners,
+            &self.sounds,
+            self.chat_commands.as_ref(),
+        );
+        let local = command.is_local();
+        let composer_mode_tag = mode_tag(&command);
         let names: Vec<&str> = platforms.iter().map(|p| platform_label(p)).collect();
         let to_label = pick_label(
             self.picked.as_deref(),
@@ -1385,87 +2371,136 @@ impl Render for ChatPane {
             writable.len(),
             &names,
         );
-        // Send's name (`chat-pane.tsx`): the button is the icon alone.
-        let send_name = if self.sending {
-            "Sending message".to_string()
-        } else if targets.is_empty() {
-            "Send message: no destination picked".to_string()
-        } else if self.picked.is_none() || targets.len() == writable.len() {
-            "Send message to all writable destinations".to_string()
-        } else {
-            format!("Send message to {to_label}")
+        // Send's name (`chat-pane.tsx`, P975): the button is the icon alone.
+        let send_name = match &command {
+            ComposerCommand::ChatCommand { name } => {
+                format!("Post the !{name} reply to every chat")
+            }
+            _ if local => "Run local command".to_string(),
+            _ if self.sending => "Sending message".to_string(),
+            _ if targets.is_empty() => "Send message: no destination picked".to_string(),
+            _ if self.picked.is_none() || targets.len() == writable.len() => {
+                "Send message to all writable destinations".to_string()
+            }
+            _ => format!("Send message to {to_label}"),
         };
-        let send_to = (writable.len() > 1).then(|| {
+        let leading_addon: Option<AnyElement> = if let Some(tag) = composer_mode_tag {
+            Some(
+                div()
+                    .id("chat-composer-mode-tag")
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(tag)
+                    .into_any_element(),
+            )
+        } else if writable.len() > 1 {
             let this = cx.entity().downgrade();
             let picked = self.picked.clone();
-            DropdownMenu::new("chat-send-to")
-                .trigger(
-                    Button::new("chat-send-to-trigger")
-                        .label(format!("To: {to_label}"))
-                        .icon_end(IconName::CaretDown)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Xs)
-                        .accessibility_label(format!("Send to: {to_label}")),
-                )
-                .menu(move |_, _| {
-                    let mut menu = Menu::new().label("Send to");
-                    for provider in &writable {
-                        let id = provider.id.clone();
-                        let all: Vec<String> = writable.iter().map(|p| p.id.clone()).collect();
-                        let checked = picked.as_ref().is_none_or(|picked| picked.contains(&id));
-                        let label = match provider.account_label.as_deref() {
-                            Some(account) => {
-                                format!("{} · {account}", platform_label(&provider.platform))
-                            }
-                            None => platform_label(&provider.platform).to_string(),
-                        };
-                        let this = this.clone();
-                        menu = menu.checkbox(label, checked, move |on, _, app| {
-                            let id = id.clone();
-                            let all = all.clone();
-                            let _ = this.update(app, |pane, cx| {
-                                let mut next = pane.picked.clone().unwrap_or_else(|| all.clone());
-                                next.retain(|candidate| candidate != &id);
-                                if on {
-                                    next.push(id);
+            Some(
+                DropdownMenu::new("chat-send-to")
+                    .trigger(
+                        Button::new("chat-send-to-trigger")
+                            .label(format!("To: {to_label}"))
+                            .icon_end(IconName::CaretDown)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Xs)
+                            .accessibility_label(format!("Send to: {to_label}")),
+                    )
+                    .menu(move |_, _| {
+                        let mut menu = Menu::new().label("Send to");
+                        for provider in &writable {
+                            let id = provider.id.clone();
+                            let all: Vec<String> = writable.iter().map(|p| p.id.clone()).collect();
+                            let checked = picked.as_ref().is_none_or(|picked| picked.contains(&id));
+                            let label = match provider.account_label.as_deref() {
+                                Some(account) => {
+                                    format!("{} · {account}", platform_label(&provider.platform))
                                 }
-                                pane.picked = (next.len() != all.len()).then_some(next);
-                                cx.notify();
+                                None => platform_label(&provider.platform).to_string(),
+                            };
+                            let this = this.clone();
+                            menu = menu.checkbox(label, checked, move |on, _, app| {
+                                let id = id.clone();
+                                let all = all.clone();
+                                let _ = this.update(app, |pane, cx| {
+                                    let mut next =
+                                        pane.picked.clone().unwrap_or_else(|| all.clone());
+                                    next.retain(|candidate| candidate != &id);
+                                    if on {
+                                        next.push(id);
+                                    }
+                                    pane.picked = (next.len() != all.len()).then_some(next);
+                                    cx.notify();
+                                });
                             });
-                        });
-                    }
-                    let this = this.clone();
-                    menu.separator()
-                        .item(MenuItem::new("Every writable destination").on_select(
-                            move |_, app| {
+                        }
+                        let this = this.clone();
+                        menu.separator().item(
+                            MenuItem::new("Every writable destination").on_select(move |_, app| {
                                 let _ = this.update(app, |pane, cx| {
                                     pane.picked = None;
                                     cx.notify();
                                 });
-                            },
-                        ))
-                })
-        });
-        // `CommentsDestinationStatus` (composer): only the exceptions, such
-        // as "X read-only".
+                            }),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        // Character counter (P974): `n/max` for chat (+ over-limit warning icon),
+        // `n/120` for `/marker`, `"Local"` for other local commands, none for `!cmd`.
+        let show_counter =
+            !draft.is_empty() && !matches!(command, ComposerCommand::ChatCommand { .. });
+        let (counter_text, counter_over) = match &command {
+            ComposerCommand::Marker { label } => {
+                let len = label.as_deref().map(draft_length).unwrap_or(0);
+                (
+                    format!("{len}/{MARKER_LABEL_MAX_CHARS}"),
+                    len > MARKER_LABEL_MAX_CHARS,
+                )
+            }
+            _ if local => ("Local".to_string(), false),
+            _ => (format!("{draft_len}/{max_chars}"), draft_len > max_chars),
+        };
+        // `CommentsDestinationStatus` (composer, P980): exception notes,
+        // failed destination badges, and "Retry".
+        let failures = send_failures(self.send_operation.as_ref());
+        let retry = if self.sending || self.last_send.is_none() {
+            None
+        } else {
+            retry_plan(self.send_operation.as_ref(), &failures)
+        };
+        let failure_badges: Vec<String> = failures.iter().map(|f| f.badge()).collect();
         let notes = destination_notes(&self.providers, &platforms);
-        let notes_line = (!notes.is_empty()).then(|| {
-            div()
-                .text_size(px(11.))
-                .text_color(muted)
-                .truncate()
-                .child(notes)
-        });
-        let completions = composer_completions(&draft);
+        let sending_badge_text = self
+            .send_operation
+            .as_ref()
+            .filter(|op| op.phase == "sending")
+            .map(|op| op.text.clone());
+        let completions = self.current_completions(&draft);
         if !completions.is_empty() {
             self.completion_index = self.completion_index.min(completions.len() - 1);
         } else {
             self.completion_index = 0;
         }
         let selected = self.completion_index;
-        let can_send = self.can_send
-            && !self.sending
-            && validate_chat_draft(&draft, CHAT_SEND_MAX_CHARS).is_some();
+        let can_send = if self.local_pending {
+            false
+        } else if local {
+            match &command {
+                ComposerCommand::Marker { .. } => self.marker_context.available,
+                ComposerCommand::Clip { .. } => self.marker_context.clip_available,
+                _ => true,
+            }
+        } else {
+            self.can_send
+                && !self.sending
+                && !targets.is_empty()
+                && validate_chat_draft(&draft, max_chars).is_some()
+        };
         let filters = self.filters_bar(tier, labels, window, cx);
         let live = self.live;
         let this = cx.entity().downgrade();
@@ -1483,6 +2518,7 @@ impl Render for ChatPane {
                 let _ = this.update(app, |pane, cx| pane.remove_from_chat(&id, window, cx));
             })
         };
+        let on_person = self.on_person.clone();
         let highlight = self.highlight.clone();
         let mention_names = self.mention_names.clone();
         let providers = self.providers.clone();
@@ -1552,6 +2588,7 @@ impl Render for ChatPane {
                                 &self.painted_images,
                                 on_highlight.clone(),
                                 on_remove.clone(),
+                                on_person.clone(),
                             )
                         })),
                 )
@@ -1580,6 +2617,135 @@ impl Render for ChatPane {
                 })
                 .into_any_element()
         };
+
+        let voice_status_line = self
+            .marker_context
+            .available
+            .then_some(self.marker_context.voice.as_ref())
+            .flatten()
+            .and_then(|voice| {
+                if voice.state == "starting" {
+                    Some("Sidekick is connecting to hear marker commands…".to_string())
+                } else {
+                    voice.message.clone()
+                }
+            })
+            .map(|text| {
+                div()
+                    .id("marker-voice-status")
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(text)
+            });
+        let notice_line = self.notice.clone().map(|notice| {
+            let has_undo = self.saved_marker.is_some();
+            let pending = self.local_pending;
+            let this_undo = this.clone();
+            div()
+                .id("chat-composer-notice")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(div().flex_1().min_w(px(0.)).child(notice))
+                .when(has_undo, |row| {
+                    row.child(
+                        Button::new("chat-marker-undo")
+                            .label(UNDO)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Xs)
+                            .disabled(pending)
+                            .on_click(move |_, _, app| {
+                                let _ = this_undo.update(app, |pane, cx| {
+                                    pane.undo_saved_marker(cx);
+                                });
+                            }),
+                    )
+                })
+        });
+        let sidekick_draft_hint = self.is_sidekick_draft.then(|| {
+            div()
+                .id("sidekick-draft-hint")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(11.))
+                .text_color(muted)
+                .child("Sidekick's draft.")
+                .child(ShortcutKeys::keystrokes("enter"))
+                .child("sends it.")
+        });
+        let destructive = hsla(t.destructive);
+        let foreground = hsla(t.foreground);
+        let status_block = (!notes.is_empty()
+            || !failure_badges.is_empty()
+            || retry.is_some()
+            || sending_badge_text.is_some())
+        .then(|| {
+            let retry_btn = retry.map(|plan| {
+                let this_retry = this.clone();
+                let label = if plan.restore_draft {
+                    "Retry sending the message"
+                } else {
+                    "Retry where the send failed"
+                };
+                Button::new("chat-send-retry")
+                    .label("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Xs)
+                    .accessibility_label(label)
+                    .on_click(move |_, _, app| {
+                        let _ = this_retry.update(app, |pane, cx| pane.retry_last_send(cx));
+                    })
+            });
+            let sending_badge = sending_badge_text.map(|sent_text| {
+                div()
+                    .id("chat-delivery-status")
+                    .flex()
+                    .items_center()
+                    .aria_label("Latest message delivery")
+                    .child(
+                        div()
+                            .id("chat-delivery-sending")
+                            .tooltip(tooltip(sent_text))
+                            .child(Badge::new("Sending…").variant(BadgeVariant::Default)),
+                    )
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .when(!notes.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .truncate()
+                            .child(notes),
+                    )
+                })
+                .when(
+                    !failure_badges.is_empty() || retry_btn.is_some() || sending_badge.is_some(),
+                    |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .children(
+                                    failure_badges
+                                        .into_iter()
+                                        .map(|b| Badge::new(b).variant(BadgeVariant::Destructive)),
+                                )
+                                .children(retry_btn)
+                                .children(sending_badge),
+                        )
+                    },
+                )
+        });
+        let completion_count = completions.len();
 
         div()
             .id("chat-pane")
@@ -1610,11 +2776,34 @@ impl Render for ChatPane {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .children(send_to)
+                                .children(leading_addon)
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
+                                        .on_key_down(cx.listener(
+                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                let key = event.keystroke.key.as_str();
+                                                if key == "escape" && completion_count > 0 {
+                                                    this.completion_dismissed = true;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                } else if key == "down" && completion_count > 0 {
+                                                    this.completion_index = (this.completion_index
+                                                        + 1)
+                                                        % completion_count;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                } else if key == "up" && completion_count > 0 {
+                                                    this.completion_index = (this.completion_index
+                                                        + completion_count
+                                                        - 1)
+                                                        % completion_count;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .when(!completions.is_empty(), |wrap| {
                                             wrap.key_context(COMPOSER_COMPLETIONS_CONTEXT)
                                                 .on_action(cx.listener(
@@ -1629,13 +2818,27 @@ impl Render for ChatPane {
                                                 .accessibility_label("Message or local command"),
                                         ),
                                 )
-                                .when(draft_len > 0, |row| {
+                                .when(show_counter, |row| {
                                     row.child(
                                         div()
                                             .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
                                             .text_size(px(11.))
-                                            .text_color(muted)
-                                            .child(format!("{draft_len}/{CHAT_SEND_MAX_CHARS}")),
+                                            .text_color(if counter_over {
+                                                foreground
+                                            } else {
+                                                muted
+                                            })
+                                            .when(counter_over, |badge| {
+                                                badge.child(icon(
+                                                    IconName::WarningCircle,
+                                                    12.,
+                                                    destructive,
+                                                ))
+                                            })
+                                            .child(counter_text),
                                     )
                                 })
                                 .child(ShortcutKeys::keystrokes("enter"))
@@ -1649,13 +2852,13 @@ impl Render for ChatPane {
                                         .on_click({
                                             let this = this.clone();
                                             move |_, _, app| {
-                                                let _ = this
-                                                    .update(app, |pane, cx| pane.send_draft(cx));
+                                                let _ = this.update(app, |pane, cx| {
+                                                    pane.submit_draft(cx);
+                                                });
                                             }
                                         }),
                                 ),
                         )
-                        .children(notes_line)
                         .when(!completions.is_empty(), |composer| {
                             let this = this.clone();
                             let rows = completions.clone();
@@ -1684,7 +2887,11 @@ impl Render for ChatPane {
                                     }),
                                 ),
                             )
-                        }),
+                        })
+                        .children(voice_status_line)
+                        .children(notice_line)
+                        .children(sidekick_draft_hint)
+                        .children(status_block),
                 )
             })
     }
@@ -1998,24 +3205,24 @@ mod tests {
     #[test]
     fn enter_accepts_completion_only_until_draft_matches_and_completion_values_add_space_for_args()
     {
-        let clip = ComposerCompletion {
-            value: "/clip",
-            hint: " · Save the last seconds as a clip",
+        let clip = CompletionRow {
+            value: "/clip".into(),
+            hint: " · Save the last seconds as a clip".into(),
         };
         assert!(should_accept_completion_on_enter("/cl", &clip));
         assert!(!should_accept_completion_on_enter("/clip", &clip));
         assert!(!should_accept_completion_on_enter("  /CLIP ", &clip));
         assert_eq!(completion_draft_value(&clip).as_deref(), Some("/clip"));
 
-        let marker = ComposerCompletion {
-            value: "/marker",
-            hint: " [title] · Save a timeline point",
+        let marker = CompletionRow {
+            value: "/marker".into(),
+            hint: " [title] · Save a timeline point".into(),
         };
         assert_eq!(completion_draft_value(&marker).as_deref(), Some("/marker "));
 
-        let edit = ComposerCompletion {
-            value: EDIT_CHAT_COMMANDS,
-            hint: "",
+        let edit = CompletionRow {
+            value: EDIT_CHAT_COMMANDS.into(),
+            hint: String::new(),
         };
         assert_eq!(completion_draft_value(&edit), None);
     }

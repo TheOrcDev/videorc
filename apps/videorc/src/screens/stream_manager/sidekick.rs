@@ -29,6 +29,7 @@ use videorc_protocol::cohost::{CohostAutoChat, CohostTalkMode};
 
 use super::SharedStudio;
 use super::cohost::Cohost;
+use super::layout::{SidekickStatus, Unseen};
 use super::sidekick_cards::CardsState;
 
 const SIDEKICK_EMPTY: &str =
@@ -57,6 +58,18 @@ pub struct SidekickPane {
     pub(super) user_data_dir: PathBuf,
     /// The cards' own state: the removal ledger, answers on their way.
     pub(super) cards: CardsState,
+    /// The Stream Manager window's root focus handle, restored after answering a card.
+    pub(super) window_focus: gpui::FocusHandle,
+    /// Whether the Sidekick pane is currently visible (for tab unseen badge, P954).
+    pane_visible: bool,
+    /// Number of cards/alerts seen when the pane was last visible.
+    seen_waiting: usize,
+    #[cfg(debug_assertions)]
+    pub(super) seed_tab_unseen: Option<usize>,
+    #[cfg(debug_assertions)]
+    pub(super) seed_force_nudge: bool,
+    #[cfg(debug_assertions)]
+    pub(super) seed_reconnect_platforms: Vec<String>,
 }
 
 impl SidekickPane {
@@ -64,6 +77,7 @@ impl SidekickPane {
         studio: SharedStudio,
         runtime: tokio::runtime::Handle,
         user_data_dir: PathBuf,
+        window_focus: gpui::FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -186,9 +200,243 @@ impl SidekickPane {
                 operations,
                 ..CardsState::default()
             },
+            window_focus,
+            pane_visible: false,
+            seen_waiting: 0,
+            #[cfg(debug_assertions)]
+            seed_tab_unseen: None,
+            #[cfg(debug_assertions)]
+            seed_force_nudge: false,
+            #[cfg(debug_assertions)]
+            seed_reconnect_platforms: Vec::new(),
         };
         pane.cohost_start(cx);
         pane
+    }
+
+    pub fn set_pane_visible(&mut self, visible: bool) {
+        self.pane_visible = visible;
+        if visible {
+            self.seen_waiting = self.waiting_count();
+        }
+    }
+
+    fn waiting_count(&self) -> usize {
+        self.built_cards().cards.len() + self.state.alerts.len()
+    }
+
+    /// Status dot state, active alert count, and unseen badge for the Sidekick tab (P954).
+    pub fn tab_status(&self) -> (Option<SidekickStatus>, usize, Unseen) {
+        let status = match self.state.status.as_str() {
+            "listening" => Some(SidekickStatus::Listening),
+            "paused" => Some(SidekickStatus::Paused),
+            "error" => Some(SidekickStatus::Error),
+            "" => None,
+            _ => Some(SidekickStatus::Other),
+        };
+        let alerts = self.state.alerts.len();
+        #[cfg(debug_assertions)]
+        if let Some(count) = self.seed_tab_unseen {
+            return (
+                status,
+                alerts,
+                Unseen {
+                    count,
+                    incomplete: false,
+                },
+            );
+        }
+        let unseen_count = if self.pane_visible {
+            0
+        } else {
+            self.waiting_count().saturating_sub(self.seen_waiting)
+        };
+        (
+            status,
+            alerts,
+            Unseen {
+                count: unseen_count,
+                incomplete: false,
+            },
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn parity_seed(
+        &mut self,
+        clear: bool,
+        sidekick: Option<&serde_json::Map<String, serde_json::Value>>,
+        tab_unseen: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        use videorc_app_core::account::entitlements::EntitlementGate;
+        use videorc_app_core::stream_manager::buddy::{
+            CohostCommand, CohostFlag, CohostLinkMade, CohostQuestion, CohostUtterance,
+        };
+        use videorc_app_core::stream_manager::removal::ModerationOperation;
+        if clear {
+            self.seed_tab_unseen = None;
+            self.seed_force_nudge = false;
+            self.seed_reconnect_platforms.clear();
+            self.state = CohostState::default();
+            self.cards.operations.clear();
+            self.cohost.selected = None;
+            self.cohost.gate = None;
+            self.settings.enabled = false;
+        }
+        if let Some(count) = tab_unseen {
+            self.seed_tab_unseen = Some(count);
+        }
+        if let Some(cfg) = sidekick {
+            let now = chrono::Utc::now();
+            let expires = (now + chrono::Duration::seconds(30)).to_rfc3339();
+            let now_iso = now.to_rfc3339();
+            if let Some(status) = cfg.get("status").and_then(serde_json::Value::as_str) {
+                self.state.status = status.to_string();
+            }
+            if cfg.get("nudge").and_then(serde_json::Value::as_bool) == Some(true) {
+                self.seed_force_nudge = true;
+            }
+            let wants_live = cfg.get("live").and_then(serde_json::Value::as_bool) == Some(true)
+                || cfg.get("cards").and_then(serde_json::Value::as_bool) == Some(true)
+                || cfg.get("triage").and_then(serde_json::Value::as_bool) == Some(true);
+            if wants_live {
+                self.state.session_id = Some("seed-session-1".to_string());
+                self.settings.enabled = true;
+                self.settings.listen = true;
+                self.consented = true;
+                self.avatar_name = Some("Grum".to_string());
+                if self.settings.persona.is_none() {
+                    self.settings.persona = serde_json::from_value(json!({
+                        "name": "Grum",
+                        "avatar": { "kind": "alive", "packId": "grum" }
+                    }))
+                    .ok();
+                }
+                self.cohost.gate = Some(EntitlementGate::Allowed);
+            }
+            if cfg.get("cards").and_then(serde_json::Value::as_bool) == Some(true) {
+                self.state.command = serde_json::from_value::<CohostCommand>(json!({
+                    "id": "seed-cmd-1",
+                    "heard": "highlight the comment from coders",
+                    "kind": "highlight",
+                    "status": "ambiguous",
+                    "message": "Which comment? Say 'the first one' or press 1 or 2.",
+                    "candidates": [
+                        {
+                            "messageId": "seed-msg-1",
+                            "platform": "twitch",
+                            "authorName": "coders_x",
+                            "excerpt": "How do you structure GPUI panes?"
+                        },
+                        {
+                            "messageId": "seed-msg-2",
+                            "platform": "youtube",
+                            "authorName": "coders_y",
+                            "excerpt": "Does keywalk test Shift+Tab too?"
+                        }
+                    ],
+                    "at": now_iso,
+                    "expiresAt": expires
+                }))
+                .ok();
+                self.state.utterances = serde_json::from_value::<Vec<CohostUtterance>>(json!([
+                    {
+                        "id": "seed-utt-1",
+                        "trigger": { "kind": "greeting" },
+                        "text": "Welcome to the stream, Casey!",
+                        "status": "proposed",
+                        "state": "talk",
+                        "at": now_iso,
+                        "expiresAt": expires,
+                        "destinationIds": ["dest-twitch"]
+                    },
+                    {
+                        "id": "seed-utt-2",
+                        "trigger": { "kind": "milestone" },
+                        "text": "50 streams with Casey!",
+                        "status": "proposed",
+                        "state": "celebrate",
+                        "at": now_iso,
+                        "expiresAt": expires,
+                        "destinationIds": ["dest-twitch"],
+                        "milestone": {
+                            "messageId": "seed-msg-1",
+                            "name": "Casey",
+                            "label": "50th stream",
+                            "platform": "twitch"
+                        }
+                    },
+                    {
+                        "id": "seed-utt-3",
+                        "trigger": { "kind": "answer" },
+                        "text": "GPUI renders natively via Metal on macOS.",
+                        "status": "sent",
+                        "state": "talk",
+                        "at": now_iso,
+                        "destinationIds": ["dest-twitch"]
+                    }
+                ]))
+                .unwrap_or_default();
+                self.state.link_made = vec![CohostLinkMade {
+                    person_id: "person-seed-1".to_string(),
+                    names: ["CaseyTV".to_string(), "CaseyYT".to_string()],
+                    platforms: ["twitch".to_string(), "youtube".to_string()],
+                    account_key: "youtube:casey".to_string(),
+                    at: now_iso.clone(),
+                }];
+                self.cards.operations = serde_json::from_value::<Vec<ModerationOperation>>(json!([
+                    {
+                        "operationId": "seed-rem-1",
+                        "sessionId": "seed-session-1",
+                        "messageId": "seed-msg-flag",
+                        "platform": "twitch",
+                        "authorName": "quinn_x",
+                        "excerpt": "Check out this sketchy link",
+                        "reason": "Spam link",
+                        "source": "orcle-voice",
+                        "phase": "pending-confirm",
+                        "confirmMode": "confirm",
+                        "requiresExplicitConfirm": true,
+                        "confirmBy": expires,
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso
+                    }
+                ]))
+                .unwrap_or_default();
+                self.seed_reconnect_platforms = vec!["twitch".to_string()];
+            }
+            if cfg.get("triage").and_then(serde_json::Value::as_bool) == Some(true) {
+                self.state.questions = vec![CohostQuestion {
+                    id: "seed-q-1".to_string(),
+                    text: "What GPU backend does GPUI use on macOS?".to_string(),
+                    priority: "high".to_string(),
+                    askers: vec!["casey".to_string()],
+                    platforms: vec!["twitch".to_string()],
+                    message_ids: vec!["seed-msg-1".to_string()],
+                    suggested_reply: "GPUI renders directly via Metal on macOS.".to_string(),
+                    on_topic: true,
+                    from_notes: true,
+                    first_seen_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                }];
+                self.state.flags = vec![CohostFlag {
+                    message_id: "seed-msg-flag".to_string(),
+                    kind: "spam".to_string(),
+                    severity: "high".to_string(),
+                    reason: "Spam link".to_string(),
+                    at: now_iso,
+                    confidence: Some(0.95),
+                    target: Some("quinn_x".to_string()),
+                    action: None,
+                    also_kinds: Vec::new(),
+                    rule: None,
+                }];
+                // Select the flagged row so the Remove from chat button with ⇧⌫ renders!
+                self.cohost.selected = Some("f:seed-msg-flag".to_string());
+            }
+        }
+        cx.notify();
     }
 
     fn enabled(&self) -> bool {
@@ -398,13 +646,30 @@ impl SidekickPane {
             entity.update(cx, |pane, cx| pane.request_talk(next, window, cx));
         });
         let chips = buddy::behaviour_chips(&auto, false);
-        let mut chip_row = div().flex().flex_wrap().gap(px(6.));
+        let mut chip_row = div()
+            .id("buddy-behaviour-chips")
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .aria_label(format!("What {} says", buddy::display_name(name)));
         for chip in chips {
-            chip_row = chip_row.child(Badge::new(chip.text).variant(if chip.on {
-                BadgeVariant::Default
-            } else {
-                BadgeVariant::Outline
-            }));
+            let behaviour_id = chip.id;
+            chip_row = chip_row.child(
+                Button::new(SharedString::from(format!(
+                    "buddy-behaviour-{behaviour_id}"
+                )))
+                .label(chip.text)
+                .variant(if chip.on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Outline
+                })
+                .size(ButtonSize::Xs)
+                .accessibility_label(chip.name)
+                .on_click(move |_, _, cx| {
+                    crate::app::shell::open_buddy_behaviour_in_main(behaviour_id, cx);
+                }),
+            );
         }
         div()
             .id("buddy-talk-footer")
@@ -468,6 +733,8 @@ impl Render for SidekickPane {
         div()
             .id("sidekick-pane")
             .size_full()
+            .min_h(px(0.))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .aria_label(SIDEKICK_PANE)

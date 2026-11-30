@@ -72,17 +72,25 @@ struct Inner {
     /// `commentsWindowLastFrame`: kept across a close, so a reopen in the
     /// same run comes back where it was.
     last: Option<Rect>,
+    /// The last screen id + native frame observed for the window, written into
+    /// `screenFrames` when a move/resize settles and at close/quit (P1551).
+    last_screen: Option<(String, Rect)>,
 }
 
 impl StreamManagerFrame {
     pub fn new(user_data_dir: &Path, logger: Logger) -> Self {
         let enabled = persistence_enabled(|name| std::env::var(name).ok());
+        Self::with_persistence(user_data_dir, logger, enabled)
+    }
+
+    fn with_persistence(user_data_dir: &Path, logger: Logger, enabled: bool) -> Self {
         Self {
             inner: Rc::new(RefCell::new(Inner {
                 prefs: WindowPrefsFile::new(user_data_dir, COMMENTS_WINDOW_PREFS_FILE, enabled),
                 logger,
                 user_data_dir: user_data_dir.to_path_buf(),
                 last: None,
+                last_screen: None,
             })),
         }
     }
@@ -169,6 +177,34 @@ impl StreamManagerFrame {
         inner.last.or_else(|| migrate(&inner.prefs.load()).0)
     }
 
+    /// Records the display id and native frame observed for the window.
+    /// Written to `screenFrames` once a move/resize settles (`persist_moved`)
+    /// and on window close/app quit (`closed`).
+    pub fn note_screen(&self, id: String, frame: Rect) {
+        if frame.width > 0.0 && frame.height > 0.0 {
+            self.inner.borrow_mut().last_screen = Some((id, frame));
+        }
+    }
+
+    /// Persists the settled manual move/resize (`frame` and per-screen
+    /// `screenFrames`) to `comments-window.json` (P1551).
+    pub fn persist_moved(&self) {
+        let (last, last_screen) = {
+            let inner = self.inner.borrow();
+            (inner.last, inner.last_screen.clone())
+        };
+        let mut patch = Map::new();
+        if let Some(frame) = last {
+            patch.insert("frame".into(), frame.to_json());
+        }
+        if let Some((id, frame)) = last_screen {
+            patch.insert("screenFrames".into(), self.merged_screen_frames(&id, frame));
+        }
+        if !patch.is_empty() {
+            self.write(patch);
+        }
+    }
+
     /// Electron's per-screen frame map, kept local in comments-window.json.
     pub fn on_screen(&self, id: &str) -> Option<Rect> {
         self.inner
@@ -181,6 +217,29 @@ impl StreamManagerFrame {
     }
 
     pub fn remember_screen(&self, id: &str, frame: Rect) {
+        let mut patch = Map::new();
+        patch.insert("screenFrames".into(), self.merged_screen_frames(id, frame));
+        self.write(patch);
+        let mut inner = self.inner.borrow_mut();
+        inner.last = Some(frame);
+        inner.last_screen = Some((id.to_string(), frame));
+    }
+
+    /// Saves the last frame, per-screen `screenFrames`, and `open: false`
+    /// unless the quit closed it.
+    pub fn closed(&self, app_quitting: bool) {
+        let (last, last_screen) = {
+            let inner = self.inner.borrow();
+            (inner.last, inner.last_screen.clone())
+        };
+        let mut patch = close_prefs(last, app_quitting);
+        if let Some((id, frame)) = last_screen {
+            patch.insert("screenFrames".into(), self.merged_screen_frames(&id, frame));
+        }
+        self.write(patch);
+    }
+
+    fn merged_screen_frames(&self, id: &str, frame: Rect) -> Value {
         let mut screens = self
             .inner
             .borrow()
@@ -191,16 +250,7 @@ impl StreamManagerFrame {
             .cloned()
             .unwrap_or_default();
         screens.insert(id.to_string(), frame.to_json());
-        let mut patch = Map::new();
-        patch.insert("screenFrames".into(), Value::Object(screens));
-        self.write(patch);
-        self.inner.borrow_mut().last = Some(frame);
-    }
-
-    /// Saves the last frame, and `open: false` unless the quit closed it.
-    pub fn closed(&self, app_quitting: bool) {
-        let last = self.inner.borrow().last;
-        self.write(close_prefs(last, app_quitting));
+        Value::Object(screens)
     }
 
     fn write(&self, patch: Map<String, Value>) {
@@ -307,5 +357,42 @@ mod tests {
             .and_then(Value::as_u64)
             == Some(1)
             && prefs.get("hiddenFromStream") == Some(&Value::Bool(true))
+    }
+
+    #[test]
+    fn manual_move_and_close_persist_per_screen_frames_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-sm-frame-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = Logger::new(None, false);
+        let store = StreamManagerFrame::with_persistence(&dir, logger.clone(), true);
+
+        let screen_a = Rect::new(120., 80., 960., 680.);
+        let screen_b = Rect::new(1600., 100., 1100., 740.);
+        store.remember_screen("display-1", screen_a);
+        store.note_screen("display-2".into(), screen_b);
+        store.persist_moved();
+
+        // Both displays' frames survive into a fresh instance (simulating restart).
+        let reopened = StreamManagerFrame::with_persistence(&dir, logger.clone(), true);
+        assert_eq!(reopened.on_screen("display-1"), Some(screen_a));
+        assert_eq!(reopened.on_screen("display-2"), Some(screen_b));
+
+        // Closing after a move writes the updated screen frame even without a settled timer.
+        let moved_b = Rect::new(1720., 140., 1020., 700.);
+        reopened.note_screen("display-2".into(), moved_b);
+        reopened.inner.borrow_mut().last = Some(moved_b);
+        reopened.closed(false);
+
+        let after_close = StreamManagerFrame::with_persistence(&dir, logger, true);
+        assert_eq!(after_close.on_screen("display-1"), Some(screen_a));
+        assert_eq!(after_close.on_screen("display-2"), Some(moved_b));
+        assert_eq!(after_close.last_frame(), Some(moved_b));
+        assert!(!after_close.reopens());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

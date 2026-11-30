@@ -263,6 +263,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "session-player-open",
     #[cfg(debug_assertions)]
     "shell-dialogs-parity-seed",
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
     "studio-dock-slot",
     // Gallery: scroll Studio to the Vertical stream panel (GPUI window).
     "studio-reveal-vertical-stream",
@@ -891,6 +893,24 @@ mod tests {
     #[test]
     fn release_build_has_no_shell_dialogs_parity_seed_command() {
         let name = "shell-dialogs-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stream_manager_cards_composer_seed_is_debug_only_unpackaged_command() {
+        let name = "stream-manager-cards-composer-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_stream_manager_cards_composer_seed_command() {
+        let name = "stream-manager-cards-composer-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
