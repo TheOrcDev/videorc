@@ -4,6 +4,7 @@
 //! a key commits at once, and Done only closes.
 
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px};
+use gpui_base::Selectable as _;
 use videorc_app_core::desktop::accelerator::{self as a, accelerator_label};
 use videorc_app_core::desktop::global_shortcuts::{
     self as g, GlobalShortcutsConfig, unavailable_reason,
@@ -13,6 +14,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -218,12 +220,12 @@ impl SceneDialogs {
         } else {
             format!("{}: {label}", copy::KEY)
         };
-        let mut field = div()
+        let field = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .child(div().type_scale(text::LABEL).child(copy::KEY))
+            .child(div().type_scale(text::LABEL).child(static_text(copy::KEY)))
             .child(
                 div()
                     .flex()
@@ -234,7 +236,7 @@ impl SceneDialogs {
                             .label(label)
                             .accessibility_label(accessible)
                             .variant(ButtonVariant::Outline)
-                            .lit(setting.armed)
+                            .selected(setting.armed)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this
                                     .setting_key
@@ -262,14 +264,6 @@ impl SceneDialogs {
                         )
                     }),
             );
-        if let Some(error) = &setting.error {
-            field = field.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.destructive))
-                    .child(error.clone()),
-            );
-        }
         let mut body = div().flex().flex_col().gap(px(12.));
         if let Some(reason) = unavailable {
             body = body.child(
@@ -279,6 +273,16 @@ impl SceneDialogs {
             );
         }
         body = body.child(field);
+        if let Some(error) = &setting.error {
+            body = body.child(
+                div()
+                    .id("scene-key-error")
+                    .role(gpui::Role::Alert)
+                    .type_scale(text::META)
+                    .text_color(hsla(t.destructive))
+                    .child(static_text(error.clone())),
+            );
+        }
 
         let page = cx.entity().downgrade();
         Dialog::new("scene-key-dialog", &self.set_key, copy::TITLE)

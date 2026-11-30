@@ -243,6 +243,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "runtime-info",
     "scene-stage-gesture",
     "scene-stage-key",
+    #[cfg(debug_assertions)]
+    "scene-stage-parity-seed",
     "scene-stage-reveal",
     "scene-stage-select",
     "scene-stage-state",
@@ -1057,6 +1059,24 @@ mod tests {
         let name = "studio-scene-banners-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn scene_stage_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "scene-stage-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_scene_stage_parity_seed_command() {
+        let name = "scene-stage-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 

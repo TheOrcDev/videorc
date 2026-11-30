@@ -759,11 +759,11 @@ until the runtime, visual and accessibility checks above can run.
 | P478 | Dialog "Set key": "Key" recorder, "Done" | Records the scene's global shortcut, checks for conflicts | `renderer/components/scene/scene-dialogs.tsx:618-683` | [x] | [ ] | [ ] |
 | P479 | Set key Wayland warning alert | Says global keys don't work in this session *(Linux Wayland only)* | `renderer/components/scene/scene-dialogs.tsx:605-612, 648-652` | n/a | n/a | [ ] |
 | P480 | Dialog "Guests in the room": "Guests" segmented control ("Beside", "Below", "Over the scene"), "Cancel", "Save" | Sets where talk-show guests go | `renderer/components/scene/scene-dialogs.tsx:462-530; renderer/lib/scene-guest-roles.ts:26-30` | [x] | [ ] | [ ] |
-| P481 | Dialog "Resolve scene sources": "Camera" picker (none label "Off") | Picks a connected camera for the scene | `renderer/components/scene/scene-dialogs.tsx:721-730` | [ ] | [ ] | [ ] |
-| P482 | Resolve: "Screen / window" picker (none label "None"), searchable | Picks a connected screen or window | `renderer/components/scene/scene-dialogs.tsx:731-756` | [ ] | [ ] | [ ] |
-| P483 | Resolve: "Apply without background" / "Background omitted" toggle | Drops the scene's background when applying | `renderer/components/scene/scene-dialogs.tsx:757-765` | [ ] | [ ] | [ ] |
-| P484 | Resolve: "Cancel", "Apply scene", error status line | Applies the repaired sources; the scene keeps them | `renderer/components/scene/scene-dialogs.tsx:767-784` | [ ] | [ ] | [ ] |
-| P485 | Repair error "The scene couldn't be put on stream…" | Shown in the repair dialog when a switch fails | `renderer/components/scene/scene-dialogs.tsx:156-160` | [ ] | [ ] | [ ] |
+| P481 | Dialog "Resolve scene sources": "Camera" picker (none label "Off") | Picks a connected camera for the scene | `renderer/components/scene/scene-dialogs.tsx:721-730` | [x] | [ ] | [ ] |
+| P482 | Resolve: "Screen / window" picker (none label "None"), searchable | Picks a connected screen or window | `renderer/components/scene/scene-dialogs.tsx:731-756` | [x] | [ ] | [ ] |
+| P483 | Resolve: "Apply without background" / "Background omitted" toggle | Drops the scene's background when applying | `renderer/components/scene/scene-dialogs.tsx:757-765` | [x] | [ ] | [ ] |
+| P484 | Resolve: "Cancel", "Apply scene", error status line | Applies the repaired sources; the scene keeps them | `renderer/components/scene/scene-dialogs.tsx:767-784` | [x] | [ ] | [ ] |
+| P485 | Repair error "The scene couldn't be put on stream…" | Shown in the repair dialog when a switch fails | `renderer/components/scene/scene-dialogs.tsx:156-160` | [x] | [ ] | [ ] |
 
 ### Scene ⌘3: Add scene / Change screen picker (components/scene/scene-picker-dialog.tsx)
 
@@ -809,29 +809,29 @@ until the runtime, visual and accessibility checks above can run.
 | P513 | "Overlays on" segmented control "Horizontal" / "Vertical" | Shows the vertical stream's overlay positions | `renderer/components/tabs/layout-tab.tsx:978-991` | [x] | [ ] | [ ] |
 | P514 | Source and overlay chips toolbar (aria "Scene sources") | Select a source, overlay or banner; shows a state badge | `renderer/components/scene/scene-stage.tsx:1006-1070` | [x] | [ ] | [ ] |
 | P515 | Chip badges "Hidden" / "Off" / "Stream only" / "Recording only" | Says what each output shows | `renderer/components/scene/overlay-stage.ts:86-91` | [x] | [ ] | [ ] |
-| P516 | Click a source on the canvas | Selects it and turns on edit mode | `renderer/components/scene/scene-stage.tsx:1205-1213; renderer/components/tabs/layout-tab.tsx:1104-1111` | [ ] | [ ] | [ ] |
-| P517 | Drag a source (move) | Moves the source box; commits on release | `renderer/components/scene/scene-stage.tsx:727-797, 913-961` | [ ] | [ ] | [ ] |
-| P518 | Resize handles ("Resize {id}") | 8 handles resize the selected box | `renderer/components/scene/scene-stage.tsx:1615-1706` | [ ] | [ ] | [ ] |
-| P519 | Shift while dragging | Locks the move to one axis, or keeps aspect on resize | `renderer/components/scene/stage-gesture.ts:133-153; scene-stage.tsx:1530-1535` | [ ] | [ ] | [ ] |
-| P520 | Alt while dragging | Turns off snapping | `renderer/components/scene/stage-gesture.ts:140-175` | [ ] | [ ] | [ ] |
-| P521 | Alt + drag an edge | Crops the screen instead of resizing it (Freeform) | `renderer/components/scene/scene-stage.tsx:758-765` | [ ] | [ ] | [ ] |
-| P522 | Snapping guides | Snap to the canvas and other boxes (5 px on, 9 px off) | `renderer/components/scene/stage-gesture.ts:27-29; scene-stage.tsx:1420-1433` | [ ] | [ ] | [ ] |
-| P523 | Corner snap on release | In a preset layout, dropping the camera in a corner applies that corner | `renderer/components/scene/scene-stage.tsx:883-894, 955-958; layout-tab.tsx:1114-1129` | [ ] | [ ] | [ ] |
-| P524 | Escape | Cancels the gesture in progress | `renderer/components/scene/scene-stage.tsx:572-578` | [ ] | [ ] | [ ] |
-| P525 | Arrow keys on the focused canvas | Nudge the selected source | `renderer/components/scene/scene-stage.tsx:972-979; stage-nudge.ts:13-25` | [ ] | [ ] | [ ] |
-| P526 | Shift + arrow | Nudges a bigger step | `renderer/components/scene/stage-nudge.ts:24` | [ ] | [ ] | [ ] |
-| P527 | Window blur, scroll or resize | Cancels the gesture | `renderer/components/scene/scene-stage.tsx:583-590` | [ ] | [ ] | [ ] |
-| P528 | Drag an overlay item or banner | Moves it or resizes it (banners keep aspect) | `renderer/components/scene/scene-stage.tsx:804-859, 1292-1419` | [ ] | [ ] | [ ] |
-| P529 | Empty "No sources in the scene yet…" + "Open Sources" | Empty-stage state | `renderer/components/scene/scene-stage.tsx:1470-1483` | [ ] | [ ] | [ ] |
-| P530 | Layout-only note + "Open Preview" / "Show Preview" / "Pop out Preview" | Says where the picture is when the canvas is a diagram *(Windows; also macOS/Linux when the native surface is off (layout-tab.tsx:723-725, 745-746))* | `renderer/components/scene/scene-stage.tsx:204-219, 1484-1502` | [ ] | [ ] | [ ] |
-| P531 | Live canvas (native preview docked in the stage) | The real picture under the hit-only SVG *(macOS and Linux only (:725))* | `renderer/components/tabs/layout-tab.tsx:723-742` | [ ] | n/a | [ ] |
-| P532 | Auto-open docked preview on page entry | Opens the closed preview docked into the canvas *(macOS and Linux only)* | `renderer/components/tabs/layout-tab.tsx:766-789` | [ ] | n/a | [ ] |
-| P533 | Live hint (why the docked preview is hidden) | One footer line with the reason *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1513-1516; layout-tab.tsx:738-742` | [ ] | n/a | [ ] |
-| P534 | Footer key hints ("nudge", "constrain / aspect / bigger nudge", "no snap / crop edge", "cancel") | Lists the stage keys | `renderer/components/scene/scene-stage.tsx:1517-1547` | [ ] | [ ] | [ ] |
+| P516 | Click a source on the canvas | Selects it and turns on edit mode | `renderer/components/scene/scene-stage.tsx:1205-1213; renderer/components/tabs/layout-tab.tsx:1104-1111` | [x] | [ ] | [ ] |
+| P517 | Drag a source (move) | Moves the source box; commits on release | `renderer/components/scene/scene-stage.tsx:727-797, 913-961` | [x] | [ ] | [ ] |
+| P518 | Resize handles ("Resize {id}") | 8 handles resize the selected box | `renderer/components/scene/scene-stage.tsx:1615-1706` | [x] | [ ] | [ ] |
+| P519 | Shift while dragging | Locks the move to one axis, or keeps aspect on resize | `renderer/components/scene/stage-gesture.ts:133-153; scene-stage.tsx:1530-1535` | [x] | [ ] | [ ] |
+| P520 | Alt while dragging | Turns off snapping | `renderer/components/scene/stage-gesture.ts:140-175` | [x] | [ ] | [ ] |
+| P521 | Alt + drag an edge | Crops the screen instead of resizing it (Freeform) | `renderer/components/scene/scene-stage.tsx:758-765` | [x] | [ ] | [ ] |
+| P522 | Snapping guides | Snap to the canvas and other boxes (5 px on, 9 px off) | `renderer/components/scene/stage-gesture.ts:27-29; scene-stage.tsx:1420-1433` | [x] | [ ] | [ ] |
+| P523 | Corner snap on release | In a preset layout, dropping the camera in a corner applies that corner | `renderer/components/scene/scene-stage.tsx:883-894, 955-958; layout-tab.tsx:1114-1129` | [x] | [ ] | [ ] |
+| P524 | Escape | Cancels the gesture in progress | `renderer/components/scene/scene-stage.tsx:572-578` | [x] | [ ] | [ ] |
+| P525 | Arrow keys on the focused canvas | Nudge the selected source | `renderer/components/scene/scene-stage.tsx:972-979; stage-nudge.ts:13-25` | [x] | [ ] | [ ] |
+| P526 | Shift + arrow | Nudges a bigger step | `renderer/components/scene/stage-nudge.ts:24` | [x] | [ ] | [ ] |
+| P527 | Window blur, scroll or resize | Cancels the gesture | `renderer/components/scene/scene-stage.tsx:583-590` | [x] | [ ] | [ ] |
+| P528 | Drag an overlay item or banner | Moves it or resizes it (banners keep aspect) | `renderer/components/scene/scene-stage.tsx:804-859, 1292-1419` | [x] | [ ] | [ ] |
+| P529 | Empty "No sources in the scene yet…" + "Open Sources" | Empty-stage state | `renderer/components/scene/scene-stage.tsx:1470-1483` | [x] | [ ] | [ ] |
+| P530 | Layout-only note + "Open Preview" / "Show Preview" / "Pop out Preview" | Says where the picture is when the canvas is a diagram *(Windows; also macOS/Linux when the native surface is off (layout-tab.tsx:723-725, 745-746))* | `renderer/components/scene/scene-stage.tsx:204-219, 1484-1502` | [x] | [ ] | [ ] |
+| P531 | Live canvas (native preview docked in the stage) | The real picture under the hit-only SVG *(macOS and Linux only (:725))* | `renderer/components/tabs/layout-tab.tsx:723-742` | [x] | n/a | [ ] |
+| P532 | Auto-open docked preview on page entry | Opens the closed preview docked into the canvas *(macOS and Linux only)* | `renderer/components/tabs/layout-tab.tsx:766-789` | [x] | n/a | [ ] |
+| P533 | Live hint (why the docked preview is hidden) | One footer line with the reason *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1513-1516; layout-tab.tsx:738-742` | [x] | n/a | [ ] |
+| P534 | Footer key hints ("nudge", "constrain / aspect / bigger nudge", "no snap / crop edge", "cancel") | Lists the stage keys | `renderer/components/scene/scene-stage.tsx:1517-1547` | [x] | [ ] | [ ] |
 | P535 | "Undo" button (⌘Z / Ctrl+Z chip) | Single-level undo of the last layout change | `renderer/components/scene/scene-stage.tsx:1556-1569; stage-undo-control.ts` | [x] | [ ] | [ ] |
-| P536 | ⌘Z / Ctrl+Z on the page | Same undo; ignored in text fields, dialogs and gestures | `renderer/components/tabs/layout-tab.tsx:701-716; renderer/lib/layout-undo-shortcut.ts:22-32` | [ ] | [ ] | [ ] |
+| P536 | ⌘Z / Ctrl+Z on the page | Same undo; ignored in text fields, dialogs and gestures | `renderer/components/tabs/layout-tab.tsx:701-716; renderer/lib/layout-undo-shortcut.ts:22-32` | [x] | [ ] | [ ] |
 | P537 | Redo | Not implemented (⇧⌘Z is explicitly not handled) *(n/a)* | `renderer/lib/layout-undo-shortcut.ts:8` | n/a | n/a | n/a |
-| P538 | "Make freeform" button | Shown after grabbing a box a preset owns; enters Freeform | `renderer/components/scene/scene-stage.tsx:737, 1570-1574` | [ ] | [ ] | [ ] |
+| P538 | "Make freeform" button | Shown after grabbing a box a preset owns; enters Freeform | `renderer/components/scene/scene-stage.tsx:737, 1570-1574` | [x] | [ ] | [ ] |
 | P539 | "Snap" toggle | Turns snapping on or off in Freeform (off by default) | `renderer/components/scene/scene-stage.tsx:426-427, 1575-1587` | [x] | [ ] | [ ] |
 | P540 | "Pop out" / "Show preview here" | Floats or docks the live preview *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1591-1602` | [x] | n/a | [ ] |
 | P541 | "Open Preview" / "Close Preview" | Plain preview window toggle *(Windows (and when the live canvas is unsupported))* | `renderer/components/scene/scene-stage.tsx:1603-1607` | [ ] | [ ] | [ ] |
@@ -950,8 +950,8 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P622 | Scene position keys 1–9 | Switch scenes from any app *(⌃⌥1–9 on macOS; Ctrl+Alt+Shift+1–9 on Windows and Linux)* | `shared/global-shortcuts.ts:24-33` | [ ] | [ ] | [ ] |
-| P623 | Custom per-scene key | Set via "Set key…" | `renderer/lib/scene-shortcuts.ts:43-44` | [ ] | [ ] | [ ] |
+| P622 | Scene position keys 1–9 | Switch scenes from any app *(⌃⌥1–9 on macOS; Ctrl+Alt+Shift+1–9 on Windows and Linux)* | `shared/global-shortcuts.ts:24-33` | [x] | [ ] | [ ] |
+| P623 | Custom per-scene key | Set via "Set key…" | `renderer/lib/scene-shortcuts.ts:43-44` | [x] | [ ] | [ ] |
 | P624 | "Follow the app in front" switch | Puts the app's scene on stream when the app comes to front *(macOS only)* | `renderer/components/scene/follow-front-app-switch.tsx:15-35; renderer/components/scene-presets.tsx:166` | [x] | n/a | n/a |
 | P625 | Studio Scenes section (cards, "Edit scene", "Add scene…", "Studio orientation", ⌥← ⌥→ reorder) | Same scenes as cards on Studio | `renderer/components/scene-presets.tsx:116-268` | [x] | [ ] | [ ] |
 

@@ -223,21 +223,21 @@ impl SettingsScreen {
         } else {
             gpui::transparent_black()
         };
-        let mut control = div()
-            .id(SharedString::from(format!("record-{}", row.action)))
-            .role(gpui::Role::Button)
-            .aria_label(name)
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .items_center()
-            .gap(px(4.))
-            .px(px(10.))
-            .type_scale(videorc_kit::tokens::text::META)
-            .child(content);
+        let mut control =
+            gpui_base::Button::new(SharedString::from(format!("record-{}", row.action)))
+                .accessibility_label(name)
+                .disabled(!enabled)
+                .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .items_center()
+                .gap(px(4.))
+                .px(px(10.))
+                .type_scale(videorc_kit::tokens::text::META)
+                .child(content);
         if enabled {
-            control = control.cursor_pointer().on_click(
+            control = control.on_click(
                 cx.listener(move |this, _, _, cx| this.arm_shortcut(arm_action.clone(), cx)),
             );
         }

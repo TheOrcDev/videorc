@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, Context, Modifiers, ObjectFit, SharedString, Window, div, img, prelude::*, px,
     relative,
 };
+use gpui_base::Selectable as _;
 use serde_json::{Map, Value, json};
 use videorc_app_core::StudioSnapshot;
 use videorc_app_core::editor::inspector::{InspectorSelection, scene_position_lock_reason};
@@ -27,7 +28,7 @@ use videorc_app_core::studio::transport::transport_active;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
-use videorc_kit::label::Label;
+use videorc_kit::label::{Label, static_text, static_text_with_id};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::{self, ShortcutKeys};
@@ -86,7 +87,7 @@ fn hint(chips: Vec<Kbd>, word: &'static str) -> gpui::Div {
         .items_center()
         .gap(px(6.))
         .child(div().flex().items_center().gap(px(4.)).children(chips))
-        .child(word)
+        .child(static_text(word))
 }
 
 fn vertical_rule(color: gpui::Hsla) -> gpui::Div {
@@ -226,7 +227,7 @@ impl ScenePage {
         let border = hsla(t.border);
         let snapshot = self.studio.snapshot();
         let vertical_view = self.editor.overlays_on == Some(true);
-        let (live_canvas, docked, can_float, preview_open, scene_docked) = {
+        let (raw_live_canvas, docked, can_float, preview_open, raw_scene_docked) = {
             let preview = self.preview.read(cx);
             (
                 preview.live_canvas(),
@@ -236,10 +237,26 @@ impl ScenePage {
                 preview.scene_hosts_docked(),
             )
         };
+        #[cfg(debug_assertions)]
+        let (live_canvas, scene_docked) = if self.smoke_force_layout_only {
+            (false, false)
+        } else {
+            (raw_live_canvas, raw_scene_docked)
+        };
+        #[cfg(not(debug_assertions))]
+        let (live_canvas, scene_docked) = (raw_live_canvas, raw_scene_docked);
         // X5: the live picture under the stage, not in the vertical view
         // (it places the vertical stream's overlays on a blank 9:16).
         let live = live_canvas && !vertical_view;
+        #[cfg(debug_assertions)]
+        let seed_empty_scene = self
+            .smoke_scene_banners_seed
+            .as_ref()
+            .is_some_and(|seed| seed.empty_scene == Some(true));
+        #[cfg(not(debug_assertions))]
+        let seed_empty_scene = false;
         let has_sources = !vertical_view
+            && !seed_empty_scene
             && snapshot
                 .sources
                 .scene
@@ -283,8 +300,9 @@ impl ScenePage {
         );
 
         let mut lines: Vec<AnyElement> = Vec::new();
-        // P529: an empty scene says where sources come from.
-        if !has_sources {
+        // P529: an empty scene says where sources come from (never in the
+        // vertical overlay view, which intentionally hides horizontal sources).
+        if !has_sources && !vertical_view {
             lines.push(
                 div()
                     .id("scene-stage-empty")
@@ -296,7 +314,7 @@ impl ScenePage {
                     .pb(px(12.))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(words::EMPTY)
+                    .child(static_text_with_id("scene-stage-empty-text", words::EMPTY))
                     .child(
                         Button::new("scene-stage-open-sources")
                             .label(list_copy::OPEN_SOURCES)
@@ -325,7 +343,10 @@ impl ScenePage {
                     .pb(px(12.))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(note.text)
+                    .child(static_text_with_id(
+                        "scene-stage-layout-only-text",
+                        note.text,
+                    ))
                     // Pop out Preview floats a Preview stuck to the Studio
                     // panel; Open Preview opens a closed one where it was,
                     // Show Preview brings its window up
@@ -351,7 +372,7 @@ impl ScenePage {
             );
         }
 
-        let footer = self.stage_footer(&snapshot, live_canvas, vertical_view, docked, window, cx);
+        let footer = self.stage_footer(&snapshot, vertical_view, docked, window, cx);
         let mut card: Vec<AnyElement> = vec![
             div()
                 .id("scene-stage-toolbar")
@@ -374,12 +395,11 @@ impl ScenePage {
         card
     }
 
-    /// The footer (P533–P541): the live hint or the key hints on the
+    /// The footer (P533-P541): the live hint or the key hints on the
     /// left; Undo, Make freeform, Snap and the preview's place on the right.
     fn stage_footer(
         &mut self,
         snapshot: &StudioSnapshot,
-        live_canvas: bool,
         vertical_view: bool,
         docked: bool,
         window: &mut Window,
@@ -394,10 +414,13 @@ impl ScenePage {
         // P533: the vertical view's line (the GPUI canvas is never hidden
         // under a window or scrolled away: GPUI clips the native view like
         // any element, so the dock's other reasons never apply here).
-        let left = if live_canvas && vertical_view {
+        let left = if vertical_view {
             div()
                 .truncate()
-                .child(stage_copy::VERTICAL_VIEW_HINT)
+                .child(static_text_with_id(
+                    "scene-stage-live-hint",
+                    stage_copy::VERTICAL_VIEW_HINT,
+                ))
                 .into_any_element()
         } else if facts.drag_enabled || facts.overlays_editable {
             // P534: the keys, in Electron's order.
@@ -480,7 +503,7 @@ impl ScenePage {
                         .label(words::SNAP)
                         .accessibility_label(words::SNAP)
                         .variant(ButtonVariant::Ghost)
-                        .lit(on)
+                        .selected(on)
                         .disabled(!facts.drag_enabled || phase == StagePhase::Dragging)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stage.set_snap(!on);
@@ -687,6 +710,7 @@ impl ScenePage {
     pub(super) fn undo_key(&mut self, cx: &mut Context<Self>) {
         if self.dialogs.read(cx).any_open()
             || self.controls.camera_reset.is_open()
+            || self.controls.choose_image.is_open()
             || self.add_app_open
         {
             return;

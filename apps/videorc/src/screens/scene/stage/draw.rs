@@ -403,6 +403,15 @@ impl ScenePage {
                 }
                 chrome = chrome.child(
                     div()
+                        .id(gpui::SharedString::from(format!(
+                            "scene-stage-handle-{}",
+                            handle.as_str()
+                        )))
+                        .role(gpui::Role::Button)
+                        .aria_label(gpui::SharedString::from(format!(
+                            "Resize {}",
+                            handle.as_str()
+                        )))
                         .absolute()
                         .left(relative(ax as f32))
                         .top(relative(ay as f32))
@@ -455,11 +464,19 @@ impl ScenePage {
                     let _ = preview.update(cx, |preview, _| preview.set_stage_chrome(Some(scene)));
                 }
                 let before = cell.replace(Some(bounds));
-                if before.map(|before| before.size) != Some(bounds.size) {
+                let size_changed = before.map(|before| before.size) != Some(bounds.size);
+                let moved = before.is_some_and(|before| before != bounds);
+                if size_changed || (moved && gesture_cursor.is_some()) {
                     // The pixel-sized parts (the camera's mask, the handles)
-                    // follow the new size on the next frame.
+                    // follow the new size on the next frame; a scroll or resize
+                    // moving the layer under an active gesture cancels it (P527).
                     window.on_next_frame(move |_, cx| {
-                        let _ = measured.update(cx, |_, cx| cx.notify());
+                        let _ = measured.update(cx, |page, cx| {
+                            if moved {
+                                page.cancel_if_layer_moved(cx);
+                            }
+                            cx.notify();
+                        });
                     });
                 }
                 if gesture_cursor.is_some() {
@@ -522,7 +539,9 @@ impl ScenePage {
         // (over the live canvas's native view too), and the keys while
         // focused.
         div()
-            .id("scene-stage")
+            .id("scene-stage-layer")
+            .role(gpui::Role::Group)
+            .aria_label("Scene canvas")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -533,6 +552,7 @@ impl ScenePage {
                     page.stage_press(event, window, cx)
                 }),
             )
+            .on_scroll(cx.listener(|page, _, _, cx| page.cancel_stage_gesture(cx)))
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 page.stage_key(event, window, cx)
             }))

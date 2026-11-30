@@ -106,6 +106,8 @@ pub struct ScenePage {
     background_focus_pending: bool,
     #[cfg(debug_assertions)]
     smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+    #[cfg(debug_assertions)]
+    smoke_force_layout_only: bool,
     model: SceneModel,
     /// The scene dialogs, shared with the Studio's Scenes section.
     dialogs: Entity<SceneDialogs>,
@@ -256,6 +258,8 @@ impl ScenePage {
             background_focus_pending: false,
             #[cfg(debug_assertions)]
             smoke_scene_banners_seed: initial_smoke_seed,
+            #[cfg(debug_assertions)]
+            smoke_force_layout_only: false,
             model,
             dialogs,
             hotkeys,
@@ -524,5 +528,90 @@ impl ScenePage {
         self.dialogs.update(cx, |dialogs, cx| {
             dialogs.open_resolve(id, apply_failed, None, window, cx)
         });
+    }
+
+    /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
+    /// sources (`P481`-`P485`) and layout-only stage states (`P530`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_stage_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+
+        if let Some(key) = params
+            .keys()
+            .find(|key| !matches!(key.as_str(), "reset" | "resolve" | "layoutOnly"))
+        {
+            return Err(format!(
+                "scene-stage-parity-seed: unknown parameter {key:?}."
+            ));
+        }
+
+        if params.get("reset") == Some(&Value::Bool(true)) {
+            self.smoke_force_layout_only = false;
+            self.preview
+                .update(cx, |preview, _| preview.set_docked_shown(true));
+            self.dialogs.update(cx, |dialogs, cx| {
+                dialogs.smoke_seed_resolve(false, false, false, false, window, cx);
+            });
+            cx.notify();
+            return Ok(serde_json::json!({ "ok": true, "reset": true }));
+        }
+
+        if let Some(layout_only) = params.get("layoutOnly") {
+            let Some(force) = layout_only.as_bool() else {
+                return Err("scene-stage-parity-seed: layoutOnly must be a bool.".into());
+            };
+            self.smoke_force_layout_only = force;
+            self.preview
+                .update(cx, |preview, _| preview.set_docked_shown(!force));
+        }
+
+        if let Some(resolve_val) = params.get("resolve") {
+            match resolve_val {
+                Value::Null | Value::Bool(false) => {
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_resolve(false, false, false, false, window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let open = map.get("open").and_then(Value::as_bool).unwrap_or(true);
+                    let with_background = map
+                        .get("withBackground")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let apply_failed = map
+                        .get("applyFailed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let without_background = map
+                        .get("withoutBackground")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_resolve(
+                            open,
+                            with_background,
+                            apply_failed,
+                            without_background,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                _ => {
+                    return Err(
+                        "scene-stage-parity-seed: resolve must be an object, false, or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        cx.notify();
+        Ok(serde_json::json!({ "ok": true }))
     }
 }
