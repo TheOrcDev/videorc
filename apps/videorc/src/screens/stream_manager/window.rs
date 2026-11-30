@@ -1774,6 +1774,14 @@ impl Render for StreamManager {
                         move |_window, app| {
                             let _ = sound_stop.update(app, |this, _| this.stop_all_sounds());
                         },
+                        self.stats_layout.clone(),
+                        {
+                            let stats_menu = cx.entity().downgrade();
+                            move |next, app| {
+                                let _ = stats_menu
+                                    .update(app, |sm, cx| sm.apply_stats_layout(next, cx));
+                            }
+                        },
                     ))
                     .child(clear_dialog)
                     .child(self.person_card.clone())

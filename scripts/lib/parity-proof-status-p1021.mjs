@@ -1,16 +1,45 @@
-// Stream Manager Narrow (<640 px) More menu parity proof scenarios and row specs (P1021).
-// Verifies every Narrow More menu item owned in `status.rs` (hints, Hide screen, Highlight position,
-// Keep on top, Hide from stream, Banners, Sounds…, Chat commands…, Open Preview, Notifications,
-// Clear view) in dark, light, and Increase Contrast with a full arrow-key walk.
+// Stream Manager final 2 macOS parity proof scenarios and row specs (P1021 + P1004).
+// - P1021: verifies all 14/14 Narrow (<640 px) More menu items (hints, Hide screen, Highlight
+//   position, Keep on top, Hide from stream, Banners, Sounds…, Chat commands…, Open Preview,
+//   Notifications, Show or hide stats submenu, Clear view) with a full arrow-key walk.
+// - P1004: verifies the Sidekick posting consent dialog ("Let Grum post as you?", "Not now",
+//   "Allow") in dark, light, and Increase Contrast with a full Tab walk.
 
 const CLOSE_SM = { cmd: ['comments-window-close'], wait: 400 }
+const CLEAR_COHOST = {
+  cmd: ['studio-cohost-parity-seed', { clear: true }],
+  optional: true,
+  wait: 250
+}
 const RESET_HIDDEN = {
   cmd: ['comments-window-set-hidden-from-stream', { hidden: false }],
-  opt: true,
+  optional: true,
   wait: 200
 }
 const STUDIO_TAB = { tab: 'studio' }
 const NARROW_BOUNDS = { x: 80, y: 80, width: 520, height: 720 }
+const WIDE_BOUNDS = { x: 80, y: 80, width: 1120, height: 720 }
+
+const POSTING_CONSENT_SEED = {
+  premium: true,
+  onAir: true,
+  aiConsent: true,
+  postingConsent: false,
+  listenPromptDismissed: true,
+  resetCalls: true,
+  settings: {
+    enabled: true,
+    sensitivity: 'balanced',
+    listen: false,
+    persona: { id: 'grum-1', name: 'Grum' },
+    autoChat: {
+      talk: 'bubble',
+      answers: { enabled: true },
+      banter: { enabled: true },
+      greetings: { enabled: true, ai: true }
+    }
+  }
+}
 
 export const SCENARIOS = [
   {
@@ -51,9 +80,25 @@ export const SCENARIOS = [
       },
       { click: { name: 'More Stream Manager actions', role: 'button' }, wait: 600 }
     ],
-    menuWalk: 16,
+    menuWalk: 18,
     close: [{ key: 'Escape' }, RESET_HIDDEN, CLOSE_SM],
     finally: [RESET_HIDDEN, CLOSE_SM]
+  },
+  {
+    id: 'p1004-posting-consent-dialog',
+    open: STUDIO_TAB,
+    steps: [
+      { cmd: ['comments-window-open'], wait: 800 },
+      { cmd: ['comments-window-set-bounds', WIDE_BOUNDS], wait: 600 },
+      { cmd: ['studio-cohost-parity-seed', POSTING_CONSENT_SEED], wait: 500 }
+    ],
+    window: 'stream-manager',
+    windowSteps: [
+      { click: { name: 'Sidekick', role: 'tab' }, wait: 350 },
+      { click: { name: 'Suggest' }, wait: 450 }
+    ],
+    close: [{ key: 'Escape' }, CLEAR_COHOST, CLOSE_SM],
+    finally: [CLEAR_COHOST, CLOSE_SM]
   }
 ]
 
@@ -158,10 +203,42 @@ export const ROWS = [
   },
   {
     row: 'P1021',
+    title: 'Narrow More menu: Show or hide stats submenu',
+    kind: 'menu-item',
+    states: ['p1021-narrow-more-menu'],
+    label: '^Show or hide stats$',
+    role: 'menu-item'
+  },
+  {
+    row: 'P1021',
     title: 'Narrow More menu: Clear view',
     kind: 'menu-item',
     states: ['p1021-narrow-more-menu'],
     label: '^Clear view$',
     role: 'menu-item'
+  },
+  {
+    row: 'P1004',
+    title: 'Posting consent dialog: Let Grum post as you?',
+    kind: 'text',
+    states: ['p1004-posting-consent-dialog'],
+    label: '^Let Grum post as you\\?$',
+    role: 'dialog'
+  },
+  {
+    row: 'P1004',
+    title: 'Posting consent dialog: Not now button',
+    kind: 'control',
+    states: ['p1004-posting-consent-dialog'],
+    label: '^Not now$',
+    role: 'button'
+  },
+  {
+    row: 'P1004',
+    title: 'Posting consent dialog: Allow button',
+    kind: 'control',
+    states: ['p1004-posting-consent-dialog'],
+    label: '^Allow$',
+    role: 'button'
   }
 ]

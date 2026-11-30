@@ -1526,7 +1526,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1001 | Sidekick empty "Sidekick reads chat during a live stream…" | Pane empty state | `renderer/components/stream-manager/stream-manager.tsx:1232` | [x] | [ ] | [ ] |
 | P1002 | "{name} talks" segmented ("Off"/"Bubble"/"Suggest") + hint | Avatar talk mode | `renderer/components/stream-manager/buddy-chat-controls.tsx:129` | [x] | [ ] | [ ] |
 | P1003 | Behaviour chips ("What {name} says") | Opens that behaviour's settings | `renderer/components/stream-manager/buddy-chat-controls.tsx:150` | [x] | [ ] | [ ] |
-| P1004 | Dialog "Let {name} post as you?" ("Not now"/"Allow") | Posting consent for Suggest | `renderer/components/stream-manager/buddy-chat-controls.tsx:194` | [ ] | [ ] | [ ] |
+| P1004 | Dialog "Let {name} post as you?" ("Not now"/"Allow") | Posting consent for Suggest | `renderer/components/stream-manager/buddy-chat-controls.tsx:194` | [x] | [ ] | [ ] |
 | P1005 | Say footer ("Say something on stream", "React on stream", "{name} on stream") | Avatar speech/reactions/visibility | `renderer/components/cohost-pane.tsx:810,831,880` | [x] | [ ] | [ ] |
 | P1006 | Person card: popover/"About {name}" dialog (<640 px), "View Premium", Forget dialogs | Community person details | `renderer/components/stream-manager/person-card-host.tsx:117,124,82,142,166` | [x] | [ ] | [ ] |
 
@@ -1548,7 +1548,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | [x] | [ ] | [ ] |
 | P1019 | "Open {Preview}" | Opens preview window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | [x] | [ ] | [ ] |
 | P1020 | Notification bell | Opens notification list | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | [x] | [ ] | [ ] |
-| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [ ] | [ ] | [ ] |
+| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [x] | [ ] | [ ] |
 | P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | [x] | [ ] | [ ] |
 
 ### Stream Manager — Sounds popover (sounds-popover.tsx)
