@@ -210,6 +210,8 @@ impl Hub {
         }
         if id == n::ids::END_LIVESTREAM_ARMED
             || id == n::ids::CLIP_MARKED
+            || id == "account-callback-retry"
+            || id == "global-shortcut-system-audio"
             || refused_layout_answer(id)
             || account_connect_answer(id)
         {

@@ -259,6 +259,27 @@ impl ShellSmoke for ShellWindows {
             .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())?
     }
 
+    fn main_window_state(&self, cx: &mut App) -> Result<Value, String> {
+        self.main
+            .update(cx, |shell, window, cx| {
+                shell.smoke_main_window_state(window, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())
+    }
+
+    #[cfg(debug_assertions)]
+    fn os_integration_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String> {
+        self.main
+            .update(cx, |shell, window, cx| {
+                shell.smoke_os_integration_parity_seed(params, window, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())?
+    }
+
     fn room_switch(&self, switch: &str, enabled: bool, cx: &mut App) -> Result<Value, String> {
         self.main
             .update(cx, |shell, _, cx| {

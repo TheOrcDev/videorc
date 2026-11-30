@@ -4,6 +4,7 @@
 
 pub mod camera_extension;
 pub mod front_app;
+pub mod menu_inspect;
 pub mod speech;
 pub mod spelling;
 pub mod terminate;
@@ -264,6 +265,35 @@ pub fn hide_window(window: &Window) {
             ]
         };
     }
+}
+
+/// Brings all Videorc windows in front of other applications' windows
+/// (`-[NSApplication arrangeInFront:]`, Window -> Bring All to Front, P1507).
+pub fn bring_all_to_front() {
+    // SAFETY: AppKit's shared application and a documented selector with a
+    // nil sender, on the main thread (a menu action).
+    unsafe {
+        let app: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: () = objc2::msg_send![
+            app,
+            arrangeInFront: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+        ];
+    }
+}
+
+/// Whether `window` is currently ordered on screen (`-[NSWindow isVisible]`).
+pub fn is_window_visible(window: &Window) -> bool {
+    ns_window(window)
+        .map(|ns| unsafe { objc2::msg_send![&*ns, isVisible] })
+        .unwrap_or(false)
+}
+
+/// Whether `window` is currently minimized in the Dock (`-[NSWindow isMiniaturized]`).
+pub fn is_window_miniaturized(window: &Window) -> bool {
+    ns_window(window)
+        .map(|ns| unsafe { objc2::msg_send![&*ns, isMiniaturized] })
+        .unwrap_or(false)
 }
 
 pub struct MacOs;

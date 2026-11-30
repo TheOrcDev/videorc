@@ -2206,23 +2206,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1494 | App menu: "About Videorc" | Native About panel *(macOS only (app-menu.ts:64))* | `main/app-menu.ts:93` | [ ] | n/a | n/a |
-| P1495 | App menu: "Settings…" (⌘,) | Opens Settings *(macOS only)* | `main/app-menu.ts:96` | [ ] | n/a | n/a |
-| P1496 | App menu: Services, Hide, Hide Others, Show All, Quit | Standard roles; Quit asks first if live *(macOS only)* | `main/app-menu.ts:101` | [ ] | n/a | n/a |
-| P1497 | Edit: Undo, Redo, Cut, Copy, Paste, Paste and Match Style, Delete, Select All | Standard roles; text-field editing keys depend on them *(macOS only)* | `main/app-menu.ts:113` | [ ] | n/a | n/a |
-| P1498 | Edit: Speech → Start / Stop Speaking | Standard roles *(macOS only)* | `main/app-menu.ts:123` | [ ] | n/a | n/a |
-| P1499 | View: "Studio" ⌘1 | Shows main window on the page *(macOS only)* | `main/app-menu.ts:71; shared/app-menu-items.ts:20` | [ ] | n/a | n/a |
-| P1500 | View: "Sources" ⌘2, "Scene" ⌘3, "Captions" ⌘4, "Output" ⌘5 | Setup pages *(macOS only)* | `shared/app-menu-items.ts:20` | [ ] | n/a | n/a |
-| P1501 | View: "Destinations" ⌘6, "Guests" ⌘7, "Avatar" ⌘7/⌘8, "Sidekick" ⌘8/⌘9 | Livestream pages (Guests listed only while visible; following page keys close the gap) *(macOS only)* | `shared/app-menu-items.ts:20` | [ ] | n/a | n/a |
-| P1502 | View: "Images" ⇧⌘G, "Sounds" ⇧⌘S | Assets pages *(macOS only)* | `shared/app-menu-items.ts:20` | [ ] | n/a | n/a |
-| P1503 | View: "Library" ⌘0 | Library page *(macOS only)* | `shared/app-menu-items.ts:20` | [ ] | n/a | n/a |
+| P1494 | App menu: "About Videorc" | Native About panel *(macOS only (app-menu.ts:64))* | `main/app-menu.ts:93` | [x] | n/a | n/a |
+| P1495 | App menu: "Settings…" (⌘,) | Opens Settings *(macOS only)* | `main/app-menu.ts:96` | [x] | n/a | n/a |
+| P1496 | App menu: Services, Hide, Hide Others, Show All, Quit | Standard roles; Quit asks first if live *(macOS only)* | `main/app-menu.ts:101` | [x] | n/a | n/a |
+| P1497 | Edit: Undo, Redo, Cut, Copy, Paste, Paste and Match Style, Delete, Select All | Standard roles; text-field editing keys depend on them *(macOS only)* | `main/app-menu.ts:113` | [x] | n/a | n/a |
+| P1498 | Edit: Speech → Start / Stop Speaking | Standard roles *(macOS only)* | `main/app-menu.ts:123` | [x] | n/a | n/a |
+| P1499 | View: "Studio" ⌘1 | Shows main window on the page *(macOS only)* | `main/app-menu.ts:71; shared/app-menu-items.ts:20` | [x] | n/a | n/a |
+| P1500 | View: "Sources" ⌘2, "Scene" ⌘3, "Captions" ⌘4, "Output" ⌘5 | Setup pages *(macOS only)* | `shared/app-menu-items.ts:20` | [x] | n/a | n/a |
+| P1501 | View: "Destinations" ⌘6, "Guests" ⌘7, "Avatar" ⌘7/⌘8, "Sidekick" ⌘8/⌘9 | Livestream pages (Guests listed only while visible; following page keys close the gap) *(macOS only)* | `shared/app-menu-items.ts:20` | [x] | n/a | n/a |
+| P1502 | View: "Images" ⇧⌘G, "Sounds" ⇧⌘S | Assets pages *(macOS only)* | `shared/app-menu-items.ts:20` | [x] | n/a | n/a |
+| P1503 | View: "Library" ⌘0 | Library page *(macOS only)* | `shared/app-menu-items.ts:20` | [x] | n/a | n/a |
 | P1504 | View: Reload, Force Reload, Toggle Developer Tools | Development builds only *(dev only (all OS))* | `main/app-menu.ts:49` | dev | dev | dev |
-| P1505 | View: Toggle Full Screen | Fullscreen role *(macOS; dev-only menu elsewhere (app-menu.ts:68))* | `main/app-menu.ts:128` | [ ] | n/a | n/a |
-| P1506 | Window: "Preview" ⌘P, "Notes" ⇧⌘N, "Stream Manager" ⇧⌘J, "Captions reader" ⇧⌘C | Toggles each window; reopens main window if needed *(macOS only; each removed by its VIDEORC_*_WINDOW=0 kill switch)* | `shared/app-menu-items.ts:38; main/index.ts:18341` | [ ] | n/a | n/a |
-| P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [ ] | n/a | n/a |
-| P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [ ] | n/a | n/a |
+| P1505 | View: Toggle Full Screen | Fullscreen role *(macOS; dev-only menu elsewhere (app-menu.ts:68))* | `main/app-menu.ts:128` | [x] | n/a | n/a |
+| P1506 | Window: "Preview" ⌘P, "Notes" ⇧⌘N, "Stream Manager" ⇧⌘J, "Captions reader" ⇧⌘C | Toggles each window; reopens main window if needed *(macOS only; each removed by its VIDEORC_*_WINDOW=0 kill switch)* | `shared/app-menu-items.ts:38; main/index.ts:18341` | [x] | n/a | n/a |
+| P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [x] | n/a | n/a |
+| P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [x] | n/a | n/a |
 | P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [ ] | [ ] |
-| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All | `main/context-menu.ts:25` | [ ] | [ ] | [ ] |
+| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All | `main/context-menu.ts:25` | [x] | [ ] | [ ] |
 
 **Known gaps in the GPUI menu bar** (plan 260 S2.6a part 1, #1857, lane L4).
 To fix before Phase 3 ticks these lines on macOS:
@@ -2258,15 +2258,15 @@ To fix before Phase 3 ticks these lines on macOS:
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1511 | Dock menu | None: no `app.dock.setMenu` anywhere *(n/a)* | `main/index.ts:10760` | n/a | n/a | n/a |
 | P1512 | Dock icon override | Sets the dock icon in dev builds only *(macOS dev only)* | `main/index.ts:10777` | dev | dev | dev |
-| P1513 | Dock click / `activate` | Recreates the main window when none is open *(macOS)* | `main/index.ts:20201` | [ ] | n/a | n/a |
+| P1513 | Dock click / `activate` | Recreates the main window when none is open *(macOS)* | `main/index.ts:20201` | [x] | n/a | n/a |
 | P1514 | Close all windows | Quits the app *(Windows and Linux (macOS stays running))* | `main/index.ts:20208` | n/a | [ ] | [ ] |
-| P1515 | Close or quit while live | Holds the close and asks End livestream | `main/index.ts:3183` | [ ] | [ ] | [ ] |
-| P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [ ] | [ ] | [ ] |
-| P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [ ] | [ ] | [ ] |
-| P1518 | `videorc://account/callback` | Videorc account sign-in callback | `main/index.ts:11065` | [ ] | [ ] | [ ] |
-| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | Opens Sidekick/avatar library; `alive` uses it, then opens creator | `main/buddy-deep-link.ts:20; main/index.ts:11043` | [ ] | [ ] | [ ] |
-| P1520 | `open-url` handler | Receives deep links (queued until ready) *(macOS)* | `main/index.ts:18259` | [ ] | n/a | n/a |
-| P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [ ] | [ ] | [ ] |
+| P1515 | Close or quit while live | Holds the close and asks End livestream | `main/index.ts:3183` | [x] | [ ] | [ ] |
+| P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [x] | [ ] | [ ] |
+| P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [x] | [ ] | [ ] |
+| P1518 | `videorc://account/callback` | Videorc account sign-in callback | `main/index.ts:11065` | [x] | [ ] | [ ] |
+| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | Opens Sidekick/avatar library; `alive` uses it, then opens creator | `main/buddy-deep-link.ts:20; main/index.ts:11043` | [x] | [ ] | [ ] |
+| P1520 | `open-url` handler | Receives deep links (queued until ready) *(macOS)* | `main/index.ts:18259` | [x] | n/a | n/a |
+| P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [ ] | [ ] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
 | P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [ ] |
 | P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* | `main/index.ts:17089` | n/a | [ ] | [ ] |
@@ -2305,18 +2305,18 @@ are in `briefs/gpui-remaining-gaps.md`.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1526 | "Hide screen" (default Ctrl+Alt+H) | Toggles screen privacy while Videorc is in the background *(all except Wayland)* | `shared/global-shortcuts.ts:66` | [ ] | [ ] | [ ] |
-| P1527 | "Record / stop recording" | Global record toggle (unset by default) *(all except Wayland)* | `shared/global-shortcuts.ts:67` | [ ] | [ ] | [ ] |
-| P1528 | "Go Live / end livestream" | Global stream toggle; stop needs a second press within the arm window *(all except Wayland)* | `shared/global-shortcuts.ts:68; renderer/src/lib/session-stop.ts:98` | [ ] | [ ] | [ ] |
-| P1529 | "Mute / unmute microphone" | Global mic toggle *(all except Wayland)* | `shared/global-shortcuts.ts:69` | [ ] | [ ] | [ ] |
-| P1530 | "Turn system audio on or off" | Toggles system audio; toast if not possible *(all except Wayland)* | `shared/global-shortcuts.ts:70; renderer/src/lib/global-shortcuts.ts:93` | [ ] | [ ] | [ ] |
-| P1531 | "Save a 30-second clip" / "Save a 1-minute clip" | Global clip marks *(all except Wayland)* | `shared/global-shortcuts.ts:71` | [ ] | [ ] | [ ] |
-| P1532 | "Next scene" / "Previous scene" | Cycles scenes *(all except Wayland)* | `shared/global-shortcuts.ts:73` | [ ] | [ ] | [ ] |
-| P1533 | "Scene 1–9" slots | Default Ctrl+Alt+N (mac) / Ctrl+Alt+Shift+N elsewhere *(all except Wayland)* | `shared/global-shortcuts.ts:31` | [ ] | [ ] | [ ] |
-| P1534 | Per-scene keys `scene:<id>` | Switches to that saved scene *(all except Wayland)* | `shared/global-shortcuts.ts:62` | [ ] | [ ] | [ ] |
+| P1526 | "Hide screen" (default Ctrl+Alt+H) | Toggles screen privacy while Videorc is in the background *(all except Wayland)* | `shared/global-shortcuts.ts:66` | [x] | [ ] | [ ] |
+| P1527 | "Record / stop recording" | Global record toggle (unset by default) *(all except Wayland)* | `shared/global-shortcuts.ts:67` | [x] | [ ] | [ ] |
+| P1528 | "Go Live / end livestream" | Global stream toggle; stop needs a second press within the arm window *(all except Wayland)* | `shared/global-shortcuts.ts:68; renderer/src/lib/session-stop.ts:98` | [x] | [ ] | [ ] |
+| P1529 | "Mute / unmute microphone" | Global mic toggle *(all except Wayland)* | `shared/global-shortcuts.ts:69` | [x] | [ ] | [ ] |
+| P1530 | "Turn system audio on or off" | Toggles system audio; toast if not possible *(all except Wayland)* | `shared/global-shortcuts.ts:70; renderer/src/lib/global-shortcuts.ts:93` | [x] | [ ] | [ ] |
+| P1531 | "Save a 30-second clip" / "Save a 1-minute clip" | Global clip marks *(all except Wayland)* | `shared/global-shortcuts.ts:71` | [x] | [ ] | [ ] |
+| P1532 | "Next scene" / "Previous scene" | Cycles scenes *(all except Wayland)* | `shared/global-shortcuts.ts:73` | [x] | [ ] | [ ] |
+| P1533 | "Scene 1–9" slots | Default Ctrl+Alt+N (mac) / Ctrl+Alt+Shift+N elsewhere *(all except Wayland)* | `shared/global-shortcuts.ts:31` | [x] | [ ] | [ ] |
+| P1534 | Per-scene keys `scene:<id>` | Switches to that saved scene *(all except Wayland)* | `shared/global-shortcuts.ts:62` | [x] | [ ] | [ ] |
 | P1535 | Wayland unavailable reason | "Global shortcuts can't work in this Wayland session…" *(Linux Wayland)* | `main/global-shortcut-lifecycle.ts:29` | [ ] | [ ] | [ ] |
-| P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register") | Reports keys that failed or are taken | `renderer/lib/global-shortcuts.ts:235` | [ ] | [ ] | [ ] |
-| P1537 | Shortcut recorder arm | Suspends global keys while Settings records a key; 30 s idle disarms | `main/index.ts:963` | [ ] | [ ] | [ ] |
+| P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register") | Reports keys that failed or are taken | `renderer/lib/global-shortcuts.ts:235` | [x] | [ ] | [ ] |
+| P1537 | Shortcut recorder arm | Suspends global keys while Settings records a key; 30 s idle disarms | `main/index.ts:963` | [x] | [ ] | [ ] |
 
 ### OS integration: permissions, camera, power, protection, windows, updates, notifications
 

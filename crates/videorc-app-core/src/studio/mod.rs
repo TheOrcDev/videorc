@@ -3451,6 +3451,51 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Debug-only smoke/parity seam (`os-integration-parity-seed`): applies a
+    /// synthetic live-session status into `inner.session` (without starting a
+    /// real RTMP broadcast) so `StopOrigin::GlobalHotkey` double-press arming
+    /// (`P1528`) can be verified end-to-end.
+    #[cfg(debug_assertions)]
+    pub fn smoke_set_live_session_for_stop_test(&self, live: bool) {
+        {
+            let mut inner = self.lock();
+            if live {
+                inner
+                    .session
+                    .apply_status(videorc_protocol::RecordingStatus {
+                        state: videorc_protocol::RecordingState::Recording,
+                        session_id: Some("smoke-live-session".to_string()),
+                        output_path: None,
+                        stream_url: Some("rtmp://smoke.invalid/live".to_string()),
+                        started_at: Some("2026-11-30T00:00:00Z".to_string()),
+                        audio_tracks: Vec::new(),
+                        pipeline: None,
+                        duration_ms: Some(5_000),
+                        message: None,
+                        replay_only: false,
+                        accepts_live_scene_edits: Some(true),
+                    });
+            } else {
+                inner
+                    .session
+                    .apply_status(videorc_protocol::RecordingStatus {
+                        state: videorc_protocol::RecordingState::Idle,
+                        session_id: None,
+                        output_path: None,
+                        stream_url: None,
+                        started_at: None,
+                        audio_tracks: Vec::new(),
+                        pipeline: None,
+                        duration_ms: None,
+                        message: None,
+                        replay_only: false,
+                        accepts_live_scene_edits: None,
+                    });
+            }
+        }
+        self.publish();
+    }
+
     /// Debug-only smoke/parity seam (`studio-room-picker-parity-seed`): seeds
     /// or clears synthetic `sources.devices` and `sources.devices_known` state
     /// for picker empty/loading/window/Screen Recording alert scenarios.

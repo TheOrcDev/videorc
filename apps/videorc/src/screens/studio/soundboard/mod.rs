@@ -446,6 +446,11 @@ impl SoundboardSection {
         self.studio.seed_devices_for_smoke(override_devices);
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_live_session_for_stop_test(&self, live: bool) {
+        self.studio.smoke_set_live_session_for_stop_test(live);
+    }
+
     pub(crate) fn toggle_room_sounds(&mut self, cx: &mut Context<Self>) {
         let Some(aux) = self.room_aux.as_mut() else {
             return;

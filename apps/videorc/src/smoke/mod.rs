@@ -126,6 +126,16 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// `main-window-state`: live main-window visibility, page, and aux windows.
+    fn main_window_state(&self, cx: &mut App) -> Result<Value, String>;
+    /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
+    /// integration parity verification.
+    #[cfg(debug_assertions)]
+    fn os_integration_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -227,7 +237,12 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == FORCE_APP_PANIC)
             || command == "open-tab"
             || command == "main-window-id"
+            || command == "main-window-state"
+            || command == "app-menu"
+            || command == "app-menu-activate"
+            || command == "app-menu-key"
             || command == "global-shortcuts-state"
+            || command == "global-shortcuts-recorder"
             || command == "deep-link-apple-event"
             || command == "deep-links-state"
             || command == "global-shortcuts-fire"
@@ -237,6 +252,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "scene-stage-select"
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
+            || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -325,8 +341,107 @@ impl SmokeCommandHandler for ShellCommands {
                     .run(move |cx| shell(cx)?.room_picker_parity_seed(&params, cx))
                     .await?;
             }
+            #[cfg(debug_assertions)]
+            if command == "os-integration-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.os_integration_parity_seed(&params, cx))
+                    .await?;
+            }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;
+            }
+            if command == "main-window-state" {
+                return self.ui.run(|cx| shell(cx)?.main_window_state(cx)).await?;
+            }
+            if command == "app-menu" {
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(crate::platform::macos::menu_inspect::snapshot_main_menu)
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err("app-menu is only available on macOS.".into());
+            }
+            if command == "app-menu-activate" {
+                let path: Vec<String> = params
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .ok_or("app-menu-activate needs path (array of menu titles).")?
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "app-menu-activate path entries must be strings.".into())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || {
+                        crate::platform::macos::menu_inspect::activate_menu_item(&path)
+                    })
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = path;
+                    return Err("app-menu-activate is only available on macOS.".into());
+                }
+            }
+            if command == "app-menu-key" {
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("app-menu-key needs key.")?
+                    .to_string();
+                let modifiers: Vec<String> = match params.get("modifiers") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| "app-menu-key modifiers must be strings.".into())
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                    Some(_) => return Err("app-menu-key modifiers must be an array.".into()),
+                };
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || {
+                        crate::platform::macos::menu_inspect::perform_menu_key(&key, &modifiers)
+                    })
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (key, modifiers);
+                    return Err("app-menu-key is only available on macOS.".into());
+                }
+            }
+            if command == "global-shortcuts-recorder" {
+                let armed = params.get("armed").and_then(Value::as_bool);
+                #[cfg(debug_assertions)]
+                let expire_idle = params.get("expireIdle") == Some(&Value::Bool(true));
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let keys = cx
+                            .try_global::<crate::app::hotkeys::HotkeysGlobal>()
+                            .ok_or("The global shortcuts are not installed.")?;
+                        if let Some(armed) = armed {
+                            keys.0.set_recorder_armed(armed);
+                        }
+                        #[cfg(debug_assertions)]
+                        if expire_idle {
+                            keys.0.smoke_expire_recorder_idle();
+                        }
+                        Ok(serde_json::json!({
+                            "armed": keys.0.is_recorder_armed(),
+                            "registration": keys.0.registration(),
+                        }))
+                    })
+                    .await?;
             }
             // The global shortcuts as registered (each action's key taken
             // or not, why none can be), and one action run as its key press
@@ -687,7 +802,14 @@ fn room_switch_params(
     Ok((switch, enabled))
 }
 
-type Job = Box<dyn FnOnce(&mut App) + Send>;
+enum UiJob {
+    WithApp(Box<dyn FnOnce(&mut App) + Send>),
+    /// Runs directly on the foreground executor without borrowing `App`, so
+    /// AppKit callbacks such as `validateMenuItem:` and `on_app_menu_action`
+    /// can borrow `App` re-entrantly without panicking.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OnMain(Box<dyn FnOnce() + Send>),
+}
 
 /// `force-app-panic`: a panic on GPUI's foreground, as a bug in a UI
 /// callback would raise one, for `smoke:gpui-app-crash-survival`'s panic mode
@@ -714,16 +836,21 @@ fn force_app_panic(
 /// A handle the server's tasks use to run work on GPUI's foreground.
 #[derive(Clone)]
 pub struct UiThread {
-    jobs: mpsc::UnboundedSender<Job>,
+    jobs: mpsc::UnboundedSender<UiJob>,
 }
 
 impl UiThread {
     /// Starts the foreground loop that runs each job with the app.
     pub fn install(cx: &mut App) -> Self {
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        let (jobs, mut queue) = mpsc::unbounded_channel::<UiJob>();
         cx.spawn(async move |cx| {
             while let Some(job) = queue.recv().await {
-                cx.update(job);
+                match job {
+                    UiJob::WithApp(work) => {
+                        cx.update(work);
+                    }
+                    UiJob::OnMain(work) => work(),
+                }
             }
         })
         .detach();
@@ -734,7 +861,7 @@ impl UiThread {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn post(&self, work: impl FnOnce(&mut App) + Send + 'static) -> Result<(), String> {
         self.jobs
-            .send(Box::new(work))
+            .send(UiJob::WithApp(Box::new(work)))
             .map_err(|_| "The app's UI thread has stopped.".to_string())
     }
 
@@ -745,9 +872,26 @@ impl UiThread {
     ) -> Result<R, String> {
         let (answer, answered) = oneshot::channel();
         self.jobs
-            .send(Box::new(move |cx| {
+            .send(UiJob::WithApp(Box::new(move |cx| {
                 let _ = answer.send(work(cx));
-            }))
+            })))
+            .map_err(|_| "The app's UI thread has stopped.".to_string())?;
+        answered
+            .await
+            .map_err(|_| "The app's UI thread dropped the command.".to_string())
+    }
+
+    /// Runs `work` on the foreground thread with no `App` borrow held.
+    #[cfg(target_os = "macos")]
+    pub async fn run_on_main<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, String> {
+        let (answer, answered) = oneshot::channel();
+        self.jobs
+            .send(UiJob::OnMain(Box::new(move || {
+                let _ = answer.send(work());
+            })))
             .map_err(|_| "The app's UI thread has stopped.".to_string())?;
         answered
             .await

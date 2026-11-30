@@ -792,7 +792,7 @@ impl SessionState {
 
     /// `applyRecordingStatus`: the status the Studio shows, and what follows
     /// from it alone.
-    fn apply_status(&mut self, status: RecordingStatus) {
+    pub(super) fn apply_status(&mut self, status: RecordingStatus) {
         if matches!(
             status.state,
             RecordingState::Recording | RecordingState::Streaming
