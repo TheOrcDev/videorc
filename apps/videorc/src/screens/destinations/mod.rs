@@ -21,11 +21,16 @@ mod x_details;
 mod x_live;
 mod youtube_consent;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::screens::dialogs::after_open_change;
-use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px, relative};
+use gpui::{
+    Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div, point,
+    prelude::*, px, relative,
+};
 use serde_json::json;
 use videorc_app_core::livestream::DetailsState;
 use videorc_app_core::livestream::cloud_view::{self, SectionView as CloudSectionView};
@@ -162,6 +167,10 @@ pub struct DestinationsPanel {
     /// transitions `Idle -> Loading -> Ready/Failed` without changing `setup`.
     x_live_categories: Vec<videorc_app_core::livestream::x_categories::XLiveCategory>,
     x_live_categories_status: videorc_app_core::livestream::x_categories::XLiveCategoriesStatus,
+    /// Setup tab scroll handle and Cloud section focus/reveal state (`cloud-section-focus`, S1.6c C5).
+    setup_scroll: ScrollHandle,
+    cloud_focus: FocusHandle,
+    reveal_cloud: Rc<Cell<bool>>,
     #[cfg(debug_assertions)]
     smoke_upcoming: Option<SmokeUpcomingOverride>,
 }
@@ -342,11 +351,53 @@ impl DestinationsPanel {
             starting: None,
             start_dialog: DialogHandle::new(false),
             question_busy: false,
+            setup_scroll: ScrollHandle::new(),
+            cloud_focus: cx.focus_handle(),
+            reveal_cloud: Rc::new(Cell::new(false)),
             #[cfg(debug_assertions)]
             smoke_upcoming: None,
         };
         panel.rebuild_from_studio();
         panel
+    }
+
+    /// Switches to Setup and schedules scrolling/focusing the Videorc Cloud
+    /// section into view (`cloud-section-focus`, plan 260 S1.6c C5).
+    pub fn reveal_cloud(&mut self, cx: &mut Context<Self>) {
+        self.tab = DestinationsTab::Setup;
+        self.reveal_cloud.set(true);
+        cx.notify();
+    }
+
+    fn cloud_reveal_probe(&self) -> impl IntoElement {
+        let reveal = self.reveal_cloud.clone();
+        let scroll = self.setup_scroll.clone();
+        let focus = self.cloud_focus.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if !reveal.get() {
+                    return;
+                }
+                reveal.set(false);
+                window.focus(&focus, cx);
+                let view = scroll.bounds();
+                let offset = scroll.offset();
+                if let Some(y) = cloud_reveal_offset(
+                    (f32::from(view.top()), f32::from(view.bottom())),
+                    (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                    f32::from(offset.y),
+                    f32::from(scroll.max_offset().y),
+                ) {
+                    scroll.set_offset(point(offset.x, px(y)));
+                }
+                window.refresh();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn build_setup(studio: &AppStudio, memory: &PageMemory) -> SetupView {
@@ -1674,7 +1725,14 @@ impl Render for DestinationsPanel {
                     .children(self.compatibility_alert(&self.ready.clone(), window, cx))
                     .child(self.quality_section(window, cx));
                 if let Some(cloud) = self.cloud.clone() {
-                    trail = trail.child(self.cloud_section(&cloud, window, cx));
+                    trail = trail.child(
+                        div()
+                            .id("destinations-cloud-reveal")
+                            .relative()
+                            .track_focus(&self.cloud_focus)
+                            .child(self.cloud_section(&cloud, window, cx))
+                            .child(self.cloud_reveal_probe()),
+                    );
                 }
                 let premium = Self::watchdog_premium(&self.studio);
                 if let Some(watchdog) = Self::watchdog_view(&self.watchdog, premium) {
@@ -1685,7 +1743,7 @@ impl Render for DestinationsPanel {
                     .child(self.stream_report_section(&report, window, cx))
                     .child(self.ready_section(&self.ready.clone(), window, cx));
                 let page_width = window.viewport_size().width - px(SIDEBAR_WIDTH);
-                if page_width >= px(SETUP_SPLIT_MIN) {
+                let content = if page_width >= px(SETUP_SPLIT_MIN) {
                     div()
                         .flex()
                         .w_full()
@@ -1704,7 +1762,16 @@ impl Render for DestinationsPanel {
                         .child(lead)
                         .child(trail.border_t_1().border_color(hsla(t.border)))
                         .into_any_element()
-                }
+                };
+                div()
+                    .id("destinations-setup-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.setup_scroll)
+                    .child(content)
+                    .into_any_element()
             }
             // Upcoming and Discord keep the gutter they had (not in this
             // design pass).
@@ -1783,5 +1850,60 @@ impl Render for DestinationsPanel {
             .child(cancel_event)
             .child(recover_event)
             .child(start_event)
+    }
+}
+
+/// Computes the vertical scroll offset needed to bring the Cloud section into
+/// view (`scrollIntoView({ block: 'nearest' })`), or `None` when already fully
+/// visible or when the viewport cannot scroll.
+fn cloud_reveal_offset(
+    view: (f32, f32),
+    bounds: (f32, f32),
+    offset_y: f32,
+    max_y: f32,
+) -> Option<f32> {
+    let (view_top, view_bottom) = view;
+    let (top, bottom) = bounds;
+    let max_scroll = max_y.max(0.0);
+    if max_scroll <= 0.0 || view_bottom <= view_top {
+        return None;
+    }
+    if top >= view_top && bottom <= view_bottom {
+        return None;
+    }
+    let delta = if top < view_top {
+        view_top - top
+    } else {
+        view_bottom - bottom
+    };
+    Some((offset_y + delta).clamp(-max_scroll, 0.0))
+}
+
+#[cfg(test)]
+mod cloud_focus_tests {
+    use super::cloud_reveal_offset;
+
+    #[test]
+    fn cloud_reveal_offset_scrolls_cloud_section_into_view() {
+        // Already visible: no scroll needed.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (120.0, 320.0), 0.0, 500.0),
+            None
+        );
+        // Below viewport: scrolls down just enough to reveal bottom edge.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (500.0, 750.0), 0.0, 500.0),
+            Some(-150.0)
+        );
+        // Above viewport: scrolls up to reveal top edge.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (-120.0, 80.0), -200.0, 500.0),
+            Some(-80.0)
+        );
+        // Clamped to scroll range.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (900.0, 1200.0), 0.0, 400.0),
+            Some(-400.0)
+        );
     }
 }

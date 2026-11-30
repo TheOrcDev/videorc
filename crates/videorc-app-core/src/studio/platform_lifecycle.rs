@@ -168,7 +168,7 @@ impl PlatformLifecycle {
         Some((owner, done))
     }
 
-    fn retain(&self, owner: Owner) {
+    pub(super) fn retain(&self, owner: Owner) {
         lock(&self.book).owners.retain(owner);
     }
 
@@ -760,6 +760,14 @@ impl<B: StudioBackend> Studio<B> {
     /// because another settles is retained too, so its broadcasts are never
     /// forgotten.
     pub(super) async fn settle_claimed_owner(&self, owner: Owner) -> Result<CleanupResult, String> {
+        self.settle_claimed_owner_with_skip_x(owner, false).await
+    }
+
+    pub(super) async fn settle_claimed_owner_with_skip_x(
+        &self,
+        owner: Owner,
+        skip_x_cleanup: bool,
+    ) -> Result<CleanupResult, String> {
         let settlement = match self.platform.begin(&owner.session_id) {
             Begin::Run(settlement) => settlement,
             Begin::Join(done) => return joined(done).await,
@@ -773,7 +781,7 @@ impl<B: StudioBackend> Studio<B> {
         let session_id =
             (!is_prepared_owner(&owner.session_id)).then_some(owner.session_id.as_str());
         let result = self
-            .complete_prepared(owner.streaming.clone(), session_id, false)
+            .complete_prepared(owner.streaming.clone(), session_id, skip_x_cleanup)
             .await;
         if !result.complete {
             self.platform.retain(Owner {
@@ -783,6 +791,49 @@ impl<B: StudioBackend> Studio<B> {
         }
         settlement.finish(&result);
         Ok(result)
+    }
+
+    /// Talk-show stop phase 1 (plan 247 D4): wait for any in-flight mutation on
+    /// `session_id` and end X broadcasts while the cloud feed is still live,
+    /// leaving the owner in the book so a failed `cloud.show.legs.end` never
+    /// drops YouTube completion.
+    pub(super) async fn end_x_for_talk_show(&self, session_id: &str) {
+        if let Some(mut done) = self.platform.mutation_for(session_id)
+            && let Ok(streaming) = done.wait_for(Option::is_some).await
+            && let Some(streaming) = (*streaming).clone()
+        {
+            lock(&self.platform.book)
+                .owners
+                .update_streaming(session_id, &streaming);
+        }
+        let streaming = {
+            let book = lock(&self.platform.book);
+            book.owners
+                .current()
+                .filter(|owner| owner.session_id == session_id)
+                .map(|owner| owner.streaming.clone())
+        };
+        let Some(streaming) = streaming else {
+            return;
+        };
+        let updated = self
+            .end_prepared_x(streaming, Some(session_id), Some(X_END_TIMEOUT))
+            .await;
+        lock(&self.platform.book)
+            .owners
+            .update_streaming(session_id, &updated);
+    }
+
+    /// Talk-show stop phase 2 (plan 247 D4): called only after
+    /// `cloud.show.legs.end` confirms `room.live == false`. Claims the owner
+    /// and completes YouTube / releases saved X preparations (`skip_x_cleanup = true`).
+    pub(super) async fn complete_talk_show_after_legs_end(&self, session_id: &str) {
+        let Some(owner) = self.platform.claim(session_id) else {
+            return;
+        };
+        if let Err(message) = self.settle_claimed_owner_with_skip_x(owner, true).await {
+            self.report_still_settling(&message);
+        }
     }
 
     /// `settleRetainedPreparedPlatformLifecycles`: the running settlement,

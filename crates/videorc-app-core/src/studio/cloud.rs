@@ -42,6 +42,7 @@ const STATUS: &str = "cloud.status";
 const SETTINGS_SET: &str = "cloud.settings.set";
 const ALLOWANCE_REFRESH: &str = "cloud.allowance.refresh";
 const SHOW_END: &str = "cloud.show.end";
+const SHOW_LEGS_END: &str = "cloud.show.legs.end";
 const SHOW_HAND_OFF: &str = "cloud.show.handOff";
 const SHOW_CHECK: &str = "cloud.show.check";
 const SELFTEST_RUN: &str = "cloud.selftest.run";
@@ -102,6 +103,37 @@ pub(crate) fn room_open(status: &CloudStatus) -> bool {
         .and_then(|room| room.get("phase"))
         .and_then(Value::as_str)
         == Some("open")
+}
+
+/// `roomHoldsTheCamera` (`replay-buffer-reconcile.ts`): true from Open the
+/// room until the room has closed (any non-`"closed"` phase).
+pub(crate) fn room_holds_camera(status: &CloudStatus) -> bool {
+    status
+        .room
+        .as_ref()
+        .and_then(|room| room.get("phase"))
+        .and_then(Value::as_str)
+        .is_some_and(|phase| phase != "closed")
+}
+
+/// Active talk-show livestream session id (`talkShowSessionRef.current` with
+/// `streamUrl` live): `show.id` while the room's platform legs are on air.
+pub(crate) fn talk_show_live_session_id(status: Option<&CloudStatus>) -> Option<String> {
+    let status = status?;
+    let live = status
+        .room
+        .as_ref()
+        .and_then(|room| room.get("live"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !live {
+        return None;
+    }
+    status
+        .show
+        .as_ref()
+        .map(|show| show.id.clone())
+        .filter(|id| !id.is_empty())
 }
 
 /// What one connection's rejoin needs from the Studio (`runAutoRejoin`'s
@@ -283,8 +315,12 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `commitCloudStatus`, then the ended show's platform cleanup.
     pub(super) async fn commit_cloud(&self, next: CloudStatus) {
+        let holds_camera = room_holds_camera(&next);
+        let open = room_open(&next);
         self.feed_dashboard_cloud(&next);
-        if let Some(owner) = self.commit_cloud_status(next) {
+        let owner = self.commit_cloud_status(next);
+        self.set_clips_room_state(holds_camera, open);
+        if let Some(owner) = owner {
             self.settle_cloud_terminal(owner).await;
         }
     }
@@ -437,6 +473,73 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn end_cloud_show(&self) {
         self.cloud_action(SHOW_END, Value::Null, "end", "the stream on Videorc Cloud")
             .await;
+    }
+
+    /// `endTalkShowLivestream` (plan 247 D4, `lib/talk-show-end.ts`): in a live
+    /// talk show, end X broadcasts while the feed is live, call
+    /// `cloud.show.legs.end`, verify `room.live == false`, and only then
+    /// complete YouTube broadcasts and release saved X preparations. A failed
+    /// or unconfirmed leg stop completes nothing and leaves the platform owner
+    /// intact for retry.
+    pub async fn end_talk_show_livestream(&self) -> bool {
+        let state = self.cloud_now();
+        let Some(session_id) = talk_show_live_session_id(state.status.as_ref()) else {
+            return false;
+        };
+        if state.handed_off.contains(&session_id) {
+            return false;
+        }
+        self.platform.next_run();
+        self.end_x_for_talk_show(&session_id).await;
+        if self.cloud_now().handed_off.contains(&session_id) {
+            self.post(vec![NoticeCommand::Show(
+                ToastRequest::error("Couldn't end the livestream")
+                    .description("The show continues on another device.")
+                    .id(CLOUD_TOAST_ID)
+                    .finish(),
+            )]);
+            return false;
+        }
+        let ended = match self.cloud_request(SHOW_LEGS_END, Value::Null).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.toast_cloud_error(&error, "end", "the livestream");
+                return false;
+            }
+        };
+        let legs_stopped = ended.show.as_ref().map(|show| show.id.as_str())
+            == Some(session_id.as_str())
+            && ended
+                .room
+                .as_ref()
+                .and_then(|room| room.get("live"))
+                .and_then(Value::as_bool)
+                == Some(false);
+        let holds_camera = room_holds_camera(&ended);
+        let open = room_open(&ended);
+        self.feed_dashboard_cloud(&ended);
+        let terminal = self.commit_cloud_status(ended);
+        self.set_clips_room_state(holds_camera, open);
+        if !legs_stopped {
+            if let Some(owner) = terminal {
+                self.platform.retain(owner);
+            }
+            self.post(vec![NoticeCommand::Show(
+                ToastRequest::error("Couldn't end the livestream")
+                    .description("The cloud livestream has not stopped.")
+                    .id(CLOUD_TOAST_ID)
+                    .finish(),
+            )]);
+            return false;
+        }
+        if let Some(owner) = terminal {
+            if let Err(message) = self.settle_claimed_owner_with_skip_x(owner, true).await {
+                self.report_still_settling(&message);
+            }
+        } else {
+            self.complete_talk_show_after_legs_end(&session_id).await;
+        }
+        true
     }
 
     /// `handOffCloudShow` (plan 243 C5): true when this computer stopped
@@ -712,7 +815,11 @@ impl<B: StudioBackend> Studio<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::studio::test_support::Silent;
+    use crate::studio::{Studio, StudioConfig};
 
     #[test]
     fn the_focus_check_waits_ten_seconds_unless_the_clock_went_back() {
@@ -720,5 +827,234 @@ mod tests {
         assert!(!cloud_check_due(10_000, 19_999));
         assert!(cloud_check_due(10_000, 20_000));
         assert!(cloud_check_due(10_000, 5_000));
+    }
+
+    struct TalkShowStopBackend {
+        calls: Mutex<Vec<String>>,
+        legs_answer: Mutex<Result<Value, RpcError>>,
+    }
+
+    impl TalkShowStopBackend {
+        fn new(legs_answer: Result<Value, RpcError>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                legs_answer: Mutex::new(legs_answer),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl StudioBackend for TalkShowStopBackend {
+        async fn health(&self) -> Result<videorc_protocol::BackendHealth, RpcError> {
+            Silent.health().await
+        }
+        async fn devices(&self) -> Result<videorc_protocol::DeviceList, RpcError> {
+            Silent.devices().await
+        }
+        async fn recording_status(&self) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+        async fn scene(&self) -> Result<videorc_protocol::Scene, RpcError> {
+            Silent.scene().await
+        }
+        async fn settings_get(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsGetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsSnapshot, RpcError> {
+            Silent.settings_get(params).await
+        }
+        async fn settings_set(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsSetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsChange, RpcError> {
+            Silent.settings_set(params).await
+        }
+        async fn session_start(
+            &self,
+            params: videorc_protocol::StartSessionParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+        async fn session_stop(
+            &self,
+            params: videorc_protocol::SessionStopParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.session_stop(params).await
+        }
+        async fn audio_processing_update(
+            &self,
+            params: videorc_protocol::AudioProcessingUpdateParams,
+        ) -> Result<videorc_protocol::AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+        async fn remote_intent_ack(
+            &self,
+            params: crate::client::methods::RemoteIntentAckParams,
+        ) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            Silent.remote_surface_publish(snapshot).await
+        }
+        async fn preview_screen_start(
+            &self,
+            params: videorc_protocol::PreviewScreenStartParams,
+        ) -> Result<videorc_protocol::PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+        async fn livestream_request(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, RpcError> {
+            self.calls.lock().unwrap().push(method.to_string());
+            match method {
+                SHOW_LEGS_END => self.legs_answer.lock().unwrap().clone(),
+                crate::livestream::methods::X_END => Ok(json!({ "message": "X broadcast ended." })),
+                crate::livestream::methods::YOUTUBE_TRANSITION => {
+                    Ok(json!({ "lifecycleStatus": "complete" }))
+                }
+                _ => Err(RpcError::not_connected(method)),
+            }
+        }
+    }
+
+    fn live_talk_show_status(id: &str, live: bool, phase: &str) -> CloudStatus {
+        CloudStatus::from_value(&json!({
+            "show": { "id": id, "state": "live" },
+            "room": { "phase": phase, "live": live }
+        }))
+        .expect("valid cloud status")
+    }
+
+    fn prepared_x_and_youtube_streaming() -> Value {
+        json!({
+            "targets": [
+                {
+                    "id": "x-1",
+                    "platform": "x",
+                    "authMode": "oauth",
+                    "enabled": true,
+                    "platformBroadcastId": "x-bc-1",
+                    "accountId": "x-acct-1",
+                    "status": { "state": "live", "message": "Live on X" }
+                },
+                {
+                    "id": "yt-1",
+                    "platform": "youtube",
+                    "authMode": "oauth",
+                    "enabled": true,
+                    "platformBroadcastId": "yt-bc-1",
+                    "accountId": "yt-acct-1",
+                    "status": { "state": "live", "message": "Live on YouTube" }
+                }
+            ]
+        })
+    }
+
+    fn connect_test_studio<B: StudioBackend>(studio: &Studio<B>) {
+        studio.lock().connection = crate::studio::Connection::Connected { pid: 1 };
+    }
+
+    #[tokio::test]
+    async fn room_holds_camera_and_open_room_clip_target_follow_cloud_status() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        assert!(!studio.clip_available_now());
+        assert!(!studio.lock().clips_facts(false, false).room_holds_camera);
+
+        studio
+            .commit_cloud(live_talk_show_status("show-1", false, "opening"))
+            .await;
+        assert!(studio.lock().clips_facts(false, false).room_holds_camera);
+        assert!(!studio.clip_available_now());
+
+        studio
+            .commit_cloud(live_talk_show_status("show-1", true, "open"))
+            .await;
+        assert!(studio.lock().clips_facts(false, false).room_holds_camera);
+        assert!(studio.clip_available_now());
+        assert!(studio.clips_room_open());
+
+        studio
+            .commit_cloud(live_talk_show_status("show-1", false, "closed"))
+            .await;
+        assert!(!studio.lock().clips_facts(false, false).room_holds_camera);
+        assert!(!studio.clip_available_now());
+    }
+
+    #[tokio::test]
+    async fn end_talk_show_livestream_ends_x_then_legs_then_completes_youtube() {
+        let backend = Arc::new(TalkShowStopBackend::new(Ok(json!({
+            "show": { "id": "show-42", "state": "open" },
+            "room": { "phase": "open", "live": false }
+        }))));
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        connect_test_studio(&studio);
+        studio
+            .commit_cloud(live_talk_show_status("show-42", true, "open"))
+            .await;
+        studio.platform.install(Owner {
+            session_id: "show-42".into(),
+            streaming: prepared_x_and_youtube_streaming(),
+        });
+
+        assert!(studio.end_talk_show_livestream().await);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                crate::livestream::methods::X_END,
+                SHOW_LEGS_END,
+                crate::livestream::methods::YOUTUBE_TRANSITION,
+            ]
+        );
+        assert!(studio.platform.claim("show-42").is_none());
+    }
+
+    #[tokio::test]
+    async fn end_talk_show_livestream_skips_youtube_and_keeps_owner_when_legs_fail() {
+        let backend = Arc::new(TalkShowStopBackend::new(Err(RpcError::new(
+            SHOW_LEGS_END,
+            "cloud-error",
+            "Legs failed to stop",
+        ))));
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        connect_test_studio(&studio);
+        studio
+            .commit_cloud(live_talk_show_status("show-99", true, "open"))
+            .await;
+        studio.platform.install(Owner {
+            session_id: "show-99".into(),
+            streaming: prepared_x_and_youtube_streaming(),
+        });
+
+        assert!(!studio.end_talk_show_livestream().await);
+        assert_eq!(
+            backend.calls(),
+            vec![crate::livestream::methods::X_END, SHOW_LEGS_END]
+        );
+        // Owner stays intact so a retry still completes YouTube.
+        assert!(studio.platform.claim("show-99").is_some());
+    }
+
+    #[tokio::test]
+    async fn end_talk_show_livestream_does_nothing_for_handed_off_show() {
+        let backend = Arc::new(TalkShowStopBackend::new(Ok(json!({
+            "show": { "id": "show-77", "state": "open" },
+            "room": { "phase": "open", "live": false }
+        }))));
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        studio
+            .commit_cloud(live_talk_show_status("show-77", true, "open"))
+            .await;
+        studio.edit_cloud(|state| {
+            state.handed_off.push("show-77".into());
+            true
+        });
+
+        assert!(!studio.end_talk_show_livestream().await);
+        assert!(backend.calls().is_empty());
     }
 }

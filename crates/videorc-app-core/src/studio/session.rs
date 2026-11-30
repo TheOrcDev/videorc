@@ -1077,7 +1077,18 @@ impl SessionState {
         platforms: Vec<String>,
         now: Instant,
     ) -> StopRequest {
-        match stop_decision(origin, self.is_live(), self.armed_at, now) {
+        self.request_stop_with_talk_show(origin, platforms, None, now)
+    }
+
+    pub fn request_stop_with_talk_show(
+        &mut self,
+        origin: StopOrigin,
+        platforms: Vec<String>,
+        talk_show_live: Option<String>,
+        now: Instant,
+    ) -> StopRequest {
+        let live = self.is_live() || talk_show_live.is_some();
+        match stop_decision(origin, live, self.armed_at, now) {
             StopDecision::Stop => {
                 self.armed_at = None;
                 StopRequest::Stop
@@ -1089,7 +1100,7 @@ impl SessionState {
             StopDecision::Confirm => {
                 let confirmation = StopConfirmation {
                     origin,
-                    session_id: self.status.session_id.clone(),
+                    session_id: self.status.session_id.clone().or(talk_show_live),
                     platforms,
                     also_records: matches!(self.status.state, RecordingState::Recording),
                 };

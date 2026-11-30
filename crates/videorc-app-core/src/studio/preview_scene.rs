@@ -176,7 +176,7 @@ pub fn studio_scene_params(
 /// [`should_reload_scene_from_capture_config`] holds and the settings have
 /// loaded (a scene from the defaults would flash before the stored one),
 /// `None` otherwise. The scene editor and the performance check hold the
-/// scene once they land (S1.6b, and the check with Health). It wears the
+/// scene. It wears the
 /// working background, as Electron's `loadScene` sent `activeSceneBackground`:
 /// without it every reload (at launch, 250 ms after each Stop) committed the
 /// scene with no background, and a live background and its stage margin left
@@ -189,7 +189,7 @@ pub fn preview_scene_request(
     let allowed = snapshot.settings.hydrated
         && should_reload_scene_from_capture_config(ReloadInput {
             connected: matches!(snapshot.connection, Connection::Connected { .. }),
-            scene_edit_mode: false,
+            scene_edit_mode: snapshot.scene_edit_mode,
             recording_state: &snapshot.session.status.state,
             start_pending: snapshot.session.start_pending,
             stop_pending: snapshot.session.stop_pending,
@@ -494,6 +494,18 @@ mod tests {
         assert_eq!(background.asset_id, "live-silk-satin");
         assert_eq!(background.visibility_percent, 20.0);
         assert!(background.live.is_some(), "the live spec rides along");
+    }
+
+    #[test]
+    fn preview_scene_request_pauses_while_scene_edit_mode_is_on() {
+        let mut snapshot = super::super::test_support::ready_snapshot();
+        assert!(preview_scene_request(&snapshot, false).is_some());
+
+        snapshot.scene_edit_mode = true;
+        assert!(
+            preview_scene_request(&snapshot, false).is_none(),
+            "idle preview reload must pause while scene_edit_mode is true"
+        );
     }
 
     /// `loadScene(config, config.sources)`: a reload confirms the capture

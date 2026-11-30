@@ -105,6 +105,12 @@ pub(super) struct ClipsCore {
     auto_preview: bool,
     /// A smoke's shorter ring (`replayBuffer.smokeRingSeconds`).
     smoke_seconds: Option<u32>,
+    /// `roomHoldsTheCamera`: a talk-show room holds the camera (any non-closed
+    /// phase), so the buffer-only Clips ring steps aside until the room closes.
+    room_holds_camera: bool,
+    /// `cloudStatus.room.phase === 'open'`: a clip can be saved while a talk
+    /// show's room is open even without a local recording or buffer-only ring.
+    room_open: bool,
 }
 
 impl ClipsCore {
@@ -134,6 +140,8 @@ impl Default for ClipsCore {
             first_run_setup_open: false,
             auto_preview: true,
             smoke_seconds: None,
+            room_holds_camera: false,
+            room_open: false,
         }
     }
 }
@@ -237,9 +245,8 @@ impl Inner {
             start_pending: start_in_flight || self.session.start_pending(),
             stop_pending: stop_in_flight || self.session.stop_pending(),
             layout_awaiting_proof: self.scenes.switch.awaits_proof(),
-            // No talk show room in app-core yet.
             performance_check_hold: self.performance.hold,
-            room_holds_camera: false,
+            room_holds_camera: self.clips.room_holds_camera,
             record_blocked: self.clips.record_blocked.is_some(),
             wait: self.clips.wait,
         }
@@ -829,6 +836,29 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Updates room camera hold (`roomHoldsTheCamera`) and open-room clip
+    /// availability (`room.phase === 'open'`) from `cloud.state`.
+    pub(super) fn set_clips_room_state(&self, room_holds_camera: bool, room_open: bool) {
+        let (hold_changed, open_changed) = {
+            let mut inner = self.lock();
+            let hold_changed = inner.clips.room_holds_camera != room_holds_camera;
+            let open_changed = inner.clips.room_open != room_open;
+            inner.clips.room_holds_camera = room_holds_camera;
+            inner.clips.room_open = room_open;
+            (hold_changed, open_changed)
+        };
+        if hold_changed {
+            self.schedule_clips(vec![ClipsCommand::Schedule(Duration::ZERO)]);
+        }
+        if hold_changed || open_changed {
+            self.publish();
+        }
+    }
+
+    pub(super) fn clips_room_open(&self) -> bool {
+        self.lock().clips.room_open
+    }
+
     // --- The Output page and the clip action -------------------------------
 
     /// Output → Clips → Keep the last seconds (`setReplayEnabled`): saved as
@@ -890,7 +920,7 @@ impl<B: StudioBackend> Studio<B> {
         clips::clip_has_target(
             guard.clips.ring.replay().state,
             &guard.session.status().state,
-            false,
+            guard.clips.room_open,
         )
     }
 
@@ -901,8 +931,8 @@ impl<B: StudioBackend> Studio<B> {
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
             let connected = matches!(inner.connection, Connection::Connected { .. });
             let ring = inner.clips.ring.replay().state;
-            // No talk show room in app-core yet (plan 249).
-            let has_target = clips::clip_has_target(ring, &inner.session.status().state, false);
+            let has_target =
+                clips::clip_has_target(ring, &inner.session.status().state, inner.clips.room_open);
             let nothing = (!has_target).then(|| {
                 notices::nothing_to_clip(
                     clips_state(ring),
@@ -951,5 +981,45 @@ impl<B: StudioBackend> Studio<B> {
                 format!("The {CLIP_MARK_METHOD} answer did not read: {error}"),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::studio::test_support::Silent;
+    use crate::studio::{Studio, StudioConfig};
+
+    #[test]
+    fn set_clips_start_gates_and_room_state_propagate_to_clips_facts() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        {
+            let mut inner = studio.lock();
+            inner.connection = crate::studio::Connection::Connected { pid: 1 };
+            inner.bootstrapped = true;
+            inner.health = crate::studio::test_support::health(true);
+            inner
+                .settings
+                .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                    entries: std::collections::BTreeMap::new(),
+                    revision: 1,
+                    local_storage_migrated: true,
+                });
+        }
+        studio.set_clips_start_gates(StartGates {
+            recording_profile: Some("4K recording requires Premium.".into()),
+            ..StartGates::default()
+        });
+        assert!(studio.lock().clips_facts(false, false).record_blocked);
+
+        studio.set_clips_start_gates(StartGates::default());
+        assert!(!studio.lock().clips_facts(false, false).record_blocked);
+
+        assert!(!studio.clips_room_open());
+        studio.set_clips_room_state(true, true);
+        assert!(studio.lock().clips_facts(false, false).room_holds_camera);
+        assert!(studio.clips_room_open());
     }
 }
