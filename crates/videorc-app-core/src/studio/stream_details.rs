@@ -180,6 +180,14 @@ impl<B: StudioBackend> Studio<B> {
                 .find(|t| t.platform == platform)
             {
                 edit(target);
+            } else {
+                let mut target = TargetDraft {
+                    platform,
+                    privacy: draft.default_privacy,
+                    ..TargetDraft::default()
+                };
+                edit(&mut target);
+                draft.target_overrides.push(target);
             }
         });
     }

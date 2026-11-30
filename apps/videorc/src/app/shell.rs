@@ -2637,3 +2637,89 @@ pub fn open_preview_in_main(cx: &mut gpui::App) {
         shell.open_preview(cx);
     });
 }
+
+/// A watchdog fix clicked from the Stream Manager's stats-bar alert chip
+/// (P946): relayed to the Studio window, using the same actions as the
+/// Studio's own watchdog cards.
+pub fn run_watchdog_fix_in_main(
+    alert: videorc_app_core::livestream::watchdog::WatchdogAlert,
+    fix: videorc_app_core::livestream::watchdog::WatchdogAlertFix,
+    cx: &mut gpui::App,
+) {
+    use videorc_app_core::notices::{NoticeCommand, ToastRequest};
+    use videorc_app_core::studio::StudioBackend;
+    use videorc_app_core::studio::screen_views::{
+        END_TAKEOVER_FIX_FAILED, UNMUTE_FIX_FAILED, WatchdogFixAction, watchdog_fix_action,
+    };
+
+    let Some(action) = watchdog_fix_action(&alert, &fix) else {
+        return;
+    };
+    if let WatchdogFixAction::OpenUrl(url) = action {
+        cx.open_url(&url);
+        return;
+    }
+    if let Some(page) = crate::screens::studio::alerts::fix_page(&action) {
+        if let Some(main) =
+            super::exit::ExitGuard::main_window(cx).and_then(|w| w.downcast::<Shell>())
+        {
+            let _ = main.update(cx, |shell, window, cx| {
+                shell.open_page(page, window, cx);
+                window.activate_window();
+            });
+            cx.activate(true);
+        }
+        return;
+    }
+    match action {
+        WatchdogFixAction::OpenAudio => {
+            if let Some(main) =
+                super::exit::ExitGuard::main_window(cx).and_then(|w| w.downcast::<Shell>())
+            {
+                let _ = main.update(cx, |shell, window, cx| {
+                    shell.open_studio_audio(window, cx);
+                    window.activate_window();
+                });
+                cx.activate(true);
+            }
+        }
+        WatchdogFixAction::Unmute => {
+            if let Some(shared) = cx.try_global::<super::accounts::Shared>() {
+                let studio = shared.studio.clone();
+                shared.runtime.spawn(async move {
+                    if !studio.request_microphone_mute(false).await {
+                        studio.post_notices(vec![NoticeCommand::Show(
+                            ToastRequest::warning(UNMUTE_FIX_FAILED).finish(),
+                        )]);
+                    }
+                });
+            }
+        }
+        WatchdogFixAction::EndTakeover => {
+            if let Some(shared) = cx.try_global::<super::accounts::Shared>() {
+                let studio = shared.studio.clone();
+                shared.runtime.spawn(async move {
+                    if let Err(error) = studio.backend().screens_clear().await {
+                        eprintln!("[videorc-app] Watchdog end takeover: {error}");
+                        studio.post_notices(vec![NoticeCommand::Show(
+                            ToastRequest::warning(END_TAKEOVER_FIX_FAILED).finish(),
+                        )]);
+                    }
+                });
+            }
+        }
+        WatchdogFixAction::ReconnectDestination(target_id) => {
+            if let Some(shared) = cx.try_global::<super::accounts::Shared>() {
+                let studio = shared.studio.clone();
+                shared.runtime.spawn(async move {
+                    studio.reconnect_watchdog_destination(&target_id).await;
+                });
+            }
+        }
+        WatchdogFixAction::OpenTakeovers
+        | WatchdogFixAction::OpenScenes
+        | WatchdogFixAction::OpenHealth
+        | WatchdogFixAction::OpenLivestream
+        | WatchdogFixAction::OpenUrl(_) => {}
+    }
+}

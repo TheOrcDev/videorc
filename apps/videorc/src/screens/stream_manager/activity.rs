@@ -6,24 +6,35 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, IntoElement, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, ClipboardItem, Context, EventEmitter, FontWeight, IntoElement, SharedString,
+    WeakEntity, Window, div, prelude::*, px,
 };
+use serde_json::Value;
 use tokio::sync::watch;
 use videorc_app_core::chat::LiveChat;
-use videorc_app_core::chat::model::{LiveChatMessage, LiveChatProviderState};
+use videorc_app_core::chat::highlight::{
+    FAILURE_SHOWN_FOR, RowHighlight, RowPhase, copy as hl_copy,
+    presentation as highlight_presentation,
+};
+use videorc_app_core::chat::highlight_driver::{self as driver, ChatHighlight};
+use videorc_app_core::chat::model::{
+    CommentHighlightState, LiveChatMessage, LiveChatProviderState,
+};
 use videorc_app_core::chat::view::platform_label;
+use videorc_app_core::client::BackendEvent;
 use videorc_app_core::stream_manager::activity::{
-    ActivityFilter, ActivityItem, ActivityKind, activity_items,
+    ActivityFilter, ActivityItem, ActivityKind, activity_items, thank_you_draft,
 };
 use videorc_app_core::stream_manager::dashboard::{
     AudienceSnapshot, DestinationEvent, LiveDashboard,
 };
+use videorc_app_core::studio::screen_views::talk_show_room_in;
+use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dropdown_menu::{DropdownMenu, Menu};
 use videorc_kit::empty::Empty;
-use videorc_kit::icon::IconName;
+use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::platform_glyph::PlatformMark;
@@ -31,7 +42,18 @@ use videorc_kit::switch::Switch;
 use videorc_kit::theme::{self, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 
+use super::chat::HighlightAnchor;
 use super::layout::MEDIUM_MIN;
+
+const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
+
+/// Events emitted by [`ActivityPane`] for the Stream Manager window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ActivityEvent {
+    /// "Thank in chat" (`P988`): prefill the chat composer with this draft and focus it.
+    PrefillChat(String),
+}
 
 /// Electron's empty copy (`activity-pane.tsx`).
 const ACTIVITY_EMPTY: &str = "Follows, subs, gifts, tips and raids appear here as they happen.";
@@ -74,6 +96,9 @@ const FILTERS: &[(ActivityFilter, &str)] = &[
 
 /// The activity pane: rows from live chat + dashboard destination events.
 pub struct ActivityPane {
+    studio: Option<Arc<Studio<BackendClient>>>,
+    runtime: Option<tokio::runtime::Handle>,
+    session_id: Option<String>,
     items: Vec<ActivityItem>,
     providers: Vec<LiveChatProviderState>,
     messages: Vec<Arc<LiveChatMessage>>,
@@ -84,7 +109,11 @@ pub struct ActivityPane {
     /// `PlatformFilter`'s choice; `None` = All.
     platform: Option<String>,
     auto_show: bool,
+    highlight: ChatHighlight,
+    overlay_layout: Option<Value>,
 }
+
+impl EventEmitter<ActivityEvent> for ActivityPane {}
 
 impl ActivityPane {
     pub fn new(
@@ -92,13 +121,58 @@ impl ActivityPane {
         mut dashboard: watch::Receiver<LiveDashboard>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let shared = cx
+            .try_global::<crate::app::accounts::Shared>()
+            .map(|s| (s.studio.clone(), s.runtime.clone()));
+        let (studio, runtime) = match shared {
+            Some((studio, runtime)) => (Some(studio), Some(runtime)),
+            None => (None, None),
+        };
         let chat = live_chat.borrow().clone();
         let board = dashboard.borrow().clone();
+        let session_id = chat.session_id.clone();
         let providers = chat.providers.clone();
         let messages: Vec<Arc<LiveChatMessage>> = chat.messages.iter().cloned().collect();
         let destination_events = board.destination_events.clone();
         let audience = board.audience.clone();
         let items = activity_items(&messages, &destination_events, audience.as_ref());
+        if let Some(studio) = studio.as_ref() {
+            let mut events = studio.backend().subscribe();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            BackendEvent::ClientLagged { skipped }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if this
+                        .update(cx, |pane, cx| pane.on_event(event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            #[cfg(debug_assertions)]
+            {
+                let mut smoke_highlight = studio.smoke_chat_highlight();
+                cx.spawn(async move |this, cx| {
+                    while smoke_highlight.changed().await.is_ok() {
+                        let seed = smoke_highlight.borrow_and_update().clone();
+                        if this
+                            .update(cx, |pane, cx| pane.apply_smoke_highlight(seed, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
@@ -108,6 +182,7 @@ impl ActivityPane {
                         }
                         let chat = live_chat.borrow().clone();
                         let alive = this.update(cx, |pane, cx| {
+                            pane.session_id = chat.session_id.clone();
                             pane.providers = chat.providers.clone();
                             pane.messages = chat.messages.iter().cloned().collect();
                             pane.rebuild(cx);
@@ -134,7 +209,10 @@ impl ActivityPane {
             }
         })
         .detach();
-        Self {
+        let mut pane = Self {
+            studio,
+            runtime,
+            session_id,
             items,
             providers,
             messages,
@@ -143,7 +221,169 @@ impl ActivityPane {
             filter: None,
             platform: None,
             auto_show: false,
+            highlight: ChatHighlight::default(),
+            overlay_layout: None,
+        };
+        pane.read_backend(cx);
+        pane
+    }
+
+    fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        match event {
+            BackendEvent::Untyped { event, payload } => match event.as_str() {
+                driver::STATUS_EVENT => {
+                    if let Ok(state) = serde_json::from_value::<CommentHighlightState>(payload) {
+                        self.highlight.status(state);
+                        cx.notify();
+                    }
+                }
+                OVERLAY_LAYOUT_EVENT => self.overlay_layout = Some(payload),
+                _ => {}
+            },
+            BackendEvent::Ready(_)
+            | BackendEvent::EventsLagged(_)
+            | BackendEvent::ClientLagged { .. } => self.read_backend(cx),
+            _ => {}
         }
+    }
+
+    fn read_backend(&mut self, cx: &mut Context<Self>) {
+        let (Some(studio), Some(runtime)) = (self.studio.clone(), self.runtime.clone()) else {
+            return;
+        };
+        let job = runtime.spawn(async move {
+            let status = driver::read_status(&**studio.backend()).await;
+            let layout = studio.overlay_layout().await.ok();
+            (status, layout)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, layout)) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |pane, cx| {
+                if layout.is_some() {
+                    pane.overlay_layout = layout;
+                }
+                if let Some(state) = status {
+                    pane.highlight.authoritative(state);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_smoke_highlight(
+        &mut self,
+        seed: Option<videorc_app_core::studio::live_chat::SmokeChatHighlightSeed>,
+        cx: &mut Context<Self>,
+    ) {
+        match seed {
+            None => self.highlight = ChatHighlight::default(),
+            Some(seed) => {
+                self.highlight.state = seed.state.unwrap_or_default();
+                self.highlight.applying_id = None;
+                self.highlight.failure =
+                    seed.failure
+                        .map(|failure| videorc_app_core::chat::HighlightFailure {
+                            message_id: failure.message_id,
+                            reason: failure.reason,
+                        });
+            }
+        }
+        cx.notify();
+    }
+
+    fn expire_later(&self, mark: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FAILURE_SHOWN_FOR).await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane.highlight.expire_failure(mark) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Toggle "Show on stream" / "Take off stream" for an Activity row backed
+    /// by a chat message (`P988`).
+    fn press_highlight(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let (Some(studio), Some(runtime)) = (self.studio.clone(), self.runtime.clone()) else {
+            return;
+        };
+        let Some(message) = self
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .cloned()
+        else {
+            return;
+        };
+        let snapshot = studio.snapshot();
+        let room_open = talk_show_room_in(&studio.cloud_now()).open;
+        let canvas = driver::highlight_canvas(
+            &snapshot.settings.capture_doc,
+            room_open,
+            self.overlay_layout.as_ref(),
+        );
+        let click = match self.highlight.click(
+            &message,
+            self.session_id.as_deref(),
+            &canvas,
+            HighlightAnchor::default().id(),
+        ) {
+            Ok(click) => click,
+            Err(mark) => {
+                self.expire_later(mark, cx);
+                self.read_backend(cx);
+                cx.notify();
+                return;
+            }
+        };
+        cx.notify();
+        let backend = studio.backend().clone();
+        let sent = click.clone();
+        let job = runtime.spawn(async move {
+            let outcome = driver::send(&*backend, &sent).await;
+            let status = if outcome.is_err() {
+                driver::read_status(&*backend).await
+            } else {
+                None
+            };
+            (outcome, status)
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = job.await;
+            let _ = this.update(cx, |pane, cx| {
+                if let Ok((outcome, status)) = answer {
+                    if let Some(mark) =
+                        pane.highlight
+                            .settle(click.intent, &click.message_id, outcome)
+                    {
+                        pane.expire_later(mark, cx);
+                    }
+                    if let Some(state) = status {
+                        pane.highlight.authoritative(state);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn row_highlight(&self, item: &ActivityItem) -> RowHighlight {
+        let Some(message_id) = item.message_id.as_deref() else {
+            return RowHighlight::default();
+        };
+        highlight_presentation(
+            message_id,
+            &self.highlight.state,
+            self.highlight.applying_id.as_deref(),
+            self.highlight.failure.as_ref(),
+        )
     }
 
     /// The platforms chat reads (providers, plus any event platform), in
@@ -241,21 +481,21 @@ impl ActivityPane {
             let current_platform = self.platform.clone();
             let menu_platforms: Vec<&'static str> = platforms.to_vec();
             let this_menu = this.clone();
-            let trigger_label = if active_filter_count > 0 {
-                format!("{FILTERS_LABEL} ({active_filter_count})")
-            } else {
-                FILTERS_LABEL.to_string()
-            };
             let trigger = Button::new("activity-narrow-filters-trigger")
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Xs)
-                .label(trigger_label)
+                .label(FILTERS_LABEL)
                 .accessibility_label(ACTIVITY_FILTERS_TRIGGER)
+                .when(active_filter_count > 0, |btn| {
+                    btn.child(
+                        Badge::new(active_filter_count.to_string()).variant(BadgeVariant::Outline),
+                    )
+                })
                 .icon_end(IconName::CaretDown);
             let menu_widget = DropdownMenu::new("activity-narrow-filters-menu")
                 .trigger(trigger)
                 .menu(move |_, _| {
-                    let mut menu = Menu::new().label("Show");
+                    let mut menu = Menu::new().width(208.0).label("Show");
                     let this_all = this_menu.clone();
                     menu = menu.radio(EVERYTHING_LABEL, current_filter.is_none(), move |_, app| {
                         let _ = this_all.update(app, |pane, cx| {
@@ -309,13 +549,7 @@ impl ActivityPane {
                 .flex_1()
                 .min_w(px(0.))
                 .items_center()
-                .gap(px(4.))
                 .child(menu_widget)
-                .when(active_filter_count > 0, |row| {
-                    row.child(
-                        Badge::new(active_filter_count.to_string()).variant(BadgeVariant::Outline),
-                    )
-                })
                 .into_any_element()
         } else {
             let platform_group = (platforms.len() > 1).then(|| {
@@ -514,14 +748,22 @@ enum ActivityRowActionKind {
     Copy,
 }
 
-fn activity_row_action_specs(item: &ActivityItem) -> Vec<(ActivityRowActionKind, &'static str)> {
+fn activity_row_action_specs(
+    item: &ActivityItem,
+    phase: RowPhase,
+) -> Vec<(ActivityRowActionKind, &'static str)> {
     let destination = matches!(
         item.kind,
         ActivityKind::DestinationFailed | ActivityKind::DestinationRecovered
     );
     let mut actions = Vec::new();
     if item.message_id.is_some() {
-        actions.push((ActivityRowActionKind::ShowOnStream, "Show on stream"));
+        let label = if phase == RowPhase::Live {
+            "Take off stream"
+        } else {
+            "Show on stream"
+        };
+        actions.push((ActivityRowActionKind::ShowOnStream, label));
     }
     if !destination && item.kind != ActivityKind::Announcement {
         actions.push((ActivityRowActionKind::ThankInChat, "Thank in chat"));
@@ -576,7 +818,13 @@ fn parse_filter(id: &str) -> Option<ActivityFilter> {
     }
 }
 
-fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> AnyElement {
+fn activity_row(
+    item: &ActivityItem,
+    highlight: &RowHighlight,
+    pane: WeakEntity<ActivityPane>,
+    muted: gpui::Hsla,
+    border: gpui::Hsla,
+) -> AnyElement {
     let platform = platform_label(&item.platform);
     let short = if item.short.is_empty() {
         None
@@ -584,16 +832,24 @@ fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> A
         Some(item.short.clone())
     };
     let copy_payload = copy_activity_text(item);
-    let kebab_items: Vec<KebabMenuItem> = activity_row_action_specs(item)
+    let thank_draft = thank_you_draft(item);
+    let message_id = item.message_id.clone();
+    let phase = highlight.phase;
+    let kebab_items: Vec<KebabMenuItem> = activity_row_action_specs(item, phase)
         .into_iter()
         .map(|(kind, label)| {
-            let id = match kind {
-                ActivityRowActionKind::ShowOnStream => "show",
-                ActivityRowActionKind::ThankInChat => "thank",
-                ActivityRowActionKind::ReconnectTwitch => "follow-names",
-                ActivityRowActionKind::Copy => "copy",
+            let (id, icon_name) = match kind {
+                ActivityRowActionKind::ShowOnStream => ("show", IconName::Broadcast),
+                ActivityRowActionKind::ThankInChat => ("thank", IconName::PaperPlaneRight),
+                ActivityRowActionKind::ReconnectTwitch => ("follow-names", IconName::UserCircle),
+                ActivityRowActionKind::Copy => ("copy", IconName::Copy),
             };
             let copy_payload = copy_payload.clone();
+            let thank_draft = thank_draft.clone();
+            let message_id = message_id.clone();
+            let pane = pane.clone();
+            let disabled =
+                kind == ActivityRowActionKind::ShowOnStream && phase == RowPhase::Applying;
             KebabMenuItem::new(id, label, move |_, app| match kind {
                 ActivityRowActionKind::Copy => {
                     app.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
@@ -601,10 +857,44 @@ fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> A
                 ActivityRowActionKind::ReconnectTwitch => {
                     crate::app::shell::open_destination_in_main("twitch".to_string(), app);
                 }
-                ActivityRowActionKind::ShowOnStream | ActivityRowActionKind::ThankInChat => {}
+                ActivityRowActionKind::ShowOnStream => {
+                    if let Some(msg_id) = message_id.as_deref() {
+                        let _ = pane.update(app, |pane, cx| pane.press_highlight(msg_id, cx));
+                    }
+                }
+                ActivityRowActionKind::ThankInChat => {
+                    if !thank_draft.is_empty() {
+                        let _ = pane.update(app, |_, cx| {
+                            cx.emit(ActivityEvent::PrefillChat(thank_draft.clone()));
+                        });
+                    }
+                }
             })
+            .icon(move |color| icon(icon_name, 14., color))
+            .disabled(disabled)
         })
         .collect();
+    let status_badge: Option<AnyElement> = match phase {
+        RowPhase::Live => Some(
+            Badge::new(hl_copy::ON_STREAM)
+                .variant(BadgeVariant::Chrome)
+                .into_any_element(),
+        ),
+        RowPhase::Applying => Some(
+            Badge::new(hl_copy::APPLYING)
+                .variant(BadgeVariant::Outline)
+                .into_any_element(),
+        ),
+        RowPhase::Failed => Some(
+            Badge::new(hl_copy::FAILED)
+                .variant(BadgeVariant::Destructive)
+                .into_any_element(),
+        ),
+        RowPhase::Idle => None,
+    };
+    let failure_reason = (phase == RowPhase::Failed)
+        .then(|| highlight.reason.clone())
+        .flatten();
     let row_id = item.id.clone();
     div()
         .id(SharedString::from(format!("activity-{row_id}")))
@@ -627,7 +917,8 @@ fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> A
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
+                        .flex_wrap()
+                        .items_center()
                         .gap(px(6.))
                         .child(
                             div()
@@ -648,7 +939,8 @@ fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> A
                                     short,
                                 ))
                                 .into_any_element()
-                        })),
+                        }))
+                        .children(status_badge),
                 )
                 .child(div().text_size(px(12.)).child(static_text_with_id(
                     SharedString::from(format!("activity-line-{row_id}")),
@@ -661,6 +953,16 @@ fn activity_row(item: &ActivityItem, muted: gpui::Hsla, border: gpui::Hsla) -> A
                         .child(static_text_with_id(
                             SharedString::from(format!("activity-msg-{row_id}")),
                             message.clone(),
+                        ))
+                        .into_any_element()
+                }))
+                .children(failure_reason.map(|reason| {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(static_text_with_id(
+                            SharedString::from(format!("activity-hl-error-{row_id}")),
+                            reason,
                         ))
                         .into_any_element()
                 })),
@@ -774,6 +1076,7 @@ impl Render for ActivityPane {
                         )
                     })
                     .when(!shown.is_empty(), |body| {
+                        let pane = cx.entity().downgrade();
                         let mut list = div()
                             .id(ACTIVITY_LIST)
                             .flex()
@@ -781,7 +1084,14 @@ impl Render for ActivityPane {
                             .w_full()
                             .overflow_y_scroll();
                         for item in &shown {
-                            list = list.child(activity_row(item, muted, border));
+                            let highlight = self.row_highlight(item);
+                            list = list.child(activity_row(
+                                item,
+                                &highlight,
+                                pane.clone(),
+                                muted,
+                                border,
+                            ));
                         }
                         body.child(list)
                     }),
@@ -801,6 +1111,8 @@ mod tests {
             filter: Some(ActivityFilter::Follows),
             platform: platform.into(),
             name: "ViewerOne".into(),
+            handle: None,
+            streak: None,
             line: "Followed the channel".into(),
             short: "New follow".into(),
             message: Some("Love the stream!".into()),
@@ -834,7 +1146,7 @@ mod tests {
     #[test]
     fn row_actions_and_copy_text_match_electron_contract() {
         let item = sample_item(ActivityKind::Follow, "twitch", true);
-        let actions: Vec<&str> = activity_row_action_specs(&item)
+        let actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Idle)
             .into_iter()
             .map(|(_, label)| label)
             .collect();
@@ -847,6 +1159,11 @@ mod tests {
                 "Copy"
             ]
         );
+        let live_actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Live)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(live_actions[0], "Take off stream");
         assert_eq!(
             copy_activity_text(&item),
             "ViewerOne · Followed the channel · Love the stream!"
@@ -856,7 +1173,7 @@ mod tests {
             message_id: None,
             ..sample_item(ActivityKind::DestinationFailed, "youtube", false)
         };
-        let dest_actions: Vec<&str> = activity_row_action_specs(&dest)
+        let dest_actions: Vec<&str> = activity_row_action_specs(&dest, RowPhase::Idle)
             .into_iter()
             .map(|(_, label)| label)
             .collect();

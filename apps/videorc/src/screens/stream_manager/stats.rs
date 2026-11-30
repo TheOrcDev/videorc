@@ -3,12 +3,17 @@
 //! [`LiveDashboard`], Wide-only sparklines, drag-reorder, right-click "Stats"
 //! menu, and Hide screen's chip at the trailing edge (P950).
 
+use std::rc::Rc;
+
 use gpui::{
-    Anchor, AnyElement, App, Context, FontWeight, IntoElement, Role, SharedString, Window, div,
-    prelude::*, px,
+    Anchor, AnyElement, App, Context, DragMoveEvent, FontWeight, IntoElement, Role, SharedString,
+    Window, div, prelude::*, px,
 };
 use videorc_app_core::chat::view::platform_label;
-use videorc_app_core::livestream::watchdog::WatchdogAlert;
+use videorc_app_core::livestream::watchdog::{
+    WatchdogAlert, WatchdogAlertFix, top_watchdog_alert as rank_top_watchdog_alert,
+    watchdog_chip_label,
+};
 use videorc_app_core::stream_manager::copy::{
     HISTORY_CHIP, ON_AIR_CHIP, RECORDING_CHIP, STATS_REGION,
 };
@@ -22,13 +27,14 @@ use videorc_app_core::studio::screen_views::{CardTone, WatchdogCardView, watchdo
 use videorc_app_core::studio::timecode::format_timecode;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
+    button::{Button, ButtonSize, ButtonVariant},
     context_menu::ContextMenu,
     dropdown_menu::{Menu, MenuItem},
     hover_card::HoverCard,
     icon::{IconName, icon},
     label::static_text_with_id,
     theme::hsla,
-    tokens::Theme,
+    tokens::{Theme, radius},
 };
 
 use super::layout::WIDE_MIN;
@@ -98,11 +104,19 @@ pub struct StatCell {
     pub details: Vec<(String, String)>,
 }
 
+/// Top visible watchdog alert for the stats-bar chip and hover card (`P946`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsAlert {
+    pub raw: WatchdogAlert,
+    pub card: WatchdogCardView,
+    pub chip_label: String,
+}
+
 /// What the stats bar reads from the live dashboard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatsView {
     pub chip: SessionChip,
-    pub alert: Option<WatchdogCardView>,
+    pub alert: Option<StatsAlert>,
     pub cells: Vec<StatCell>,
 }
 
@@ -183,6 +197,23 @@ impl StatsView {
         Self { chip, alert, cells }
     }
 
+    /// Switch the bar into History mode (`P945`): shows the History chip,
+    /// clears live watchdog alerts, and sets the session cell to the past
+    /// session's date and title detail.
+    #[allow(dead_code)]
+    pub fn apply_history(&mut self, title: &str, started: &str) {
+        self.chip = SessionChip::History;
+        self.alert = None;
+        if let Some(session) = self.cells.iter_mut().find(|cell| cell.id == "session") {
+            session.value = started.to_string();
+            session.details = if title.is_empty() {
+                Vec::new()
+            } else {
+                vec![("Title".into(), title.to_string())]
+            };
+        }
+    }
+
     /// Cells in the stored layout order, with hidden ones dropped.
     pub fn arranged(&self, layout: &StatsLayout) -> Vec<StatCell> {
         let by_id: std::collections::HashMap<&str, &StatCell> =
@@ -194,13 +225,18 @@ impl StatsView {
     }
 }
 
-fn top_watchdog_alert(board: &LiveDashboard) -> Option<WatchdogCardView> {
-    board
+fn top_watchdog_alert(board: &LiveDashboard) -> Option<StatsAlert> {
+    let alerts: Vec<WatchdogAlert> = board
         .alerts
         .iter()
         .filter_map(|raw| serde_json::from_value::<WatchdogAlert>(raw.clone()).ok())
-        .find(|alert| alert.state == "open")
-        .map(|alert| watchdog_card(&alert, true))
+        .collect();
+    let top = rank_top_watchdog_alert(&alerts)?;
+    Some(StatsAlert {
+        raw: top.clone(),
+        card: watchdog_card(top, true),
+        chip_label: watchdog_chip_label(top),
+    })
 }
 
 /// `sessionItem`: the session's clock, else "Off air".
@@ -408,27 +444,54 @@ fn sparkline(id: &str, label: &str, points: &[f32], ink: gpui::Hsla) -> Option<A
     )
 }
 
+fn alert_fix_button(
+    alert: &WatchdogAlert,
+    fix: &WatchdogAlertFix,
+    variant: ButtonVariant,
+) -> Button {
+    let raw = alert.clone();
+    let target = fix.clone();
+    Button::new(SharedString::from(format!("stats-alert-fix-{}", fix.kind)))
+        .label(fix.label.clone())
+        .variant(variant)
+        .size(ButtonSize::Xs)
+        .on_click(move |_, _, app| {
+            crate::app::shell::run_watchdog_fix_in_main(raw.clone(), target.clone(), app);
+        })
+}
+
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).
-fn alert_chip(alert: &WatchdogCardView, t: &Theme) -> AnyElement {
-    let variant = match alert.tone {
-        CardTone::Destructive => BadgeVariant::Destructive,
-        CardTone::Warning => BadgeVariant::Warning,
-        CardTone::Default => BadgeVariant::Outline,
+fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
+    let dot_color = match alert.card.tone {
+        CardTone::Destructive => hsla(t.destructive),
+        CardTone::Warning | CardTone::Default => hsla(t.warning),
     };
-    let title = alert.title.clone();
-    let detail = alert.detail.clone();
+    let chip_label = alert.chip_label.clone();
+    let title = alert.card.title.clone();
+    let detail = alert.card.detail.clone();
+    let source_line = alert.card.source_line;
+    let primary_fix = alert.card.primary_fix.clone();
+    let more_fixes = alert.card.more_fixes.clone();
+    let raw = alert.raw.clone();
     let muted = hsla(t.muted_foreground);
+    let dot = div().size(px(6.)).rounded_full().bg(dot_color);
     let trigger = div()
         .id("stats-session-alert")
+        .role(Role::Status)
         .flex_none()
-        .aria_label(title.clone())
-        .child(Badge::new(title.clone()).variant(variant));
+        .aria_label(chip_label.clone())
+        .child(
+            Badge::new(chip_label)
+                .variant(BadgeVariant::Outline)
+                .icon(dot),
+        );
     HoverCard::new("stats-session-alert-card")
         .anchor(Anchor::TopLeft)
-        .width(288.0)
-        .padding(10.0)
+        .width(320.0)
+        .padding(12.0)
         .trigger(trigger)
         .content(move |_, _| {
+            let has_fixes = primary_fix.is_some() || !more_fixes.is_empty();
             div()
                 .flex()
                 .flex_col()
@@ -447,6 +510,24 @@ fn alert_chip(alert: &WatchdogCardView, t: &Theme) -> AnyElement {
                         static_text_with_id("stats-session-alert-detail", detail.clone()),
                     ))
                 })
+                .when_some(source_line, |card, line| {
+                    card.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .child(static_text_with_id("stats-session-alert-source", line)),
+                    )
+                })
+                .when(has_fixes, |card| {
+                    let mut row = div().flex().flex_wrap().gap(px(6.)).pt(px(6.));
+                    if let Some(fix) = &primary_fix {
+                        row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Default));
+                    }
+                    for fix in &more_fixes {
+                        row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Outline));
+                    }
+                    card.child(row)
+                })
         })
         .into_any_element()
 }
@@ -455,6 +536,7 @@ fn alert_chip(alert: &WatchdogCardView, t: &Theme) -> AnyElement {
 #[derive(Clone)]
 struct StatDrag {
     id: SharedString,
+    label: SharedString,
 }
 
 impl Render for StatDrag {
@@ -464,14 +546,21 @@ impl Render for StatDrag {
         div()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(videorc_kit::tokens::radius::CHIP))
+            .rounded(px(radius::CHIP))
             .bg(hsla(t.popover))
             .border_1()
             .border_color(hsla(t.border))
             .text_color(hsla(t.popover_foreground))
             .text_size(px(12.))
-            .child(self.id.clone())
+            .child(self.label.clone())
     }
+}
+
+/// Active drag feedback for [`StatsBarElement`] (`P949`).
+#[derive(Clone, Default, PartialEq, Eq)]
+struct StatsDragState {
+    dragging: Option<SharedString>,
+    drop_target: Option<(SharedString, bool)>,
 }
 
 /// Build the right-click "Stats" menu for `cell_id` / `cell_label` (P951).
@@ -552,6 +641,275 @@ fn stats_context_menu(
         .label(DRAG_HINT_LABEL)
 }
 
+type LayoutChange = Rc<dyn Fn(StatsLayout, &mut App)>;
+
+#[derive(IntoElement)]
+struct StatsBarElement {
+    theme: Theme,
+    view: StatsView,
+    layout: StatsLayout,
+    width: f32,
+    screen_hidden: bool,
+    on_layout: LayoutChange,
+}
+
+impl RenderOnce for StatsBarElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = &self.theme;
+        let wide = self.width >= WIDE_MIN;
+        let muted = hsla(t.muted_foreground);
+        let accent = hsla(t.accent);
+        let chip = self.view.chip;
+        let cells = self.view.arranged(&self.layout);
+        let shown: Vec<SharedString> = cells
+            .iter()
+            .map(|cell| SharedString::from(cell.id))
+            .collect();
+        let drag_state =
+            window.use_keyed_state("stats-bar-drag", cx, |_, _| StatsDragState::default());
+        if !cx.has_active_drag() {
+            let stale = drag_state.read(cx);
+            if stale.dragging.is_some() || stale.drop_target.is_some() {
+                drag_state.update(cx, |state, _| {
+                    state.dragging = None;
+                    state.drop_target = None;
+                });
+            }
+        }
+        let active_drag = drag_state.read(cx).clone();
+        let on_layout = self.on_layout;
+
+        div()
+            .id("stream-stats")
+            .flex_none()
+            .w_full()
+            .h(px(40.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(hsla(t.border))
+            .aria_label(STATS_REGION)
+            .when_some(chip.words(), |bar, words| {
+                bar.child(
+                    div()
+                        .id("stats-session-chip")
+                        .role(Role::Status)
+                        .flex_none()
+                        .aria_label(words)
+                        .child(Badge::new(words).variant(chip.badge())),
+                )
+            })
+            .when_some(self.view.alert.as_ref(), |bar, alert| {
+                bar.child(alert_chip(alert, t))
+            })
+            .children(cells.into_iter().enumerate().map(|(index, cell)| {
+                let spark = if wide {
+                    sparkline(cell.id, cell.label, &cell.spark, muted)
+                } else {
+                    None
+                };
+                let id = SharedString::from(cell.id);
+                let drag = StatDrag {
+                    id: id.clone(),
+                    label: SharedString::from(cell.label),
+                };
+                let is_dragging = active_drag.dragging.as_ref() == Some(&id);
+                let is_drop_target = active_drag
+                    .drop_target
+                    .as_ref()
+                    .is_some_and(|(target, _)| target == &id)
+                    && !is_dragging;
+                let layout_for_drop = self.layout.clone();
+                let on_drop = on_layout.clone();
+                let shown_for_menu = shown.clone();
+                let layout_for_menu = self.layout.clone();
+                let on_menu = on_layout.clone();
+                let cell_id = id.clone();
+                let cell_id_move = id.clone();
+                let drag_state_start = drag_state.clone();
+                let drag_state_move = drag_state.clone();
+                let drag_state_drop = drag_state.clone();
+                let cell_label = cell.label;
+                let details = cell.details;
+                let body = div()
+                    .id(SharedString::from(format!("stat-{}", cell.id)))
+                    .role(Role::Image)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w(px(0.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(radius::CHIP))
+                    .cursor_move()
+                    .when(is_dragging, |el| el.opacity(0.5))
+                    .when(is_drop_target, |el| el.bg(accent))
+                    // `StatCell`: the value alone (15 px semibold, `text-subtle`
+                    // when there's no reading); the label names it for assistive
+                    // tech and its details.
+                    .aria_label(format!("{}: {}", cell.label, cell.value))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(cell.value == OFF_AIR || cell.value == NO_VALUE, |value| {
+                                value.text_color(muted)
+                            })
+                            .child(cell.value),
+                    )
+                    .children(spark)
+                    .on_drag(drag, move |info: &StatDrag, _, _, cx| {
+                        drag_state_start.update(cx, |state, cx| {
+                            state.dragging = Some(info.id.clone());
+                            state.drop_target = None;
+                            cx.notify();
+                        });
+                        cx.new(|_| info.clone())
+                    })
+                    .on_drag_move(move |event: &DragMoveEvent<StatDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let dragged = event.drag(cx).id.clone();
+                        if dragged == cell_id_move {
+                            return;
+                        }
+                        let after = event.event.position.x > event.bounds.center().x;
+                        drag_state_move.update(cx, |state, cx| {
+                            let next_target = Some((cell_id_move.clone(), after));
+                            if state.dragging.as_ref() != Some(&dragged)
+                                || state.drop_target != next_target
+                            {
+                                state.dragging = Some(dragged);
+                                state.drop_target = next_target;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_drop(move |info: &StatDrag, _, app| {
+                        let after = drag_state_drop.update(app, |state, cx| {
+                            let after = state
+                                .drop_target
+                                .as_ref()
+                                .filter(|(target, _)| target == &cell_id)
+                                .map(|(_, after)| *after)
+                                .unwrap_or(false);
+                            state.dragging = None;
+                            state.drop_target = None;
+                            cx.notify();
+                            after
+                        });
+                        if info.id.as_ref() == cell_id.as_ref() {
+                            return;
+                        }
+                        let next = placed_stat(
+                            &layout_for_drop,
+                            info.id.as_ref(),
+                            cell_id.as_ref(),
+                            after,
+                        );
+                        if next != layout_for_drop {
+                            on_drop(next, app);
+                        }
+                    });
+                let trigger: AnyElement = if details.is_empty() {
+                    body.into_any_element()
+                } else {
+                    let hover_id = SharedString::from(format!("stat-details-{}", cell.id));
+                    let stat_id = cell.id;
+                    HoverCard::new(hover_id)
+                        .anchor(Anchor::TopLeft)
+                        .width(240.0)
+                        .padding(8.0)
+                        .trigger(body)
+                        .content(move |_, _| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(static_text_with_id(
+                                            SharedString::from(format!(
+                                                "stat-detail-heading-{stat_id}"
+                                            )),
+                                            cell_label,
+                                        )),
+                                )
+                                .children(details.iter().enumerate().map(
+                                    |(ix, (row_label, row_value))| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .text_size(px(12.))
+                                            .child(div().text_color(muted).child(
+                                                static_text_with_id(
+                                                    SharedString::from(format!(
+                                                        "stat-detail-k-{stat_id}-{ix}"
+                                                    )),
+                                                    row_label.clone(),
+                                                ),
+                                            ))
+                                            .child(div().font_weight(FontWeight::MEDIUM).child(
+                                                static_text_with_id(
+                                                    SharedString::from(format!(
+                                                        "stat-detail-v-{stat_id}-{ix}"
+                                                    )),
+                                                    row_value.clone(),
+                                                ),
+                                            ))
+                                    },
+                                ))
+                        })
+                        .into_any_element()
+                };
+                ContextMenu::new(
+                    SharedString::from(format!("stat-menu-{}", cell.id)),
+                    trigger,
+                )
+                .menu(move |_, _| {
+                    let on_menu_cb = on_menu.clone();
+                    stats_context_menu(
+                        id.clone(),
+                        cell_label,
+                        shown_for_menu.clone(),
+                        index,
+                        layout_for_menu.clone(),
+                        move |next, app| on_menu_cb(next, app),
+                    )
+                })
+                .into_any_element()
+            }))
+            // P950 (plan 210 D9): Hide screen's chip at the trailing edge. It is
+            // never clipped and no stat moves when it comes or goes; a warn
+            // badge whose EyeSlash takes the dot's place, as the Studio's.
+            .when(self.screen_hidden, |bar| {
+                bar.child(
+                    div()
+                        .id("stats-screen-hidden")
+                        .role(Role::Status)
+                        .aria_label(SCREEN_HIDDEN)
+                        .ml_auto()
+                        .flex_none()
+                        .pl(px(12.))
+                        .child(
+                            Badge::new(SCREEN_HIDDEN)
+                                .variant(BadgeVariant::Warning)
+                                .icon(icon(IconName::EyeSlash, 14., hsla(t.warning))),
+                        ),
+                )
+            })
+    }
+}
+
 /// The bar under the header. `on_layout` persists a new order or visibility
 /// after drag or right-click menu selection.
 pub fn stats_bar(
@@ -562,177 +920,15 @@ pub fn stats_bar(
     screen_hidden: bool,
     on_layout: impl Fn(StatsLayout, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    let wide = width >= WIDE_MIN;
-    let muted = hsla(t.muted_foreground);
-    let chip = view.chip;
-    let cells = view.arranged(layout);
-    let shown: Vec<SharedString> = cells
-        .iter()
-        .map(|cell| SharedString::from(cell.id))
-        .collect();
-    div()
-        .id("stream-stats")
-        .flex_none()
-        .w_full()
-        .h(px(40.))
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .border_b_1()
-        .border_color(hsla(t.border))
-        .aria_label(STATS_REGION)
-        .when_some(chip.words(), |bar, words| {
-            bar.child(
-                div()
-                    .id("stats-session-chip")
-                    .flex_none()
-                    .aria_label(words)
-                    .child(Badge::new(words).variant(chip.badge())),
-            )
-        })
-        .when_some(view.alert.as_ref(), |bar, alert| {
-            bar.child(alert_chip(alert, t))
-        })
-        .children(cells.into_iter().enumerate().map(|(index, cell)| {
-            let spark = if wide {
-                sparkline(cell.id, cell.label, &cell.spark, muted)
-            } else {
-                None
-            };
-            let id = SharedString::from(cell.id);
-            let drag = StatDrag { id: id.clone() };
-            let layout_for_drop = layout.clone();
-            let on_drop = on_layout.clone();
-            let shown_for_menu = shown.clone();
-            let layout_for_menu = layout.clone();
-            let on_menu = on_layout.clone();
-            let cell_id = id.clone();
-            let cell_label = cell.label;
-            let details = cell.details;
-            let body = div()
-                .id(SharedString::from(format!("stat-{}", cell.id)))
-                .role(Role::Image)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .min_w(px(0.))
-                .cursor_move()
-                // `StatCell`: the value alone (15 px semibold, `text-subtle`
-                // when there's no reading); the label names it for assistive
-                // tech and its details.
-                .aria_label(format!("{}: {}", cell.label, cell.value))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when(cell.value == OFF_AIR || cell.value == NO_VALUE, |value| {
-                            value.text_color(muted)
-                        })
-                        .child(cell.value),
-                )
-                .children(spark)
-                .on_drag(drag, |info: &StatDrag, _, _, cx| cx.new(|_| info.clone()))
-                .on_drop(move |info: &StatDrag, _, app| {
-                    if info.id.as_ref() == cell_id.as_ref() {
-                        return;
-                    }
-                    let next =
-                        placed_stat(&layout_for_drop, info.id.as_ref(), cell_id.as_ref(), false);
-                    if next != layout_for_drop {
-                        on_drop(next, app);
-                    }
-                });
-            let trigger: AnyElement = if details.is_empty() {
-                body.into_any_element()
-            } else {
-                let hover_id = SharedString::from(format!("stat-details-{}", cell.id));
-                let stat_id = cell.id;
-                HoverCard::new(hover_id)
-                    .anchor(Anchor::TopLeft)
-                    .width(240.0)
-                    .padding(8.0)
-                    .trigger(body)
-                    .content(move |_, _| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(static_text_with_id(
-                                        SharedString::from(format!(
-                                            "stat-detail-heading-{stat_id}"
-                                        )),
-                                        cell_label,
-                                    )),
-                            )
-                            .children(details.iter().enumerate().map(
-                                |(ix, (row_label, row_value))| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.))
-                                        .text_size(px(12.))
-                                        .child(div().text_color(muted).child(static_text_with_id(
-                                            SharedString::from(format!(
-                                                "stat-detail-k-{stat_id}-{ix}"
-                                            )),
-                                            row_label.clone(),
-                                        )))
-                                        .child(div().font_weight(FontWeight::MEDIUM).child(
-                                            static_text_with_id(
-                                                SharedString::from(format!(
-                                                    "stat-detail-v-{stat_id}-{ix}"
-                                                )),
-                                                row_value.clone(),
-                                            ),
-                                        ))
-                                },
-                            ))
-                    })
-                    .into_any_element()
-            };
-            ContextMenu::new(
-                SharedString::from(format!("stat-menu-{}", cell.id)),
-                trigger,
-            )
-            .menu(move |_, _| {
-                stats_context_menu(
-                    id.clone(),
-                    cell_label,
-                    shown_for_menu.clone(),
-                    index,
-                    layout_for_menu.clone(),
-                    on_menu.clone(),
-                )
-            })
-            .into_any_element()
-        }))
-        // P950 (plan 210 D9): Hide screen's chip at the trailing edge. It is
-        // never clipped and no stat moves when it comes or goes; a warn
-        // badge whose EyeSlash takes the dot's place, as the Studio's.
-        .when(screen_hidden, |bar| {
-            bar.child(
-                div()
-                    .id("stats-screen-hidden")
-                    .aria_label(SCREEN_HIDDEN)
-                    .ml_auto()
-                    .flex_none()
-                    .pl(px(12.))
-                    .child(
-                        Badge::new(SCREEN_HIDDEN)
-                            .variant(BadgeVariant::Warning)
-                            .icon(icon(IconName::EyeSlash, 14., hsla(t.warning))),
-                    ),
-            )
-        })
-        .into_any_element()
+    StatsBarElement {
+        theme: *t,
+        view: view.clone(),
+        layout: layout.clone(),
+        width,
+        screen_hidden,
+        on_layout: Rc::new(on_layout),
+    }
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -800,14 +996,16 @@ mod tests {
             }),
             alerts: vec![json!({
                 "id": "alert-1",
-                "kind": "bitrate-low",
+                "check": "bitrate-floor",
                 "severity": "warning",
                 "state": "open",
+                "since": "2026-11-30T00:14:00Z",
                 "title": "Bitrate dropped",
                 "detail": "Upload fell below target.",
-                "openedAt": "2026-11-30T00:14:00Z",
-                "updatedAt": "2026-11-30T00:15:00Z",
-                "fixes": []
+                "source": "desktop",
+                "fixes": [
+                    { "kind": "open-health", "label": "Open Health" }
+                ]
             })],
             ..LiveDashboard::default()
         };
@@ -817,8 +1015,19 @@ mod tests {
         let view = StatsView::from_dashboard(&board, now);
         assert_eq!(view.chip, SessionChip::OnAir);
         assert_eq!(
-            view.alert.as_ref().map(|a| a.title.as_str()),
+            view.alert.as_ref().map(|a| a.card.title.as_str()),
             Some("Bitrate dropped")
+        );
+        assert_eq!(
+            view.alert.as_ref().map(|a| a.chip_label.as_str()),
+            Some("Connection too slow")
+        );
+        assert_eq!(
+            view.alert
+                .as_ref()
+                .and_then(|a| a.card.primary_fix.as_ref())
+                .map(|f| f.kind.as_str()),
+            Some("open-health")
         );
         let ids: Vec<&str> = view.cells.iter().map(|c| c.id).collect();
         assert_eq!(
@@ -856,5 +1065,87 @@ mod tests {
         let tips_ix = moved.order.iter().position(|id| id == "tips").unwrap();
         let followers_ix = moved.order.iter().position(|id| id == "followers").unwrap();
         assert!(tips_ix < followers_ix);
+        let moved_after = placed_stat(&default, "followers", "tips", true);
+        let followers_after_ix = moved_after
+            .order
+            .iter()
+            .position(|id| id == "followers")
+            .unwrap();
+        let tips_after_ix = moved_after
+            .order
+            .iter()
+            .position(|id| id == "tips")
+            .unwrap();
+        assert!(followers_after_ix > tips_after_ix);
+    }
+
+    #[test]
+    fn watchdog_alert_ranks_worst_oldest_skips_snoozed_and_history_clears_alert() {
+        let board = LiveDashboard {
+            session_id: Some("sess-2".into()),
+            session: SessionState::Live,
+            started_at: Some("2026-11-30T00:00:00Z".into()),
+            alerts: vec![
+                json!({
+                    "id": "snoozed-crit",
+                    "check": "mic-muted",
+                    "severity": "critical",
+                    "state": "snoozed",
+                    "since": "2026-11-30T00:01:00Z",
+                    "title": "Your microphone is muted",
+                    "detail": "Snoozed",
+                    "source": "desktop",
+                    "fixes": []
+                }),
+                json!({
+                    "id": "warn-old",
+                    "check": "destination-down",
+                    "severity": "warning",
+                    "state": "open",
+                    "since": "2026-11-30T00:02:00Z",
+                    "title": "YouTube has been down for 0:20",
+                    "detail": "Check your stream.",
+                    "source": "cloud",
+                    "platform": "youtube",
+                    "targetId": "yt-1",
+                    "fixes": [{ "kind": "reconnect-destination", "label": "Reconnect" }]
+                }),
+                json!({
+                    "id": "crit-new",
+                    "check": "program-silent",
+                    "severity": "critical",
+                    "state": "acknowledged",
+                    "since": "2026-11-30T00:05:00Z",
+                    "title": "Viewers hear nothing",
+                    "detail": "Program audio is silent.",
+                    "source": "desktop",
+                    "fixes": [{ "kind": "open-audio", "label": "Open Audio" }]
+                }),
+            ],
+            ..LiveDashboard::default()
+        };
+        let mut view = StatsView::from_dashboard(
+            &board,
+            parse_time("2026-11-30T00:10:00Z")
+                .unwrap()
+                .timestamp_millis(),
+        );
+        let alert = view.alert.as_ref().expect("top alert");
+        assert_eq!(alert.raw.id, "crit-new");
+        assert_eq!(alert.chip_label, "Viewers hear nothing");
+        assert_eq!(
+            alert.card.primary_fix.as_ref().map(|f| f.kind.as_str()),
+            Some("open-audio")
+        );
+
+        view.apply_history("Friday stream", "Nov 30");
+        assert_eq!(view.chip, SessionChip::History);
+        assert!(view.alert.is_none());
+        let session = view.cells.iter().find(|c| c.id == "session").unwrap();
+        assert_eq!(session.value, "Nov 30");
+        assert_eq!(
+            session.details,
+            vec![("Title".to_string(), "Friday stream".to_string())]
+        );
     }
 }

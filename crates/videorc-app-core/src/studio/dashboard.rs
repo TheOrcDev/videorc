@@ -486,15 +486,7 @@ impl DashboardRelay {
         let alerts: Vec<Value> = view
             .alerts
             .iter()
-            .map(|alert| {
-                json!({
-                    "id": alert.id,
-                    "title": alert.title,
-                    "detail": alert.detail,
-                    "state": alert.state,
-                    "severity": alert.severity,
-                })
-            })
+            .filter_map(|alert| serde_json::to_value(alert).ok())
             .collect();
         let payload = json!({
             "sessionId": view.session_id,

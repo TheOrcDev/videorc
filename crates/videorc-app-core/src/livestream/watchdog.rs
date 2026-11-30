@@ -6,10 +6,10 @@
 //! here until the protocol carries their type. The Studio keeps the list
 //! (`studio::watchdog_alerts`); its cards are `studio::screen_views`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// `WatchdogAlert`: the ranks, the chip and the card read it.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WatchdogAlert {
     pub id: String,
@@ -37,7 +37,7 @@ pub struct WatchdogAlert {
 }
 
 /// `WatchdogAlertFix`: one of the card's buttons.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WatchdogAlertFix {
     /// `unmute`, `end-takeover`, `switch-scene`, `open-audio`,
