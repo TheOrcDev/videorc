@@ -837,6 +837,8 @@ struct Inner {
     #[cfg(debug_assertions)]
     smoke_room_screen_privacy_override: Option<scene_on_stream::RoomScreenPrivacy>,
     #[cfg(debug_assertions)]
+    smoke_devices_override: Option<(bool, Vec<videorc_protocol::Device>)>,
+    #[cfg(debug_assertions)]
     smoke_clip_available_override: Option<bool>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
@@ -1211,6 +1213,8 @@ impl<B: StudioBackend> Studio<B> {
             smoke_screen_privacy_override: None,
             #[cfg(debug_assertions)]
             smoke_room_screen_privacy_override: None,
+            #[cfg(debug_assertions)]
+            smoke_devices_override: None,
             #[cfg(debug_assertions)]
             smoke_clip_available_override: None,
             live_due: None,
@@ -3447,6 +3451,21 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Debug-only smoke/parity seam (`studio-room-picker-parity-seed`): seeds
+    /// or clears synthetic `sources.devices` and `sources.devices_known` state
+    /// for picker empty/loading/window/Screen Recording alert scenarios.
+    #[cfg(debug_assertions)]
+    pub fn seed_devices_for_smoke(
+        &self,
+        override_devices: Option<(bool, Vec<videorc_protocol::Device>)>,
+    ) {
+        {
+            let mut inner = self.lock();
+            inner.smoke_devices_override = override_devices;
+        }
+        self.publish();
+    }
+
     fn publish(&self) {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
@@ -3632,6 +3651,17 @@ impl<B: StudioBackend> Studio<B> {
             session.runtime_notice().cloned(),
             inner.notices.microphone_notice().cloned(),
         );
+        #[cfg(debug_assertions)]
+        let sources = if let Some((known, devices)) = &inner.smoke_devices_override {
+            let mut overridden = inner.sources.clone();
+            overridden.devices_known = *known;
+            overridden.devices.devices = devices.clone();
+            overridden
+        } else {
+            inner.sources.clone()
+        };
+        #[cfg(not(debug_assertions))]
+        let sources = inner.sources.clone();
         StudioSnapshot {
             connection: inner.connection.clone(),
             connection_generation: inner.bootstrap_generation,
@@ -3651,7 +3681,7 @@ impl<B: StudioBackend> Studio<B> {
                 finalization: inner.finalization.clone(),
                 live_streaming: inner.live_streaming.clone(),
             },
-            sources: inner.sources.clone(),
+            sources,
             health: inner.health.clone(),
             settings,
             last_error: inner.last_error.clone(),

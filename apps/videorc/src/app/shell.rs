@@ -801,6 +801,152 @@ impl Shell {
         })
     }
 
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`) for Studio
+    /// Room sounds/audio routing (`P347`-`P356`) and Picker/On-stream device
+    /// states (`P306`, `P309`, `P324`, `P488`, `P491`-`P493`, `P495`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_room_picker_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::soundboard::{
+            AuxState, ProgramAudio, RoomAudioRouting, RoomAux, SystemAudio, SystemState,
+        };
+        use videorc_protocol::Device;
+
+        for key in params.keys() {
+            if !matches!(key.as_str(), "clear" | "roomAudio" | "devices") {
+                return Err(format!(
+                    "studio-room-picker-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            self.studio.update(cx, |page, cx| {
+                page.smoke_seed_devices(None, cx);
+                page.smoke_seed_room_audio(None, None, window, cx);
+            });
+        }
+
+        if let Some(room_val) = params.get("roomAudio") {
+            match room_val {
+                Value::Null => {
+                    self.studio.update(cx, |page, cx| {
+                        page.smoke_seed_room_audio(None, None, window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let mut aux = RoomAux::closed_room_default();
+                    if let Some(aux_obj) = map.get("aux").and_then(Value::as_object) {
+                        if let Some(enabled) = aux_obj.get("enabled").and_then(Value::as_bool) {
+                            aux.enabled = enabled;
+                        }
+                        if let Some(state) = aux_obj.get("state").and_then(Value::as_str) {
+                            aux.state = AuxState::parse(state);
+                        }
+                        if let Some(reason) = aux_obj.get("reason").and_then(Value::as_str) {
+                            aux.reason = Some(reason.to_string());
+                        }
+                        if let Some(queued) = aux_obj.get("queuedVoices").and_then(Value::as_array)
+                        {
+                            aux.queued_voices = queued
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect();
+                        }
+                        if let Some(count) = aux_obj.get("observedCount").and_then(Value::as_u64) {
+                            for i in 0..count {
+                                aux.observed.insert(format!("guest-{i}"), 1);
+                            }
+                        }
+                    }
+                    let mut routing = RoomAudioRouting::default();
+                    if let Some(r) = map.get("routing").and_then(Value::as_object) {
+                        if let Some(takeover) = r.get("takeover").and_then(Value::as_bool) {
+                            routing.takeover = takeover;
+                        }
+                        if let Some(state) = r.get("systemState").and_then(Value::as_str) {
+                            routing.system_state = SystemState::parse(state);
+                        }
+                        if let Some(reason) = r.get("reason").and_then(Value::as_str) {
+                            routing.reason = Some(reason.to_string());
+                        }
+                        let mut system = SystemAudio::default();
+                        if let Some(enabled) = r.get("systemEnabled").and_then(Value::as_bool) {
+                            system.enabled = enabled;
+                        }
+                        if let Some(gain) = r.get("systemGainDb").and_then(Value::as_i64) {
+                            system.gain_db = SystemAudio::clamp_gain(gain as i32);
+                        }
+                        if let Some(muted) = r.get("systemMuted").and_then(Value::as_bool) {
+                            system.muted = muted;
+                        }
+                        routing.system = system;
+                        let mut program = ProgramAudio::default();
+                        if let Some(gain) = r.get("speechGain").and_then(Value::as_f64) {
+                            program.speech_gain = (gain as f32).clamp(0., 1.);
+                        }
+                        if let Some(muted) = r.get("speechMuted").and_then(Value::as_bool) {
+                            program.speech_muted = muted;
+                        }
+                        if let Some(gain) = r.get("auxiliaryGain").and_then(Value::as_f64) {
+                            program.auxiliary_gain = (gain as f32).clamp(0., 1.);
+                        }
+                        if let Some(muted) = r.get("auxiliaryMuted").and_then(Value::as_bool) {
+                            program.auxiliary_muted = muted;
+                        }
+                        routing.program = program;
+                    }
+                    self.studio.update(cx, |page, cx| {
+                        page.smoke_seed_room_audio(Some(aux), Some(routing), window, cx);
+                    });
+                }
+                _ => {
+                    return Err(
+                        "studio-room-picker-parity-seed: roomAudio must be an object or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        if let Some(dev_val) = params.get("devices") {
+            match dev_val {
+                Value::Null => {
+                    self.studio.read(cx).smoke_seed_devices(None, cx);
+                }
+                Value::Object(map) => {
+                    let known = map.get("known").and_then(Value::as_bool).unwrap_or(true);
+                    let items: Vec<Device> = match map.get("items") {
+                        None => Vec::new(),
+                        Some(items_val) => serde_json::from_value(items_val.clone()).map_err(
+                            |error| {
+                                format!(
+                                    "studio-room-picker-parity-seed: devices.items did not read: {error}"
+                                )
+                            },
+                        )?,
+                    };
+                    self.studio
+                        .read(cx)
+                        .smoke_seed_devices(Some((known, items)), cx);
+                }
+                _ => {
+                    return Err(
+                        "studio-room-picker-parity-seed: devices must be an object or null.".into(),
+                    );
+                }
+            }
+        }
+
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
     /// Debug-only parity seed (`shell-dialogs-parity-seed`) for global dialogs
     /// and shell error panels (P1433-P1452).
     #[cfg(debug_assertions)]

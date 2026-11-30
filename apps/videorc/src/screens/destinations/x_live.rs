@@ -3,7 +3,7 @@
 //! X is live; keyed by the broadcast, so a new stream starts from what its Go
 //! Live sent. The saved Stream details stay as they are.
 
-use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::setup::Runtime;
 use videorc_app_core::livestream::x_categories::X_NO_CATEGORY;
@@ -34,20 +34,51 @@ pub(super) struct XLiveEdit {
     /// X's answered title, for the input on the next frame (it needs the
     /// window).
     answered_title: Option<String>,
+    #[cfg(debug_assertions)]
+    smoke_applied: Option<(bool, Option<String>)>,
 }
 
 impl DestinationsPanel {
     /// Keeps the edit on the X broadcast that is live: none when X isn't,
     /// a fresh one (from what Go Live sent) for a new broadcast.
     pub(super) fn sync_x_live_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let capture = self.studio.snapshot().settings.capture_doc.clone();
-        let targets = videorc_app_core::livestream::targets::targets(&capture);
-        let runtimes = Runtime::read(&self.studio.telemetry_now().stream_targets);
-        let Some(target) = live::live_x_target(&targets, &runtimes) else {
+        #[cfg(debug_assertions)]
+        let smoke_seed = self
+            .details
+            .smoke_x_live
+            .as_ref()
+            .filter(|seed| !seed.broadcast_id.is_empty())
+            .cloned();
+        #[cfg(debug_assertions)]
+        let live_identity = if let Some(seed) = smoke_seed.as_ref() {
+            Some((seed.broadcast_id.clone(), seed.account_id.clone()))
+        } else {
+            let capture = self.studio.snapshot().settings.capture_doc.clone();
+            let targets = videorc_app_core::livestream::targets::targets(&capture);
+            let runtimes = Runtime::read(&self.studio.telemetry_now().stream_targets);
+            live::live_x_target(&targets, &runtimes).map(|target| {
+                (
+                    target.platform_broadcast_id.clone().unwrap_or_default(),
+                    target.account_id.clone(),
+                )
+            })
+        };
+        #[cfg(not(debug_assertions))]
+        let live_identity = {
+            let capture = self.studio.snapshot().settings.capture_doc.clone();
+            let targets = videorc_app_core::livestream::targets::targets(&capture);
+            let runtimes = Runtime::read(&self.studio.telemetry_now().stream_targets);
+            live::live_x_target(&targets, &runtimes).map(|target| {
+                (
+                    target.platform_broadcast_id.clone().unwrap_or_default(),
+                    target.account_id.clone(),
+                )
+            })
+        };
+        let Some((broadcast_id, account_id)) = live_identity else {
             self.x_live_edit = None;
             return;
         };
-        let broadcast_id = target.platform_broadcast_id.clone().unwrap_or_default();
         if let Some(edit) = self
             .x_live_edit
             .as_mut()
@@ -56,6 +87,15 @@ impl DestinationsPanel {
             if let Some(value) = edit.answered_title.take() {
                 edit.title
                     .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            #[cfg(debug_assertions)]
+            if let Some(seed) = smoke_seed.as_ref() {
+                let desired = (seed.pending, seed.failure.clone());
+                if edit.smoke_applied.as_ref() != Some(&desired) {
+                    edit.pending = seed.pending;
+                    edit.failure = seed.failure.clone();
+                    edit.smoke_applied = Some(desired);
+                }
             }
             return;
         }
@@ -73,9 +113,20 @@ impl DestinationsPanel {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        let (pending, failure, smoke_applied) = match smoke_seed.as_ref() {
+            Some(seed) => (
+                seed.pending,
+                seed.failure.clone(),
+                Some((seed.pending, seed.failure.clone())),
+            ),
+            None => (false, None, None),
+        };
+        #[cfg(not(debug_assertions))]
+        let (pending, failure) = (false, None);
         self.x_live_edit = Some(XLiveEdit {
             broadcast_id,
-            account_id: target.account_id.clone(),
+            account_id,
             category_value: shown
                 .category_id
                 .clone()
@@ -83,9 +134,11 @@ impl DestinationsPanel {
             shown,
             answer_name: None,
             title,
-            pending: false,
-            failure: None,
+            pending,
+            failure,
             answered_title: None,
+            #[cfg(debug_assertions)]
+            smoke_applied,
         });
     }
 
@@ -173,7 +226,7 @@ impl DestinationsPanel {
         Some(
             PanelSection::new("x-live-edit")
                 .title(X_LIVE_EDIT_TITLE)
-                .description(SharedString::from(X_LIVE_EDIT_DESCRIPTION))
+                .description_text(X_LIVE_EDIT_DESCRIPTION)
                 .action(update)
                 .child(body)
                 .into_any_element(),

@@ -158,6 +158,10 @@ pub struct DestinationsPanel {
     schedule: Option<schedule::ScheduleEditor>,
     /// Live on X while an X broadcast is on air (plan 260 L2).
     x_live_edit: Option<x_live::XLiveEdit>,
+    /// Tracks X live category loads so `rebuild` notifies when `platforms_rx`
+    /// transitions `Idle -> Loading -> Ready/Failed` without changing `setup`.
+    x_live_categories: Vec<videorc_app_core::livestream::x_categories::XLiveCategory>,
+    x_live_categories_status: videorc_app_core::livestream::x_categories::XLiveCategoriesStatus,
 }
 
 /// Electron's vertical `Field` in an open destination's card (Server URL,
@@ -310,6 +314,9 @@ impl DestinationsPanel {
             thumbnail_probe: None,
             schedule: None,
             x_live_edit: None,
+            x_live_categories: Vec::new(),
+            x_live_categories_status:
+                videorc_app_core::livestream::x_categories::XLiveCategoriesStatus::Idle,
             upcoming_view: upcoming::UpcomingView::default(),
             repairs: upcoming::Repairs::new(),
             cancel_target: None,
@@ -346,6 +353,9 @@ impl DestinationsPanel {
 
     fn rebuild_from_studio(&mut self) {
         self.setup = Self::build_setup(&self.studio, &self.memory);
+        let platforms = self.studio.platforms_now();
+        self.x_live_categories = platforms.x_live_categories;
+        self.x_live_categories_status = platforms.x_live_categories_status;
         let cloud = self.studio.cloud_now();
         self.cloud = cloud_view::section_view(
             cloud.status.as_ref(),
@@ -364,6 +374,8 @@ impl DestinationsPanel {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let before_setup = self.setup.clone();
+        let before_x_categories = self.x_live_categories.clone();
+        let before_x_status = self.x_live_categories_status;
         let before_cloud = self.cloud.clone();
         let before_details = self.details.clone();
         let before_chat = self.chat_commands.clone();
@@ -373,6 +385,8 @@ impl DestinationsPanel {
         let before_ready = self.ready.clone();
         self.rebuild_from_studio();
         if self.setup != before_setup
+            || self.x_live_categories != before_x_categories
+            || self.x_live_categories_status != before_x_status
             || self.cloud != before_cloud
             || self.details != before_details
             || self.chat_commands != before_chat

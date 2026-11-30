@@ -256,6 +256,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "studio-dock-slot",
     // Gallery: scroll Studio to the Vertical stream panel (GPUI window).
     "studio-reveal-vertical-stream",
+    #[cfg(debug_assertions)]
+    "studio-room-picker-parity-seed",
     "suspend-native-preview-surface",
     "ui-appearance",
     "ui-click",
@@ -1075,6 +1077,24 @@ mod tests {
     #[test]
     fn release_build_has_no_scene_stage_parity_seed_command() {
         let name = "scene-stage-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_room_picker_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-room-picker-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_room_picker_parity_seed_command() {
+        let name = "studio-room-picker-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

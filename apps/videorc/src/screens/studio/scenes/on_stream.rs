@@ -659,7 +659,10 @@ impl ScenesSection {
             Alert::new("scene-screen-recording-alert")
                 .variant(AlertVariant::Warning)
                 .title(alert.alert.title)
-                .description(div().child(alert.alert.description))
+                .description(static_text_with_id(
+                    "scene-screen-recording-description",
+                    alert.alert.description,
+                ))
                 .action(
                     Button::new("scene-screen-recording-action")
                         .variant(ButtonVariant::Outline)

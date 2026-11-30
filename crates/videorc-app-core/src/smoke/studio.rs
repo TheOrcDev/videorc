@@ -1392,6 +1392,128 @@ impl StudioSmoke {
             }
         }
 
+        if let Some(value) = params.get("xCategory") {
+            if value.is_null() {
+                seed.x_category = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("studio-destinations-parity-seed xCategory.id must be a string.")?;
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("studio-destinations-parity-seed xCategory.name must be a string.")?;
+                seed.x_category = Some(Some((id.to_string(), name.to_string())));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed xCategory must be an object or null.".into(),
+                );
+            }
+        }
+
+        if let Some(value) = params.get("xLiveCategories") {
+            let categories: Vec<crate::livestream::x_categories::XLiveCategory> =
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    format!("studio-destinations-parity-seed xLiveCategories did not read: {error}")
+                })?;
+            seed.x_live_categories = Some(categories);
+        }
+
+        if let Some(value) = params.get("xLiveCategoriesStatus") {
+            use crate::livestream::x_categories::XLiveCategoriesStatus;
+            let status = match value.as_str() {
+                Some("idle") => XLiveCategoriesStatus::Idle,
+                Some("loading") => XLiveCategoriesStatus::Loading,
+                Some("ready") => XLiveCategoriesStatus::Ready,
+                Some("failed") => XLiveCategoriesStatus::Failed,
+                _ => {
+                    return Err(
+                        "studio-destinations-parity-seed xLiveCategoriesStatus must be idle, loading, ready, or failed."
+                            .into(),
+                    );
+                }
+            };
+            seed.x_live_categories_status = Some(status);
+        }
+
+        if let Some(value) = params.get("draftTitle") {
+            let title = value
+                .as_str()
+                .ok_or("studio-destinations-parity-seed draftTitle must be a string.")?;
+            seed.draft_title = Some(title.to_string());
+        }
+
+        if let Some(value) = params.get("xLive") {
+            if value.is_null() {
+                seed.x_live = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let broadcast_id = obj
+                    .get("broadcastId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("smoke-x-broadcast")
+                    .to_string();
+                let account_id = obj
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let pending = obj.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                let failure = obj
+                    .get("failure")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let update_result = match obj.get("updateResult") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(res)) => {
+                        if let Some(err) = res.get("error").and_then(Value::as_str) {
+                            Some(Err(err.to_string()))
+                        } else {
+                            let ok: crate::livestream::x_live_edit::XBroadcastUpdated =
+                                serde_json::from_value(Value::Object(res.clone())).map_err(
+                                    |error| {
+                                        format!(
+                                            "studio-destinations-parity-seed xLive.updateResult did not read: {error}"
+                                        )
+                                    },
+                                )?;
+                            Some(Ok(ok))
+                        }
+                    }
+                    Some(_) => {
+                        return Err(
+                            "studio-destinations-parity-seed xLive.updateResult must be an object or null."
+                                .into(),
+                        );
+                    }
+                };
+                let retry_categories = match obj.get("retryCategories") {
+                    None | Some(Value::Null) => None,
+                    Some(cats) => Some(
+                        serde_json::from_value::<
+                            Vec<crate::livestream::x_categories::XLiveCategory>,
+                        >(cats.clone())
+                        .map_err(|error| {
+                            format!(
+                                "studio-destinations-parity-seed xLive.retryCategories did not read: {error}"
+                            )
+                        })?,
+                    ),
+                };
+                seed.x_live = Some(Some(crate::livestream::SmokeXLiveParityOverride {
+                    broadcast_id,
+                    account_id,
+                    pending,
+                    failure,
+                    update_result,
+                    retry_categories,
+                }));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed xLive must be an object or null.".into(),
+                );
+            }
+        }
+
         if let Some(value) = params.get("thumbnailAssetId") {
             if value.is_null() {
                 seed.thumbnail_asset_id = Some(None);

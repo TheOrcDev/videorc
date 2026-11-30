@@ -513,10 +513,10 @@ until the runtime, visual and accessibility checks above can run.
 | P303 | Dialog "Change screen" | Single pick; "Change screen"; "No screen" option | `renderer/components/scene/scene-picker-dialog.tsx:208` | [x] | [ ] | [ ] |
 | P304 | Search field | "Search apps and displays…" / incl. windows | `renderer/components/scene/scene-picker-dialog.tsx:215` | [x] | [ ] | [ ] |
 | P305 | "Apps" group | Open apps; "Finding your open apps…", "No app windows found" *(macOS only (scene-picker-dialog.tsx:120))* | `renderer/components/scene/scene-picker-dialog.tsx:236` | [x] | n/a | n/a |
-| P306 | "Windows" group (change) | Pick a specific window *(macOS only (:123))* | `renderer/components/scene/scene-picker-dialog.tsx:564` | [ ] | n/a | n/a |
+| P306 | "Windows" group (change) | Pick a specific window *(macOS only (:123))* | `renderer/components/scene/scene-picker-dialog.tsx:564` | [x] | n/a | n/a |
 | P307 | "Displays" group | Display stills; "No displays found" *(all; stills macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:280` | [x] | [ ] | [ ] |
 | P308 | "Camera" group | "Camera only" / "No screen" pick | `renderer/components/scene/scene-picker-dialog.tsx:301` | [x] | [ ] | [ ] |
-| P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [ ] | n/a | n/a |
+| P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [x] | n/a | n/a |
 | P310 | No-match empty | "Nothing matches “…”." | `renderer/components/scene/scene-picker-dialog.tsx:230` | [x] | [ ] | [ ] |
 | P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [x] | [ ] | [ ] |
 | P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [ ] | [ ] |
@@ -536,7 +536,7 @@ until the runtime, visual and accessibility checks above can run.
 | P321 | "Screen hidden" chip | Shows hidden state / room privacy status tooltip | `renderer/components/studio/scene-on-stream.tsx:261` | [x] | [ ] | [ ] |
 | P322 | "Change screen…" | Opens Change screen picker for on-air scene | `renderer/components/studio/scene-on-stream.tsx:134` | [x] | [ ] | [ ] |
 | P323 | Capture switch status / stand-in | Screen switch progress | `renderer/components/studio/scene-on-stream.tsx:271` | [x] | [ ] | [ ] |
-| P324 | Screen Recording alert | Missing grant inline *(macOS)* | `renderer/components/studio/scene-on-stream.tsx:279` | [ ] | n/a | n/a |
+| P324 | Screen Recording alert | Missing grant inline *(macOS)* | `renderer/components/studio/scene-on-stream.tsx:279` | [x] | n/a | n/a |
 | P325 | "Layout" select (diagram + name, "Freeform") | Chooses scene layout; asks screen if needed | `renderer/components/studio/scene-on-stream.tsx:285` | [x] | [ ] | [ ] |
 | P326 | Camera line | Why camera layouts are off | `renderer/components/studio/scene-on-stream.tsx:334` | [x] | [ ] | [ ] |
 | P327 | "Framing" Fill / Fit | Screen framing (vertical or landscape) | `renderer/components/studio/scenes-gallery.tsx:68` | [x] | [ ] | [ ] |
@@ -578,16 +578,16 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P347 | "Room sounds · Preview" status | Aux track state/consumers; acceptance caveat | `renderer/components/studio/room-sounds.tsx:16` | [ ] | [ ] | [ ] |
-| P348 | "Try room sounds for this room"/"Turn off room sounds" | Per-room consent for sounds into room | `renderer/components/studio/room-sounds.tsx:24` | [ ] | [ ] | [ ] |
+| P347 | "Room sounds · Preview" status | Aux track state/consumers; acceptance caveat | `renderer/components/studio/room-sounds.tsx:16` | [x] | [ ] | [ ] |
+| P348 | "Try room sounds for this room"/"Turn off room sounds" | Per-room consent for sounds into room | `renderer/components/studio/room-sounds.tsx:24` | [x] | [ ] | [ ] |
 | P349 | "Share system audio for this room"/"Stop sharing system audio" | Shares system audio with room *(dev builds only (enabled only when DEV, :20))* | `renderer/components/studio/room-audio-routing.tsx:17` | dev | dev | dev |
-| P350 | "System gain · n dB" slider | −24…+12 dB room system gain | `renderer/components/studio/room-audio-routing.tsx:26` | [ ] | [ ] | [ ] |
-| P351 | "Mute system audio"/"Unmute…" | Mutes room system audio | `renderer/components/studio/room-audio-routing.tsx:35` | [ ] | [ ] | [ ] |
-| P352 | "Program speech · n%" slider | Program speech gain | `renderer/components/studio/room-audio-routing.tsx:46` | [ ] | [ ] | [ ] |
-| P353 | "Mute program speech" | Toggles program speech | `renderer/components/studio/room-audio-routing.tsx:55` | [ ] | [ ] | [ ] |
-| P354 | "Program music and sounds · n%" slider | Program auxiliary gain | `renderer/components/studio/room-audio-routing.tsx:68` | [ ] | [ ] | [ ] |
-| P355 | "Mute program auxiliary audio" | Toggles program auxiliary audio | `renderer/components/studio/room-audio-routing.tsx:77` | [ ] | [ ] | [ ] |
-| P356 | Takeover routing note | Takeover silences program speech | `renderer/components/studio/room-audio-routing.tsx:89` | [ ] | [ ] | [ ] |
+| P350 | "System gain · n dB" slider | −24…+12 dB room system gain | `renderer/components/studio/room-audio-routing.tsx:26` | [x] | [ ] | [ ] |
+| P351 | "Mute system audio"/"Unmute…" | Mutes room system audio | `renderer/components/studio/room-audio-routing.tsx:35` | [x] | [ ] | [ ] |
+| P352 | "Program speech · n%" slider | Program speech gain | `renderer/components/studio/room-audio-routing.tsx:46` | [x] | [ ] | [ ] |
+| P353 | "Mute program speech" | Toggles program speech | `renderer/components/studio/room-audio-routing.tsx:55` | [x] | [ ] | [ ] |
+| P354 | "Program music and sounds · n%" slider | Program auxiliary gain | `renderer/components/studio/room-audio-routing.tsx:68` | [x] | [ ] | [ ] |
+| P355 | "Mute program auxiliary audio" | Toggles program auxiliary audio | `renderer/components/studio/room-audio-routing.tsx:77` | [x] | [ ] | [ ] |
+| P356 | Takeover routing note | Takeover silences program speech | `renderer/components/studio/room-audio-routing.tsx:89` | [x] | [ ] | [ ] |
 
 ### Show stage (show-stage.tsx)
 
@@ -749,8 +749,8 @@ until the runtime, visual and accessibility checks above can run.
 | P468 | "Rename…" | Opens the Rename scene dialog | `renderer/components/scene/scene-dialogs.tsx:286-292` | [x] | [ ] | [ ] |
 | P469 | "Change screen…" | Opens the picker to change what the scene shows | `renderer/components/scene/scene-dialogs.tsx:293-300` | [x] | [ ] | [ ] |
 | P470 | "Set key…" | Opens the Set key dialog for the scene's global key | `renderer/components/scene/scene-dialogs.tsx:301-306` | [x] | [ ] | [ ] |
-| P471 | "Follow the app" / "Stop following" | Turns follow-front-window on or off for an app scene *(macOS only (app scenes, scene-picker-dialog.tsx:119-120))* | `renderer/components/scene/scene-dialogs.tsx:307-318` | [ ] | n/a | n/a |
-| P472 | "Save audio to scene" | Saves the current mic and system audio into the scene | `renderer/components/scene/scene-dialogs.tsx:319-333` | [ ] | [ ] | [ ] |
+| P471 | "Follow the app" / "Stop following" | Turns follow-front-window on or off for an app scene *(macOS only (app scenes, scene-picker-dialog.tsx:119-120))* | `renderer/components/scene/scene-dialogs.tsx:307-318` | [x] | n/a | n/a |
+| P472 | "Save audio to scene" | Saves the current mic and system audio into the scene | `renderer/components/scene/scene-dialogs.tsx:319-333` | [x] | [ ] | [ ] |
 | P473 | "Guests in the room…" | Opens the guest placement dialog | `renderer/components/scene/scene-dialogs.tsx:336-342` | [x] | [ ] | [ ] |
 | P474 | "Duplicate" | Copies the scene to the end of the list | `renderer/components/scene/scene-dialogs.tsx:343-356` | [x] | [ ] | [ ] |
 | P475 | "Delete" (destructive) | Opens Delete confirm; last scene and live scene are protected | `renderer/components/scene/scene-dialogs.tsx:357-366` | [x] | [ ] | [ ] |
@@ -771,16 +771,16 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [x] | [ ] | [ ] |
 | P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [x] | n/a | n/a |
-| P488 | Screen Recording permission alert | Shown when capture permission is missing | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [ ] | [ ] | [ ] |
-| P489 | Empty "Nothing matches “{q}”." | No search results | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [ ] | [ ] | [ ] |
+| P488 | Screen Recording permission alert | Shown when capture permission is missing | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [x] | [ ] | [ ] |
+| P489 | Empty "Nothing matches “{q}”." | No search results | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [x] | [ ] | [ ] |
 | P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [x] | n/a | n/a |
-| P491 | Apps loading "Finding your open apps…" | Shown while apps load *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:237-241` | [ ] | n/a | n/a |
-| P492 | Empty "No app windows found" + "Refresh" | No apps; Refresh asks again *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:242-253` | [ ] | n/a | n/a |
-| P493 | "A specific window" collapsible (window list) | Keeps one fixed window; Change screen only *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:270-278, 529-560` | [ ] | n/a | n/a |
+| P491 | Apps loading "Finding your open apps…" | Shown while apps load *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:237-241` | [x] | n/a | n/a |
+| P492 | Empty "No app windows found" + "Refresh" | No apps; Refresh asks again *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:242-253` | [x] | n/a | n/a |
+| P493 | "A specific window" collapsible (window list) | Keeps one fixed window; Change screen only *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:270-278, 529-560` | [x] | n/a | n/a |
 | P494 | "Displays" group (display cards with stills) | Picks a display | `renderer/components/scene/scene-picker-dialog.tsx:279-299` | [x] | [ ] | [ ] |
-| P495 | Empty "No displays found" | Says to connect a display or check Sources | `renderer/components/scene/scene-picker-dialog.tsx:281-285` | [ ] | [ ] | [ ] |
+| P495 | Empty "No displays found" | Says to connect a display or check Sources | `renderer/components/scene/scene-picker-dialog.tsx:281-285` | [x] | [ ] | [ ] |
 | P496 | "Camera" group card "Camera only" / "No screen" | Scene with no screen | `renderer/components/scene/scene-picker-dialog.tsx:300-321` | [x] | [ ] | [ ] |
-| P497 | Layout note "…uses {layout}, which shows no screen…" | Warns that the layout hides the chosen screen | `renderer/components/scene/scene-picker-dialog.tsx:323-330, 363-369` | [ ] | [ ] | [ ] |
+| P497 | Layout note "…uses {layout}, which shows no screen…" | Warns that the layout hides the chosen screen | `renderer/components/scene/scene-picker-dialog.tsx:323-330, 363-369` | [x] | [ ] | [ ] |
 | P498 | "Cancel"; "Add scene" / "Add N scenes" / "Change screen" | Commits the picks; the disabled reason says what's missing | `renderer/components/scene/scene-picker-dialog.tsx:331-345` | [x] | [ ] | [ ] |
 
 ### Scene ⌘3: Layout section (components/tabs/layout-tab.tsx)
@@ -2353,13 +2353,13 @@ shows, and the edit of a live X broadcast.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1560 | Stream details → X destination: "Category" select (accessible name "X category") | X's own short list of live categories; placeholder "No category", or the loading line while it loads; the picked category goes with the start | `renderer/components/streaming/x-category-field.tsx:27` | [ ] | [ ] | [ ] |
-| P1561 | X category note and "Try again" | A note under the select when the list is empty or failed; an outline "Try again" button reloads it when it failed | `renderer/components/streaming/x-category-field.tsx:70` | [ ] | [ ] | [ ] |
+| P1560 | Stream details → X destination: "Category" select (accessible name "X category") | X's own short list of live categories; placeholder "No category", or the loading line while it loads; the picked category goes with the start | `renderer/components/streaming/x-category-field.tsx:27` | [x] | [ ] | [ ] |
+| P1561 | X category note and "Try again" | A note under the select when the list is empty or failed; an outline "Try again" button reloads it when it failed | `renderer/components/streaming/x-category-field.tsx:70` | [x] | [ ] | [ ] |
 | P1562 | Go Live and scheduled shows: X Category | The same select on the Go Live sheet and in the schedule dialog's X details | `renderer/lib/x-live-categories.ts:1` | [ ] | [ ] | [ ] |
-| P1563 | Destinations → live X broadcast: "Update X" section | A panel section while X is live, with its description; "Update X" (secondary, "Updating…" while it runs) is disabled until the title or category changed | `renderer/components/streaming/x-live-edit-section.tsx:78` | [ ] | [ ] | [ ] |
-| P1564 | Live edit "Title" input | Edits the live X title; "X needs a title." when empty | `renderer/components/streaming/x-live-edit-section.tsx:87` | [ ] | [ ] | [ ] |
-| P1565 | Live edit "Category" select | Edits the live category (the same select as P1560) | `renderer/components/streaming/x-live-edit-section.tsx:99` | [ ] | [ ] | [ ] |
-| P1566 | Live edit status and failure lines | The shown title and category (a status line), and the update's failure as an error line | `renderer/components/streaming/x-live-edit-section.tsx:111` | [ ] | [ ] | [ ] |
+| P1563 | Destinations → live X broadcast: "Update X" section | A panel section while X is live, with its description; "Update X" (secondary, "Updating…" while it runs) is disabled until the title or category changed | `renderer/components/streaming/x-live-edit-section.tsx:78` | [x] | [ ] | [ ] |
+| P1564 | Live edit "Title" input | Edits the live X title; "X needs a title." when empty | `renderer/components/streaming/x-live-edit-section.tsx:87` | [x] | [ ] | [ ] |
+| P1565 | Live edit "Category" select | Edits the live category (the same select as P1560) | `renderer/components/streaming/x-live-edit-section.tsx:99` | [x] | [ ] | [ ] |
+| P1566 | Live edit status and failure lines | The shown title and category (a status line), and the update's failure as an error line | `renderer/components/streaming/x-live-edit-section.tsx:111` | [x] | [ ] | [ ] |
 
 ## Windows-only lines
 
