@@ -23,7 +23,7 @@
     "src/main/chromium-disabled-features.test.ts": 90,
     "src/main/cohost-auto-chat-relay.test.ts": 110,
     "src/main/comments-command-broker.test.ts": 110,
-    "src/main/comments-history-cache.test.ts": 90,
+    "src/main/comments-window-relay.test.ts": 90,
     "src/main/context-menu.test.ts": 90,
     "src/main/deferred-permission-restart.test.ts": 80,
     "src/main/detached-window-close-prefs.test.ts": 110,

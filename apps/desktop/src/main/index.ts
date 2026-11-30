@@ -229,11 +229,11 @@ import {
   STREAM_MANAGER_LAYOUT_VERSION
 } from './stream-manager-frame'
 import {
-  CommentsHistoryCache,
+  CommentsHistoryRelay,
   CommentsViewSelection,
-  prepareAndSelectCommentsView,
+  selectCommentsViewWithRelay,
   type HistoryCommentsView
-} from './comments-history-cache'
+} from './comments-window-relay'
 import { compositorStatusFromFrameReady } from '../shared/compositor-frame-ready'
 import {
   validateWindowsLiveAudioSmokeRequest,
@@ -846,10 +846,6 @@ import type {
   SystemPermissionPane,
   RuntimeInfo,
   SessionCommentsHistory,
-  SessionViewersPage,
-  AudienceSnapshot,
-  CommentsHistoryStats,
-  SessionChatTotals,
   VideorcAccountSnapshot,
   ViewerSample,
   RecordingStatus,
@@ -1045,7 +1041,7 @@ let latestCommentHighlightState: CommentHighlightState = { generation: 0, phase:
 // mount-time `cohost-get` must always receive a concrete state, never null.
 let latestCohostWindowState: CohostWindowState = offCohostWindowState()
 let latestLiveCommentsSnapshot: LiveChatSnapshot | null = null
-const commentsHistoryCache = new CommentsHistoryCache()
+const commentsHistoryRelay = new CommentsHistoryRelay()
 const commentsViewSelection = new CommentsViewSelection({ kind: 'live' })
 let latestLiveCommentsSendOperation: CommentsSendOperation | undefined
 // The live session's chat removals (plan 140, S6), as Studio last published
@@ -4204,7 +4200,7 @@ function currentCommentsView(): CommentsViewSnapshot | null {
         : {})
     }
   }
-  const cached = commentsHistoryCache.get(mode.sessionId)
+  const cached = commentsHistoryRelay.get(mode.sessionId)
   return cached ? { ...cached, mode } : null
 }
 
@@ -4305,18 +4301,14 @@ function cacheCommentsView(view: CommentsViewSnapshot): void {
       sessionChanged
     )
   } else {
-    const existing = commentsHistoryCache.peek(view.mode.sessionId)
-    const selectedMode = commentsViewSelection.current()
-    commentsHistoryCache.put(
-      {
-        ...view,
-        mode: view.mode,
-        latestSendOperation: view.latestSendOperation
-          ? reconcileCommentsSendOperation(existing?.latestSendOperation, view.latestSendOperation)
-          : undefined
-      },
-      selectedMode.kind === 'history' ? selectedMode.sessionId : undefined
-    )
+    const existing = commentsHistoryRelay.get(view.mode.sessionId)
+    commentsHistoryRelay.set({
+      ...view,
+      mode: view.mode,
+      latestSendOperation: view.latestSendOperation
+        ? reconcileCommentsSendOperation(existing?.latestSendOperation, view.latestSendOperation)
+        : undefined
+    })
   }
 }
 
@@ -4346,59 +4338,17 @@ function cacheCommentsSendResult(operation: CommentsSendOperation): 'live' | 'hi
     )
     return 'live'
   }
-  const history = commentsHistoryCache.peek(operation.sessionId)
-  if (history) {
-    const selectedMode = commentsViewSelection.current()
-    commentsHistoryCache.put(
-      {
-        ...history,
-        latestSendOperation: reconcileCommentsSendOperation(history.latestSendOperation, operation)
-      },
-      selectedMode.kind === 'history' ? selectedMode.sessionId : undefined
-    )
-  }
+  commentsHistoryRelay.reconcileSendOperation(operation, reconcileCommentsSendOperation)
   return 'history'
-}
-
-/** The finished session's saved viewer samples and audience, for History. */
-async function loadCommentsHistoryStats(sessionId: string): Promise<CommentsHistoryStats> {
-  const [viewers, audience, chatTotals] = await Promise.all([
-    requestBackendAdmin<SessionViewersPage>('sessions.viewers.list', { sessionId })
-      .then((page) => page.samples)
-      .catch(() => []),
-    requestBackendAdmin<AudienceSnapshot | null>('sessions.audience.get', { sessionId }).catch(
-      () => null
-    ),
-    requestBackendAdmin<SessionChatTotals | null>('sessions.comments.totals', { sessionId })
-      .then((totals) =>
-        totals?.sessionId === sessionId ? sessionChatTotalsSchema.parse(totals) : null
-      )
-      .catch(() => null)
-  ])
-  return { viewers, audience, chatTotals }
-}
-
-async function attachCommentsHistoryStats(sessionId: string): Promise<void> {
-  const history = await loadCommentsHistoryStats(sessionId)
-  const cached = commentsHistoryCache.peek(sessionId)
-  if (!cached) return
-  const selectedMode = commentsViewSelection.current()
-  commentsHistoryCache.put(
-    { ...cached, history },
-    selectedMode.kind === 'history' ? selectedMode.sessionId : undefined
-  )
-  if (selectedMode.kind === 'history' && selectedMode.sessionId === sessionId) {
-    emitCommentsView()
-  }
 }
 
 /** Up to 2,000 messages read from SQLite on a cold history; a wait like the
  * old paged load's. */
 const COMMENTS_HISTORY_REQUEST_TIMEOUT_MS = 30_000
 
-/** One session's History view (plan 260 S1.5a): the backend reads the
- * transcript (cached there), the latest send operation and the saved stats in
- * one call; main keeps only the relay copy the Stream Manager is shown. */
+/** One session's History view (plan 260 S1.5a): the backend owns the LRU cache
+ * and reads the transcript, latest send operation and saved stats in one call;
+ * main keeps only the active relay copy shown in the detached window. */
 async function loadCommentsHistoryView(mode: Extract<CommentsViewMode, { kind: 'history' }>) {
   const history = await requestBackendAdmin<SessionCommentsHistory>(
     'sessions.comments.history',
@@ -4428,15 +4378,12 @@ async function loadCommentsHistoryView(mode: Extract<CommentsViewMode, { kind: '
 }
 
 async function selectCommentsViewMode(mode: CommentsViewMode): Promise<boolean> {
-  return prepareAndSelectCommentsView(
+  return selectCommentsViewWithRelay(
     commentsViewSelection,
-    commentsHistoryCache,
+    commentsHistoryRelay,
     mode,
     loadCommentsHistoryView,
-    async (historyMode, cached) => ({
-      ...cached,
-      history: await loadCommentsHistoryStats(historyMode.sessionId)
-    })
+    { reuseActiveHistory: commentsSmokeSnapshotOverride }
   )
 }
 
@@ -4481,10 +4428,7 @@ function emitCommentsDashboard(state: LiveDashboardState | null): void {
   if (state?.chatTotals) {
     const mode = commentsViewSelection.current()
     if (
-      commentsHistoryCache.updateTotals(
-        state.chatTotals,
-        mode.kind === 'history' ? mode.sessionId : undefined
-      ) &&
+      commentsHistoryRelay.updateTotals(state.chatTotals) &&
       mode.kind === 'history' &&
       mode.sessionId === state.chatTotals.sessionId
     )
@@ -10928,7 +10872,17 @@ function protectedOAuthPersistenceCodec(): SecurePersistenceCodec {
 
 // A removable drive that was unplugged takes the chosen folder with it: say so
 // by name instead of passing Node's ENOENT through to the Record toast.
-function resolveOutputDirectoryHandle(directoryHandleId: unknown): string {
+async function resolveOutputDirectoryHandle(directoryHandleId: unknown): Promise<string> {
+  if (typeof directoryHandleId === 'string' && directoryHandleId.startsWith('backend-directory:')) {
+    const result = await requestBackendAdmin<{ path: string; displayName: string }>(
+      'resource.admin.resolve_output_directory',
+      { directoryHandleId }
+    )
+    if (!result || typeof result.path !== 'string' || result.path.length === 0) {
+      throw new Error('Directory handle is unknown. Choose the folder again.')
+    }
+    return result.path
+  }
   try {
     return outputDirectoryAuthority().resolve(directoryHandleId)
   } catch (error) {
@@ -12288,6 +12242,7 @@ const MAIN_BACKEND_ADMIN_METHODS = new Set([
   'resource.admin.resolve_session_path',
   'resource.admin.resolve_screen_path',
   'resource.admin.resolve_background_path',
+  'resource.admin.resolve_output_directory',
   // Plan 234: the Library's Show in Finder for a downloaded cloud recording.
   'resource.admin.resolve_cloud_download_path',
   'resource.admin.preview_surface_bounds',
@@ -14233,7 +14188,7 @@ async function runSmokePreviewMotionCommand(
       routedTo,
       currentView: currentCommentsView(),
       liveOperation: latestLiveCommentsSendOperation,
-      historyOperation: commentsHistoryCache.peek(operation.sessionId)?.latestSendOperation
+      historyOperation: commentsHistoryRelay.get(operation.sessionId)?.latestSendOperation
     }
   }
 
@@ -16878,7 +16833,7 @@ async function revealSelectedResource(
   if (kind !== 'output-directory') {
     throw new Error('Only output-directory handles can be revealed by this operation.')
   }
-  const path = resolveOutputDirectoryHandle(directoryHandleId)
+  const path = await resolveOutputDirectoryHandle(directoryHandleId)
   shell.showItemInFolder(path)
 }
 
@@ -17021,7 +16976,7 @@ async function trashSessionDeletion(operationId: unknown): Promise<{
     BACKEND_FILE_MUTATION_REQUEST_TIMEOUT_MS
   )
   if (completion.deleted) {
-    commentsHistoryCache.delete(operation.sessionId)
+    commentsHistoryRelay.delete(operation.sessionId)
     const selectedMode = commentsViewSelection.current()
     if (selectedMode.kind === 'history' && selectedMode.sessionId === operation.sessionId) {
       commentsViewSelection.set({ kind: 'live' })
@@ -17311,7 +17266,7 @@ async function checkDirectoryFactsForCapability(
 ): Promise<DirectoryFacts> {
   let path: string
   try {
-    path = outputDirectoryAuthority().resolve(directoryHandleId)
+    path = await resolveOutputDirectoryHandle(directoryHandleId)
   } catch {
     return { exists: false, writable: false, freeBytes: null }
   }
@@ -17343,7 +17298,7 @@ async function checkDirectoryFactsForCapability(
 }
 
 async function authorizeOutputDirectory(directoryHandleId: unknown): Promise<ResourceSelection> {
-  const path = resolveOutputDirectoryHandle(directoryHandleId)
+  const path = await resolveOutputDirectoryHandle(directoryHandleId)
   const handle = {
     directoryHandleId: String(directoryHandleId),
     displayName: basename(path) || path
@@ -17878,42 +17833,6 @@ async function importBackgroundImageFromPath(
     thumbnailPath: managedBackgroundAssetUrl(imported.thumbnailFileName ?? imported.assetFileName),
     fileName: basename(sourcePath)
   }
-}
-
-async function readObsSetupForRenderer(
-  collection: string,
-  profile: string
-): Promise<ObsSetup | null> {
-  const setup = await requestBackendAdmin<ObsSetup | null>('obs.read', { collection, profile })
-  if (!setup) {
-    return null
-  }
-
-  const recordingPath = setup.recordingPath
-  delete setup.recordingPath
-  if (recordingPath) {
-    try {
-      const handle = outputDirectoryAuthority().remember(recordingPath)
-      setup.recordingDirectory = {
-        ...(await issueResourceCapability(recordingPath, 'output-directory')),
-        ...handle
-      }
-    } catch {
-      // OBS can retain a stale folder. Report mapping without granting it.
-    }
-  }
-
-  await Promise.all(
-    setup.sources.map(async (source) => {
-      const sourcePath = source.filePath
-      delete source.filePath
-      if (source.kind !== 'image' || !sourcePath) {
-        return
-      }
-      source.managedBackground = (await importBackgroundImageFromPath(sourcePath)) ?? undefined
-    })
-  )
-  return setup
 }
 
 function bundledBackgroundDirectory(): string {
@@ -18906,13 +18825,17 @@ app.whenReady().then(async () => {
   secureIpcHandle('agents:add-to-app', (_event, app: unknown, token: unknown) =>
     addAgentToInstalledApp(app as AgentAddApp, token as string)
   )
-  // OBS setup import (O1): the backend reads OBS Studio's config files (plan
-  // 260 S1.5d). The stream key never rides these payloads: obs:read has only
-  // hasKey, and the apply flow asks for the key once via obs:read-stream-key.
+  // OBS setup import (O1): the backend owns OBS config reading, image
+  // background import and recording-folder capability issuance (plan 260 S1.5).
+  // The stream key never rides obs:read; apply asks once via obs:read-stream-key.
   secureIpcHandle('obs:discover', () => requestBackendAdmin<ObsDiscovery>('obs.discover'))
   secureIpcHandle('obs:read', (_event, collection: string, profile: string) =>
     typeof collection === 'string' && typeof profile === 'string'
-      ? readObsSetupForRenderer(collection, profile)
+      ? requestBackendAdmin<ObsSetup | null>('obs.read', {
+          collection,
+          profile,
+          prepareForRenderer: true
+        })
       : null
   )
   secureIpcHandle('obs:read-stream-key', (_event, profile: string) =>
@@ -19140,11 +19063,6 @@ app.whenReady().then(async () => {
       return undefined
     }
     cacheCommentsView(view)
-    // A history view pushed from Library carries its transcript; its saved
-    // stats (the Stream Manager's History summary, plan 055) load here.
-    if (view.mode.kind === 'history' && !view.history) {
-      void attachCommentsHistoryStats(view.mode.sessionId)
-    }
     const selectedMode = commentsViewSelection.current()
     if (selectedMode.kind === view.mode.kind) {
       if (
