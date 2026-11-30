@@ -106,6 +106,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-screen-privacy-seed",
     #[cfg(debug_assertions)]
     "studio-destinations-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-discord-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1440,6 +1442,85 @@ impl StudioSmoke {
             "thumbnailError": details.smoke_thumbnail_error,
         }))
     }
+
+    #[cfg(debug_assertions)]
+    async fn discord_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use crate::livestream::discord::{Preview, Snapshot};
+        use crate::studio::SmokeDiscordParitySeed;
+
+        let clear = params
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let loading = params
+            .get("loading")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let session_active = params
+            .get("sessionActive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let connecting = params
+            .get("connecting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mock_actions = params
+            .get("mockActions")
+            .and_then(Value::as_bool)
+            .unwrap_or(!clear);
+
+        let mut seed = SmokeDiscordParitySeed {
+            clear,
+            loading,
+            session_active,
+            connecting,
+            mock_actions,
+            ..SmokeDiscordParitySeed::default()
+        };
+
+        if let Some(value) = params.get("error") {
+            if value.is_null() {
+                seed.error = Some(None);
+            } else if let Some(msg) = value.as_str() {
+                seed.error = Some(Some(msg.to_string()));
+            } else {
+                return Err("studio-discord-parity-seed error must be a string or null.".into());
+            }
+        }
+
+        if let Some(value) = params.get("snapshot")
+            && !value.is_null()
+        {
+            let snapshot: Snapshot = serde_json::from_value(value.clone()).map_err(|error| {
+                format!("studio-discord-parity-seed snapshot did not read: {error}")
+            })?;
+            seed.snapshot = Some(snapshot);
+        }
+
+        if let Some(value) = params.get("preview")
+            && !value.is_null()
+        {
+            let preview: Preview = serde_json::from_value(value.clone()).map_err(|error| {
+                format!("studio-discord-parity-seed preview did not read: {error}")
+            })?;
+            seed.preview = Some(preview);
+        }
+
+        self.studio.seed_discord_parity_for_smoke(seed);
+
+        if clear {
+            self.studio.refresh_discord_for_smoke().await;
+        }
+
+        let details = self.studio.details_now();
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasSnapshot": details.discord.is_some(),
+            "webhookCount": details.discord.as_ref().map_or(0, |s| s.webhooks.len()),
+            "hasError": details.discord_error.is_some(),
+        }))
+    }
 }
 
 /// `studio-privacy-state`'s answer: the saved privacy settings.
@@ -1673,6 +1754,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-screen-privacy-seed" => self.screen_privacy_seed(params),
                 #[cfg(debug_assertions)]
                 "studio-destinations-parity-seed" => self.destinations_parity_seed(params).await,
+                #[cfg(debug_assertions)]
+                "studio-discord-parity-seed" => self.discord_parity_seed(params).await,
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

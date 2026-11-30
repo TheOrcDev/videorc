@@ -85,6 +85,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-chat-seed",
     #[cfg(debug_assertions)]
     "studio-destinations-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-discord-parity-seed",
     "studio-go-live",
     "studio-live-audio-hold",
     #[cfg(debug_assertions)]
@@ -915,6 +917,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_destinations_parity_seed_command() {
         let name = "studio-destinations-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_discord_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-discord-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_discord_parity_seed_command() {
+        let name = "studio-discord-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

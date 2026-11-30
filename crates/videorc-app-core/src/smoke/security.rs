@@ -335,6 +335,12 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // `P808`-`P813`). Compiled out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-destinations-parity-seed",
+    // Debug-only parity/smoke seam: seeds fake Destinations Discord
+    // announcements snapshot/preview/load-error/live states and intercepts
+    // webhook actions locally so proofs never hit real Discord URLs
+    // (`P877`-`P895`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-discord-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

@@ -176,6 +176,20 @@ pub struct SmokeCategorySearchSeed {
     pub results: Vec<(String, String)>,
 }
 
+/// Debug-only smoke seed for deterministic Discord announcements states
+/// (`studio-discord-parity-seed`, `P877`-`P895`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeDiscordParityOverride {
+    /// Intercepts Discord save/remove/test/update locally so no real webhook
+    /// network traffic is ever sent.
+    pub mock_actions: bool,
+    /// Forces the `"Changes apply to your next stream."` live notice (`P894`).
+    pub session_active: bool,
+    /// Forces the `"Connecting…"` pending label on Connect (`P880`).
+    pub connecting: bool,
+}
+
 /// S3.5b: Stream details, the output check and Discord, apart from the
 /// snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -200,4 +214,6 @@ pub struct DetailsState {
     pub smoke_category_search: Option<SmokeCategorySearchSeed>,
     #[cfg(debug_assertions)]
     pub smoke_thumbnail_error: Option<String>,
+    #[cfg(debug_assertions)]
+    pub smoke_discord: Option<SmokeDiscordParityOverride>,
 }
