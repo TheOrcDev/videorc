@@ -528,6 +528,38 @@ pub struct SmokeAvatarParitySeed {
     pub creator: Option<Value>,
 }
 
+/// Debug-only parity seed (`studio-scene-banners-parity-seed`) for Scene
+/// inspector, Camera Background, Overlay inspector, and Banners/Images
+/// (`P543`-`P615`) edge states.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeSceneBannersParitySeed {
+    pub clear: bool,
+    pub offline: Option<bool>,
+    /// `"loading"` or `"empty"` for Scene & Images banners lists.
+    pub banners_mode: Option<String>,
+    /// Inject a synthetic Screen source with 1920x1080 picture aspect so
+    /// P551/P552/P553/P554 can be proven without Screen Recording TCC.
+    pub screen_source: Option<bool>,
+    /// Optional initial left crop fraction (0.0..0.45) for the synthetic Screen
+    /// source so P554 "Reset crop" is proven in its enabled state.
+    pub screen_crop_left: Option<f64>,
+    /// Clear scene sources and selection so P543 Empty "Inspector" renders.
+    pub empty_scene: Option<bool>,
+    /// `"locked"` (accepts_live_scene_edits = None) or `"unavailable"`
+    /// (Some(false)) while simulating an active session (P548).
+    pub live_edit_mode: Option<String>,
+    /// Keep camera source on scene while clearing camera_id so P573/P580
+    /// "Choose a camera..." disabled reasons render.
+    pub camera_missing: Option<bool>,
+    /// Empty the Choose an image dialog list so P586 empty state renders.
+    pub choose_image_empty: Option<bool>,
+    /// Seed 10 background slots and open the "Replace which background?"
+    /// dialog on ImagesPanel without blocking on the OS file picker (P588).
+    pub open_replace_background: Option<bool>,
+}
+
 /// Everything the Studio knows, as one value. The other areas add their
 /// state as they land (S1.6b to S1.6e).
 #[derive(Debug, Clone)]
@@ -1106,6 +1138,8 @@ pub struct Studio<B: StudioBackend> {
     smoke_library_cloud_tx: watch::Sender<Option<cloud_clips::SmokeLibraryCloudSeed>>,
     #[cfg(debug_assertions)]
     smoke_avatar_parity_tx: watch::Sender<Option<SmokeAvatarParitySeed>>,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_parity_tx: watch::Sender<Option<SmokeSceneBannersParitySeed>>,
     /// Chat removals (`liveChat.moderationOperation` ledger).
     moderation_tx: watch::Sender<Vec<crate::stream_manager::removal::ModerationOperation>>,
     /// The remote-control surface's publisher and the intents waiting
@@ -1238,6 +1272,8 @@ impl<B: StudioBackend> Studio<B> {
         let (smoke_library_cloud_tx, _) = watch::channel(None);
         #[cfg(debug_assertions)]
         let (smoke_avatar_parity_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_scene_banners_parity_tx, _) = watch::channel(None);
         let (moderation_tx, _) = watch::channel(Vec::new());
         Self {
             backend,
@@ -1282,6 +1318,8 @@ impl<B: StudioBackend> Studio<B> {
             smoke_library_cloud_tx,
             #[cfg(debug_assertions)]
             smoke_avatar_parity_tx,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_parity_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
             remote_publish_kick: Notify::new(),
@@ -1326,6 +1364,32 @@ impl<B: StudioBackend> Studio<B> {
             self.smoke_avatar_parity_tx.send_replace(None);
         } else {
             self.smoke_avatar_parity_tx.send_replace(Some(seed));
+        }
+    }
+
+    /// Debug-only watch channel for Scene inspector, Camera Background,
+    /// Overlay inspector, and Banners/Images parity proofs (`P543`-`P615`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_scene_banners_parity(
+        &self,
+    ) -> watch::Receiver<Option<SmokeSceneBannersParitySeed>> {
+        self.smoke_scene_banners_parity_tx.subscribe()
+    }
+
+    /// Debug-only current Scene/Banners parity seed snapshot.
+    #[cfg(debug_assertions)]
+    pub fn smoke_scene_banners_parity_now(&self) -> Option<SmokeSceneBannersParitySeed> {
+        self.smoke_scene_banners_parity_tx.borrow().clone()
+    }
+
+    /// Debug-only seam (`studio-scene-banners-parity-seed`): seeds or clears
+    /// Scene/Banners edge states locally for parity proof.
+    #[cfg(debug_assertions)]
+    pub fn seed_scene_banners_parity_for_smoke(&self, seed: SmokeSceneBannersParitySeed) {
+        if seed.clear {
+            self.smoke_scene_banners_parity_tx.send_replace(None);
+        } else {
+            self.smoke_scene_banners_parity_tx.send_replace(Some(seed));
         }
     }
 

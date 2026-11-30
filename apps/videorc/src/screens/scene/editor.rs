@@ -29,11 +29,15 @@ use videorc_app_core::editor::stage::{
 use videorc_app_core::editor::stage_copy;
 use videorc_app_core::livestream::plan;
 use videorc_app_core::studio::Connection;
+#[cfg(debug_assertions)]
+use videorc_app_core::studio::SmokeSceneBannersParitySeed;
 use videorc_app_core::studio::camera_background_view::{
     BackgroundDraft, BackgroundSectionView, background_section_view, bundled_images,
 };
 use videorc_app_core::studio::capture_config::simulcast_armed;
 use videorc_app_core::studio::transport::transport_active;
+#[cfg(debug_assertions)]
+use videorc_protocol::SceneTransform;
 use videorc_protocol::{Banner, SceneSource, SceneSourceKind};
 
 /// The controls' fixed words. The core keeps every word that depends on
@@ -220,6 +224,12 @@ pub struct EditorState {
     pub background_draft: BackgroundDraft,
     /// A stage gesture runs: the inspector waits (`inert={stageDragging}`).
     pub stage_dragging: bool,
+    /// Debug-only Scene/Banners parity seed overrides (`P543`-`P615`).
+    #[cfg(debug_assertions)]
+    pub smoke_seed: Option<SmokeSceneBannersParitySeed>,
+    /// Debug-only local transform for synthetic Screen source (`smoke-screen-1`).
+    #[cfg(debug_assertions)]
+    pub smoke_screen_transform: Option<SceneTransform>,
 }
 
 /// The canvas toolbar, the inspector and the Banners section.
@@ -372,7 +382,23 @@ impl EditorModel {
     ) -> Self {
         let capture = &snapshot.settings.capture_doc;
         let layout = &capture["layout"];
-        let capture_sources = &capture["sources"];
+        #[cfg(debug_assertions)]
+        let smoke_seed = state.smoke_seed.as_ref();
+        #[cfg(debug_assertions)]
+        let camera_missing = smoke_seed.and_then(|s| s.camera_missing) == Some(true);
+        #[cfg(not(debug_assertions))]
+        let camera_missing = false;
+        let capture_sources_override;
+        let capture_sources = if camera_missing {
+            let mut obj = capture["sources"].clone();
+            if let Some(map) = obj.as_object_mut() {
+                map.remove("cameraId");
+            }
+            capture_sources_override = obj;
+            &capture_sources_override
+        } else {
+            &capture["sources"]
+        };
         let captions = capture.get("captions");
         let recording = plan::recording_video(capture);
         let video = (f64::from(recording.width), f64::from(recording.height));
@@ -386,19 +412,108 @@ impl EditorModel {
         });
         let vertical_view = leg.is_some() && state.overlays_vertical;
         let scene = snapshot.sources.scene.as_ref();
+        #[cfg(debug_assertions)]
+        let empty_scene = smoke_seed.and_then(|s| s.empty_scene) == Some(true);
+        #[cfg(debug_assertions)]
+        let injected_sources: Option<Vec<SceneSource>> = if empty_scene {
+            Some(Vec::new())
+        } else {
+            (smoke_seed.and_then(|s| s.screen_source) == Some(true)).then(|| {
+                let mut list: Vec<SceneSource> =
+                    scene.map(|scene| scene.sources.clone()).unwrap_or_default();
+                let default_tf = SceneTransform {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    crop_left: 0.0,
+                    crop_top: 0.0,
+                    crop_right: 0.0,
+                    crop_bottom: 0.0,
+                };
+                let mut tf = state
+                    .smoke_screen_transform
+                    .clone()
+                    .unwrap_or_else(|| default_tf.clone());
+                if state.smoke_screen_transform.is_none()
+                    && let Some(crop_left) = smoke_seed.and_then(|s| s.screen_crop_left)
+                {
+                    tf.crop_left = crop_left;
+                }
+                list.insert(
+                    0,
+                    SceneSource {
+                        id: "smoke-screen-1".into(),
+                        name: "Display 1".into(),
+                        kind: SceneSourceKind::Screen,
+                        device_id: Some("smoke-display-1".into()),
+                        transform: tf,
+                        default_transform: default_tf,
+                        visible: true,
+                        locked: false,
+                    },
+                );
+                list
+            })
+        };
+        #[cfg(debug_assertions)]
+        let scene_sources: &[SceneSource] = match injected_sources.as_deref() {
+            Some(list) => list,
+            None => scene.map(|scene| scene.sources.as_slice()).unwrap_or(&[]),
+        };
+        #[cfg(not(debug_assertions))]
         let scene_sources: &[SceneSource] =
             scene.map(|scene| scene.sources.as_slice()).unwrap_or(&[]);
         let background = scene
             .and_then(|scene| scene.background.as_ref())
             .and_then(|background| serde_json::to_value(background).ok());
+        #[cfg(debug_assertions)]
+        let connected = if smoke_seed.and_then(|s| s.offline) == Some(true) {
+            false
+        } else {
+            matches!(snapshot.connection, Connection::Connected { .. })
+        };
+        #[cfg(not(debug_assertions))]
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
-        let session_active = transport_active(&snapshot.session);
+        #[cfg(debug_assertions)]
+        let (session_active, accepts_live_scene_edits) =
+            match smoke_seed.and_then(|s| s.live_edit_mode.as_deref()) {
+                Some("locked") => (true, None),
+                Some("unavailable") => (true, Some(false)),
+                _ => (
+                    transport_active(&snapshot.session),
+                    snapshot.session.status.accepts_live_scene_edits,
+                ),
+            };
+        #[cfg(not(debug_assertions))]
+        let (session_active, accepts_live_scene_edits) = (
+            transport_active(&snapshot.session),
+            snapshot.session.status.accepts_live_scene_edits,
+        );
+        #[cfg(debug_assertions)]
+        let (banners_slice, banners_loaded): (&[Banner], bool) =
+            match smoke_seed.and_then(|s| s.banners_mode.as_deref()) {
+                Some("loading") => (&[], false),
+                Some("empty") => (&[], true),
+                _ => (&state.banners, state.banners_loaded),
+            };
+        #[cfg(not(debug_assertions))]
+        let (banners_slice, banners_loaded): (&[Banner], bool) =
+            (&state.banners, state.banners_loaded);
+        #[cfg(debug_assertions)]
+        let requested_selection = if empty_scene {
+            None
+        } else {
+            state.selection.as_ref()
+        };
+        #[cfg(not(debug_assertions))]
+        let requested_selection = state.selection.as_ref();
         let selection = effective_selection(
-            state.selection.as_ref(),
+            requested_selection,
             scene_sources,
             state.overlay_layout.as_ref(),
-            &state.banners,
-            state.banners_loaded,
+            banners_slice,
+            banners_loaded,
         );
 
         // The selected source's picture (`pictureBoxOf`) and its frame's
@@ -420,18 +535,26 @@ impl EditorModel {
                 .find(|source| &source.id == id)
                 .map(|source| {
                     let fit = layer_fit(&source.kind, layout);
+                    #[cfg(debug_assertions)]
+                    let picture_size = (source.id == "smoke-screen-1").then_some(PixelSize {
+                        width: 1920.0,
+                        height: 1080.0,
+                    });
+                    #[cfg(not(debug_assertions))]
+                    let picture_size = None;
                     EditTarget {
                         picture: scene_picture_rect(PictureInput {
                             frame: StageRect::of(&source.transform),
                             kind: &source.kind,
                             fit,
-                            source: None,
+                            source: picture_size,
                             crop: stage_crop_of(&source.transform),
                             stage_margin,
                             camera_on_stage,
                             canvas,
                         }),
-                        box_is_picture: freeform && screen_box_is_picture(&source.kind, fit, None),
+                        box_is_picture: freeform
+                            && screen_box_is_picture(&source.kind, fit, picture_size),
                         source: source.clone(),
                         stage_margin,
                         camera_on_stage,
@@ -459,7 +582,7 @@ impl EditorModel {
             aspect_locked,
             scene_edit_mode: snapshot.scene_edit_mode,
             session_active,
-            accepts_live_scene_edits: snapshot.session.status.accepts_live_scene_edits,
+            accepts_live_scene_edits,
             stage_dragging: state.stage_dragging,
             connected,
             visibility_percent: scene
@@ -467,7 +590,7 @@ impl EditorModel {
                 .map(|background| background.visibility_percent),
             overlay_layout: state.overlay_layout.as_ref(),
             captions,
-            banners: &state.banners,
+            banners: banners_slice,
         });
 
         // The camera's Background (plan 258 S5): the shown background is
@@ -506,8 +629,8 @@ impl EditorModel {
                 .as_ref()
                 .is_some_and(|overlay| overlay.blocked.is_some());
         let banners = banners_section_view(
-            &state.banners,
-            state.banners_loaded,
+            banners_slice,
+            banners_loaded,
             connected,
             selected_banner,
             inspector_offline,
@@ -517,7 +640,7 @@ impl EditorModel {
             vertical_view,
             state.overlay_layout.as_ref(),
             captions,
-            &state.banners,
+            banners_slice,
             selected_banner,
         );
         let selected_stage_id = match &selection {

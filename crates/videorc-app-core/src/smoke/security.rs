@@ -358,6 +358,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // out of release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-avatar-parity-seed",
+    // Debug-only parity/smoke seam: seeds Scene inspector, Camera Background,
+    // Overlay inspector, and Banners/Images edge states (`P543`-`P615`). Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,
