@@ -1328,25 +1328,25 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P877 | Header "Discord announcements" | View title and line | `renderer/components/streaming/discord-section.tsx:83` | [ ] | [ ] | [ ] |
-| P878 | "Loading Discord settings…" / error | Load state | `renderer/components/streaming/discord-section.tsx:90` | [ ] | [ ] | [ ] |
-| P879 | "Webhook URL" field (Enter saves, Esc cancels) | Paste Discord webhook | `renderer/components/streaming/discord-section.tsx:144` | [ ] | [ ] | [ ] |
-| P880 | "Connect" / "Connecting…" | Saves webhook | `renderer/components/streaming/discord-section.tsx:165` | [ ] | [ ] | [ ] |
-| P881 | "Cancel" (add another) | Hides extra webhook field | `renderer/components/streaming/discord-section.tsx:174` | [ ] | [ ] | [ ] |
-| P882 | Webhook row (name, channel hint, last post) | Connected webhook status | `renderer/components/streaming/discord-section.tsx:408` | [ ] | [ ] | [ ] |
-| P883 | "Send test message" | Posts test to webhook | `renderer/components/streaming/discord-section.tsx:449` | [ ] | [ ] | [ ] |
-| P884 | "Remove" | Asks to remove webhook | `renderer/components/streaming/discord-section.tsx:459` | [ ] | [ ] | [ ] |
-| P885 | "View in Discord" | Opens posted message | `renderer/components/streaming/discord-section.tsx:475` | [ ] | [ ] | [ ] |
-| P886 | "Add webhook…" (max-count reason) | Shows another-webhook field | `renderer/components/streaming/discord-section.tsx:297` | [ ] | [ ] | [ ] |
-| P887 | "New webhook URL"/"Another webhook URL" field | Replace deleted / add webhook | `renderer/components/streaming/discord-section.tsx:283` | [ ] | [ ] | [ ] |
-| P888 | "Announce when I go live" switch | Enables go-live posts | `renderer/components/streaming/discord-section.tsx:312` | [ ] | [ ] | [ ] |
-| P889 | "Post as" select | Sender identity | `renderer/components/streaming/discord-section.tsx:320` | [ ] | [ ] | [ ] |
-| P890 | "Ping" ("No ping"/"@here"/"@everyone") | Mention mode | `renderer/components/streaming/discord-section.tsx:340` | [ ] | [ ] | [ ] |
-| P891 | "Videorc footer" switch | Adds "Live with Videorc" | `renderer/components/streaming/discord-section.tsx:349` | [ ] | [ ] | [ ] |
-| P892 | "Links in the post" rows + "Link {label} in the post" switch | Include destination links | `renderer/components/streaming/discord-section.tsx:520,587` | [ ] | [ ] | [ ] |
-| P893 | "Add link…" / edit pencil / remove-typed X / link input + Save/Cancel | Type or clear a destination link | `renderer/components/streaming/discord-section.tsx:616` | [ ] | [ ] | [ ] |
-| P894 | "Changes apply to your next stream." | Live notice | `renderer/components/streaming/discord-section.tsx:363` | [ ] | [ ] | [ ] |
-| P895 | Dialog "Remove the … webhook?" ("Remove webhook") | Confirms removal | `renderer/components/streaming/discord-section.tsx:366` | [ ] | [ ] | [ ] |
+| P877 | Header "Discord announcements" | View title and line | `renderer/components/streaming/discord-section.tsx:83` | [x] | [ ] | [ ] |
+| P878 | "Loading Discord settings…" / error | Load state | `renderer/components/streaming/discord-section.tsx:90` | [x] | [ ] | [ ] |
+| P879 | "Webhook URL" field (Enter saves, Esc cancels) | Paste Discord webhook | `renderer/components/streaming/discord-section.tsx:144` | [x] | [ ] | [ ] |
+| P880 | "Connect" / "Connecting…" | Saves webhook | `renderer/components/streaming/discord-section.tsx:165` | [x] | [ ] | [ ] |
+| P881 | "Cancel" (add another) | Hides extra webhook field | `renderer/components/streaming/discord-section.tsx:174` | [x] | [ ] | [ ] |
+| P882 | Webhook row (name, channel hint, last post) | Connected webhook status | `renderer/components/streaming/discord-section.tsx:408` | [x] | [ ] | [ ] |
+| P883 | "Send test message" | Posts test to webhook | `renderer/components/streaming/discord-section.tsx:449` | [x] | [ ] | [ ] |
+| P884 | "Remove" | Asks to remove webhook | `renderer/components/streaming/discord-section.tsx:459` | [x] | [ ] | [ ] |
+| P885 | "View in Discord" | Opens posted message | `renderer/components/streaming/discord-section.tsx:475` | [x] | [ ] | [ ] |
+| P886 | "Add webhook…" (max-count reason) | Shows another-webhook field | `renderer/components/streaming/discord-section.tsx:297` | [x] | [ ] | [ ] |
+| P887 | "New webhook URL"/"Another webhook URL" field | Replace deleted / add webhook | `renderer/components/streaming/discord-section.tsx:283` | [x] | [ ] | [ ] |
+| P888 | "Announce when I go live" switch | Enables go-live posts | `renderer/components/streaming/discord-section.tsx:312` | [x] | [ ] | [ ] |
+| P889 | "Post as" select | Sender identity | `renderer/components/streaming/discord-section.tsx:320` | [x] | [ ] | [ ] |
+| P890 | "Ping" ("No ping"/"@here"/"@everyone") | Mention mode | `renderer/components/streaming/discord-section.tsx:340` | [x] | [ ] | [ ] |
+| P891 | "Videorc footer" switch | Adds "Live with Videorc" | `renderer/components/streaming/discord-section.tsx:349` | [x] | [ ] | [ ] |
+| P892 | "Links in the post" rows + "Link {label} in the post" switch | Include destination links | `renderer/components/streaming/discord-section.tsx:520,587` | [x] | [ ] | [ ] |
+| P893 | "Add link…" / edit pencil / remove-typed X / link input + Save/Cancel | Type or clear a destination link | `renderer/components/streaming/discord-section.tsx:616` | [x] | [ ] | [ ] |
+| P894 | "Changes apply to your next stream." | Live notice | `renderer/components/streaming/discord-section.tsx:363` | [x] | [ ] | [ ] |
+| P895 | Dialog "Remove the … webhook?" ("Remove webhook") | Confirms removal | `renderer/components/streaming/discord-section.tsx:366` | [x] | [ ] | [ ] |
 
 ### Guests ⌘7 — Room section (guests-tab.tsx)
 

@@ -120,6 +120,9 @@ pub struct DestinationsPanel {
     scheduled: ScheduledState,
     discord_memory: DiscordMemory,
     discord_paste: Option<Entity<InputState>>,
+    discord_remove_confirm: DialogHandle,
+    discord_link_edit: Option<discord::DiscordLinkEdit>,
+    discord_link_error: Option<(String, String)>,
     /// Per-destination draft for the stream key field while expanded.
     manual_key_drafts: std::collections::BTreeMap<String, Entity<InputState>>,
     manual_url_drafts: std::collections::BTreeMap<String, Entity<InputState>>,
@@ -289,6 +292,9 @@ impl DestinationsPanel {
             scheduled: ScheduledState::default(),
             discord_memory: DiscordMemory::default(),
             discord_paste: None,
+            discord_remove_confirm: DialogHandle::new(false),
+            discord_link_edit: None,
+            discord_link_error: None,
             manual_key_drafts: std::collections::BTreeMap::new(),
             manual_looks: std::collections::BTreeMap::new(),
             clear_key_target: None,
@@ -1443,9 +1449,21 @@ impl Render for DestinationsPanel {
                     &self.discord_memory,
                     now_ms,
                 );
+                #[cfg(debug_assertions)]
+                let session_active = self.studio.snapshot().session.phase.is_active()
+                    || details
+                        .smoke_discord
+                        .as_ref()
+                        .is_some_and(|s| s.session_active);
+                #[cfg(not(debug_assertions))]
+                let session_active = self.studio.snapshot().session.phase.is_active();
+                #[cfg(debug_assertions)]
+                let smoke_connecting = details.smoke_discord.as_ref().is_some_and(|s| s.connecting);
+                #[cfg(not(debug_assertions))]
+                let smoke_connecting = false;
                 div()
                     .p(px(size::GUTTER))
-                    .child(self.discord_body(&view, window, cx))
+                    .child(self.discord_body(&view, session_active, smoke_connecting, window, cx))
                     .into_any_element()
             }
         };
@@ -1454,6 +1472,7 @@ impl Render for DestinationsPanel {
         let youtube_consent = self.youtube_consent_dialog(window, cx);
         let disconnect = self.disconnect_dialog(window, cx);
         let clear_key = self.clear_key_dialog(cx);
+        let discord_remove = self.discord_remove_dialog(cx);
         let schedule = self.schedule_dialog(window, cx);
         let cancel_event = self.cancel_dialog_element(cx);
         let recover_event = self.recover_dialog_element(cx);
@@ -1476,6 +1495,7 @@ impl Render for DestinationsPanel {
             .child(youtube_consent)
             .child(disconnect)
             .child(clear_key)
+            .child(discord_remove)
             .child(schedule)
             .child(cancel_event)
             .child(recover_event)

@@ -506,6 +506,15 @@ impl<B: StudioBackend> Studio<B> {
     /// `update(patch)`: `None` when saved, else the refusal (also shown
     /// under the section).
     pub async fn discord_update(&self, patch: Value) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            return self.smoke_discord_update(patch);
+        }
         match self
             .backend
             .livestream_request(discord::methods::UPDATE, patch)
@@ -530,6 +539,30 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `saveWebhook(url)`: `None` when saved (the URL is never kept).
     pub async fn discord_save_webhook(&self, url: &str) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            if let Some(err) = discord::webhook_format_error(url) {
+                return Some(err.to_string());
+            }
+            self.edit_details(|state| {
+                let snap = state.discord.get_or_insert_with(Snapshot::default);
+                let next = snap.webhooks.len() + 1;
+                snap.webhooks.push(discord::Webhook {
+                    id: format!("smoke-wh-added-{next}"),
+                    name: Some("Added Webhook".to_string()),
+                    hint: "…added".to_string(),
+                    last_post: None,
+                    last_error: None,
+                });
+                state.discord_error = None;
+            });
+            return None;
+        }
         match self
             .backend
             .livestream_request(discord::methods::WEBHOOK_SAVE, json!({ "url": url }))
@@ -546,6 +579,21 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     pub async fn discord_remove_webhook(&self, webhook_id: &str) {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            let target = webhook_id.to_string();
+            self.edit_details(|state| {
+                if let Some(snap) = state.discord.as_mut() {
+                    snap.webhooks.retain(|w| w.id != target);
+                }
+            });
+            return;
+        }
         match self
             .backend
             .livestream_request(
@@ -566,6 +614,19 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `sendTest(webhookId)`: `Ok(messageUrl)` or the refusal.
     pub async fn discord_send_test(&self, webhook_id: &str) -> Result<Option<String>, String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            let _ = webhook_id;
+            return Ok(Some(
+                "https://discord.com/channels/100000000000000000/200000000000000000/300000000000000000"
+                    .to_string(),
+            ));
+        }
         let capture = self.snapshot().settings.capture_doc;
         let targets = crate::livestream::targets::targets(&capture);
         let params = json!({
@@ -583,6 +644,125 @@ impl<B: StudioBackend> Studio<B> {
                 .map(str::to_string)),
             Err(error) => Err(self.discord_refusal(&error, "send", "the test message")),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn smoke_discord_update(&self, patch: Value) -> Option<String> {
+        if let Some(link_override) = patch.get("linkOverride").and_then(Value::as_object) {
+            let target_id = link_override
+                .get("targetId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let raw_link = link_override
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref url) = raw_link
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Some("Use a link starting with https://.".to_string());
+            }
+            self.edit_details(|state| {
+                if let Some(preview) = state.discord_preview.as_mut()
+                    && let Some(row) = preview.links.iter_mut().find(|r| r.target_id == target_id)
+                {
+                    match raw_link {
+                        Some(url) => {
+                            row.link_kind = "typed".to_string();
+                            row.link = Some(url);
+                            row.included = true;
+                        }
+                        None => {
+                            row.link_kind = "none".to_string();
+                            row.link = None;
+                            row.included = false;
+                        }
+                    }
+                }
+            });
+            return None;
+        }
+        self.edit_details(|state| {
+            let Some(snap) = state.discord.as_mut() else {
+                return;
+            };
+            if let Some(enabled) = patch.get("enabled").and_then(Value::as_bool) {
+                snap.enabled = enabled;
+            }
+            if let Some(post_as) = patch.get("postAs") {
+                snap.post_as = post_as.clone();
+            }
+            if let Some(ping) = patch.get("ping").and_then(Value::as_str) {
+                snap.ping = ping.to_string();
+            }
+            if let Some(branding) = patch.get("branding").and_then(Value::as_bool) {
+                snap.branding = branding;
+            }
+            if let Some(excluded) = patch.get("excludedTargetIds").and_then(Value::as_array) {
+                let ids: Vec<String> = excluded
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                snap.excluded_target_ids = ids.clone();
+                if let Some(preview) = state.discord_preview.as_mut() {
+                    for row in &mut preview.links {
+                        if row.link_kind != "none" {
+                            row.included = !ids.contains(&row.target_id);
+                        }
+                    }
+                }
+            }
+        });
+        None
+    }
+
+    /// Debug-only smoke/parity seam (`studio-discord-parity-seed`): seeds or
+    /// clears synthetic Destinations Discord announcements state (`P877`-`P895`).
+    #[cfg(debug_assertions)]
+    pub fn seed_discord_parity_for_smoke(&self, seed: SmokeDiscordParitySeed) {
+        self.edit_details(|state| {
+            if seed.clear {
+                state.smoke_discord = None;
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = None;
+                return;
+            }
+            state.smoke_discord = Some(crate::livestream::SmokeDiscordParityOverride {
+                mock_actions: seed.mock_actions,
+                session_active: seed.session_active,
+                connecting: seed.connecting,
+            });
+            if seed.loading {
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = None;
+                return;
+            }
+            if let Some(error) = seed.error {
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = error;
+                return;
+            }
+            state.discord_error = None;
+            if let Some(snapshot) = seed.snapshot {
+                state.discord = Some(snapshot);
+            }
+            if let Some(preview) = seed.preview {
+                state.discord_preview = Some(preview);
+            }
+        });
+    }
+
+    /// Debug-only helper to reload real Discord settings after clearing a seed.
+    #[cfg(debug_assertions)]
+    pub async fn refresh_discord_for_smoke(&self) {
+        self.read_discord().await;
     }
 
     // --- The output check ---------------------------------------------
@@ -703,4 +883,19 @@ pub struct SmokeDestinationsParitySeed {
     pub twitch_category: Option<Option<(String, String)>>,
     pub thumbnail_asset_id: Option<Option<String>>,
     pub thumbnail_error: Option<Option<String>>,
+}
+
+/// Debug-only smoke seed payload for Destinations Discord parity scenarios
+/// (`studio-discord-parity-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeDiscordParitySeed {
+    pub clear: bool,
+    pub loading: bool,
+    pub error: Option<Option<String>>,
+    pub snapshot: Option<Snapshot>,
+    pub preview: Option<Preview>,
+    pub session_active: bool,
+    pub connecting: bool,
+    pub mock_actions: bool,
 }
