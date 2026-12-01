@@ -59,8 +59,9 @@ pub type AppStudio = Studio<BackendClient>;
 /// The events the page follows; `main.rs` adds them to the client's filter
 /// (the backend drops the rest). `cohost.settings.changed` and
 /// `account.changed` come with Avatar's and Settings' lists.
-pub const EVENTS: [&str; 5] = [
+pub const EVENTS: [&str; 6] = [
     "cohost.state",
+    "cohost.act.result",
     "cleanCut.status",
     "cohost.report.saved",
     "cohost.community.changed",

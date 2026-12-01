@@ -1551,6 +1551,7 @@ mod backend_event_filter_tests {
             "agents.status",
             "cloud.state",
             "session.log",
+            "cohost.act.result",
         ] {
             assert!(
                 events.contains(&wanted),
