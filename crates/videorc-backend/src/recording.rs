@@ -33466,10 +33466,23 @@ mod tests {
             fps: 60,
             bitrate_kbps: 50_000,
         };
-        assert!(
-            compositor_encoder_bridge_ruled_out(&four_k_sixty),
-            "4K60 records through the legacy path, so a hidden start there is refused"
-        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                !compositor_encoder_bridge_ruled_out(&four_k_sixty),
+                "Linux record-only 4K60 rides the compositor bridge"
+            );
+            let mut streaming_four_k_sixty = four_k_sixty;
+            streaming_four_k_sixty.output.stream_enabled = true;
+            assert!(
+                compositor_encoder_bridge_ruled_out(&streaming_four_k_sixty),
+                "Linux streaming 4K60 stays outside the bridge envelope, so a hidden start there is refused"
+            );
+        } else {
+            assert!(
+                compositor_encoder_bridge_ruled_out(&four_k_sixty),
+                "4K60 records through the legacy path, so a hidden start there is refused"
+            );
+        }
     }
 
     /// The same refusal through the real start path: a 4K60 recording
@@ -33479,7 +33492,10 @@ mod tests {
     /// the host's encoder can record (`resolve_windows_recordable_video`),
     /// and a host without a GPU encoder lowers 4K60 to a bridge profile,
     /// which records the gated still and so is not refused.
-    #[cfg(not(target_os = "windows"))]
+    /// Not on Linux: `linux_record_only_bridge_60fps_override` routes
+    /// record-only 4K60 onto the compositor encoder bridge, which records
+    /// the gated still and so is not refused as a legacy FFmpeg start.
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     #[tokio::test]
     async fn a_legacy_session_start_while_hidden_is_refused_through_the_start_path() {
         let state = test_state();
@@ -42420,23 +42436,37 @@ mod tests {
         );
     }
 
-    /// A 4K60 recording is the shipping profile outside the bridge envelope:
+    /// A 4K60 recording is the shipping profile outside the bridge envelope on
+    /// macOS and Windows (on Linux, record-only 4K60 rides the compositor
+    /// bridge while streaming 4K60 stays outside the 60fps bridge envelope):
     /// its legacy graph opens the devices through FFmpeg, so they are looked
     /// up at the start as before.
     #[tokio::test]
     async fn a_legacy_session_start_still_looks_up_its_ffmpeg_devices() {
-        let mut four_k_sixty = base_params(true, false);
-        four_k_sixty.output.video = VideoSettings {
+        let mut legacy_params = base_params(true, false);
+        legacy_params.output.video = VideoSettings {
             preset: VideoPreset::Record4k60Experimental,
             width: 3840,
             height: 2160,
             fps: 60,
             bitrate_kbps: 50_000,
         };
-        assert!(compositor_encoder_bridge_ruled_out(&four_k_sixty));
+        if cfg!(target_os = "linux") {
+            assert!(
+                !compositor_encoder_bridge_ruled_out(&legacy_params),
+                "Linux record-only 4K60 rides the compositor bridge"
+            );
+            let (bridge_capture, bridge_devices_resolved) =
+                session_start_capture_inputs("ffmpeg", &legacy_params).await;
+            assert!(!bridge_devices_resolved);
+            assert_eq!(bridge_capture.video, VideoInput::TestPattern);
+            assert!(bridge_capture.camera_index.is_none());
+            legacy_params.output.stream_enabled = true;
+        }
+        assert!(compositor_encoder_bridge_ruled_out(&legacy_params));
 
         let (capture, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &four_k_sixty).await;
+            session_start_capture_inputs("ffmpeg", &legacy_params).await;
 
         assert!(ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
