@@ -57,7 +57,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use videorc_preview_ring::RingInfo;
 use videorc_protocol::PreviewSurfaceBacking;
 
-use crate::LayerRect;
+use crate::{ChildSurfaceMapping, LayerRect, SurfaceMappingAction};
 
 /// How long `attach` waits for the thread to connect and build the child.
 const ATTACH_WAIT: Duration = Duration::from_secs(5);
@@ -695,8 +695,9 @@ mod wayland {
     use videorc_preview_ring::RingSlotPins;
 
     use super::{
-        Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Placement, RELEASE_WAIT, RingMapping,
-        Stacking, own_memory, poll_readable, report,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Placement,
+        RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory, poll_readable,
+        report,
     };
     use crate::chrome::ChromeScene;
 
@@ -855,7 +856,7 @@ mod wayland {
         viewport: WpViewport,
         pool: Option<Pool>,
         placement: Option<Placement>,
-        hidden: bool,
+        mapping: ChildSurfaceMapping,
         /// The own buffer last attached (it holds the last frame shown), so a
         /// show after a hide attaches it again.
         attached: Option<usize>,
@@ -925,7 +926,7 @@ mod wayland {
                 viewport,
                 pool: None,
                 placement: None,
-                hidden: false,
+                mapping: ChildSurfaceMapping::default(),
                 attached: None,
                 compositor,
                 subcompositor,
@@ -1059,8 +1060,15 @@ mod wayland {
             Ok(index)
         }
 
-        fn place(&mut self, placement: Placement) {
-            self.placement = Some(placement);
+        fn unmap_child(&mut self) {
+            self.attached = None;
+            self.child.attach(None, 0, 0);
+            self.viewport.set_destination(-1, -1);
+            self.child.commit();
+            let _ = self.queue.flush();
+        }
+
+        fn apply_visible_placement(&self, placement: Placement) {
             let rect = placement.rect;
             self.subsurface
                 .set_position(rect.x.round() as i32, rect.y.round() as i32);
@@ -1070,8 +1078,33 @@ mod wayland {
             );
             // The destination is the child's state and applies on its
             // commit; the position applies with the parent's next commit
-            // (Slint's redraw of the new layout).
+            // (the UI's redraw of the new layout).
             self.child.commit();
+        }
+
+        fn place(&mut self, placement: Placement) {
+            self.placement = Some(placement);
+            match self.mapping.set_rect(placement.rect) {
+                SurfaceMappingAction::Unmap => {
+                    self.unmap_child();
+                    self.chrome_hidden(true);
+                }
+                SurfaceMappingAction::Map => {
+                    self.apply_visible_placement(placement);
+                    self.chrome_hidden(false);
+                }
+                SurfaceMappingAction::None => {
+                    if self.mapping.can_present() {
+                        self.apply_visible_placement(placement);
+                    } else if placement.rect.is_non_empty() {
+                        // Store the updated subsurface position while hidden without
+                        // committing a positive viewport destination on an unmapped surface.
+                        let rect = placement.rect;
+                        self.subsurface
+                            .set_position(rect.x.round() as i32, rect.y.round() as i32);
+                    }
+                }
+            }
         }
 
         fn attach_buffer(&mut self, index: usize) -> bool {
@@ -1117,19 +1150,28 @@ mod wayland {
                         }
                         Command::Place(placement) => self.place(placement),
                         Command::Hidden(hidden) => {
-                            if self.hidden != hidden {
-                                self.hidden = hidden;
-                                if hidden {
-                                    self.attached = None;
-                                    self.child.attach(None, 0, 0);
-                                    self.child.commit();
+                            match self.mapping.set_hidden(hidden) {
+                                SurfaceMappingAction::Unmap => {
+                                    self.unmap_child();
+                                    self.chrome_hidden(true);
                                 }
-                                // When unhiding on zero-copy ring buffers, the
-                                // previously attached ring slot may have been
-                                // released and overwritten while hidden; the
-                                // element kicks `cpu_frames` on show so the
-                                // latest slot is freshly leased and pinned.
-                                self.chrome_hidden(hidden);
+                                SurfaceMappingAction::Map => {
+                                    if let Some(placement) = self.placement {
+                                        self.apply_visible_placement(placement);
+                                    }
+                                    // When unhiding on zero-copy ring buffers, the
+                                    // previously attached ring slot may have been
+                                    // released and overwritten while hidden; the
+                                    // element kicks `cpu_frames` on show so the
+                                    // latest slot is freshly leased and pinned.
+                                    self.chrome_hidden(false);
+                                    let _ = self.queue.flush();
+                                }
+                                SurfaceMappingAction::None => {
+                                    if hidden {
+                                        self.chrome_hidden(true);
+                                    }
+                                }
                             }
                         }
                         Command::Chrome(scene) => self.set_chrome(scene),
@@ -1150,7 +1192,7 @@ mod wayland {
                                 ));
                                 continue;
                             }
-                            if self.hidden || self.placement.is_none() {
+                            if !self.mapping.can_present() {
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1308,6 +1350,7 @@ mod wayland {
                 }
                 layer.attached = None;
                 layer.surface.attach(None, 0, 0);
+                layer.viewport.set_destination(-1, -1);
                 layer.surface.commit();
             } else {
                 if layer.pending.is_none() {
@@ -1321,7 +1364,7 @@ mod wayland {
         /// the video is hidden or both buffers are still the compositor's
         /// (the next loop tries again).
         fn flush_chrome(&mut self) {
-            if self.hidden {
+            if !self.mapping.can_present() {
                 return;
             }
             let qh = self.queue.handle();
@@ -1465,8 +1508,8 @@ mod x11 {
     use x11rb::rust_connection::RustConnection;
 
     use super::{
-        Command, Doorbell, IDLE_POLL, NativeHandles, Placement, RELEASE_WAIT, RingMapping,
-        SETUP_WAIT, poll_readable, report, shutdown_socket,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, NativeHandles, Placement, RELEASE_WAIT,
+        RingMapping, SETUP_WAIT, SurfaceMappingAction, poll_readable, report, shutdown_socket,
     };
 
     /// Zero-copy MIT-SHM segment attached directly to the shared-memory ring's
@@ -1491,8 +1534,7 @@ mod x11 {
         placement: Option<Placement>,
         /// The child's size in device pixels.
         child_size: (u32, u32),
-        hidden: bool,
-        mapped: bool,
+        mapping: ChildSurfaceMapping,
         /// Per own frame: the sequence number of the put the server may
         /// still be reading it for. Cleared by its `ShmCompletion` or by the
         /// X error that refused the put; only a clear frame is written.
@@ -1597,8 +1639,7 @@ mod x11 {
                 segment: None,
                 placement: None,
                 child_size: (1, 1),
-                hidden: false,
-                mapped: false,
+                mapping: ChildSurfaceMapping::default(),
                 busy: Vec::new(),
             })
         }
@@ -1800,6 +1841,18 @@ mod x11 {
 
         fn place(&mut self, placement: Placement) -> Result<(), String> {
             self.placement = Some(placement);
+            let action = self.mapping.set_rect(placement.rect);
+            if !placement.rect.is_non_empty() {
+                if action == SurfaceMappingAction::Unmap {
+                    self.conn
+                        .unmap_window(self.child)
+                        .map_err(|error| format!("unmap_window: {error}"))?;
+                    self.conn
+                        .flush()
+                        .map_err(|error| format!("flush: {error}"))?;
+                }
+                return Ok(());
+            }
             let scale = placement.scale.max(1.0);
             let rect = placement.rect;
             let (x, y) = (
@@ -1822,11 +1875,10 @@ mod x11 {
                 .map_err(|error| format!("configure_window: {error}"))?;
             self.child_size = (w, h);
             self.apply_transform()?;
-            if !self.hidden && !self.mapped {
+            if action == SurfaceMappingAction::Map {
                 self.conn
                     .map_window(self.child)
                     .map_err(|error| format!("map_window: {error}"))?;
-                self.mapped = true;
             }
             self.conn
                 .flush()
@@ -1951,27 +2003,31 @@ mod x11 {
                                 eprintln!("[preview] x11 presenter: {error}");
                             }
                         }
-                        Command::Hidden(hidden) => {
-                            if self.hidden != hidden {
-                                self.hidden = hidden;
-                                let outcome = if hidden {
-                                    self.mapped = false;
-                                    self.conn.unmap_window(self.child).map(|_| ())
-                                } else if self.placement.is_some() {
-                                    self.mapped = true;
-                                    self.conn.map_window(self.child).map(|_| ())
-                                } else {
-                                    Ok(())
-                                };
-                                if let Err(error) = outcome.and_then(|_| self.conn.flush()) {
+                        Command::Hidden(hidden) => match self.mapping.set_hidden(hidden) {
+                            SurfaceMappingAction::Unmap => {
+                                if let Err(error) = self
+                                    .conn
+                                    .unmap_window(self.child)
+                                    .map(|_| ())
+                                    .and_then(|_| self.conn.flush())
+                                {
                                     eprintln!("[preview] x11 presenter: {error}");
                                 }
-                                if !hidden {
-                                    let _ = self.composite();
-                                    let _ = self.conn.flush();
-                                }
                             }
-                        }
+                            SurfaceMappingAction::Map => {
+                                if let Err(error) = self
+                                    .conn
+                                    .map_window(self.child)
+                                    .map(|_| ())
+                                    .and_then(|_| self.conn.flush())
+                                {
+                                    eprintln!("[preview] x11 presenter: {error}");
+                                }
+                                let _ = self.composite();
+                                let _ = self.conn.flush();
+                            }
+                            SurfaceMappingAction::None => {}
+                        },
                         Command::Present {
                             slot,
                             frame_id,
@@ -1989,7 +2045,7 @@ mod x11 {
                                 ));
                                 continue;
                             }
-                            if self.hidden || self.placement.is_none() {
+                            if !self.mapping.can_present() {
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,

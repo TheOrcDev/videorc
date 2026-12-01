@@ -865,10 +865,11 @@ fn main() -> Result<()> {
                 {
                     let first_run = first_run.clone();
                     let go_live = go_live.clone();
-                    preview.update(cx, |preview, _| {
+                    preview.update(cx, |preview, cx| {
                         preview.set_cover_probe(move |cx| {
                             first_run.read(cx).is_open() || go_live.read(cx).is_showing()
-                        })
+                        });
+                        preview.sync_cover_probe(cx);
                     });
                 }
                 // Windows: when the preview element didn't start, nothing
