@@ -1905,20 +1905,21 @@ fn coreaudio_u32_property(object_id: u32, selector: u32, scope: u32) -> Option<u
         mElement: kAudioObjectPropertyElementMain,
     };
     let mut value: u32 = 0;
-    let size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: `address`, `size`, and `value` live across the call, and the
-    // queried CoreAudio property writes one `UInt32` (frame count).
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `address`, `size`, and `value` live across the call, `ioDataSize`
+    // receives a mutable `u32` pointer, and the queried CoreAudio property
+    // writes one `UInt32` (frame count).
     let status = unsafe {
         AudioObjectGetPropertyData(
             object_id,
             NonNull::from(&address),
             0,
             std::ptr::null(),
-            NonNull::from(&size),
+            NonNull::from(&mut size),
             NonNull::from(&mut value).cast(),
         )
     };
-    (status == 0).then_some(value)
+    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value)
 }
 
 #[cfg(target_os = "macos")]
@@ -1966,7 +1967,7 @@ fn coreaudio_first_input_stream_latency_frames(device_id: u32) -> u32 {
                 .cast(),
         )
     };
-    if status != 0 {
+    if status != 0 || (size as usize) < elem_size {
         return 0;
     }
     streams
