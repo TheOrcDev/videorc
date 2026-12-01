@@ -20,6 +20,7 @@ import {
   personIsPresent,
   radioGroupLabels,
   renderSummary,
+  selectSwayWindow,
   shiftTabExpectation,
   waitForQuiet,
   withPreservedClipboard
@@ -718,4 +719,53 @@ test('withPreservedClipboard saves before and restores in finally even after an 
     body: async () => {}
   })
   assert.equal(wrote, false)
+})
+
+test('selectSwayWindow picks the main or secondary Videorc window by pid and role', () => {
+  const swayTree = {
+    nodes: [
+      {
+        pid: 999,
+        name: 'Other App',
+        rect: { x: 0, y: 0, width: 1920, height: 1080 }
+      },
+      {
+        pid: 1234,
+        name: 'Videorc - Studio',
+        rect: { x: 0, y: 0, width: 1280, height: 1080 }
+      }
+    ],
+    floating_nodes: [
+      {
+        pid: 1234,
+        name: 'Notes',
+        rect: { x: 1300, y: 40, width: 420, height: 560 }
+      },
+      {
+        pid: 1234,
+        name: 'Stream Manager',
+        rect: { x: 1280, y: 0, width: 640, height: 1080 }
+      }
+    ]
+  }
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234 })?.rect, {
+    x: 0,
+    y: 0,
+    width: 1280,
+    height: 1080
+  })
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234, role: 'notes' })?.rect, {
+    x: 1300,
+    y: 40,
+    width: 420,
+    height: 560
+  })
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234, role: 'comments' })?.rect, {
+    x: 1280,
+    y: 0,
+    width: 640,
+    height: 1080
+  })
+  assert.equal(selectSwayWindow(swayTree, { pid: 5555 }), null)
+  assert.equal(selectSwayWindow(null, { pid: 1234 }), null)
 })

@@ -19,8 +19,8 @@ const NOTES_DEFAULT_BOUNDS = { x: 140, y: 120, width: 640, height: 420 }
 
 const OPEN_NOTES_FOR_SHOT = [
   { cmd: ['notes-window-open'], wait: 400 },
-  { cmd: ['notes-window-set-capture-protection', { enabled: false }], wait: 250 },
-  { cmd: ['notes-window-set-bounds', NOTES_DEFAULT_BOUNDS], wait: 300 }
+  { cmd: ['notes-window-set-capture-protection', { enabled: false }], optional: true, wait: 250 },
+  { cmd: ['notes-window-set-bounds', NOTES_DEFAULT_BOUNDS], optional: true, wait: 300 }
 ]
 
 const RESTORE_AND_CLOSE_NOTES = [
@@ -165,7 +165,11 @@ export const SCENARIOS = [
         cmd: ['notes-window-save-document', { text: 'Flush on close proof line', fontScale: 'sm' }],
         wait: 250
       },
-      { cmd: ['notes-window-set-capture-protection', { enabled: true }], wait: 200 },
+      {
+        cmd: ['notes-window-set-capture-protection', { enabled: true }],
+        optional: true,
+        wait: 200
+      },
       { cmd: ['notes-window-close'], wait: 350 },
       {
         cmd: ['notes-window-parity-seed', { expectFlushedText: 'Flush on close proof line' }],

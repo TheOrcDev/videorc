@@ -54,6 +54,7 @@ import {
   renderSummary,
   runCommandStep,
   runWithCleanup,
+  selectSwayWindow,
   shiftTabExpectation,
   stopName,
   waitForQuiet,
@@ -464,6 +465,20 @@ try {
             `${name}: screencapture could not capture the window; using the app's own capture-page`
           )
         }
+      }
+    }
+    if (process.platform === 'linux' && process.env.SWAYSOCK) {
+      const swayTree = JSON.parse(
+        execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+      )
+      const target = selectSwayWindow(swayTree, { pid: app.process.pid, role: currentWindow })
+      if (target) {
+        const { x, y, width, height } = target.rect
+        const geom = `${x},${y} ${width}x${height}`
+        execFileSync('grim', ['-g', geom, file], { stdio: 'ignore' })
+        await sleep(250)
+        execFileSync('grim', ['-g', geom, file], { stdio: 'ignore' })
+        return
       }
     }
     const shot = await ui.capture(name, currentWindow ? { window: currentWindow } : {})
