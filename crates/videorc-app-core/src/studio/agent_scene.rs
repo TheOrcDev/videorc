@@ -104,9 +104,9 @@ pub struct OverlapEntry {
 
 fn overlay_item_label(item: &str) -> &'static str {
     match item {
-        "highlight" => "Highlighted message",
+        "highlight" => "Highlight",
         "captions" => "Captions",
-        "buddy" => "Sidekick",
+        "buddy" => "Avatar",
         _ => "Chat",
     }
 }
@@ -1373,4 +1373,17 @@ fn default_overlay_layout_json() -> Value {
         "buddy": entry("buddy", true, true),
         "chat": entry("chat", false, false),
     })
+}
+
+#[cfg(test)]
+mod overlay_label_tests {
+    use super::overlay_item_label;
+
+    #[test]
+    fn overlay_item_labels_match_electron() {
+        assert_eq!(overlay_item_label("highlight"), "Highlight");
+        assert_eq!(overlay_item_label("captions"), "Captions");
+        assert_eq!(overlay_item_label("buddy"), "Avatar");
+        assert_eq!(overlay_item_label("chat"), "Chat");
+    }
 }
