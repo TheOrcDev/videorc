@@ -65,3 +65,16 @@ VAAPI/PipeWire stall):
 - `coldStartClickToRecordingMs`: `1500` (headroom over `425-718 ms` cold max)
 - `stopClickToIdleP95Ms`: `600` (headroom over `331-350 ms` cool VAAPI flush p95; fails `>= 1 s` teardown/flush stalls)
 - `finalizationIdleToFinalizedP95Ms`: `5000` (shared across macOS, Windows, and Linux; headroom over `738-1140 ms` p95)
+
+## Post-fix verification (`#2774`, `aba9d14cb`, 2026-12-01)
+
+Verified live on `ogre` in the isolated headless Sway (`HEADLESS-1`
+1920x1080@60) + Xwayland (`:1`) lab with `VIDEORC_APP=gpui` and
+`h264_vaapi -compression_level 7` on `/dev/dri/renderD128` (`i915` iHD):
+
+| Gate | Session | Result | Key measurements |
+| --- | --- | --- | --- |
+| `pnpm smoke:record-latency:gate` (`--enforce`) | Wayland | **PASS** (44s) | cold `552 ms`, warm start p50 `394 ms` / p95 `457 ms`, stop p50 `319 ms` / p95 `325 ms`, finalization p95 `689 ms`, 5/5 armed in place |
+| `pnpm smoke:record-latency:gate` (`--enforce`) | X11 | **PASS** (44s) | cold `451 ms`, warm start p50 `363 ms` / p95 `423 ms`, stop p50 `319 ms` / p95 `321 ms`, finalization p95 `752 ms`, 5/5 armed in place |
+| `pnpm smoke:recording-matrix` | Wayland | **PASS 18/18** (288s) | `4K60` PASS on encoder bridge (`7.15 s`, `60 fps`, `level 5.2`, `bt709/tv`, tail `18 ms`, VAAPI speed `0.555x` vs `0.171x` prior, `renderFps 59.9`); `1080p60:hard` & `4K30:hard` PASS |
+| `pnpm smoke:recording-matrix` | X11 | **PASS 18/18** (305s) | `4K60` PASS on encoder bridge (`7.58 s`, `60 fps`, `level 5.2`, `bt709/tv`, tail `12 ms`, VAAPI speed `0.550x`, `renderFps 60.1`); `1080p60:hard` & `4K30:hard` PASS |
