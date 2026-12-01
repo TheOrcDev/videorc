@@ -574,7 +574,6 @@ fn main() -> Result<()> {
     // The main window's frame, saved in the data directory.
     let stream_manager_frame = StreamManagerFrame::new(&paths.user_data_dir, logger.clone());
     let notes_frame = NotesFrame::new(&paths.user_data_dir, logger.clone());
-    #[cfg(target_os = "macos")]
     let preview_frame = preview::frame::PreviewFrame::new(&paths.user_data_dir, logger.clone());
     let captions_frame =
         screens::captions::reader::CaptionsFrame::new(&paths.user_data_dir, logger.clone());
@@ -855,7 +854,6 @@ fn main() -> Result<()> {
                     window,
                     cx,
                 );
-                #[cfg(target_os = "macos")]
                 preview.update(cx, |preview, _| {
                     preview.remember_window(preview_frame.clone())
                 });
@@ -1213,7 +1211,6 @@ fn main() -> Result<()> {
         // P1549: a Preview left floating floats again once the workspace
         // shows (Electron's `restorePreviewWindowOnLaunch`, held while
         // first-run setup fills the window).
-        #[cfg(target_os = "macos")]
         if let Some(preview) = preview_slot.borrow().clone() {
             if first_run.read(cx).is_open() {
                 let pending = std::cell::Cell::new(true);

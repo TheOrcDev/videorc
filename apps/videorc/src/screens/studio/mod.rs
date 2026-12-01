@@ -368,11 +368,7 @@ impl StudioPage {
 /// mode it opens in again.
 fn stage_view(preview: &Preview) -> PreviewStageView {
     let reopens_floating = preview.reopens_floating();
-    // Keep on top is the macOS Preview window's (its saved frame).
-    #[cfg(target_os = "macos")]
     let always_on_top = preview.keep_on_top();
-    #[cfg(not(target_os = "macos"))]
-    let always_on_top = false;
     let open = !preview.is_closed();
     let floating = if open {
         preview.mode() == WindowMode::Floating

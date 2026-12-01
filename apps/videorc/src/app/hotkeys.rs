@@ -1,9 +1,10 @@
-//! Global shortcuts (plan 260 S2.6a, part 2): the core's gate
+//! Global shortcuts (plan 260 S2.6a, part 2; S2.6c): the core's gate
 //! (`desktop::global_shortcuts::GlobalShortcutGate`, Electron's
 //! `global-shortcut-lifecycle.ts`) over the `global-hotkey` crate (Carbon
 //! `RegisterEventHotKey` on macOS, which needs no Accessibility permission;
-//! `RegisterHotKey` on Windows; X11 on Linux; Wayland has none, and says
-//! so).
+//! `RegisterHotKey` on Windows; X11 on Linux), and on Linux Wayland over the
+//! xdg-desktop-portal `GlobalShortcuts` interface
+//! (`platform::linux::shortcuts::PortalShortcutsHandle`).
 //!
 //! Only an action the app can run registers ([`ShortcutActions`]): a global
 //! key is never taken from every app for nothing. Each key goes to the OS
@@ -24,10 +25,16 @@ use gpui::App;
 use videorc_app_core::Logger;
 use videorc_app_core::desktop::accelerator::normalize_accelerator;
 use videorc_app_core::desktop::global_shortcuts::{
-    GlobalShortcutGate, GlobalShortcutsConfig, REGISTRATION_BROKE_DESCRIPTION,
-    REGISTRATION_BROKE_TITLE, RegistrationNotice, ShortcutRegistry, global_shortcut_entries,
-    global_shortcut_label, registration_notice, unavailable_reason,
+    GlobalShortcutGate, GlobalShortcutsConfig, GlobalShortcutsResult,
+    REGISTRATION_BROKE_DESCRIPTION, REGISTRATION_BROKE_TITLE, RegistrationNotice, ShortcutRegistry,
+    global_shortcut_entries, global_shortcut_label, registration_notice, unavailable_reason,
 };
+#[cfg(target_os = "linux")]
+use videorc_app_core::desktop::linux::portal_shortcuts::PORTAL_FAILED_REASON;
+use videorc_app_core::desktop::linux::portal_shortcuts::{PortalShortcut, PortalShortcutsResult};
+
+#[cfg(target_os = "linux")]
+use crate::platform::linux::shortcuts::PortalShortcutsHandle;
 
 /// `SHORTCUT_RECORDER_IDLE_MS`: an armed recorder with no disarm hands the
 /// keys back after this long.
@@ -229,11 +236,84 @@ impl ShortcutRegistry for HotkeyRegistry {
     }
 }
 
+/// Which global-shortcut backend owns registrations for this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutBackendKind {
+    /// Carbon on macOS, RegisterHotKey on Windows, X11 on Linux.
+    GlobalHotkey,
+    /// Linux Wayland: xdg-desktop-portal `GlobalShortcuts`.
+    WaylandPortal,
+}
+
+fn shortcut_backend_kind(is_linux: bool, wayland: bool) -> ShortcutBackendKind {
+    if is_linux && wayland {
+        ShortcutBackendKind::WaylandPortal
+    } else {
+        ShortcutBackendKind::GlobalHotkey
+    }
+}
+
+/// Converts the requested `(action, accelerator)` pairs into portal bind
+/// entries, skipping unassigned/blank actions so an empty config does not open
+/// a bind dialog while still letting the portal probe version support.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn to_portal_shortcuts(requested: &[(String, Option<String>)]) -> Vec<PortalShortcut> {
+    requested
+        .iter()
+        .filter_map(|(action, value)| {
+            let accelerator = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())?
+                .to_string();
+            Some(PortalShortcut {
+                id: action.clone(),
+                description: global_shortcut_label(action),
+                accelerator: Some(accelerator),
+            })
+        })
+        .collect()
+}
+
+/// Maps the portal client's binding outcome onto the cross-platform
+/// [`GlobalShortcutsResult`] shape consumed by Settings and the bell hub.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn portal_result_to_global(result: PortalShortcutsResult, deferred: bool) -> GlobalShortcutsResult {
+    GlobalShortcutsResult {
+        registered: result.registered,
+        deferred,
+        unavailable: result.unavailable,
+    }
+}
+
+fn publish_registration_notice(
+    config: &GlobalShortcutsConfig,
+    result: &GlobalShortcutsResult,
+    logger: &Logger,
+    notices: &tokio::sync::mpsc::UnboundedSender<RegistrationNotice>,
+) {
+    if let Some(notice) = registration_notice(config, result) {
+        if let RegistrationNotice::Problem { title, description } = &notice {
+            logger.warn(format!("[shortcuts] {title}: {description}"));
+        }
+        // No reader (a smoke without the hub) is not an error.
+        let _ = notices.send(notice);
+    }
+}
+
 struct State {
     gate: Option<GlobalShortcutGate<HotkeyRegistry>>,
+    #[cfg(target_os = "linux")]
+    portal: Option<PortalShortcutsHandle>,
+    #[cfg(target_os = "linux")]
+    portal_requested: Vec<PortalShortcut>,
+    #[cfg(target_os = "linux")]
+    portal_dirty: bool,
+    #[cfg(target_os = "linux")]
+    portal_unavailable: Option<String>,
     actions: Rc<dyn ShortcutActions>,
     armed_at: Option<Instant>,
-    result: videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult,
+    result: GlobalShortcutsResult,
     logger: Logger,
     last_config: GlobalShortcutsConfig,
     /// What goes behind the bell after each apply (plan 250, P1536): the
@@ -256,26 +336,53 @@ impl Hotkeys {
     /// Creates the OS registry and reads the key presses on the main thread.
     pub fn install(cx: &mut App, actions: Rc<dyn ShortcutActions>, logger: Logger) -> Self {
         let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let unavailable =
-            unavailable_reason(cfg!(target_os = "linux"), wayland).map(str::to_string);
-        let gate = match GlobalHotKeyManager::new() {
-            Ok(manager) => Some(GlobalShortcutGate::new(
-                HotkeyRegistry {
-                    manager,
-                    active: BTreeMap::new(),
-                    logger: logger.clone(),
-                },
-                unavailable,
-            )),
-            Err(error) => {
-                logger.warn(format!("[shortcuts] no global shortcuts here: {error}"));
-                None
+        let backend = shortcut_backend_kind(cfg!(target_os = "linux"), wayland);
+        #[cfg(target_os = "linux")]
+        let (portal, portal_unavailable) = if backend == ShortcutBackendKind::WaylandPortal {
+            match crate::platform::linux::platform().portal_shortcuts() {
+                Ok(handle) => (Some(handle), None),
+                Err(error) => {
+                    logger.warn(format!(
+                        "[shortcuts] GlobalShortcuts portal didn't start: {error}"
+                    ));
+                    (None, Some(PORTAL_FAILED_REASON.to_string()))
+                }
             }
+        } else {
+            (None, None)
+        };
+        let gate = if backend == ShortcutBackendKind::GlobalHotkey {
+            let unavailable =
+                unavailable_reason(cfg!(target_os = "linux"), false).map(str::to_string);
+            match GlobalHotKeyManager::new() {
+                Ok(manager) => Some(GlobalShortcutGate::new(
+                    HotkeyRegistry {
+                        manager,
+                        active: BTreeMap::new(),
+                        logger: logger.clone(),
+                    },
+                    unavailable,
+                )),
+                Err(error) => {
+                    logger.warn(format!("[shortcuts] no global shortcuts here: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
         };
         let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
         let hotkeys = Self {
             state: Rc::new(RefCell::new(State {
                 gate,
+                #[cfg(target_os = "linux")]
+                portal,
+                #[cfg(target_os = "linux")]
+                portal_requested: Vec::new(),
+                #[cfg(target_os = "linux")]
+                portal_dirty: false,
+                #[cfg(target_os = "linux")]
+                portal_unavailable,
                 actions,
                 armed_at: None,
                 result: Default::default(),
@@ -294,6 +401,8 @@ impl Hotkeys {
                         pump.fire(event.id);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                pump.poll_portal();
                 pump.disarm_if_idle();
             }
         })
@@ -326,6 +435,45 @@ impl Hotkeys {
                 ));
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            let shortcuts = to_portal_shortcuts(&requested);
+            let State {
+                portal,
+                portal_requested,
+                portal_dirty,
+                portal_unavailable,
+                armed_at,
+                result: last_result,
+                logger,
+                notices,
+                ..
+            } = &mut *state;
+            if let Some(portal) = portal.as_ref() {
+                *portal_requested = shortcuts.clone();
+                if armed_at.is_some() {
+                    *portal_dirty = true;
+                    *last_result = GlobalShortcutsResult {
+                        deferred: true,
+                        ..GlobalShortcutsResult::default()
+                    };
+                } else {
+                    *portal_dirty = false;
+                    portal.apply(shortcuts);
+                }
+                return;
+            }
+            if let Some(reason) = portal_unavailable.clone() {
+                let result = GlobalShortcutsResult {
+                    registered: shortcuts.into_iter().map(|s| (s.id, false)).collect(),
+                    deferred: armed_at.is_some(),
+                    unavailable: Some(reason),
+                };
+                *last_result = result.clone();
+                publish_registration_notice(config, &result, logger, notices);
+                return;
+            }
+        }
         let State {
             gate,
             logger,
@@ -345,13 +493,7 @@ impl Hotkeys {
         };
         let result = gate.apply(requested);
         *last_result = result.clone();
-        if let Some(notice) = registration_notice(config, &result) {
-            if let RegistrationNotice::Problem { title, description } = &notice {
-                logger.warn(format!("[shortcuts] {title}: {description}"));
-            }
-            // No reader (a smoke without the hub) is not an error.
-            let _ = notices.send(notice);
-        }
+        publish_registration_notice(config, &result, logger, notices);
     }
 
     /// The Settings recorder armed (`true`) or disarmed: while armed every
@@ -360,6 +502,29 @@ impl Hotkeys {
     #[allow(dead_code)]
     pub fn set_recorder_armed(&self, armed: bool) {
         let mut state = self.state.borrow_mut();
+        #[cfg(target_os = "linux")]
+        if state.portal.is_some() || state.portal_unavailable.is_some() {
+            let State {
+                portal,
+                portal_requested,
+                portal_dirty,
+                armed_at,
+                result,
+                ..
+            } = &mut *state;
+            if armed {
+                if armed_at.is_none() {
+                    *armed_at = Some(Instant::now());
+                }
+            } else if armed_at.take().is_some() {
+                let dirty = std::mem::take(portal_dirty);
+                result.deferred = false;
+                if dirty && let Some(portal) = portal.as_ref() {
+                    portal.apply(portal_requested.clone());
+                }
+            }
+            return;
+        }
         let State {
             gate,
             armed_at,
@@ -380,13 +545,18 @@ impl Hotkeys {
             *armed_at = None;
             if let Some(result) = result {
                 *last_result = result.clone();
-                if let Some(notice) = registration_notice(last_config, &result) {
-                    if let RegistrationNotice::Problem { title, description } = &notice {
-                        logger.warn(format!("[shortcuts] {title}: {description}"));
-                    }
-                    let _ = notices.send(notice);
-                }
+                publish_registration_notice(last_config, &result, logger, notices);
             }
+        }
+    }
+
+    /// Re-asks the Wayland GlobalShortcuts portal to bind the current list
+    /// (for example after a cancelled bind dialog or a closed portal session).
+    #[allow(dead_code)]
+    pub fn retry_portal(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(portal) = self.state.borrow().portal.as_ref() {
+            portal.retry();
         }
     }
 
@@ -416,9 +586,7 @@ impl Hotkeys {
         self.disarm_if_idle();
     }
 
-    pub fn registration(
-        &self,
-    ) -> videorc_app_core::desktop::global_shortcuts::GlobalShortcutsResult {
+    pub fn registration(&self) -> GlobalShortcutsResult {
         self.state.borrow().result.clone()
     }
 
@@ -433,10 +601,59 @@ impl Hotkeys {
         true
     }
 
-    /// At quit: every key goes back to the OS.
+    /// At quit: every key goes back to the OS (and any Wayland portal session
+    /// closes cleanly).
     pub fn release_all(&self) {
-        if let Some(gate) = self.state.borrow_mut().gate.as_mut() {
+        let mut state = self.state.borrow_mut();
+        if let Some(gate) = state.gate.as_mut() {
             gate.release_all();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            state.portal.take();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_portal(&self) {
+        let (results, actions, armed) = {
+            let state = self.state.borrow();
+            let Some(portal) = state.portal.as_ref() else {
+                return;
+            };
+            let mut results = Vec::new();
+            while let Ok(result) = portal.results.try_recv() {
+                results.push(result);
+            }
+            let mut actions = Vec::new();
+            while let Ok(action) = portal.actions.try_recv() {
+                actions.push(action);
+            }
+            (results, actions, state.armed_at.is_some())
+        };
+        if !results.is_empty() {
+            let mut state = self.state.borrow_mut();
+            let State {
+                armed_at,
+                result: last_result,
+                last_config,
+                logger,
+                notices,
+                ..
+            } = &mut *state;
+            for portal_result in results {
+                let mapped = portal_result_to_global(portal_result, armed_at.is_some());
+                *last_result = mapped.clone();
+                publish_registration_notice(last_config, &mapped, logger, notices);
+            }
+        }
+        // Run outside the borrow: an action may change the keys. While the
+        // recorder is armed, portal activations are suppressed so recording a
+        // key never triggers the old action.
+        if !armed {
+            for action in actions {
+                self.run_action(&action);
+            }
         }
     }
 
@@ -472,7 +689,16 @@ impl Hotkeys {
 
 #[cfg(test)]
 mod tests {
-    use super::to_hotkey;
+    use std::collections::BTreeMap;
+
+    use videorc_app_core::desktop::linux::portal_shortcuts::{
+        PORTAL_MISSING_REASON, PortalShortcutsResult,
+    };
+
+    use super::{
+        ShortcutBackendKind, portal_result_to_global, shortcut_backend_kind, to_hotkey,
+        to_portal_shortcuts,
+    };
 
     #[test]
     fn electron_spellings_reach_the_os_registry() {
@@ -481,5 +707,78 @@ mod tests {
         assert!(to_hotkey("F13").is_ok());
         assert!(to_hotkey("Ctrl+numsub").is_ok());
         assert!(to_hotkey("Ctrl+Plus").is_err());
+    }
+
+    #[test]
+    fn wayland_on_linux_picks_portal_while_x11_macos_and_windows_keep_global_hotkey() {
+        assert_eq!(
+            shortcut_backend_kind(true, true),
+            ShortcutBackendKind::WaylandPortal
+        );
+        assert_eq!(
+            shortcut_backend_kind(true, false),
+            ShortcutBackendKind::GlobalHotkey
+        );
+        assert_eq!(
+            shortcut_backend_kind(false, false),
+            ShortcutBackendKind::GlobalHotkey
+        );
+        assert_eq!(
+            shortcut_backend_kind(false, true),
+            ShortcutBackendKind::GlobalHotkey
+        );
+    }
+
+    #[test]
+    fn portal_shortcuts_conversion_skips_blank_keys_and_preserves_labels() {
+        let requested = vec![
+            ("record-toggle".to_string(), Some("Ctrl+Alt+R".to_string())),
+            ("mic-toggle".to_string(), Some("   ".to_string())),
+            ("stream-toggle".to_string(), None),
+            (
+                "screen-hide-toggle".to_string(),
+                Some("  Ctrl+Alt+H ".to_string()),
+            ),
+        ];
+        let converted = to_portal_shortcuts(&requested);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].id, "record-toggle");
+        assert_eq!(converted[0].description, "Record / stop recording");
+        assert_eq!(converted[0].accelerator.as_deref(), Some("Ctrl+Alt+R"));
+        assert_eq!(converted[1].id, "screen-hide-toggle");
+        assert_eq!(converted[1].description, "Hide screen");
+        assert_eq!(converted[1].accelerator.as_deref(), Some("Ctrl+Alt+H"));
+    }
+
+    #[test]
+    fn portal_result_maps_registered_unavailable_and_deferred_to_global_result() {
+        let bound = PortalShortcutsResult {
+            registered: BTreeMap::from([
+                ("record-toggle".into(), true),
+                ("mic-toggle".into(), false),
+            ]),
+            triggers: BTreeMap::from([("record-toggle".into(), "CTRL+ALT+r".into())]),
+            unavailable: None,
+            cancelled: false,
+        };
+        let mapped = portal_result_to_global(bound, false);
+        assert_eq!(mapped.registered.get("record-toggle"), Some(&true));
+        assert_eq!(mapped.registered.get("mic-toggle"), Some(&false));
+        assert!(!mapped.deferred);
+        assert_eq!(mapped.unavailable, None);
+
+        let missing = PortalShortcutsResult {
+            registered: BTreeMap::from([("record-toggle".into(), false)]),
+            triggers: BTreeMap::new(),
+            unavailable: Some(PORTAL_MISSING_REASON.into()),
+            cancelled: false,
+        };
+        let mapped_missing = portal_result_to_global(missing, true);
+        assert_eq!(mapped_missing.registered.get("record-toggle"), Some(&false));
+        assert!(mapped_missing.deferred);
+        assert_eq!(
+            mapped_missing.unavailable.as_deref(),
+            Some(PORTAL_MISSING_REASON)
+        );
     }
 }
