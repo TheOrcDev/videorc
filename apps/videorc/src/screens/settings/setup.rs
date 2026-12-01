@@ -122,7 +122,7 @@ impl SettingsScreen {
                 div().child("How you'll look in recordings and livestreams. Change it any time on the Scene page.").child(choices).into_any_element()
             }
             f::Step::Sound => {
-                let mut picker = Select::new("setup-microphone").option("", "Off").disabled(locked || snapshot.source_reasons[2].is_some()).value(snapshot.settings.capture.sources.microphone_id.clone().map(SharedString::from));
+                let mut picker = Select::new("setup-microphone").accessibility_label("Microphone").option("", "Off").disabled(locked || snapshot.source_reasons[2].is_some()).value(snapshot.settings.capture.sources.microphone_id.clone().map(SharedString::from));
                 for device in &snapshot.sources.devices.devices {
                     if device.kind == videorc_app_core::protocol::DeviceKind::Microphone { picker = picker.option(device.id.clone(), device.name.clone()); }
                 }

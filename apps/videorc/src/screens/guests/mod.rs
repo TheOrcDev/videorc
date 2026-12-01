@@ -849,6 +849,7 @@ impl Render for GuestsPanel {
                         .description(guests::DOOR_SWITCH_DESCRIPTION)
                         .child(
                             Switch::new("guests-door-switch")
+                                .accessibility_label(guests::DOOR_SWITCH_LABEL)
                                 .checked(room.as_ref().is_some_and(|r| r.door_open))
                                 .disabled(disabled || !room_open)
                                 .on_change({

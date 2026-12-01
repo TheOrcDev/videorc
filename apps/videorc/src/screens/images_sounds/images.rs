@@ -1504,8 +1504,10 @@ impl Render for ImagesPanel {
         let bg_importing = self.background_importing;
         let bg_import_btn = |id: &'static str| {
             let entity = entity.clone();
+            let label = assets::background_import_label(bg_importing);
             Button::new(id)
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(label)
                 .disabled(offline || bg_importing)
                 .child(if bg_importing {
                     Spinner::new(SharedString::from(format!("{id}-spinner")))
@@ -1514,7 +1516,7 @@ impl Render for ImagesPanel {
                 } else {
                     icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                 })
-                .child(assets::background_import_label(bg_importing))
+                .child(label)
                 .on_click(move |_, window, cx| {
                     entity.update(cx, |panel, cx| panel.import_background(None, window, cx));
                 })
@@ -2070,8 +2072,10 @@ impl Render for ImagesPanel {
             .last(true)
             .action({
                 let entity = entity.clone();
+                let label = assets::takeover_import_label(false, self.takeover_importing);
                 Button::new("takeover-import")
                     .variant(ButtonVariant::Outline)
+                    .accessibility_label(label)
                     .child(if self.takeover_importing {
                         Spinner::new("takeover-import-spinner")
                             .size(16.)
@@ -2079,10 +2083,7 @@ impl Render for ImagesPanel {
                     } else {
                         icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                     })
-                    .child(assets::takeover_import_label(
-                        false,
-                        self.takeover_importing,
-                    ))
+                    .child(label)
                     .disabled(offline || self.takeover_importing || session_lock)
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |panel, cx| panel.import_takeovers(cx));
