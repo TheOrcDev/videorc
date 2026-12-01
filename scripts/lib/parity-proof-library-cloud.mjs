@@ -725,7 +725,7 @@ export const ROWS = [
     title: 'Player error "Show in Finder"',
     kind: 'control',
     states: ['library-player-error'],
-    label: '^Show in Finder$',
+    label: '^Show in (Finder|Explorer|folder)$',
     role: 'button'
   },
   {
@@ -956,7 +956,7 @@ export const ROWS = [
     title: 'Menu "Show in Finder"',
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
-    label: '^Show in Finder$',
+    label: '^Show in (Finder|Explorer|folder)$',
     role: 'menu-item'
   },
   {

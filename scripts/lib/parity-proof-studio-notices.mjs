@@ -154,7 +154,7 @@ export const ROWS = [
     kind: 'control',
     states: ['studio-runtime-failed'],
     id: 'session-runtime-reveal',
-    label: '^Show in Finder$',
+    label: '^Show in (Finder|Explorer|folder)$',
     role: 'button'
   },
   {

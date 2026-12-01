@@ -346,7 +346,7 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-on-stream-capture-status'],
     id: 'scene-hide-screen-shortcut',
-    label: '^⌃⌥H$',
+    label: '^(⌃⌥H|CtrlAltH|Ctrl\\+Alt\\+H)$',
     role: null
   },
   {

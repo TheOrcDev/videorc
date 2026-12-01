@@ -63,6 +63,55 @@ export function isInside(child, parent) {
   return path === '' || (!path.startsWith('..') && !isAbsolute(path))
 }
 
+const SWAY_WINDOW_TITLE = Object.freeze({
+  notes: /\bnotes\b/i,
+  comments: /stream manager|comments/i,
+  'stream-manager': /stream manager|comments/i,
+  captions: /\bcaptions\b/i,
+  preview: /\bpreview\b/i
+})
+
+/**
+ * Picks the Sway window belonging to `pid` for `role` (`null`/`'main'` for the main window, or a secondary window
+ * role like `'notes'`, `'comments'`, `'captions'`, `'preview'`). Returns `{ name, focused, rect }` or `null`.
+ */
+export function selectSwayWindow(tree, { pid, role = null } = {}) {
+  if (!tree || typeof tree !== 'object' || !Number.isFinite(pid)) return null
+  const windows = []
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (node.pid === pid && node.rect && node.rect.width > 0 && node.rect.height > 0) {
+      windows.push({
+        name: String(node.name ?? ''),
+        focused: node.focused === true,
+        rect: {
+          x: node.rect.x,
+          y: node.rect.y,
+          width: node.rect.width,
+          height: node.rect.height
+        }
+      })
+    }
+    for (const child of node.nodes ?? []) walk(child)
+    for (const child of node.floating_nodes ?? []) walk(child)
+  }
+  walk(tree)
+  if (windows.length === 0) return null
+  const byAreaDesc = (a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height
+  if (role && role !== 'main') {
+    const pattern = SWAY_WINDOW_TITLE[role]
+    if (pattern) {
+      const titled = windows.filter((win) => pattern.test(win.name))
+      if (titled.length > 0) return titled.sort(byAreaDesc)[0]
+    }
+    const nonMain = windows.filter((win) => !/^videorc\b/i.test(win.name))
+    if (nonMain.length > 0) return nonMain.sort(byAreaDesc)[0]
+  }
+  const mainNamed = windows.filter((win) => /\bvideorc\b/i.test(win.name))
+  if (mainNamed.length > 0) return mainNamed.sort(byAreaDesc)[0]
+  return windows.sort(byAreaDesc)[0]
+}
+
 // -- The quiet-Mac guard ---------------------------------------------------------------------------------------
 
 /** Seconds since the last keyboard or mouse event from `ioreg -c IOHIDSystem` output, or null when unreadable. */
