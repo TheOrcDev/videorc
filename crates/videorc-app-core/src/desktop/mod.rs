@@ -15,7 +15,6 @@ pub mod deep_link;
 pub mod exit_guard;
 pub mod global_shortcuts;
 pub mod grant_watch;
-#[cfg(target_os = "linux")]
 pub mod linux;
 pub mod menu;
 pub mod permission_restart;

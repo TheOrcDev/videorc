@@ -360,9 +360,13 @@ async function runStill(ws, smoke, { settings, packId, frames }) {
   const label = 'still'
   const directory = join(outputDirectory, label)
   mkdirSync(directory, { recursive: true })
+  // Start awake with sleep disabled so a slow ffmpeg decode in runLively
+  // cannot leave last_activity > SLEEP_AFTER_SECONDS old and put the pet to
+  // sleep before runStill's baseline neutral frames record; re-arm the sleep
+  // timer right after the wave stamps fresh activity.
   await wear(ws, settings, packId, {
     intensity: 0,
-    sleepAfterSeconds: SLEEP_AFTER_SECONDS,
+    sleepAfterSeconds: 0,
     breathing: true
   })
   let sessionActive = false
@@ -373,6 +377,11 @@ async function runStill(ws, smoke, { settings, packId, frames }) {
     await sleep(1500)
     await request(ws, timeoutMs, 'cohost.pet.react', { reaction: 'wave' })
     const reactedAt = (Date.now() - startedAt) / 1000
+    await wear(ws, settings, packId, {
+      intensity: 0,
+      sleepAfterSeconds: SLEEP_AFTER_SECONDS,
+      breathing: true
+    })
     await sleepUntil(startedAt + (reactedAt + SLEEP_AFTER_SECONDS + 4) * 1000)
     const stopped = await request(ws, timeoutMs, 'session.stop', {})
     sessionActive = false

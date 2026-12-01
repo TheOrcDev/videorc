@@ -47,6 +47,7 @@ use videorc_preview::lifecycle::WindowMode;
 use videorc_preview::linux::Stacking;
 use videorc_protocol::PreviewSurfaceSource;
 
+use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
 use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, words_card};
 
 /// Where the child is.
@@ -128,6 +129,7 @@ fn failed(logger: Logger) -> Preview {
         docked_shown: true,
         logger,
         native: None,
+        frame: None,
         closed: false,
         closed_from: WindowMode::Docked,
         studio: None,
@@ -269,6 +271,7 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
                 opening: false,
                 cover: Cover::default(),
             }),
+            frame: None,
             closed: false,
             closed_from: WindowMode::Docked,
             studio: Some(words_studio),
@@ -564,6 +567,9 @@ impl Preview {
         {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
+        if let Some(frame) = &self.frame {
+            frame.docked();
+        }
         cx.notify();
     }
 
@@ -578,13 +584,16 @@ impl Preview {
         self.closed_from = WindowMode::Floating;
         self.closed = true;
         self.apply_linux_visibility();
+        if let Some(frame) = &self.frame {
+            frame.closed();
+        }
         self.logger
             .log(Level::Info, "[preview] the Preview is closed");
         cx.notify();
     }
 
     /// The child is due in the Studio slot at its next layout.
-    fn return_to_dock_linux(&mut self) {
+    pub(super) fn return_to_dock_linux(&mut self) {
         if self.mode == WindowMode::Docked {
             return;
         }
@@ -621,6 +630,9 @@ impl Preview {
     pub(super) fn stop_linux(&mut self, cx: &mut Context<Self>) {
         if let Some(mut native) = self.native.take() {
             if let Some(handle) = native.floating.take() {
+                if let Some(frame) = &self.frame {
+                    frame.quitting();
+                }
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             native.element.stop();
@@ -632,11 +644,18 @@ impl Preview {
 /// Opens the floating Preview window, outside any update of the Preview
 /// entity (see [`Preview::float_linux`]), and hands it to the Preview.
 fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
+    let frame = preview
+        .upgrade()
+        .and_then(|preview| preview.read(cx).frame.clone());
+    let bounds = frame
+        .as_ref()
+        .map(|frame| frame.opening(cx))
+        .unwrap_or_else(|| Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx));
     let builder = preview.clone();
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Preview".into()),
                 ..Default::default()
@@ -645,7 +664,7 @@ fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
             app_id: Some(crate::APP_ID.into()),
             ..Default::default()
         },
-        move |window, cx| FloatingPreview::build(builder, window, cx),
+        move |window, cx| FloatingPreview::build(builder, frame, window, cx),
     );
     let window = opened.as_ref().ok().copied();
     if preview
@@ -667,7 +686,15 @@ pub(super) struct FloatingPreview {
 }
 
 impl FloatingPreview {
-    fn build(preview: WeakEntity<Preview>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+    fn build(
+        preview: WeakEntity<Preview>,
+        frame: Option<PreviewFrame>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        if frame.as_ref().is_some_and(PreviewFrame::always_on_top) {
+            let _ = crate::platform::current().set_keep_on_top(window, true);
+        }
         let closing = preview.clone();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = closing.update(cx, |preview, cx| preview.floating_closed_linux(cx));
@@ -676,6 +703,11 @@ impl FloatingPreview {
         cx.new(|cx: &mut Context<Self>| {
             if let Some(entity) = preview.upgrade() {
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            if let Some(frame) = frame {
+                frame.moved(window);
+                cx.observe_window_bounds(window, move |_, window, _| frame.moved(window))
+                    .detach();
             }
             Self { preview }
         })
