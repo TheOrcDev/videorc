@@ -588,7 +588,9 @@ impl Render for Notes {
             .flex_col()
             .track_focus(&self.focus)
             .font_family(FONT)
-            .child(WindowHeader::new(WINDOW_NAME).mac(mac))
+            .child(crate::app::titlebar::wrap_header(
+                WindowHeader::new(WINDOW_NAME).mac(mac),
+            ))
             .child(
                 div()
                     .flex_1()

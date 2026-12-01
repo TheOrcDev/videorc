@@ -431,7 +431,7 @@ impl Render for CaptionsReader {
             .font_family(FONT)
             .type_scale(text::LABEL)
             .text_color(hsla(t.foreground))
-            .child(
+            .child(crate::app::titlebar::wrap_header(
                 WindowHeader::new(c::READER_NAME)
                     .mac(mac)
                     .meta(
@@ -439,15 +439,15 @@ impl Render for CaptionsReader {
                             .tone(status_tone(status.tone(None)))
                             .label(status.label(None, false)),
                     )
-                    .child(
+                    .child(crate::app::titlebar::stop_double_click(
                         PinWindowButton::new("captions-reader-keep-on-top")
                             .pinned(pinned)
                             .on_pinned_change(move |next, _, window, app| {
                                 let _ =
                                     this.update(app, |this, cx| this.set_pinned(next, window, cx));
                             }),
-                    ),
-            )
+                    )),
+            ))
             .child(body)
             // Screen readers hear settled lines only.
             .children(latest_final.map(|text| {
