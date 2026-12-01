@@ -436,21 +436,24 @@ impl Render for LibraryScreen {
                         .accessibility_label(copy::SEARCH_LABEL),
                 ),
             )
-            .child(
+            .child({
+                let label = if view.importing {
+                    copy::IMPORTING
+                } else {
+                    copy::IMPORT
+                };
                 Button::new("library-import")
                     .variant(ButtonVariant::Outline)
+                    .accessibility_label(label)
                     .disabled(view.importing || !self.core.data().online)
                     .child(icon(IconName::UploadSimple, 16., ink))
-                    .child(if view.importing {
-                        copy::IMPORTING
-                    } else {
-                        copy::IMPORT
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
-            )
+                    .child(label)
+                    .on_click(cx.listener(|this, _, _, cx| this.import(cx)))
+            })
             .child(
                 Button::new("library-open-studio")
                     .variant(ButtonVariant::Outline)
+                    .accessibility_label(copy::OPEN_STUDIO)
                     .child(icon(IconName::VideoCamera, 16., ink))
                     .child(copy::OPEN_STUDIO)
                     .on_click(cx.listener(|_, _, _, cx| {
@@ -502,6 +505,7 @@ impl Render for LibraryScreen {
                     .child(
                         Button::new("library-delete-selected")
                             .variant(ButtonVariant::Destructive)
+                            .accessibility_label(copy::DELETE)
                             .disabled(view.bulk_hold.is_some())
                             .child(icon(IconName::Trash, 16., hsla(t.destructive)))
                             .child(copy::DELETE)
