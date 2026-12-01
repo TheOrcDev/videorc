@@ -1221,7 +1221,57 @@ impl FoldPlan {
     }
 }
 
-#[cfg(any(test, target_os = "macos", debug_assertions))]
+/// Upper bound for CoreAudio input HAL latency compensation
+/// (`kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` +
+/// `kAudioStreamPropertyLatency`). Clamping guards against misreporting
+/// virtual audio drivers while covering real USB, built-in, and Bluetooth mics.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
+
+/// CoreAudio input HAL latency components queried from the hardware device.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CoreAudioInputHalLatency {
+    device_latency_frames: u32,
+    safety_offset_frames: u32,
+    stream_latency_frames: u32,
+    total: Duration,
+}
+
+/// Converts CoreAudio input HAL latency components (in frames at the device's
+/// nominal `sample_rate_hz`) into a safely clamped [`Duration`].
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn coreaudio_input_hal_latency_duration(
+    device_latency_frames: u32,
+    safety_offset_frames: u32,
+    stream_latency_frames: u32,
+    sample_rate_hz: f64,
+) -> Duration {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return Duration::ZERO;
+    }
+    let total_frames = u64::from(device_latency_frames)
+        .saturating_add(u64::from(safety_offset_frames))
+        .saturating_add(u64::from(stream_latency_frames));
+    if total_frames == 0 {
+        return Duration::ZERO;
+    }
+    let seconds = total_frames as f64 / sample_rate_hz;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(seconds).min(MAX_COREAUDIO_INPUT_HAL_LATENCY)
+}
+
+/// Backs out input HAL hardware latency from a callback arrival instant while
+/// clamping safely so subtraction never underflows or exceeds the cap.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
+    let clamped = hal_latency.min(MAX_COREAUDIO_INPUT_HAL_LATENCY);
+    callback_at.checked_sub(clamped).unwrap_or(callback_at)
+}
+
+#[cfg(test)]
 fn processed_capture_frame(
     input: &[f32],
     source_channels: usize,
@@ -1229,17 +1279,36 @@ fn processed_capture_frame(
     fold: &mut VoiceFold,
     timestamp_micros: u64,
 ) -> AudioFrame {
+    processed_capture_frame_at(
+        input,
+        source_channels,
+        settings,
+        fold,
+        timestamp_micros,
+        Instant::now(),
+    )
+}
+
+#[cfg(any(test, target_os = "macos", debug_assertions))]
+fn processed_capture_frame_at(
+    input: &[f32],
+    source_channels: usize,
+    settings: AudioProcessingSettings,
+    fold: &mut VoiceFold,
+    timestamp_micros: u64,
+    captured_at: Instant,
+) -> AudioFrame {
     let plan = fold.plan(input, source_channels);
     AudioFrame {
         timestamp_micros,
-        captured_at: Instant::now(),
+        captured_at,
         sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
         channels: NATIVE_AUDIO_CHANNELS,
         samples: fold_interleaved_f32(input, source_channels, settings, plan, true),
     }
 }
 
-#[cfg(any(test, target_os = "macos", debug_assertions))]
+#[cfg(any(test, debug_assertions))]
 fn processed_capture_frame_with_handle(
     input: &[f32],
     source_channels: usize,
@@ -1247,12 +1316,32 @@ fn processed_capture_frame_with_handle(
     fold: &mut VoiceFold,
     timestamp_micros: u64,
 ) -> AudioFrame {
-    processed_capture_frame(
+    processed_capture_frame_with_handle_at(
+        input,
+        source_channels,
+        settings,
+        fold,
+        timestamp_micros,
+        Instant::now(),
+    )
+}
+
+#[cfg(any(test, target_os = "macos", debug_assertions))]
+fn processed_capture_frame_with_handle_at(
+    input: &[f32],
+    source_channels: usize,
+    settings: &AudioProcessingSettingsHandle,
+    fold: &mut VoiceFold,
+    timestamp_micros: u64,
+    captured_at: Instant,
+) -> AudioFrame {
+    processed_capture_frame_at(
         input,
         source_channels,
         settings.load(),
         fold,
         timestamp_micros,
+        captured_at,
     )
 }
 
@@ -1695,6 +1784,20 @@ fn start_platform_audio_source(
     // Plan 200 A1: the fold keeps its level detector across callbacks.
     let mut voice_fold = VoiceFold::default();
 
+    let hal_latency = coreaudio_input_hal_latency(
+        device_id,
+        device_rate.unwrap_or(f64::from(NATIVE_AUDIO_SAMPLE_RATE)),
+    );
+    tracing::info!(
+        device = %device_name,
+        device_latency_frames = hal_latency.device_latency_frames,
+        safety_offset_frames = hal_latency.safety_offset_frames,
+        stream_latency_frames = hal_latency.stream_latency_frames,
+        hal_latency_ms = hal_latency.total.as_millis() as u64,
+        "CoreAudio input HAL latency queried"
+    );
+    let callback_hal_latency = hal_latency.total;
+
     type Args = render_callback::Args<data::Interleaved<f32>>;
     audio_unit
         .set_input_callback(move |args: Args| {
@@ -1702,15 +1805,18 @@ fn start_platform_audio_source(
                 return Ok(());
             }
 
+            let captured_at = compensate_capture_instant(Instant::now(), callback_hal_latency);
+
             // Normalize device channels here; session gain/mute are applied
             // at the continuous bus output so queued PCM cannot retain stale
             // pre-mute controls during a device change.
-            let frame = processed_capture_frame_with_handle(
+            let frame = processed_capture_frame_with_handle_at(
                 args.data.buffer,
                 args.data.channels,
                 &callback_processing_settings,
                 &mut voice_fold,
                 timestamp_for_frame(frame_cursor),
+                captured_at,
             );
             let frame_count = frame.samples.len() / usize::from(NATIVE_AUDIO_CHANNELS);
             frame_cursor = frame_cursor.saturating_add(frame_count as u64);
@@ -1784,6 +1890,133 @@ fn coreaudio_input_device_sample_rate(
         })
         .ok()
         .filter(|rate| rate.is_finite() && *rate > 0.0)
+}
+
+#[cfg(target_os = "macos")]
+fn coreaudio_u32_property(object_id: u32, selector: u32, scope: u32) -> Option<u32> {
+    use objc2_core_audio::{
+        AudioObjectGetPropertyData, AudioObjectPropertyAddress, kAudioObjectPropertyElementMain,
+    };
+    use std::ptr::NonNull;
+
+    let address = AudioObjectPropertyAddress {
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `address`, `size`, and `value` live across the call, `ioDataSize`
+    // receives a mutable `u32` pointer, and the queried CoreAudio property
+    // writes one `UInt32` (frame count).
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object_id,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value)
+}
+
+#[cfg(target_os = "macos")]
+fn coreaudio_first_input_stream_latency_frames(device_id: u32) -> u32 {
+    use objc2_core_audio::{
+        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
+        AudioObjectPropertyAddress, kAudioDevicePropertyStreams, kAudioObjectPropertyElementMain,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+        kAudioStreamPropertyLatency,
+    };
+    use std::ptr::NonNull;
+
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioObjectPropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut size: u32 = 0;
+    // SAFETY: `address` and `size` live across the CoreAudio size query.
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            device_id,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+        )
+    };
+    let elem_size = std::mem::size_of::<AudioObjectID>();
+    if status != 0 || size == 0 || !(size as usize).is_multiple_of(elem_size) {
+        return 0;
+    }
+    let count = size as usize / elem_size;
+    let mut streams = vec![0_u32 as AudioObjectID; count];
+    // SAFETY: `streams` has `count * sizeof(AudioObjectID) == size` bytes.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::new(streams.as_mut_ptr())
+                .expect("non-empty Vec has non-null pointer")
+                .cast(),
+        )
+    };
+    if status != 0 || (size as usize) < elem_size {
+        return 0;
+    }
+    streams
+        .first()
+        .and_then(|&stream_id| {
+            coreaudio_u32_property(
+                stream_id,
+                kAudioStreamPropertyLatency,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        })
+        .unwrap_or(0)
+}
+
+/// Queries `kAudioDevicePropertyLatency`, `kAudioDevicePropertySafetyOffset`,
+/// and the first input stream's `kAudioStreamPropertyLatency` for a CoreAudio
+/// input device, converting the sum to a safely clamped [`Duration`].
+#[cfg(target_os = "macos")]
+fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudioInputHalLatency {
+    use objc2_core_audio::{
+        kAudioDevicePropertyLatency, kAudioDevicePropertySafetyOffset,
+        kAudioObjectPropertyScopeInput,
+    };
+
+    let device_latency_frames = coreaudio_u32_property(
+        device_id,
+        kAudioDevicePropertyLatency,
+        kAudioObjectPropertyScopeInput,
+    )
+    .unwrap_or(0);
+    let safety_offset_frames = coreaudio_u32_property(
+        device_id,
+        kAudioDevicePropertySafetyOffset,
+        kAudioObjectPropertyScopeInput,
+    )
+    .unwrap_or(0);
+    let stream_latency_frames = coreaudio_first_input_stream_latency_frames(device_id);
+    let total = coreaudio_input_hal_latency_duration(
+        device_latency_frames,
+        safety_offset_frames,
+        stream_latency_frames,
+        sample_rate_hz,
+    );
+    CoreAudioInputHalLatency {
+        device_latency_frames,
+        safety_offset_frames,
+        stream_latency_frames,
+        total,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3126,5 +3359,68 @@ mod tests {
 
         assert_eq!(utf16_z(&value).as_deref(), Some("Mic"));
         assert_eq!(utf16_z(&[0, 0, 0]), None);
+    }
+
+    #[test]
+    fn coreaudio_input_hal_latency_converts_frames_and_clamps() {
+        assert_eq!(
+            coreaudio_input_hal_latency_duration(0, 0, 0, 48_000.0),
+            Duration::ZERO
+        );
+        // 144 + 48 + 48 = 240 frames at 48 kHz = 5.0 ms.
+        assert_eq!(
+            coreaudio_input_hal_latency_duration(144, 48, 48, 48_000.0),
+            Duration::from_millis(5)
+        );
+        // 441 frames at 44.1 kHz = 10.0 ms.
+        assert_eq!(
+            coreaudio_input_hal_latency_duration(300, 100, 41, 44_100.0),
+            Duration::from_millis(10)
+        );
+        // Misreporting virtual driver clamps cleanly without u32/u64 overflow.
+        assert_eq!(
+            coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0),
+            MAX_COREAUDIO_INPUT_HAL_LATENCY
+        );
+        // Invalid sample rates fail safe to zero.
+        for bad_rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                coreaudio_input_hal_latency_duration(240, 48, 48, bad_rate),
+                Duration::ZERO
+            );
+        }
+    }
+
+    #[test]
+    fn compensate_capture_instant_backs_out_hal_latency_and_clamps() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        let compensated = compensate_capture_instant(callback_at, Duration::from_millis(12));
+        assert_eq!(
+            callback_at.duration_since(compensated),
+            Duration::from_millis(12)
+        );
+        let clamped = compensate_capture_instant(callback_at, Duration::from_secs(5));
+        assert_eq!(
+            callback_at.duration_since(clamped),
+            MAX_COREAUDIO_INPUT_HAL_LATENCY
+        );
+    }
+
+    #[test]
+    fn processed_capture_frame_at_preserves_compensated_instant() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        let expected = compensate_capture_instant(callback_at, Duration::from_millis(8));
+        let mut fold = VoiceFold::default();
+        let frame = processed_capture_frame_at(
+            &[0.1_f32; 16],
+            2,
+            AudioProcessingSettings::default(),
+            &mut fold,
+            1_000,
+            expected,
+        );
+        assert_eq!(frame.captured_at, expected);
     }
 }
