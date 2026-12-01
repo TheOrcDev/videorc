@@ -12,6 +12,7 @@ import {
   evaluatePreviewCadence,
   summarizeFreeformTiming
 } from './freeform-editor-gate.mjs'
+import { seHandle, stageHandleOffset } from './freeform-editor-gpui.mjs'
 
 const before = { x: 100, y: 100, width: 120, height: 80 }
 const after = { ...before, x: 125 }
@@ -663,5 +664,21 @@ describe('Freeform trusted pointer input sequence', () => {
         sequence.every((event) => event.x === 10 && event.y === 20 && event.modifiers === 8)
       )
     }
+  })
+})
+
+describe('GPUI freeform SE handle offset', () => {
+  it('matches stage_handle_offset for normal and sub-24px portrait boxes', () => {
+    const normal = { x: 453.5, y: 364.4, width: 43.5, height: 77.4 }
+    assert.equal(stageHandleOffset(normal), 0)
+    const normalSe = seHandle(normal)
+    assert.ok(Math.abs(normalSe.x - 497) < 1e-9)
+    assert.ok(Math.abs(normalSe.y - 441.8) < 1e-9)
+
+    const tinyPortrait = { x: 340.4, y: 533.6, width: 17.4, height: 30.6 }
+    assert.equal(stageHandleOffset(tinyPortrait), 12)
+    const tinySe = seHandle(tinyPortrait)
+    assert.ok(Math.abs(tinySe.x - (tinyPortrait.x + tinyPortrait.width + 12)) < 1e-9)
+    assert.ok(Math.abs(tinySe.y - (tinyPortrait.y + tinyPortrait.height + 12)) < 1e-9)
   })
 })
