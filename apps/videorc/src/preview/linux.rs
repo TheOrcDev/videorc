@@ -199,8 +199,7 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             &format!("[preview] {}", super::X11_SCHEMATIC_REASON),
         );
     }
-    let mut status = element.status_watch();
-    let phase = status.borrow().phase;
+    let phase = element.status().phase;
     let mut snapshots = studio.watch();
     let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
@@ -228,24 +227,8 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             }
         })
         .detach();
-        // The slot's words follow the element's phase; nothing else of the
-        // status redraws.
-        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
-            while status.changed().await.is_ok() {
-                let next = status.borrow_and_update().phase;
-                let alive = this.update(cx, |preview, cx| {
-                    if preview.phase != next {
-                        preview.phase = next;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        // The watchdog's requests for the UI thread.
+        // The watchdog's requests for the UI thread (including status phase
+        // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while let Some(request) = requests_rx.recv().await {
                 if this
@@ -616,6 +599,10 @@ impl Preview {
             UiRequest::Status(status) => {
                 self.logger
                     .log(Level::Info, &format!("[preview] {}", status.describe()));
+                if self.phase != status.phase {
+                    self.phase = status.phase;
+                    cx.notify();
+                }
             }
             UiRequest::Kick => native.element.kick(),
             UiRequest::ResetNativePath => {

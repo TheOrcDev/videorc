@@ -193,7 +193,7 @@ fn main() -> Result<()> {
             None
         }
     };
-    let (handoff_tx, handoff_rx) = mpsc::channel::<Vec<String>>();
+    let (handoff_tx, mut handoff_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     if let Some(primary) = instance.as_mut()
         && let Err(error) = primary.serve(move |links| {
             let _ = handoff_tx.send(links);
@@ -1427,24 +1427,22 @@ fn main() -> Result<()> {
 
         // A second launch brings the window up.
         cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let mut handed = false;
-                while let Ok(handed_links) = handoff_rx.try_recv() {
+            while let Some(handed_links) = handoff_rx.recv().await {
+                eprintln!(
+                    "[videorc-app] a second launch handed over {} link(s)",
+                    handed_links.len()
+                );
+                links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
+                while let Ok(more_links) = handoff_rx.try_recv() {
                     eprintln!(
                         "[videorc-app] a second launch handed over {} link(s)",
-                        handed_links.len()
+                        more_links.len()
                     );
-                    links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
-                    handed = true;
+                    links::receive(&handoff_links, &more_links, LinkSource::SecondInstance);
                 }
-                if handed {
-                    cx.update(|cx| {
-                        ExitGuard::show_main_window(cx);
-                    });
-                }
+                cx.update(|cx| {
+                    ExitGuard::show_main_window(cx);
+                });
             }
         })
         .detach();

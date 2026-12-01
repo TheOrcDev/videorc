@@ -12618,28 +12618,87 @@ fn render_unavailable_source_rect(
     rect: impl Into<SignedPixelRect>,
     mask: SceneMask,
 ) {
-    blit_rgba_to_yuv420p(
-        &RgbaSource {
-            bytes: &[0, 0, 0, 255].repeat(4),
-            width: 2,
-            height: 2,
-            format: SourcePixelFormat::Bgra,
-        },
-        bytes,
-        width,
-        height,
-        rect,
-        SourceRenderOptions {
-            crop: SceneCrop::none(),
-            pan: (0.0, 0.0),
-            contain: false,
-            mirror_x: false,
-            mask,
-            chroma_key: None,
-            camera_look: crate::protocol::CameraLook::default(),
-            linear: false,
-        },
-    );
+    // BT.709 video-range black: `rgb_to_y(0, 0, 0) == 16`,
+    // `rgb_to_uv(0, 0, 0) == (128, 128)`. Filling directly avoids running a
+    // full-canvas parallel RGBA->YUV blit over a stretched 2x2 black texture
+    // 60 times a second when a source is waiting for capture permission.
+    let Some(fit) = source_fit(2, 2, rect, false, SceneCrop::none(), (0.0, 0.0)) else {
+        return;
+    };
+    let Some(cut) = fit.rect().intersect_canvas(width.max(1), height.max(1)) else {
+        return;
+    };
+    let canvas_width = width.max(1) as usize;
+    let canvas_height = height.max(1) as usize;
+    let y_len = canvas_width * canvas_height;
+    let uv_width = canvas_width.div_ceil(2);
+    let uv_height = canvas_height.div_ceil(2);
+    if bytes.len() < y_len + uv_width * uv_height * 2 {
+        return;
+    }
+    let draw_left = cut.visible.x as usize;
+    let draw_top = cut.visible.y as usize;
+    let draw_right = draw_left + cut.visible.width as usize;
+    let draw_bottom = draw_top + cut.visible.height as usize;
+    let uv_left = draw_left / 2;
+    let uv_top = draw_top / 2;
+    let uv_right = draw_right.div_ceil(2).min(uv_width);
+    let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
+    let (y_plane, chroma_planes) = bytes.split_at_mut(y_len);
+    let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
+    if mask == SceneMask::None {
+        for dest_y in draw_top..draw_bottom {
+            let row_start = dest_y * canvas_width;
+            y_plane[row_start + draw_left..row_start + draw_right].fill(16);
+        }
+        // Match `blit_rgba_to_yuv420p` chroma column/row mapping on odd origins.
+        let uv_fill_left = if uv_left < uv_right
+            && i64::from((uv_left * 2).min(draw_right.saturating_sub(1)) as u32) < fit.x
+        {
+            uv_left + 1
+        } else {
+            uv_left
+        };
+        let uv_fill_top = if uv_top < uv_bottom
+            && i64::from((uv_top * 2).min(draw_bottom.saturating_sub(1)) as u32) < fit.y
+        {
+            uv_top + 1
+        } else {
+            uv_top
+        };
+        if uv_fill_left < uv_right && uv_fill_top < uv_bottom {
+            for uv_y in uv_fill_top..uv_bottom {
+                let row_start = uv_y * uv_width;
+                u_plane[row_start + uv_fill_left..row_start + uv_right].fill(128);
+                v_plane[row_start + uv_fill_left..row_start + uv_right].fill(128);
+            }
+        }
+        return;
+    }
+    let mask_tester = source_mask_tester(mask, &fit);
+    for dest_y in draw_top..draw_bottom {
+        let row = &mut y_plane[dest_y * canvas_width..(dest_y + 1) * canvas_width];
+        for (dest_x, output) in row.iter_mut().enumerate().take(draw_right).skip(draw_left) {
+            if mask_tester.allows(dest_x, dest_y) {
+                *output = 16;
+            }
+        }
+    }
+    for uv_y in uv_top..uv_bottom {
+        let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
+        if i64::from(dest_y as u32) < fit.y {
+            continue;
+        }
+        let row_start = uv_y * uv_width;
+        for uv_x in uv_left..uv_right {
+            let dest_x = (uv_x * 2).min(draw_right.saturating_sub(1));
+            if i64::from(dest_x as u32) < fit.x || !mask_tester.allows(dest_x, dest_y) {
+                continue;
+            }
+            u_plane[row_start + uv_x] = 128;
+            v_plane[row_start + uv_x] = 128;
+        }
+    }
 }
 
 fn try_update_preview_surface_frames(
@@ -13029,28 +13088,30 @@ pub(crate) fn render_camera_overlay_bgra(
     let row_len = overlay_width as usize * 4;
     // Mask geometry, once per overlay instead of per pixel (plan 191).
     let mask_tester = source_mask_tester(mask, &fit);
-    output
-        .par_chunks_mut(row_len)
-        .enumerate()
-        .for_each(|(dest_y, row)| {
-            for dest_x in 0..overlay_width as usize {
-                if !mask_tester.allows(dest_x, dest_y) {
-                    continue;
+    compositor_cpu_pool().install(|| {
+        output
+            .par_chunks_mut(row_len)
+            .enumerate()
+            .for_each(|(dest_y, row)| {
+                for dest_x in 0..overlay_width as usize {
+                    if !mask_tester.allows(dest_x, dest_y) {
+                        continue;
+                    }
+                    let Some((source_x, source_y)) =
+                        map_source_pixel(dest_x as u32, dest_y as u32, &source, &fit, mirror_x)
+                    else {
+                        continue;
+                    };
+                    let (r, g, b, alpha) = read_source_rgba(&source, source_x, source_y);
+                    let (r, g, b) = camera_look_rgb(r, g, b, look);
+                    let offset = dest_x * 4;
+                    row[offset] = b;
+                    row[offset + 1] = g;
+                    row[offset + 2] = r;
+                    row[offset + 3] = alpha;
                 }
-                let Some((source_x, source_y)) =
-                    map_source_pixel(dest_x as u32, dest_y as u32, &source, &fit, mirror_x)
-                else {
-                    continue;
-                };
-                let (r, g, b, alpha) = read_source_rgba(&source, source_x, source_y);
-                let (r, g, b) = camera_look_rgb(r, g, b, look);
-                let offset = dest_x * 4;
-                row[offset] = b;
-                row[offset + 1] = g;
-                row[offset + 2] = r;
-                row[offset + 3] = alpha;
-            }
-        });
+            });
+    });
     true
 }
 
@@ -13588,6 +13649,25 @@ fn composite_straight_alpha_at(
     }
 }
 
+/// Bounded CPU compositor thread pool (at most 4 workers, explicitly named so
+/// Linux `/proc/<pid>/task/*/comm` never blames `videorc-mutation-worker` and
+/// high-core laptops do not saturate all cores into thermal PROCHOT throttling
+/// during 60 fps CPU preview).
+fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("videorc-cpu-comp-{index}"))
+            .build()
+            .expect("build bounded CPU compositor thread pool")
+    })
+}
+
 /// Draws `source` fitted into `rect` (plan 215 E2: the UNCUT box, which may
 /// hang off the canvas) and paints only the part of it on the canvas: the
 /// source is fitted to the whole box, and the canvas edge cuts what hangs
@@ -13642,40 +13722,46 @@ fn blit_rgba_to_yuv420p(
         && fit.width == source.width
         && fit.height == source.height
     {
-        blit_untransformed_rgba_to_yuv420p(
-            source,
-            dest,
-            canvas_width,
-            canvas_height,
-            (draw_left, draw_top, draw_right, draw_bottom),
-            (cut.cut_left as usize, cut.cut_top as usize),
-        );
+        compositor_cpu_pool().install(|| {
+            blit_untransformed_rgba_to_yuv420p(
+                source,
+                dest,
+                canvas_width,
+                canvas_height,
+                (draw_left, draw_top, draw_right, draw_bottom),
+                (cut.cut_left as usize, cut.cut_top as usize),
+            );
+        });
         return true;
     }
     // Plan 233: a keyed camera is keyed per camera texel, reduced by powers
     // of two to the level just above its drawn size and drawn with one
     // bilinear tap, whatever its scale (the oracle of the Metal key pass).
     if let Some(spec) = options.chroma_key.as_ref() {
-        blit_keyed_rgba_to_yuv420p(
-            source,
-            spec,
-            dest,
-            (canvas_width, canvas_height),
-            &fit,
-            options,
-            (draw_left, draw_top, draw_right, draw_bottom),
-        );
+        compositor_cpu_pool().install(|| {
+            blit_keyed_rgba_to_yuv420p(
+                source,
+                spec,
+                dest,
+                (canvas_width, canvas_height),
+                &fit,
+                options,
+                (draw_left, draw_top, draw_right, draw_bottom),
+            );
+        });
         return true;
     }
     if options.linear && cpu_fit_is_scaled(&fit) {
-        blit_linear_rgba_to_yuv420p(
-            source,
-            dest,
-            (canvas_width, canvas_height),
-            &fit,
-            options,
-            (draw_left, draw_top, draw_right, draw_bottom),
-        );
+        compositor_cpu_pool().install(|| {
+            blit_linear_rgba_to_yuv420p(
+                source,
+                dest,
+                (canvas_width, canvas_height),
+                &fit,
+                options,
+                (draw_left, draw_top, draw_right, draw_bottom),
+            );
+        });
         return true;
     }
 
@@ -13701,70 +13787,151 @@ fn blit_rgba_to_yuv420p(
         .collect::<Vec<_>>();
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    rayon::join(
-        || {
-            y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
-                .par_chunks_mut(canvas_width)
-                .enumerate()
-                .for_each(|(relative_y, row)| {
-                    let dest_y = draw_top + relative_y;
-                    let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
-                        return;
-                    };
-                    for (column, (dest_x, output)) in row
-                        .iter_mut()
-                        .enumerate()
-                        .take(draw_right)
-                        .skip(draw_left)
-                        .enumerate()
-                    {
-                        if masked && !mask_tester.allows(dest_x, dest_y) {
-                            continue;
-                        }
-                        let Some(source_x) = luma_columns[column] else {
-                            continue;
+    // When upscaling a small unmasked source (such as the 64x64 synthetic test
+    // pattern stretched to 1080p) with a neutral camera look, many consecutive
+    // destination rows read the exact same source row: compute each unique
+    // source row once on this thread and copy consecutive duplicates without
+    // waking the Rayon pool.
+    let draw_height = draw_bottom.saturating_sub(draw_top);
+    if !masked
+        && options.camera_look.is_neutral()
+        && draw_height > 0
+        && (source.height as usize) * 2 <= draw_height
+    {
+        let mut prev_y: Option<(u32, usize)> = None;
+        for dest_y in draw_top..draw_bottom {
+            let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
+                continue;
+            };
+            if let Some((last_source_y, last_dest_y)) = prev_y
+                && last_source_y == source_y
+            {
+                let src_start = last_dest_y * canvas_width + draw_left;
+                let dst_start = dest_y * canvas_width + draw_left;
+                y_plane.copy_within(src_start..src_start + (draw_right - draw_left), dst_start);
+                continue;
+            }
+            let row = &mut y_plane[dest_y * canvas_width..(dest_y + 1) * canvas_width];
+            let mut all_opaque = true;
+            for (column, output) in row[draw_left..draw_right].iter_mut().enumerate() {
+                let Some(source_x) = luma_columns[column] else {
+                    all_opaque = false;
+                    continue;
+                };
+                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                if a < 16 {
+                    all_opaque = false;
+                    continue;
+                }
+                *output = rgb_to_y(r, g, b);
+            }
+            // Only reuse a cached row when every pixel in the span was written
+            // (so transparent pixels never copy stale background from another y).
+            prev_y = all_opaque.then_some((source_y, dest_y));
+        }
+        let mut prev_uv: Option<(u32, usize)> = None;
+        for uv_y in uv_top..uv_bottom {
+            let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
+            let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
+                continue;
+            };
+            if let Some((last_source_y, last_uv_y)) = prev_uv
+                && last_source_y == source_y
+            {
+                let span = uv_right.saturating_sub(uv_left);
+                let src_start = last_uv_y * uv_width + uv_left;
+                let dst_start = uv_y * uv_width + uv_left;
+                u_plane.copy_within(src_start..src_start + span, dst_start);
+                v_plane.copy_within(src_start..src_start + span, dst_start);
+                continue;
+            }
+            let u_row = &mut u_plane[uv_y * uv_width..(uv_y + 1) * uv_width];
+            let v_row = &mut v_plane[uv_y * uv_width..(uv_y + 1) * uv_width];
+            let mut all_opaque = true;
+            for (column, uv_x) in (uv_left..uv_right).enumerate() {
+                let Some(source_x) = chroma_columns[column] else {
+                    all_opaque = false;
+                    continue;
+                };
+                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                if a < 16 {
+                    all_opaque = false;
+                    continue;
+                }
+                let (u_value, v_value) = rgb_to_uv(r, g, b);
+                u_row[uv_x] = u_value;
+                v_row[uv_x] = v_value;
+            }
+            prev_uv = all_opaque.then_some((source_y, uv_y));
+        }
+        return true;
+    }
+    compositor_cpu_pool().install(|| {
+        rayon::join(
+            || {
+                y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
+                    .par_chunks_mut(canvas_width)
+                    .enumerate()
+                    .for_each(|(relative_y, row)| {
+                        let dest_y = draw_top + relative_y;
+                        let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
+                            return;
                         };
-                        let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                        if a < 16 {
-                            continue;
+                        for (column, (dest_x, output)) in row
+                            .iter_mut()
+                            .enumerate()
+                            .take(draw_right)
+                            .skip(draw_left)
+                            .enumerate()
+                        {
+                            if masked && !mask_tester.allows(dest_x, dest_y) {
+                                continue;
+                            }
+                            let Some(source_x) = luma_columns[column] else {
+                                continue;
+                            };
+                            let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                            if a < 16 {
+                                continue;
+                            }
+                            let (r, g, b) = graded(r, g, b);
+                            // This pass writes luma only (plan 191).
+                            *output = rgb_to_y(r, g, b);
                         }
-                        let (r, g, b) = graded(r, g, b);
-                        // This pass writes luma only (plan 191).
-                        *output = rgb_to_y(r, g, b);
-                    }
-                });
-        },
-        || {
-            u_plane[uv_top * uv_width..uv_bottom * uv_width]
-                .par_chunks_mut(uv_width)
-                .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
-                .enumerate()
-                .for_each(|(relative_y, (u_row, v_row))| {
-                    let uv_y = uv_top + relative_y;
-                    let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
-                    let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
-                        return;
-                    };
-                    for (column, uv_x) in (uv_left..uv_right).enumerate() {
-                        let dest_x = (uv_x * 2).min(draw_right.saturating_sub(1));
-                        if masked && !mask_tester.allows(dest_x, dest_y) {
-                            continue;
-                        }
-                        let Some(source_x) = chroma_columns[column] else {
-                            continue;
+                    });
+            },
+            || {
+                u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                    .par_chunks_mut(uv_width)
+                    .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+                    .enumerate()
+                    .for_each(|(relative_y, (u_row, v_row))| {
+                        let uv_y = uv_top + relative_y;
+                        let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
+                        let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
+                            return;
                         };
-                        let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                        if a < 16 {
-                            continue;
+                        for (column, uv_x) in (uv_left..uv_right).enumerate() {
+                            let dest_x = (uv_x * 2).min(draw_right.saturating_sub(1));
+                            if masked && !mask_tester.allows(dest_x, dest_y) {
+                                continue;
+                            }
+                            let Some(source_x) = chroma_columns[column] else {
+                                continue;
+                            };
+                            let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                            if a < 16 {
+                                continue;
+                            }
+                            let (r, g, b) = graded(r, g, b);
+                            let (u_value, v_value) = rgb_to_uv(r, g, b);
+                            u_row[uv_x] = u_value;
+                            v_row[uv_x] = v_value;
                         }
-                        let (r, g, b) = graded(r, g, b);
-                        let (u_value, v_value) = rgb_to_uv(r, g, b);
-                        u_row[uv_x] = u_value;
-                        v_row[uv_x] = v_value;
-                    }
-                });
-        },
-    );
+                    });
+            },
+        );
+    });
     true
 }
 
@@ -16573,6 +16740,157 @@ mod tests {
             fill_yuv420p(&mut dirty, width, height, 16, 128, 128);
             assert_eq!(dirty, zeroed, "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn render_unavailable_source_rect_matches_legacy_black_blit_byte_for_byte() {
+        let black = [0_u8, 0, 0, 255].repeat(4);
+        let rects = [
+            SignedPixelRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 36,
+            },
+            SignedPixelRect {
+                x: 7,
+                y: 5,
+                width: 31,
+                height: 19,
+            },
+            SignedPixelRect {
+                x: -6,
+                y: -3,
+                width: 24,
+                height: 20,
+            },
+        ];
+        let masks = [
+            SceneMask::None,
+            SceneMask::Rounded { radius_pct: 12 },
+            SceneMask::Circle,
+        ];
+        for rect in rects {
+            for mask in masks {
+                let len = raw_yuv420p_len(64, 36);
+                let mut direct = vec![0x66_u8; len];
+                let mut legacy = vec![0x66_u8; len];
+                render_unavailable_source_rect(&mut direct, 64, 36, rect, mask);
+                blit_rgba_to_yuv420p(
+                    &RgbaSource {
+                        bytes: &black,
+                        width: 2,
+                        height: 2,
+                        format: SourcePixelFormat::Bgra,
+                    },
+                    &mut legacy,
+                    64,
+                    36,
+                    rect,
+                    SourceRenderOptions {
+                        crop: SceneCrop::none(),
+                        pan: (0.0, 0.0),
+                        contain: false,
+                        mirror_x: false,
+                        mask,
+                        chroma_key: None,
+                        camera_look: crate::protocol::CameraLook::default(),
+                        linear: false,
+                    },
+                );
+                assert_eq!(direct, legacy, "rect={rect:?} mask={mask:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn upscale_row_repeat_fast_path_matches_general_blit_with_and_without_transparency() {
+        let width = 64_u32;
+        let height = 64_u32;
+        let mut bgra = vec![0_u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let offset = ((y * width + x) * 4) as usize;
+                bgra[offset] = ((x * 3 + y * 5) % 256) as u8;
+                bgra[offset + 1] = ((x * 7 + y * 2) % 256) as u8;
+                bgra[offset + 2] = ((x * 11 + y * 13) % 256) as u8;
+                // Leave a transparent band on row 10 so the row-cache guard is exercised.
+                bgra[offset + 3] = if y == 10 && x % 3 == 0 { 0 } else { 255 };
+            }
+        }
+        let canvas_w = 320_u32;
+        let canvas_h = 180_u32;
+        let len = raw_yuv420p_len(canvas_w, canvas_h);
+        let mut fast = vec![0x42_u8; len];
+        let mut general = vec![0x42_u8; len];
+        let rect = SignedPixelRect {
+            x: 0,
+            y: 0,
+            width: canvas_w,
+            height: canvas_h,
+        };
+        let source = RgbaSource {
+            bytes: &bgra,
+            width,
+            height,
+            format: SourcePixelFormat::Bgra,
+        };
+        // Fast path: neutral look, unmasked, 2x+ vertical upscale.
+        blit_rgba_to_yuv420p(
+            &source,
+            &mut fast,
+            canvas_w,
+            canvas_h,
+            rect,
+            SourceRenderOptions {
+                crop: SceneCrop::none(),
+                pan: (0.0, 0.0),
+                contain: false,
+                mirror_x: false,
+                mask: SceneMask::None,
+                chroma_key: None,
+                camera_look: crate::protocol::CameraLook::default(),
+                linear: false,
+            },
+        );
+        // General reference: slightly perturbed brightness=0/contrast=0/saturation=0
+        // wouldn't bypass `is_neutral()`, so compare pixel-by-pixel against
+        // `map_source_pixel` + `rgb_to_y` / `rgb_to_uv`.
+        let fit = source_fit(width, height, rect, false, SceneCrop::none(), (0.0, 0.0)).unwrap();
+        let y_len = (canvas_w * canvas_h) as usize;
+        let uv_w = (canvas_w as usize).div_ceil(2);
+        let uv_h = (canvas_h as usize).div_ceil(2);
+        for dy in 0..canvas_h {
+            let Some(sy) = map_source_row(dy, &source, &fit) else {
+                continue;
+            };
+            for dx in 0..canvas_w {
+                if let Some(sx) = map_source_column(dx, &source, &fit, false) {
+                    let (r, g, b, a) = read_source_rgba(&source, sx, sy);
+                    if a >= 16 {
+                        general[(dy * canvas_w + dx) as usize] = rgb_to_y(r, g, b);
+                    }
+                }
+            }
+        }
+        for uvy in 0..uv_h {
+            let dy = ((uvy * 2) as u32).min(canvas_h - 1);
+            let Some(sy) = map_source_row(dy, &source, &fit) else {
+                continue;
+            };
+            for uvx in 0..uv_w {
+                let dx = ((uvx * 2) as u32).min(canvas_w - 1);
+                if let Some(sx) = map_source_column(dx, &source, &fit, false) {
+                    let (r, g, b, a) = read_source_rgba(&source, sx, sy);
+                    if a >= 16 {
+                        let (u, v) = rgb_to_uv(r, g, b);
+                        general[y_len + uvy * uv_w + uvx] = u;
+                        general[y_len + uv_w * uv_h + uvy * uv_w + uvx] = v;
+                    }
+                }
+            }
+        }
+        assert_eq!(fast, general);
     }
 
     #[test]

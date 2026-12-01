@@ -464,8 +464,10 @@ fn startup_shows(preview: &Preview) -> bool {
 pub struct PreviewStartup {
     inputs: PreviewStartupInputs,
     clock: StallClock,
-    /// The slot shows the card; the stall clock runs only while it does.
+    /// The slot shows the card; the stall clock and telemetry watch run only
+    /// while it does.
     shown: bool,
+    shown_tx: tokio::sync::watch::Sender<bool>,
     /// Wakes the card when the running step stalls.
     _stall: Option<Task<()>>,
 }
@@ -482,14 +484,15 @@ impl PreviewStartup {
         let mut telemetry = studio.telemetry();
         let mut snapshot = studio.watch();
         let inputs = PreviewStartupInputs::of(&snapshot.borrow(), &telemetry.borrow());
+        let initial_shown = startup_shows(preview.read(cx));
+        let (shown_tx, mut shown_rx) = tokio::sync::watch::channel(initial_shown);
         cx.spawn(async move |this, cx| {
             loop {
-                let open = tokio::select! {
-                    changed = telemetry.changed() => changed.is_ok(),
-                    changed = snapshot.changed() => changed.is_ok(),
-                };
-                if !open {
-                    break;
+                if !*shown_rx.borrow_and_update() {
+                    if shown_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 let inputs = PreviewStartupInputs::of(
                     &snapshot.borrow_and_update(),
@@ -505,13 +508,22 @@ impl PreviewStartup {
                 if alive.is_err() {
                     break;
                 }
+                let open = tokio::select! {
+                    changed = shown_rx.changed() => changed.is_ok(),
+                    changed = telemetry.changed() => changed.is_ok(),
+                    changed = snapshot.changed() => changed.is_ok(),
+                };
+                if !open {
+                    break;
+                }
             }
         })
         .detach();
         let mut card = Self {
             inputs,
             clock: StallClock::default(),
-            shown: startup_shows(preview.read(cx)),
+            shown: initial_shown,
+            shown_tx,
             _stall: None,
         };
         card.arm(cx);
@@ -523,6 +535,7 @@ impl PreviewStartup {
             return;
         }
         self.shown = shown;
+        let _ = self.shown_tx.send(shown);
         // Each showing gives its step a full budget
         // (`usePreviewStartupStalled` runs while the card is mounted).
         self.clock.reset();
