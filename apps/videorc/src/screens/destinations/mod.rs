@@ -1075,7 +1075,7 @@ impl DestinationsPanel {
             ));
         trailing = trailing.child(controls);
 
-        let mut card = div().child(
+        let mut card = div().id(destination_card_id(&dest.id)).child(
             ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
                 .icon(crate::screens::platform_glyph(&dest.platform))
                 .context(dest.context.clone())
@@ -1879,9 +1879,34 @@ fn cloud_reveal_offset(
     Some((offset_y + delta).clamp(-max_scroll, 0.0))
 }
 
+/// Per-destination wrapper element ID so sibling expanded detail nodes (such as
+/// repeated `Badge::new("Connected")` static text nodes across two expanded
+/// OAuth cards) receive distinct GPUI `GlobalElementId` / AccessKit node IDs.
+fn destination_card_id(dest_id: &str) -> SharedString {
+    SharedString::from(format!("dest-card-{dest_id}"))
+}
+
 #[cfg(test)]
 mod cloud_focus_tests {
-    use super::cloud_reveal_offset;
+    use super::{cloud_reveal_offset, destination_card_id};
+
+    #[test]
+    fn destination_card_ids_scope_each_card_uniquely() {
+        let ids = ["youtube", "twitch", "kick", "x", "youtube-vertical"];
+        let card_ids: Vec<_> = ids.iter().map(|id| destination_card_id(id)).collect();
+        for (i, a) in card_ids.iter().enumerate() {
+            assert_ne!(
+                a.as_ref(),
+                format!("dest-{}", ids[i]),
+                "card wrapper ID must stay distinct from inner ListRow ID"
+            );
+            for (j, b) in card_ids.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "each destination card needs a distinct wrapper ID");
+                }
+            }
+        }
+    }
 
     #[test]
     fn cloud_reveal_offset_scrolls_cloud_section_into_view() {
