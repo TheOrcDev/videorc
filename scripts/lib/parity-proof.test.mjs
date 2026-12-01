@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   PROOF_LOOKS,
+  SWAY_BOUNDS_COMMAND_ROLES,
+  buildSwayBoundsCommand,
+  buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
   flatTree,
@@ -737,11 +740,13 @@ test('selectSwayWindow picks the main or secondary Videorc window by pid and rol
     ],
     floating_nodes: [
       {
+        id: 42,
         pid: 1234,
         name: 'Notes',
         rect: { x: 1300, y: 40, width: 420, height: 560 }
       },
       {
+        id: 77,
         pid: 1234,
         name: 'Stream Manager',
         rect: { x: 1280, y: 0, width: 640, height: 1080 }
@@ -760,12 +765,30 @@ test('selectSwayWindow picks the main or secondary Videorc window by pid and rol
     width: 420,
     height: 560
   })
+  assert.equal(selectSwayWindow(swayTree, { pid: 1234, role: 'notes' })?.id, 42)
   assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234, role: 'comments' })?.rect, {
     x: 1280,
     y: 0,
     width: 640,
     height: 1080
   })
+  assert.equal(selectSwayWindow(swayTree, { pid: 1234, role: 'comments' })?.id, 77)
   assert.equal(selectSwayWindow(swayTree, { pid: 5555 }), null)
   assert.equal(selectSwayWindow(null, { pid: 1234 }), null)
+})
+
+test('buildSwayBoundsCommand and buildSwayFocusCommand format clamped Wayland Sway commands', () => {
+  assert.equal(SWAY_BOUNDS_COMMAND_ROLES['comments-window-set-bounds'], 'comments')
+  assert.equal(
+    buildSwayBoundsCommand(77, { x: 100, y: 80, width: 1120, height: 700 }),
+    '[con_id=77] floating enable, resize set width 1120 px height 700 px, move position 100 px 80 px'
+  )
+  assert.equal(
+    buildSwayBoundsCommand(77, { x: 2500, y: -20, width: 520, height: 640 }),
+    '[con_id=77] floating enable, resize set width 520 px height 640 px, move position 1400 px 0 px'
+  )
+  assert.equal(buildSwayBoundsCommand(null, { width: 500, height: 400 }), null)
+  assert.equal(buildSwayBoundsCommand(77, { width: NaN, height: 400 }), null)
+  assert.equal(buildSwayFocusCommand(77), '[con_id=77] focus')
+  assert.equal(buildSwayFocusCommand(null), null)
 })

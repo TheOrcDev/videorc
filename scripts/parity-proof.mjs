@@ -44,6 +44,9 @@ import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { SCREENS, WINDOW, LOOKS } from './lib/gpui-gallery.mjs'
 import {
   PROOF_LOOKS,
+  SWAY_BOUNDS_COMMAND_ROLES,
+  buildSwayBoundsCommand,
+  buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
   flatTree,
@@ -411,8 +414,46 @@ try {
   }
   const app = await launch()
   const smoke = app.connections['preview-motion-ready']
-  const command = (name, params = {}, timeoutMs = 30_000) =>
-    requestSmokeCommand(smoke, name, params, { timeoutMs })
+  const command = async (name, params = {}, timeoutMs = 30_000) => {
+    try {
+      return await requestSmokeCommand(smoke, name, params, { timeoutMs })
+    } catch (error) {
+      if (
+        process.platform === 'linux' &&
+        process.env.SWAYSOCK &&
+        /Wayland/i.test(String(error?.message ?? error))
+      ) {
+        if (name === 'raise-window') {
+          const swayTree = JSON.parse(
+            execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+          )
+          const target = selectSwayWindow(swayTree, {
+            pid: app.process.pid,
+            role: params?.role ?? null
+          })
+          const cmd = buildSwayFocusCommand(target?.id)
+          if (cmd) {
+            execFileSync('swaymsg', [cmd], { stdio: 'ignore' })
+            return { ok: true, windowId: target.id, swayFocused: true }
+          }
+          return { ok: true, windowId: null }
+        }
+        const role = SWAY_BOUNDS_COMMAND_ROLES[name]
+        if (role) {
+          const swayTree = JSON.parse(
+            execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+          )
+          const target = selectSwayWindow(swayTree, { pid: app.process.pid, role })
+          const cmd = buildSwayBoundsCommand(target?.id, params)
+          if (cmd) {
+            execFileSync('swaymsg', [cmd], { stdio: 'ignore' })
+            return { ok: true, swayResized: true }
+          }
+        }
+      }
+      throw error
+    }
+  }
   const ui = createUiDriver(smoke, { app: 'gpui' })
   await command('resize-window', WINDOW)
   let mainWindowId = null

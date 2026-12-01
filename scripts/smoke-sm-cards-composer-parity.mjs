@@ -29,7 +29,10 @@ import { parseArgs } from 'node:util'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
+import { buildSwayBoundsCommand, selectSwayWindow } from './lib/parity-proof.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
+
+const PRIMARY_MOD = process.platform === 'darwin' ? 'cmd' : 'control'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({
@@ -149,8 +152,29 @@ const launchGpui = async (stateDir, { enablePersistence = false } = {}) => {
     requiredMarkers: ['preview-motion-ready', 'backend-ready']
   })
   const conn = launched.connections['preview-motion-ready']
-  const smoke = (command, params = {}) =>
-    requestSmokeCommand(conn, command, params, { timeoutMs: 25_000 })
+  const smoke = async (command, params = {}) => {
+    try {
+      return await requestSmokeCommand(conn, command, params, { timeoutMs: 25_000 })
+    } catch (error) {
+      if (
+        command === 'comments-window-set-bounds' &&
+        process.platform === 'linux' &&
+        process.env.SWAYSOCK &&
+        /Wayland/i.test(String(error?.message ?? error))
+      ) {
+        const swayTree = JSON.parse(
+          execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+        )
+        const target = selectSwayWindow(swayTree, { pid: launched.process.pid, role: 'comments' })
+        const cmd = buildSwayBoundsCommand(target?.id, params)
+        if (cmd) {
+          execFileSync('swaymsg', [cmd], { stdio: 'ignore' })
+          return { ok: true, swayResized: true }
+        }
+      }
+      throw error
+    }
+  }
   for (let i = 0; i < 40; i++) {
     try {
       const s = await smoke('main-window-state')
@@ -184,7 +208,7 @@ try {
   await smoke('comments-window-open')
   await sleep(350)
   assert.equal((await smoke('comments-window-state')).open, true, 'Stream Manager opened')
-  await smoke('ui-key', { key: 'j', modifiers: ['shift', 'cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: 'j', modifiers: ['shift', PRIMARY_MOD], window: 'stream-manager' })
   await sleep(400)
   assert.equal(
     (await smoke('comments-window-state')).open,
@@ -198,11 +222,11 @@ try {
   await smoke('captions-window-open')
   await sleep(350)
 
-  await smoke('ui-key', { key: '2', modifiers: ['cmd'], window: 'notes' })
+  await smoke('ui-key', { key: '2', modifiers: [PRIMARY_MOD], window: 'notes' })
   await sleep(300)
   assert.equal((await smoke('main-window-state')).page, 'Sources', 'Cmd+2 from Notes -> Sources')
 
-  await smoke('ui-key', { key: '4', modifiers: ['cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: '4', modifiers: [PRIMARY_MOD], window: 'stream-manager' })
   await sleep(300)
   assert.equal(
     (await smoke('main-window-state')).page,
@@ -210,7 +234,7 @@ try {
     'Cmd+4 from Stream Manager -> Captions'
   )
 
-  await smoke('ui-key', { key: '5', modifiers: ['cmd'], window: 'captions' })
+  await smoke('ui-key', { key: '5', modifiers: [PRIMARY_MOD], window: 'captions' })
   await sleep(300)
   assert.equal(
     (await smoke('main-window-state')).page,
@@ -219,7 +243,7 @@ try {
   )
 
   // Toggle Notes closed from Captions Reader via Shift+Cmd+N, then Captions closed from Stream Manager via Shift+Cmd+C!
-  await smoke('ui-key', { key: 'n', modifiers: ['shift', 'cmd'], window: 'captions' })
+  await smoke('ui-key', { key: 'n', modifiers: ['shift', PRIMARY_MOD], window: 'captions' })
   await sleep(350)
   assert.equal(
     (await smoke('notes-window-state')).open,
@@ -227,7 +251,7 @@ try {
     'Shift+Cmd+N from Captions closed Notes'
   )
 
-  await smoke('ui-key', { key: 'c', modifiers: ['shift', 'cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: 'c', modifiers: ['shift', PRIMARY_MOD], window: 'stream-manager' })
   await sleep(350)
   assert.equal(
     (await smoke('captions-window-state')).open,
@@ -266,7 +290,7 @@ try {
     `Expected Chat/Activity/Sidekick tabs below Wide, got ${JSON.stringify(tabs.map((t) => t.label))}`
   )
   // Cmd+J -> Sidekick tab selected
-  await smoke('ui-key', { key: 'j', modifiers: ['cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: 'j', modifiers: [PRIMARY_MOD], window: 'stream-manager' })
   await sleep(300)
   tree = await smoke('ui-tree', { depth: 30, window: 'stream-manager' })
   assert.ok(
@@ -274,7 +298,7 @@ try {
     'Cmd+J must reveal Sidekick pane below Wide'
   )
   // Cmd+L -> Chat pane back with composer focused even offline!
-  await smoke('ui-key', { key: 'l', modifiers: ['cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: 'l', modifiers: [PRIMARY_MOD], window: 'stream-manager' })
   await sleep(300)
   tree = await smoke('ui-tree', { depth: 30, window: 'stream-manager' })
   assert.ok(
@@ -284,7 +308,7 @@ try {
     'Cmd+L must reveal Chat pane and focus offline composer'
   )
   // Cmd+F -> Search chat focused
-  await smoke('ui-key', { key: 'f', modifiers: ['cmd'], window: 'stream-manager' })
+  await smoke('ui-key', { key: 'f', modifiers: [PRIMARY_MOD], window: 'stream-manager' })
   await sleep(250)
   record(
     'P952-P955',
