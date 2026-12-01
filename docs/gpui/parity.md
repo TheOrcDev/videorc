@@ -665,12 +665,12 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P411 | "Video" section description | "What people see." (+ fresh-frames note live) | `renderer/components/sources/video-sources.tsx:108` | [x] | [ ] | [x] |
 | P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [ ] | [ ] |
-| P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [ ] | [ ] |
+| P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [ ] | [x] |
 | P414 | Screen facts line | Resolution/fps facts | `renderer/components/sources/video-sources.tsx:141` | [x] | [ ] | [ ] |
 | P415 | Scene line + "Open Scenes" | Which scene's screen; scrolls Studio Scenes | `renderer/components/sources/video-sources.tsx:144` | [x] | [ ] | [x] |
 | P416 | "Synthetic diagnostic source" switch | Frame-number test screen *(dev builds only (:429))* | `renderer/components/sources/video-sources.tsx:162` | dev | dev | dev |
 | P417 | "Camera" row status chip | Camera state incl. low fps, stand-in | `renderer/components/sources/video-sources.tsx:183` | [x] | [ ] | [ ] |
-| P418 | "Camera" picker ("Off") | Switches camera live | `renderer/components/sources/video-sources.tsx:190` | [x] | [ ] | [ ] |
+| P418 | "Camera" picker ("Off") | Switches camera live | `renderer/components/sources/video-sources.tsx:190` | [x] | [ ] | [x] |
 | P419 | Camera format shortfall alert | Camera can't meet requested rate | `renderer/components/sources/video-sources.tsx:207` | [x] | [ ] | [ ] |
 | P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [ ] | [ ] |
 | P421 | "Low-light compensation" switch | Brightens picture; may halve fps *(Windows only (crates/videorc-backend/src/camera_low_light.rs:564))* | `renderer/components/sources/video-sources.tsx:214` | n/a | [ ] | n/a |
@@ -886,8 +886,8 @@ until the runtime, visual and accessibility checks above can run.
 | P579 | "Green screen" / "Blue screen" tiles | Chroma key | `renderer/lib/camera-background-view.ts:224-225` | [x] | [ ] | [x] |
 | P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [x] | [ ] | [x] |
 | P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [ ] | [ ] |
-| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [ ] | [ ] |
-| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [ ] | [ ] |
+| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [ ] | [x] |
+| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [ ] | [x] |
 | P584 | "Show all edges" | Clears the edge masks | `renderer/components/scene/camera-key-edges-fields.tsx:86-97` | [x] | [ ] | [x] |
 | P585 | Hint line (blur caveat, screen hint) | Lighting or privacy advice | `renderer/components/camera-background/camera-background-section.tsx:69-74, 149-153` | [x] | [ ] | [x] |
 | P586 | Dialog "Choose an image": tiles, "Open Images", "Done" | Pick a picture; empty "No images yet. Add one in Images." | `renderer/components/camera-background/camera-background-image-dialog.tsx:40-78` | [x] | [ ] | [x] |
@@ -1185,10 +1185,10 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P777 | Premium / unavailable LockAlert ("View Premium") | Explains cloud lock | `renderer/components/streaming/cloud-section.tsx:101` | [x] | [ ] | [x] |
-| P778 | "Stream through Videorc Cloud" switch (+ hours lines) | Routes Go Live through cloud | `renderer/components/streaming/cloud-section.tsx:120` | [x] | [ ] | [ ] |
-| P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [ ] | [ ] |
-| P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [ ] | [ ] |
-| P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [ ] | [ ] |
+| P778 | "Stream through Videorc Cloud" switch (+ hours lines) | Routes Go Live through cloud | `renderer/components/streaming/cloud-section.tsx:120` | [x] | [ ] | [x] |
+| P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [ ] | [x] |
+| P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [ ] | [x] |
+| P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [ ] | [x] |
 | P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [ ] | [ ] |
 
 ### Watchdog section (watchdog-section.tsx)
@@ -1564,7 +1564,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1026 | Bell button (count "9+", tooltip with shortcut, live announcements) | Toggles notification popover | `renderer/components/notifications/notification-bell.tsx:135` | [x] | [ ] | [x] |
-| P1027 | ⌘⇧B / Ctrl+Shift+B | Toggles notifications | `renderer/lib/shortcuts.ts:41; renderer/components/notifications/stream-manager-notification-bell.tsx:33` | [x] | [ ] | [ ] |
+| P1027 | ⌘⇧B / Ctrl+Shift+B | Toggles notifications | `renderer/lib/shortcuts.ts:41; renderer/components/notifications/stream-manager-notification-bell.tsx:33` | [x] | [ ] | [x] |
 | P1028 | Header "Notifications" + "Clear all" | Clears all clearable entries | `renderer/components/notifications/notification-center.tsx:181,183` | [x] | [ ] | [x] |
 | P1029 | "No notifications" / "Problems and finished work show up here." | Empty state | `renderer/components/notifications/notification-center.tsx:195` | [x] | [ ] | [ ] |
 | P1030 | "Now" / "Earlier" groups | Groups entries | `renderer/components/notifications/notification-center.tsx:209` | [x] | [ ] | [ ] |
@@ -1618,16 +1618,16 @@ until the runtime, visual and accessibility checks above can run.
 | P1060 | Busy status line | Says what the library is working on | `renderer/components/buddy-library-section.tsx:267` | [x] | [ ] | [x] |
 | P1061 | Alert (avatar picked on another device) + "Use" | Switches to the avatar chosen on another device | `renderer/components/buddy-library-section.tsx:279` | [x] | [ ] | [ ] |
 | P1062 | Group "Official" gallery cards | Built-in avatars, each with a "Use" button | `renderer/components/buddy-library-section.tsx:300` | [x] | [ ] | [x] |
-| P1063 | Group "Made by you" gallery | The user's avatars | `renderer/components/buddy-library-section.tsx:316` | [x] | [ ] | [ ] |
+| P1063 | Group "Made by you" gallery | The user's avatars | `renderer/components/buddy-library-section.tsx:316` | [x] | [ ] | [x] |
 | P1064 | Signed-out empty state + "Sign in" | Asks the user to sign in to see web-made avatars | `renderer/components/buddy-library-section.tsx:317` | [x] | [ ] | [x] |
 | P1065 | Empty "Avatars you create show up here…" / unavailable line | Shown when there are no avatars or the library can't load | `renderer/components/buddy-library-section.tsx:338` | [x] | [ ] | [ ] |
 | P1066 | Card "Use" button | Makes this avatar the active one | `renderer/components/buddy-library-section.tsx:469` | [x] | [ ] | [x] |
 | P1067 | Card "Alive" tag / Active state | Marks cards that move, and the card in use | `renderer/components/buddy-library-section.tsx:452` | [x] | [ ] | [x] |
-| P1068 | Card "More for {name}" menu | Opens the card's actions menu | `renderer/components/buddy-library-section.tsx:482` | [x] | [ ] | [ ] |
-| P1069 | Menu "Rename" | Opens a rename dialog (made-by-you avatars only) | `renderer/components/buddy-library-section.tsx:500` | [x] | [ ] | [ ] |
-| P1070 | Menu "Edit personality" | Opens the personality and About-you editor | `renderer/components/buddy-library-section.tsx:507` | [x] | [ ] | [ ] |
-| P1071 | Menu "Make it Alive" | Uses this avatar, then opens the Alive creator | `renderer/components/buddy-library-section.tsx:517` | [x] | [ ] | [ ] |
-| P1072 | Menu "Delete" (destructive) | Asks before deleting the avatar | `renderer/components/buddy-library-section.tsx:525` | [x] | [ ] | [ ] |
+| P1068 | Card "More for {name}" menu | Opens the card's actions menu | `renderer/components/buddy-library-section.tsx:482` | [x] | [ ] | [x] |
+| P1069 | Menu "Rename" | Opens a rename dialog (made-by-you avatars only) | `renderer/components/buddy-library-section.tsx:500` | [x] | [ ] | [x] |
+| P1070 | Menu "Edit personality" | Opens the personality and About-you editor | `renderer/components/buddy-library-section.tsx:507` | [x] | [ ] | [x] |
+| P1071 | Menu "Make it Alive" | Uses this avatar, then opens the Alive creator | `renderer/components/buddy-library-section.tsx:517` | [x] | [ ] | [x] |
+| P1072 | Menu "Delete" (destructive) | Asks before deleting the avatar | `renderer/components/buddy-library-section.tsx:525` | [x] | [ ] | [x] |
 | P1073 | Delete confirm "Delete {name}?" ("Cancel" / "Delete" / "Deleting…") | Removes the avatar's pictures from the account | `renderer/components/buddy-library-section.tsx:580` | [x] | [ ] | [ ] |
 | P1074 | Rename dialog: "Name" input (1–24 characters) + "Cancel" / "Save" | Renames a library avatar | `renderer/components/buddy-library-section.tsx:686` | [x] | [ ] | [x] |
 | P1075 | Edit-personality dialog: "Personality" and "About you (optional)" textareas with counters | Edits the library avatar's personality and context | `renderer/components/buddy-library-section.tsx:706` | [x] | [ ] | [x] |
@@ -1688,7 +1688,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1115 | Draft pose tile "Redo" (key R) | Redraws one pose from the idle picture | `renderer/components/buddy-look-tiles.tsx:288` | [x] | [ ] | [ ] |
 | P1116 | Draft "Use as my avatar" (⌘/Ctrl+Enter) | Wears the drafted look | `renderer/components/buddy-look-section.tsx:183` | [x] | [ ] | [ ] |
 | P1117 | Draft "Delete…" + confirm "Delete the new look?" ("Keep it" / "Delete look") | Throws the draft away | `renderer/components/buddy-look-section.tsx:196` | [x] | [ ] | [ ] |
-| P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [ ] | [ ] |
+| P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [ ] | [x] |
 | P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [ ] | [x] |
 | P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [ ] | [x] |
 | P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [ ] |
@@ -1829,7 +1829,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1218 | Section "Stream report" | Shows what happened on the stream | `renderer/components/buddy-report-card.tsx:106` | [x] | [ ] | [x] |
-| P1219 | "Markers" button | Opens the session's markers dialog | `renderer/components/buddy-report-card.tsx:111` | [x] | [ ] | [ ] |
+| P1219 | "Markers" button | Opens the session's markers dialog | `renderer/components/buddy-report-card.tsx:111` | [x] | [ ] | [x] |
 | P1220 | "Stream" select | Switches which session's report shows | `renderer/components/buddy-report-card.tsx:211` | [x] | [ ] | [x] |
 | P1221 | Error alert + "Try again" | Reloads the report | `renderer/components/buddy-report-card.tsx:146` | [x] | [ ] | [ ] |
 | P1222 | Loading line / empty state | Shown with no report | `renderer/components/buddy-report-card.tsx:178` | [x] | [ ] | [x] |
@@ -1837,7 +1837,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1224 | Chat platform chips (tooltip counts) | Messages per platform | `renderer/components/buddy-report-card.tsx:446` | [x] | [ ] | [x] |
 | P1225 | Lists: "Said on stream", "Posted as you", "Missed questions", "Open promises", "Moments", "Alerts", "Commands", "Regulars back", "Milestones" | Report sections | `renderer/components/buddy-report-card.tsx:272` | [x] | [ ] | [x] |
 | P1226 | Summary lock alert | Premium lock for the summary | `renderer/components/buddy-report-card.tsx:582` | [x] | [ ] | [x] |
-| P1227 | "Show all {n}" / "Show fewer" | Expands a capped list | `renderer/components/buddy-report-card.tsx:673` | [x] | [ ] | [ ] |
+| P1227 | "Show all {n}" / "Show fewer" | Expands a capped list | `renderer/components/buddy-report-card.tsx:673` | [x] | [ ] | [x] |
 
 ### Sidekick → Clean cut (clean-cut/*.tsx)
 
@@ -1854,7 +1854,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1236 | "Show in Finder" / "Show in Explorer" | Reveals the output file *(Label varies: "Show in Finder" on macOS, "Show in Explorer" on Windows, other text on Linux (lib/platform.ts:114))* | `renderer/components/clean-cut/clean-cut-card.tsx:630 (label renderer/lib/platform.ts:114)` | [x] | [ ] | [ ] |
 | P1237 | "Open in Library" | Opens the output session in Library | `renderer/components/clean-cut/clean-cut-card.tsx:638` | [x] | [ ] | [ ] |
 | P1238 | "Allow cloud AI…" | Opens the consent dialog | `renderer/components/clean-cut/clean-cut-card.tsx:685` | [x] | [ ] | [ ] |
-| P1239 | Failed status alert + toasts with "Retry" | Retries a failed cut | `renderer/components/clean-cut/clean-cut-card.tsx:374` | [x] | [ ] | [ ] |
+| P1239 | Failed status alert + toasts with "Retry" | Retries a failed cut | `renderer/components/clean-cut/clean-cut-card.tsx:374` | [x] | [ ] | [x] |
 | P1240 | Consent dialog "Make a clean cut?" / "Turn on Clean cut?" | Asks for cloud-AI consent ("Allow and make it" / "Allow and turn on") | `renderer/components/clean-cut/clean-cut-consent-dialog.tsx:48` | [x] | [ ] | [ ] |
 | P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [ ] | [ ] |
 | P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [ ] | [ ] |
@@ -1938,7 +1938,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1307 | Page key ⇧⌘S + header "Sounds" | Opens the Sounds page | `renderer/components/tabs/sounds-tab.tsx:15` | [x] | [ ] | [x] |
-| P1308 | "Import sounds…" / "Choosing sounds…" | Imports audio files | `renderer/components/sounds-section.tsx:90` | [x] | [ ] | [ ] |
+| P1308 | "Import sounds…" / "Choosing sounds…" | Imports audio files | `renderer/components/sounds-section.tsx:90` | [x] | [ ] | [x] |
 | P1309 | Offline alert | Backend offline | `renderer/components/sounds-section.tsx:115` | [x] | [ ] | [ ] |
 | P1310 | Row "Play/Stop {name}" | Previews the sound | `renderer/components/sounds-section.tsx:242` | [x] | [ ] | [x] |
 | P1311 | "How {name} plays" select (Play once / Play/stop / Loop / While held) | Sets the pad's play mode | `renderer/components/sounds-section.tsx:262` | [x] | [ ] | [x] |
@@ -1960,11 +1960,11 @@ until the runtime, visual and accessibility checks above can run.
 | P1322 | "Filter" select (All recordings / Recorded / Livestreamed) | Filters rows | `renderer/components/tabs/library-tab.tsx:537` | [x] | [ ] | [x] |
 | P1323 | "Sort" select (Newest first / Oldest first) | Sorts rows | `renderer/components/tabs/library-tab.tsx:557` | [x] | [ ] | [x] |
 | P1324 | "Search recordings…" | Text filter | `renderer/components/tabs/library-tab.tsx:572` | [x] | [ ] | [x] |
-| P1325 | "Import…" | Imports a video file | `renderer/components/tabs/library-tab.tsx:580` | [x] | [ ] | [ ] |
+| P1325 | "Import…" | Imports a video file | `renderer/components/tabs/library-tab.tsx:580` | [x] | [ ] | [x] |
 | P1326 | "Open Studio" | Goes to Studio | `renderer/components/tabs/library-tab.tsx:584` | [x] | [ ] | [x] |
 | P1327 | Selection bar "Delete" / "Clear selection" | Bulk delete | `renderer/components/tabs/library-tab.tsx:594` | [x] | [ ] | [x] |
 | P1328 | Partial notice + "Load all" | Loads every session | `renderer/components/tabs/library-tab.tsx:618` | [x] | [ ] | [ ] |
-| P1329 | Empty "No recordings yet" / "No recordings match" + clear button / loading | Empty states | `renderer/components/tabs/library-tab.tsx:635` | [x] | [ ] | [ ] |
+| P1329 | Empty "No recordings yet" / "No recordings match" + clear button / loading | Empty states | `renderer/components/tabs/library-tab.tsx:635` | [x] | [ ] | [x] |
 | P1330 | Grid header "Select all recordings in view" checkbox + Name/Scene/Duration/Size/File/Actions | Table header | `renderer/components/tabs/library-tab.tsx:676` | [x] | [ ] | [x] |
 | P1331 | Row checkbox "Select {title}" | Selects one row | `renderer/components/tabs/library-tab.tsx:1011` | [x] | [ ] | [x] |
 | P1332 | Row poster | Thumbnail, backfilled lazily | `renderer/components/session-poster.tsx:18` | [x] | [ ] | [x] |
@@ -1975,7 +1975,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1337 | Footer "{n} recordings loaded"/storage + "Load more" | Pagination | `renderer/components/tabs/library-tab.tsx:761` | [x] | [ ] | [ ] |
 | P1338 | "Session actions" menu (also right-click context menu) | Row actions | `renderer/components/tabs/library-tab.tsx:1215` | [x] | [ ] | [x] |
 | P1339 | Menu "Play" | Plays the recording | `renderer/components/tabs/library-tab.tsx:1466` | [x] | [ ] | [x] |
-| P1340 | Menu "Sidekick report" | Opens Sidekick → Reports | `renderer/components/tabs/library-tab.tsx:1477` | [x] | [ ] | [ ] |
+| P1340 | Menu "Sidekick report" | Opens Sidekick → Reports | `renderer/components/tabs/library-tab.tsx:1477` | [x] | [ ] | [x] |
 | P1341 | Menu "Make a clean cut…" / "Review clean cut" | Opens Clean cut | `renderer/components/tabs/library-tab.tsx:1491` | [x] | [ ] | [ ] |
 | P1342 | Menu "Markers" | Opens the markers dialog | `renderer/components/tabs/library-tab.tsx:1514` | [x] | [ ] | [x] |
 | P1343 | Menu "Show in Finder"/"Show in Explorer" (or "Show original · MP4 is saving") | Reveals the file *(Label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/library-tab.tsx:1520` | [x] | [ ] | [x] |
