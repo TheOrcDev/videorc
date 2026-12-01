@@ -1252,6 +1252,207 @@ impl ChromaKeySpillZone {
     }
 }
 
+/// Guided luma matte refinement (fast guided filter, He & Sun 2015).
+///
+/// The owner's 4K full-frame green-screen recording (2026-12-01) showed
+/// boiling, jagged dark edge noise along the shadowed left side of the head —
+/// starkly visible against bright backgrounds and fainter against dark ones —
+/// while the lit right side was clean. Two things cause it at 1:1 / lightly
+/// reduced draws (`block = 1..2`):
+///
+/// - Polar cone collapse in dark shadows: at low saturation (`sat = 7..13` on
+///   shadowed hair with green bounce spill), the `4.8°` smoothness band is
+///   under 1 CbCr unit wide (`sat * band_rad < 1`), so normal 4:2:0 / sensor
+///   chroma noise flips pixels binary `0 <-> 1` across frames.
+/// - No resolution-scaled matte denoising: unlike a heavily reduced thumbnail
+///   (`block = 4`), a 4K full-frame draw averages 1×1 texel per output pixel,
+///   so jagged 4–10 px edge protrusions and pinholes survive raw into output.
+///
+/// The camera's full-resolution luma `I` (`0..=1`, BT.601) has no 4:2:0 chroma
+/// subsampling and high SNR along the true silhouette. A fast guided filter on
+/// a resolution-scaled cell grid (`1/1080` of the camera's short side: 2
+/// texels at 4K, 1 at 1080p/720p, skipped on heavily reduced thumbnails and
+/// tiny test fixtures) fits local linear maps `q = a * I + b` over a
+/// `(2*R + 1)^2` cell window, averages `(a, b)`, and evaluates bilinearly
+/// against full-resolution `I`. Flat subject and screen interiors stay exact
+/// (`0` stays `0`, `1` stays `1`), boiling shadow-edge noise averages out, and
+/// edges snap smoothly to the camera's true luma silhouette.
+///
+/// The CPU keyed plane uses [`ChromaKeyMatte`] directly; the Metal key pass
+/// mirrors all three constants and the three cell kernels (`k_matte_cover`,
+/// `k_matte_ab`, `k_matte_blur`) plus the bilinear evaluation in
+/// `f_key_finish`.
+pub const CHROMA_KEY_MATTE_CELL_SHARE: f64 = 1.0 / 1080.0;
+pub const CHROMA_KEY_MATTE_RADIUS: usize = 3;
+pub const CHROMA_KEY_MATTE_EPSILON: f64 = 2.0e-3;
+/// Minimum cell size in keyed texels before skipping guided matte refinement:
+/// 4K/1080p/720p full-frame (`raw >= 0.67`) and 4K→1080p (`raw = 1.0`) refine;
+/// deeply reduced slots (`block >= 4` on 4K, `raw = 0.5`) already average
+/// 16 camera texels per keyed texel, and tiny fixtures stay pixel-exact.
+pub const CHROMA_KEY_MATTE_MIN_RAW_CELL: f64 = 0.6;
+
+/// Guided matte cell side in keyed texels for a `source_width` ×
+/// `source_height` camera keyed at `block` × `block` reduction, or `0` when
+/// guided matte refinement is skipped.
+pub fn chroma_key_matte_cell(source_width: u32, source_height: u32, block: u32) -> usize {
+    let short_side = f64::from(source_width.min(source_height));
+    let raw = short_side * CHROMA_KEY_MATTE_CELL_SHARE / f64::from(block.max(1));
+    if raw < CHROMA_KEY_MATTE_MIN_RAW_CELL {
+        0
+    } else {
+        raw.round() as usize
+    }
+}
+
+/// Normalized full-range BT.601 luma in `0..=1` from 8-bit `0..=255` RGB,
+/// mirroring the Metal shader's `dot(texel.rgb, float3(77, 150, 29) / 256)`.
+#[inline]
+pub fn chroma_key_guide_luma_u8(r: u8, g: u8, b: u8) -> f32 {
+    (77.0 * f32::from(r) + 150.0 * f32::from(g) + 29.0 * f32::from(b)) / (256.0 * 255.0)
+}
+
+/// Fast guided luma matte table on the keyed picture's cell grid.
+pub struct ChromaKeyMatte {
+    cell: usize,
+    cells_width: usize,
+    cells_height: usize,
+    /// Smoothed linear coefficients `[mean_a, mean_b]` per cell.
+    ab: Vec<[f32; 2]>,
+}
+
+impl ChromaKeyMatte {
+    pub fn find(
+        width: usize,
+        height: usize,
+        cell: usize,
+        luma_at: impl Fn(usize, usize) -> f32,
+        alpha_at: impl Fn(usize, usize) -> f32,
+    ) -> Self {
+        let cell = cell.max(1);
+        let (cells_width, cells_height) =
+            (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
+        let cell_count = cells_width * cells_height;
+        // Step 1: cell means of (I, p).
+        let mut means = vec![[0.0f32; 2]; cell_count];
+        for (index, out) in means.iter_mut().enumerate() {
+            let (cx, cy) = (index % cells_width, index / cells_width);
+            let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
+            let mut sum_i = 0.0f32;
+            let mut sum_p = 0.0f32;
+            for y in cy * cell..y_end {
+                for x in cx * cell..x_end {
+                    sum_i += luma_at(x, y);
+                    sum_p += alpha_at(x, y);
+                }
+            }
+            let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
+            *out = if count > 0.0 {
+                [sum_i / count, sum_p / count]
+            } else {
+                [0.0, 0.0]
+            };
+        }
+        // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells via
+        // separable 1D box passes (mathematically identical to the Metal
+        // 2D kernel and O(1) in radius per cell).
+        let stats: Vec<[f32; 4]> = means.iter().map(|&[i, p]| [i, p, i * i, i * p]).collect();
+        let mean_stats =
+            box_mean_cells::<4>(&stats, cells_width, cells_height, CHROMA_KEY_MATTE_RADIUS);
+        let eps = CHROMA_KEY_MATTE_EPSILON as f32;
+        let raw_ab: Vec<[f32; 2]> = mean_stats
+            .into_iter()
+            .map(|[mean_i, mean_p, mean_ii, mean_ip]| {
+                let var_i = (mean_ii - mean_i * mean_i).max(0.0);
+                let cov_ip = mean_ip - mean_i * mean_p;
+                let a = cov_ip / (var_i + eps);
+                let b = mean_p - a * mean_i;
+                [a, b]
+            })
+            .collect();
+        // Step 3: box-mean (a, b) over (2*R + 1)^2 cells.
+        let ab = box_mean_cells::<2>(&raw_ab, cells_width, cells_height, CHROMA_KEY_MATTE_RADIUS);
+        Self {
+            cell,
+            cells_width,
+            cells_height,
+            ab,
+        }
+    }
+
+    /// Refined alpha in `0..=1` at keyed texel `(x, y)` guided by its
+    /// normalized full-resolution luma `luma` (`0..=1`).
+    #[inline]
+    pub fn alpha_at(&self, x: usize, y: usize, luma: f32) -> f32 {
+        let cell = self.cell as f32;
+        let axis = |texel: usize, cells: usize| -> (usize, usize, f32) {
+            let at = ((texel as f32 + 0.5) / cell - 0.5).clamp(0.0, (cells - 1) as f32);
+            let first = at.floor() as usize;
+            (first, (first + 1).min(cells - 1), at - first as f32)
+        };
+        let (x0, x1, wx) = axis(x, self.cells_width);
+        let (y0, y1, wy) = axis(y, self.cells_height);
+        let value = |cx: usize, cy: usize| self.ab[cy * self.cells_width + cx];
+        let tl = value(x0, y0);
+        let tr = value(x1, y0);
+        let bl = value(x0, y1);
+        let br = value(x1, y1);
+        let top_a = tl[0] * (1.0 - wx) + tr[0] * wx;
+        let bot_a = bl[0] * (1.0 - wx) + br[0] * wx;
+        let mean_a = top_a * (1.0 - wy) + bot_a * wy;
+        let top_b = tl[1] * (1.0 - wx) + tr[1] * wx;
+        let bot_b = bl[1] * (1.0 - wx) + br[1] * wx;
+        let mean_b = top_b * (1.0 - wy) + bot_b * wy;
+        (mean_a * luma + mean_b).clamp(0.0, 1.0)
+    }
+}
+
+/// Separable `(2*radius + 1) × (2*radius + 1)` clamp-to-edge box mean over a
+/// `width × height` cell grid of `N`-channel f32 vectors.
+fn box_mean_cells<const N: usize>(
+    input: &[[f32; N]],
+    width: usize,
+    height: usize,
+    radius: usize,
+) -> Vec<[f32; N]> {
+    let inv = 1.0 / (2 * radius + 1) as f32;
+    let r = radius as isize;
+    let mut horiz = vec![[0.0f32; N]; width * height];
+    for y in 0..height {
+        let row = &input[y * width..(y + 1) * width];
+        let out_row = &mut horiz[y * width..(y + 1) * width];
+        for (x, out) in out_row.iter_mut().enumerate() {
+            let mut sum = [0.0f32; N];
+            for dx in -r..=r {
+                let sx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                for c in 0..N {
+                    sum[c] += row[sx][c];
+                }
+            }
+            for c in 0..N {
+                out[c] = sum[c] * inv;
+            }
+        }
+    }
+    let mut out = vec![[0.0f32; N]; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; N];
+            for dy in -r..=r {
+                let sy = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+                let src = horiz[sy * width + x];
+                for c in 0..N {
+                    sum[c] += src[c];
+                }
+            }
+            let dst = &mut out[y * width + x];
+            for c in 0..N {
+                dst[c] = sum[c] * inv;
+            }
+        }
+    }
+    out
+}
+
 /// The colour treatment's despill for a kept colour (0..=255 units, maybe
 /// fractional) at `proximity` to the keyed-out area: the larger of Spill
 /// removal (`spill`, the key channel toward the other two's max,
@@ -2557,6 +2758,78 @@ mod tests {
         let tiny = ChromaKeySpillZone::find(64, 8, 1, |x, _| if x < 24 { 0.0 } else { 1.0 });
         assert_eq!(tiny.proximity(24, 4), 1.0, "next to the edge");
         assert_eq!(tiny.proximity(44, 4), 0.0, "20 in");
+    }
+
+    #[test]
+    fn chroma_key_matte_cell_scales_with_resolution_and_skips_tiny_and_reduced_slots() {
+        assert_eq!(chroma_key_matte_cell(3840, 2160, 1), 2, "4K at 1:1");
+        assert_eq!(chroma_key_matte_cell(3840, 2160, 2), 1, "4K into 1080p");
+        assert_eq!(chroma_key_matte_cell(3840, 2160, 4), 0, "4K in Large slot");
+        assert_eq!(chroma_key_matte_cell(1920, 1080, 1), 1, "1080p at 1:1");
+        assert_eq!(chroma_key_matte_cell(1280, 720, 1), 1, "720p at 1:1");
+        assert_eq!(chroma_key_matte_cell(1080, 1920, 1), 1, "portrait 1080p");
+        assert_eq!(chroma_key_matte_cell(2160, 3840, 1), 2, "portrait 4K");
+        assert_eq!(chroma_key_matte_cell(320, 240, 1), 0, "small fixture");
+        assert_eq!(chroma_key_matte_cell(64, 8, 1), 0, "tiny fixture");
+        assert_eq!(chroma_key_matte_cell(0, 0, 0), 0, "degenerate");
+    }
+
+    #[test]
+    fn chroma_key_matte_preserves_flat_interiors_snaps_luma_edges_and_suppresses_shadow_noise() {
+        // Flat screen (alpha 0) and flat subject (alpha 1) stay exact even across a luma ramp.
+        let (w, h, cell) = (80usize, 40usize, 2usize);
+        let screen = ChromaKeyMatte::find(w, h, cell, |x, _| x as f32 / w as f32, |_, _| 0.0);
+        let subject = ChromaKeyMatte::find(w, h, cell, |x, _| x as f32 / w as f32, |_, _| 1.0);
+        for x in [0, 15, 40, 79] {
+            let luma = x as f32 / w as f32;
+            assert_eq!(screen.alpha_at(x, 20, luma), 0.0, "flat screen x={x}");
+            assert!(
+                (subject.alpha_at(x, 20, luma) - 1.0).abs() < 1e-5,
+                "flat subject x={x}"
+            );
+        }
+
+        // Shadowed dark hair (x >= 40, luma 0.08) next to green screen (x < 40,
+        // luma 0.35), with alternating binary 0/1 shadow-edge noise along the
+        // edge band (x in 38..44). The guided luma matte averages out the noise
+        // and snaps cleanly to the true luma silhouette at x = 40.
+        let luma_of = |x: usize| if x < 40 { 0.35f32 } else { 0.08f32 };
+        let noisy_alpha = |x: usize, y: usize| -> f32 {
+            if x < 38 {
+                0.0
+            } else if x >= 44 || (x + y).is_multiple_of(2) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let matte = ChromaKeyMatte::find(w, h, cell, |x, _| luma_of(x), noisy_alpha);
+        // Far on the green screen side stays transparent; far inside dark hair stays opaque.
+        assert!(matte.alpha_at(20, 20, luma_of(20)) < 0.01);
+        assert!(matte.alpha_at(60, 20, luma_of(60)) > 0.99);
+        // Right across the true luma silhouette (x=39 screen vs x=40 hair):
+        // guided matte snaps dark hair high and bright screen low despite binary noise.
+        let outside = matte.alpha_at(39, 20, luma_of(39));
+        let inside = matte.alpha_at(40, 20, luma_of(40));
+        assert!(
+            outside < 0.30,
+            "screen side next to silhouette must stay low, got {outside}"
+        );
+        assert!(
+            inside > 0.60,
+            "shadowed hair side next to silhouette must stay high, got {inside}"
+        );
+        assert!(
+            inside - outside > 0.35,
+            "silhouette step must stay sharp across x=39..40: outside={outside}, inside={inside}"
+        );
+        // Frame-to-frame / row-to-row parity flip (even vs odd y) collapses well below 0.5.
+        let flip =
+            (matte.alpha_at(40, 20, luma_of(40)) - matte.alpha_at(40, 21, luma_of(40))).abs();
+        assert!(
+            flip < 0.1,
+            "shadow-edge noise must not flip rows, got {flip}"
+        );
     }
 
     /// Plan 233: the f64 despill is the 8-bit despill on whole colours and

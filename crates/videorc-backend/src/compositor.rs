@@ -72,10 +72,11 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeySpec, ChromaKeySpecks,
-    ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask, SceneMaskTester,
-    SignedPixelRect, background_stage_margin, background_zoom_crop, camera_chroma_key, camera_mask,
-    chroma_key_alpha_rgb, chroma_key_edge_despill_rgb, chroma_key_reduction_level,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyMatte,
+    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
+    SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
+    camera_chroma_key, camera_mask, chroma_key_alpha_rgb, chroma_key_edge_despill_rgb,
+    chroma_key_guide_luma_u8, chroma_key_matte_cell, chroma_key_reduction_level,
     chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
     scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
 };
@@ -14257,19 +14258,27 @@ impl KeyedLevelPlane {
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
-        let mut texels = vec![[0.0f32; 4]; level_width * level_height];
-        // Pass 1: key every camera texel and average each block, premultiplied.
-        texels
+        let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
+        let mut guide_luma = vec![0.0f32; level_width * level_height];
+        // Pass 1: key every camera texel and average each block, premultiplied,
+        // while keeping the block's unkeyed BT.601 luma for the guided matte
+        // refinement pass.
+        raw_texels
             .par_chunks_mut(level_width.max(1))
+            .zip(guide_luma.par_chunks_mut(level_width.max(1)))
             .enumerate()
-            .for_each(|(level_y, row)| {
+            .for_each(|(level_y, (row, luma_row))| {
                 let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, out) in row.iter_mut().enumerate() {
+                for (level_x, (out, out_luma)) in
+                    row.iter_mut().zip(luma_row.iter_mut()).enumerate()
+                {
                     let columns = level_x * block..((level_x + 1) * block).min(width);
                     let mut sum = [0.0f32; 4];
+                    let mut luma_sum = 0.0f32;
                     for y in rows.clone() {
                         for x in columns.clone() {
                             let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
+                            luma_sum += chroma_key_guide_luma_u8(r, g, b);
                             // The capture alpha threshold every CPU blit
                             // applies, and Hide edges (plan 227 B).
                             if a < 16
@@ -14294,6 +14303,7 @@ impl KeyedLevelPlane {
                     }
                     let count = (rows.len() * columns.len()) as f32;
                     *out = sum.map(|channel| channel / count.max(1.0));
+                    *out_luma = luma_sum / count.max(1.0);
                 }
             });
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
@@ -14302,7 +14312,7 @@ impl KeyedLevelPlane {
             level_width,
             level_height,
             chroma_key_speck_cell(source.width, source.height, block as u32),
-            |x, y| texels[y * level_width + x][3],
+            |x, y| raw_texels[y * level_width + x][3],
         );
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
@@ -14311,38 +14321,94 @@ impl KeyedLevelPlane {
             level_width,
             level_height,
             chroma_key_spill_cell(source.width, source.height, block as u32),
-            |x, y| texels[y * level_width + x][3],
+            |x, y| raw_texels[y * level_width + x][3],
         );
-        // Pass 2: the colour treatment on each level texel's average colour:
-        // despill (Spill removal, or more next to the keyed-out area), then
-        // the camera look.
+        // Guided luma matte refinement on 1:1 / lightly reduced draws (the
+        // Metal pass's three matte kernels): suppresses shadow-edge boiling
+        // while keeping edges snapped to the camera's full-resolution luma.
+        let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
+        let matte = (matte_cell > 0).then(|| {
+            ChromaKeyMatte::find(
+                level_width,
+                level_height,
+                matte_cell,
+                |x, y| guide_luma[y * level_width + x],
+                |x, y| {
+                    if specks.drops(x, y) {
+                        0.0
+                    } else {
+                        raw_texels[y * level_width + x][3]
+                    }
+                },
+            )
+        });
+        // Pass 2: matte refinement, kept-neighbour foreground recovery for
+        // noise-eaten edge pixels, despill (Spill removal, or more next to the
+        // keyed-out area), then the camera look.
         let spill_is_blue = spec.spill_is_blue();
-        texels
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(index, texel)| {
-                let alpha = texel[3];
-                let (x, y) = (index % level_width.max(1), index / level_width.max(1));
-                if alpha <= 0.0 || specks.drops(x, y) {
-                    *texel = [0.0; 4];
+        let mut texels = vec![[0.0f32; 4]; level_width * level_height];
+        let gather_radius = CHROMA_KEY_MATTE_RADIUS as isize;
+        let gather_step = matte_cell.max(1) as isize;
+        texels.par_iter_mut().enumerate().for_each(|(index, out)| {
+            let (x, y) = (index % level_width.max(1), index / level_width.max(1));
+            if specks.drops(x, y) {
+                return;
+            }
+            if matte.is_some()
+                && !spec.edges.is_none()
+                && !spec.edges.keeps_uv(
+                    (x as f64 + 0.5) / level_width.max(1) as f64,
+                    (y as f64 + 0.5) / level_height.max(1) as f64,
+                )
+            {
+                return;
+            }
+            let raw = raw_texels[index];
+            let raw_alpha = raw[3];
+            let alpha = matte
+                .as_ref()
+                .map_or(raw_alpha, |m| m.alpha_at(x, y, guide_luma[index]));
+            if alpha <= 0.0 {
+                return;
+            }
+            let colour = if raw_alpha > 1e-4 {
+                [raw[0], raw[1], raw[2]].map(|channel| f64::from(channel / raw_alpha))
+            } else {
+                let mut nbr = [0.0f32; 4];
+                for dy in -gather_radius..=gather_radius {
+                    let ny = (y as isize + dy * gather_step).clamp(0, level_height as isize - 1)
+                        as usize;
+                    for dx in -gather_radius..=gather_radius {
+                        let nx = (x as isize + dx * gather_step).clamp(0, level_width as isize - 1)
+                            as usize;
+                        if specks.drops(nx, ny) {
+                            continue;
+                        }
+                        let sample = raw_texels[ny * level_width + nx];
+                        for c in 0..4 {
+                            nbr[c] += sample[c];
+                        }
+                    }
+                }
+                if nbr[3] <= 1e-4 {
                     return;
                 }
-                let colour =
-                    [texel[0], texel[1], texel[2]].map(|channel| f64::from(channel / alpha));
-                let colour = chroma_key_edge_despill_rgb(
-                    spill_is_blue,
-                    spec.spill,
-                    f64::from(spill_zone.proximity(x, y)),
-                    colour,
-                );
-                let colour = camera_look_rgb_f64(colour, look);
-                *texel = [
-                    colour[0] as f32 * alpha,
-                    colour[1] as f32 * alpha,
-                    colour[2] as f32 * alpha,
-                    alpha,
-                ];
-            });
+                [nbr[0], nbr[1], nbr[2]].map(|channel| f64::from(channel / nbr[3]))
+            };
+            let colour = chroma_key_edge_despill_rgb(
+                spill_is_blue,
+                spec.spill,
+                f64::from(spill_zone.proximity(x, y)),
+                colour,
+            );
+            let colour = camera_look_rgb_f64(colour, look);
+            *out = [
+                colour[0] as f32 * alpha,
+                colour[1] as f32 * alpha,
+                colour[2] as f32 * alpha,
+                alpha,
+            ];
+        });
         Self {
             width: level_width,
             height: level_height,
@@ -18003,6 +18069,38 @@ mod tests {
                             block as u32
                         ),
                         "{width}x{height} at block {block}"
+                    );
+                }
+            }
+        }
+        // The guided matte refinement's radius, epsilon and cell, mirrored the same way.
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_MATTE_PARAMS,
+                [
+                    crate::scene_geometry::CHROMA_KEY_MATTE_RADIUS as f32,
+                    crate::scene_geometry::CHROMA_KEY_MATTE_EPSILON as f32,
+                ]
+            );
+            for (width, height) in [
+                (3840, 2160),
+                (1920, 1080),
+                (1280, 720),
+                (1080, 1920),
+                (2160, 3840),
+                (320, 240),
+                (2, 2),
+            ] {
+                for block in [1, 2, 4, 8, 32] {
+                    assert_eq!(
+                        crate::metal_compositor::gpu_chroma_key_matte_cell(width, height, block),
+                        crate::scene_geometry::chroma_key_matte_cell(
+                            width as u32,
+                            height as u32,
+                            block as u32
+                        ),
+                        "matte cell {width}x{height} at block {block}"
                     );
                 }
             }
