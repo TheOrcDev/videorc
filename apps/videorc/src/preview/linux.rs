@@ -77,11 +77,15 @@ pub(super) struct Native {
 
 type CoverProbe = Rc<dyn Fn(&App) -> bool>;
 
-/// What covers the docked slot from above, as its canvas last saw it.
+/// What covers the docked slot from above, as its canvas or shell probe last saw it.
 #[derive(Default)]
 pub(super) struct Cover {
-    /// A dialog or the Shell's overlay is open: the docked child hides.
-    covered: bool,
+    /// A full-window overlay (first-run setup, Go Live) reported by `probe`.
+    /// Updated both by `sync_cover_probe` (even when Studio is unmounted) and
+    /// by `note_docked_cover`.
+    overlay_covered: bool,
+    /// A focus-trapping kit dialog over the docked slot (`dialog_focused`).
+    dialog_focused: bool,
     /// The element focused at the last look. A dialog moves focus as it
     /// opens and gives it back as it closes, and the key-context path is
     /// the drawn frame's, so a change asks for one more frame to read it.
@@ -93,6 +97,12 @@ pub(super) struct Cover {
     /// first draw, when there is no drawn frame to read a path from (GPUI
     /// asserts on the empty dispatch tree: ogre, 2026-11-26, launch panic).
     primed: bool,
+}
+
+impl Cover {
+    fn is_covered(&self) -> bool {
+        self.overlay_covered || self.dialog_focused
+    }
 }
 
 /// gpui-base's modal host traps a dialog's focus in this key context.
@@ -372,34 +382,69 @@ impl Preview {
         }
     }
 
+    /// Evaluates the Shell's cover probe immediately (even when the docked
+    /// Studio slot is unmounted, e.g. while First-Run replaces the workspace).
+    pub fn sync_cover_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        let was_covered = native.cover.is_covered();
+        native.cover.overlay_covered = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
+        let now_covered = native.cover.is_covered();
+        if now_covered == was_covered {
+            return;
+        }
+        self.logger.log(
+            Level::Info,
+            if now_covered {
+                "[preview] a dialog is over the Studio: the docked child hides"
+            } else {
+                "[preview] nothing is over the Studio: the docked child shows"
+            },
+        );
+        self.apply_linux_visibility();
+        cx.notify();
+    }
+
+    /// Clears stale dialog-focus cover when leaving the docked host so a
+    /// dialog dismissed off-Studio cannot leave the docked child stuck hidden.
+    pub(super) fn clear_docked_dialog_cover(&mut self) {
+        if let Some(native) = self.native.as_mut() {
+            native.cover.dialog_focused = false;
+            native.cover.focus = None;
+        }
+    }
+
     /// The docked slot's canvas, each frame: is a dialog or the Shell's
     /// overlay over the slot? The child hides while one is.
     pub(super) fn note_docked_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(native) = self.native.as_mut() else {
             return;
         };
+        let was_covered = native.cover.is_covered();
+        native.cover.overlay_covered = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
         if !native.cover.primed {
-            // No drawn frame yet, maybe: look from the next one on.
+            // No drawn frame yet, maybe: defer `context_stack()` until the next
+            // frame, while still honoring the Shell's cover probe immediately.
             native.cover.primed = true;
             window.request_animation_frame();
+        } else {
+            let focus = window.focused(cx);
+            if focus != native.cover.focus {
+                // The path below is the drawn frame's: read it again once the
+                // new focus is drawn.
+                native.cover.focus = focus;
+                window.request_animation_frame();
+            }
+            native.cover.dialog_focused = dialog_focused(window);
+        }
+        let now_covered = native.cover.is_covered();
+        if now_covered == was_covered {
             return;
         }
-        let focus = window.focused(cx);
-        if focus != native.cover.focus {
-            // The path below is the drawn frame's: read it again once the
-            // new focus is drawn.
-            native.cover.focus = focus;
-            window.request_animation_frame();
-        }
-        let overlay = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
-        let covered = overlay || dialog_focused(window);
-        if covered == native.cover.covered {
-            return;
-        }
-        native.cover.covered = covered;
         self.logger.log(
             Level::Info,
-            if covered {
+            if now_covered {
                 "[preview] a dialog is over the Studio: the docked child hides"
             } else {
                 "[preview] nothing is over the Studio: the docked child shows"
@@ -423,7 +468,7 @@ impl Preview {
         let covered = self
             .native
             .as_ref()
-            .is_some_and(|native| native.cover.covered);
+            .is_some_and(|native| native.cover.is_covered());
         let visible = child_visible(
             self.closed,
             self.mode == WindowMode::Floating,
@@ -770,5 +815,19 @@ mod tests {
         assert!(!child_visible(false, false, true, true, false));
         assert!(!child_visible(false, false, false, false, false));
         assert!(!child_visible(true, true, true, false, false));
+    }
+
+    #[test]
+    fn cover_tracks_overlay_and_dialog_independently() {
+        let mut cover = Cover::default();
+        assert!(!cover.is_covered());
+        cover.overlay_covered = true;
+        assert!(cover.is_covered());
+        cover.dialog_focused = true;
+        assert!(cover.is_covered());
+        cover.overlay_covered = false;
+        assert!(cover.is_covered());
+        cover.dialog_focused = false;
+        assert!(!cover.is_covered());
     }
 }

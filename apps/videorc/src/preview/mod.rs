@@ -1081,7 +1081,12 @@ impl Preview {
         #[cfg(target_os = "macos")]
         self.apply_visibility();
         #[cfg(target_os = "linux")]
-        self.apply_linux_visibility();
+        {
+            if !shown {
+                self.clear_docked_dialog_cover();
+            }
+            self.apply_linux_visibility();
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         self.apply_windows_visibility();
     }

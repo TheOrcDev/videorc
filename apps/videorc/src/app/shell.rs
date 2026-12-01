@@ -279,7 +279,11 @@ impl Shell {
     ) -> Self {
         let notices = cx.new(|cx| Centre::new(notice_hub.clone(), "main", window, cx));
         let errors = cx.new(ErrorPanels::new);
-        cx.observe(&errors, |_, _, cx| cx.notify()).detach();
+        cx.observe(&errors, |this, _, cx| {
+            this.sync_docked_preview(cx);
+            cx.notify();
+        })
+        .detach();
         let account_store = cx
             .try_global::<super::accounts::Shared>()
             .map(|shared| shared.accounts.watch());
@@ -459,8 +463,16 @@ impl Shell {
         .detach();
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.observe(&sounds, |_, _, cx| cx.notify()).detach();
-        cx.observe(&go_live, |_, _, cx| cx.notify()).detach();
-        cx.observe(&first_run, |_, _, cx| cx.notify()).detach();
+        cx.observe(&go_live, |this, _, cx| {
+            this.sync_docked_preview(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&first_run, |this, _, cx| {
+            this.sync_docked_preview(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe_in(
             &scene,
             window,
@@ -500,7 +512,6 @@ impl Shell {
             },
         )
         .detach();
-        cx.observe(&first_run, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &first_run,
             window,
@@ -558,7 +569,7 @@ impl Shell {
             },
         )
         .detach();
-        Self {
+        let shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
             page: PageId::Studio,
             backend,
@@ -591,7 +602,39 @@ impl Shell {
             session,
             guests_visible,
             workspace_painted_before_setup: false,
-        }
+        };
+        shell.sync_docked_preview(cx);
+        shell
+    }
+
+    /// Keeps the docked preview hidden whenever the workspace is replaced by
+    /// First-Run setup (or its pre-hydration placeholder) or an error panel,
+    /// or when viewing a non-Studio page (and Scene when not hosting docked).
+    fn sync_docked_preview(&self, cx: &mut Context<Self>) {
+        let surface = self.first_run.read(cx).shell_surface();
+        let errors = self.errors.read(cx);
+        let root_error = errors.is_root();
+        let page_error = errors.is_page();
+        let page = self.page;
+        self.preview.update(cx, |preview, cx| {
+            let shown = docked_preview_shown(
+                page,
+                preview.scene_hosts_docked(),
+                surface,
+                root_error,
+                page_error,
+            );
+            preview.set_docked_shown(shown);
+            // The Scene editor's chrome stays on the Scene page while the
+            // workspace is showing.
+            if !(shown && page == PageId::Layouts) {
+                preview.set_stage_chrome(None);
+            }
+            #[cfg(target_os = "linux")]
+            preview.sync_cover_probe(cx);
+            #[cfg(not(target_os = "linux"))]
+            let _ = cx;
+        });
     }
 
     /// The Stream Manager's "Chat commands…" (P1018): Destinations → Setup
@@ -734,6 +777,7 @@ impl Shell {
                 .first_run
                 .update(cx, |first_run, cx| first_run.open_first_run(step, goal, cx)),
         }
+        self.sync_docked_preview(cx);
         cx.notify();
         Ok(())
     }
@@ -1970,14 +2014,7 @@ impl Shell {
             window.set_window_title(&nav::window_title(page));
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
-            self.preview.update(cx, |preview, _| {
-                let scene_docked = preview.scene_hosts_docked() && page == PageId::Layouts;
-                preview.set_docked_shown(page == PageId::Studio || scene_docked);
-                // The Scene editor's chrome stays on the Scene page.
-                if page != PageId::Layouts {
-                    preview.set_stage_chrome(None);
-                }
-            });
+            self.sync_docked_preview(cx);
             // Space records only while the Studio page holds focus.
             if page == PageId::Studio {
                 let focus = self.studio.read(cx).focus_handle(cx);
@@ -2754,5 +2791,98 @@ pub fn run_watchdog_fix_in_main(
         | WatchdogFixAction::OpenHealth
         | WatchdogFixAction::OpenLivestream
         | WatchdogFixAction::OpenUrl(_) => {}
+    }
+}
+
+/// Whether the workspace currently hosts the docked Preview slot.
+/// False while First-Run setup (or its pre-hydration placeholder) or an error
+/// panel replaces the workspace, or on any page other than Studio (and Scene
+/// when Scene hosts the docked preview).
+fn docked_preview_shown(
+    page: PageId,
+    scene_hosts_docked: bool,
+    surface: ShellSurface,
+    root_error: bool,
+    page_error: bool,
+) -> bool {
+    !root_error
+        && !page_error
+        && surface == ShellSurface::Workspace
+        && (page == PageId::Studio || (scene_hosts_docked && page == PageId::Layouts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PageId, ShellSurface, docked_preview_shown};
+
+    #[test]
+    fn docked_preview_hides_off_studio_and_under_setup_or_error_surfaces() {
+        assert!(docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Workspace,
+            false,
+            false
+        ));
+        assert!(!docked_preview_shown(
+            PageId::Settings,
+            false,
+            ShellSurface::Workspace,
+            false,
+            false
+        ));
+        // Scene hosts docked preview only when the presenter supports it.
+        assert!(docked_preview_shown(
+            PageId::Layouts,
+            true,
+            ShellSurface::Workspace,
+            false,
+            false
+        ));
+        assert!(!docked_preview_shown(
+            PageId::Layouts,
+            false,
+            ShellSurface::Workspace,
+            false,
+            false
+        ));
+        // First-Run setup and pre-hydration placeholder replace the workspace:
+        // docked preview MUST hide even when the underlying page is Studio or Scene.
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            true,
+            ShellSurface::Setup,
+            false,
+            false
+        ));
+        assert!(!docked_preview_shown(
+            PageId::Layouts,
+            true,
+            ShellSurface::Setup,
+            false,
+            false
+        ));
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Placeholder,
+            false,
+            false
+        ));
+        // Root and page crash panels replace the Studio body.
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Workspace,
+            true,
+            false
+        ));
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Workspace,
+            false,
+            true
+        ));
     }
 }

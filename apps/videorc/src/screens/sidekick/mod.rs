@@ -391,6 +391,37 @@ pub struct SidekickScreen {
     page_shown: bool,
 }
 
+/// Whether a backend event requires re-reading Sidekick settings, account
+/// sign-in status, and entitlements. `Ready` / lagged events recover when
+/// `SidekickScreen::new()` ran its initial `refresh()` before backend connect
+/// or after a reconnect.
+fn backend_event_triggers_refresh(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::Ready(_)
+        | BackendEvent::EventsLagged(_)
+        | BackendEvent::ClientLagged { .. } => true,
+        BackendEvent::Untyped { event, .. } => matches!(
+            event.as_str(),
+            "cohost.state" | "cohost.settings.changed" | "account.changed" | ENTITLEMENTS_UPDATED
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a backend event also invalidates cached per-tab loads (Clean cut,
+/// Reports, Community) so tabs opened before backend readiness reload cleanly.
+fn backend_event_invalidates_tabs(event: &BackendEvent) -> bool {
+    match event {
+        BackendEvent::Ready(_)
+        | BackendEvent::EventsLagged(_)
+        | BackendEvent::ClientLagged { .. } => true,
+        BackendEvent::Untyped { event, .. } => {
+            matches!(event.as_str(), "account.changed" | ENTITLEMENTS_UPDATED)
+        }
+        _ => false,
+    }
+}
+
 impl SidekickScreen {
     /// Why Sidekick isn't running (`cohost.state`'s reason), for the
     /// account row's needs-sign-in dot (P025).
@@ -495,70 +526,78 @@ impl SidekickScreen {
                     }
                     event = events.recv() => {
                         match event {
-                            Ok(BackendEvent::Untyped { event, payload }) => {
-                                let refresh = matches!(
-                                    event.as_str(),
-                                    "cohost.state"
-                                        | "cohost.settings.changed"
-                                        | "account.changed"
-                                        | ENTITLEMENTS_UPDATED
-                                );
-                                if event == "cohost.state"
-                                    && let Ok(state) = serde_json::from_value::<CohostState>(payload.clone())
-                                {
-                                    let _ = this.update(cx, |screen, cx| {
-                                        screen.state = state;
-                                        cx.notify();
-                                    });
-                                }
-                                if event == "cleanCut.status" {
-                                    let job = serde_json::from_value::<CleanCutJob>(payload.clone()).ok();
-                                    let _ = this.update(cx, |screen, cx| {
-                                        if let Some(job) = job.as_ref() {
-                                            screen.clean_cut_review_job(job, cx);
-                                        }
-                                        if let (Some(job), Some(clean)) = (job, screen.clean_cut.as_mut()) {
-                                            // A finished cut adds its copy to the Library and
-                                            // spends minutes: read both again.
-                                            let finished = job.state == videorc_protocol::CleanCutJobState::Completed;
-                                            clean.jobs = videorc_app_core::buddy::clean_cut_view::upsert_job(&clean.jobs, job);
-                                            if finished {
-                                                screen.refresh_clean_cut(cx);
+                            Ok(ref incoming) => {
+                                let refresh = backend_event_triggers_refresh(incoming);
+                                let invalidate_tabs = backend_event_invalidates_tabs(incoming);
+                                if let BackendEvent::Untyped { event, payload } = incoming {
+                                    if event == "cohost.state"
+                                        && let Ok(state) = serde_json::from_value::<CohostState>(payload.clone())
+                                    {
+                                        let _ = this.update(cx, |screen, cx| {
+                                            screen.state = state;
+                                            cx.notify();
+                                        });
+                                    }
+                                    if event == "cleanCut.status" {
+                                        let job = serde_json::from_value::<CleanCutJob>(payload.clone()).ok();
+                                        let _ = this.update(cx, |screen, cx| {
+                                            if let Some(job) = job.as_ref() {
+                                                screen.clean_cut_review_job(job, cx);
                                             }
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                                if event == "cohost.report.saved" {
-                                    let _ = this.update(cx, |screen, cx| {
-                                        if screen.tab == Tab::Reports {
-                                            screen.refresh_reports(cx);
-                                        } else if let Some(reports) = screen.reports.as_mut() {
-                                            reports.loaded = false;
-                                        }
-                                    });
-                                }
-                                if event == "cohost.community.changed" {
-                                    let summary = serde_json::from_value::<CommunitySummary>(
-                                        payload.clone(),
-                                    )
-                                    .ok();
-                                    let _ = this.update(cx, |screen, cx| {
-                                        if let Some(community) = screen.community.as_mut() {
-                                            if let Some(summary) = summary {
-                                                community.summary = Some(summary);
+                                            if let (Some(job), Some(clean)) = (job, screen.clean_cut.as_mut()) {
+                                                // A finished cut adds its copy to the Library and
+                                                // spends minutes: read both again.
+                                                let finished = job.state == videorc_protocol::CleanCutJobState::Completed;
+                                                clean.jobs = videorc_app_core::buddy::clean_cut_view::upsert_job(&clean.jobs, job);
+                                                if finished {
+                                                    screen.refresh_clean_cut(cx);
+                                                }
                                             }
-                                            community.loaded = false;
-                                        }
-                                        screen.refresh_community(cx);
-                                    });
+                                            cx.notify();
+                                        });
+                                    }
+                                    if event == "cohost.report.saved" {
+                                        let _ = this.update(cx, |screen, cx| {
+                                            if screen.tab == Tab::Reports {
+                                                screen.refresh_reports(cx);
+                                            } else if let Some(reports) = screen.reports.as_mut() {
+                                                reports.loaded = false;
+                                            }
+                                        });
+                                    }
+                                    if event == "cohost.community.changed" {
+                                        let summary = serde_json::from_value::<CommunitySummary>(
+                                            payload.clone(),
+                                        )
+                                        .ok();
+                                        let _ = this.update(cx, |screen, cx| {
+                                            if let Some(community) = screen.community.as_mut() {
+                                                if let Some(summary) = summary {
+                                                    community.summary = Some(summary);
+                                                }
+                                                community.loaded = false;
+                                            }
+                                            screen.refresh_community(cx);
+                                        });
+                                    }
                                 }
-                                if refresh {
-                                    let _ = this.update(cx, |screen, cx| screen.refresh(cx));
+                                if refresh || invalidate_tabs {
+                                    let _ = this.update(cx, |screen, cx| {
+                                        if refresh {
+                                            screen.refresh(cx);
+                                        }
+                                        if invalidate_tabs {
+                                            screen.refresh_active_tab_or_invalidate(cx);
+                                        }
+                                    });
                                 }
                             }
-                            Ok(_) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let _ = this.update(cx, |screen, cx| {
+                                    screen.refresh(cx);
+                                    screen.refresh_active_tab_or_invalidate(cx);
+                                });
+                            }
                             Err(_) => break,
                         }
                     }
@@ -566,6 +605,24 @@ impl SidekickScreen {
             }
         })
         .detach();
+    }
+
+    fn refresh_active_tab_or_invalidate(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::CleanCut && self.clean_cut.is_some() {
+            self.refresh_clean_cut(cx);
+        } else if let Some(clean) = self.clean_cut.as_mut() {
+            clean.loaded = false;
+        }
+        if self.tab == Tab::Reports && self.reports.is_some() {
+            self.refresh_reports(cx);
+        } else if let Some(reports) = self.reports.as_mut() {
+            reports.loaded = false;
+        }
+        if self.tab == Tab::Community && self.community.is_some() {
+            self.refresh_community(cx);
+        } else if let Some(community) = self.community.as_mut() {
+            community.loaded = false;
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -1514,5 +1571,79 @@ impl Render for SidekickScreen {
                     .as_ref()
                     .and_then(|reports| reports.markers.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use videorc_app_core::BackendEvent;
+    use videorc_app_core::client::EventsLagged;
+    use videorc_protocol::BackendConnection;
+
+    use super::{
+        ENTITLEMENTS_UPDATED, backend_event_invalidates_tabs, backend_event_triggers_refresh,
+    };
+
+    fn ready_event() -> BackendEvent {
+        BackendEvent::Ready(BackendConnection {
+            host: "127.0.0.1".into(),
+            port: 12345,
+            token: "tok".into(),
+            pid: 42,
+            parent_pid: None,
+        })
+    }
+
+    #[test]
+    fn backend_ready_and_lag_trigger_sidekick_refresh_and_tab_invalidation() {
+        let ready = ready_event();
+        assert!(backend_event_triggers_refresh(&ready));
+        assert!(backend_event_invalidates_tabs(&ready));
+
+        let lagged = BackendEvent::EventsLagged(EventsLagged {
+            skipped: 3,
+            occurred_at: "2026-12-01T00:00:00Z".into(),
+        });
+        assert!(backend_event_triggers_refresh(&lagged));
+        assert!(backend_event_invalidates_tabs(&lagged));
+
+        let client_lagged = BackendEvent::ClientLagged { skipped: 2 };
+        assert!(backend_event_triggers_refresh(&client_lagged));
+        assert!(backend_event_invalidates_tabs(&client_lagged));
+    }
+
+    #[test]
+    fn untyped_sidekick_events_match_refresh_and_tab_invalidation_rules() {
+        for name in [
+            "cohost.state",
+            "cohost.settings.changed",
+            "account.changed",
+            ENTITLEMENTS_UPDATED,
+        ] {
+            let ev = BackendEvent::Untyped {
+                event: name.into(),
+                payload: json!({}),
+            };
+            assert!(backend_event_triggers_refresh(&ev), "{name} should refresh");
+        }
+        assert!(backend_event_invalidates_tabs(&BackendEvent::Untyped {
+            event: "account.changed".into(),
+            payload: json!({}),
+        }));
+        assert!(backend_event_invalidates_tabs(&BackendEvent::Untyped {
+            event: ENTITLEMENTS_UPDATED.into(),
+            payload: json!({}),
+        }));
+        assert!(!backend_event_invalidates_tabs(&BackendEvent::Untyped {
+            event: "cohost.state".into(),
+            payload: json!({}),
+        }));
+        let unrelated = BackendEvent::Untyped {
+            event: "chat.message".into(),
+            payload: json!({}),
+        };
+        assert!(!backend_event_triggers_refresh(&unrelated));
+        assert!(!backend_event_invalidates_tabs(&unrelated));
     }
 }

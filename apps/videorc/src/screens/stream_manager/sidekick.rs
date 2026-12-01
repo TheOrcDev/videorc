@@ -72,7 +72,52 @@ pub struct SidekickPane {
     pub(super) seed_reconnect_platforms: Vec<String>,
 }
 
+/// Whether a backend event requires re-reading Sidekick settings in the
+/// Stream Manager pane (recovering when `SidekickPane::new()` ran before
+/// backend connect or after reconnect / event lag).
+fn backend_event_triggers_settings_refresh(event: &BackendEvent) -> bool {
+    matches!(
+        event,
+        BackendEvent::Ready(_) | BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. }
+    )
+}
+
 impl SidekickPane {
+    fn refresh_settings(&self, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let settings = runtime
+                .spawn({
+                    let studio = studio.clone();
+                    async move {
+                        studio
+                            .backend()
+                            .request("cohost.settings.get", json!({}))
+                            .await
+                            .ok()
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |pane, cx| {
+                if let Some(value) = settings
+                    && let Some(settings) = CohostSettingsView::from_json(&value)
+                {
+                    pane.avatar_name = settings.persona.as_ref().map(|p| p.name.clone());
+                    pane.settings = settings;
+                }
+                pane.consented = pane.studio.read_ui_settings(families::ai_consent);
+                pane.posting_consented = pane
+                    .studio
+                    .read_ui_settings(families::buddy_auto_chat_consent);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn new(
         studio: SharedStudio,
         runtime: tokio::runtime::Handle,
@@ -127,46 +172,28 @@ impl SidekickPane {
                             break;
                         }
                     }
+                    Ok(event) if backend_event_triggers_settings_refresh(&event) => {
+                        if this
+                            .update(cx, |pane, cx| pane.refresh_settings(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if this
+                            .update(cx, |pane, cx| pane.refresh_settings(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
         })
         .detach();
-        {
-            let studio = studio.clone();
-            let runtime = runtime.clone();
-            cx.spawn(async move |this, cx| {
-                let settings = runtime
-                    .spawn({
-                        let studio = studio.clone();
-                        async move {
-                            studio
-                                .backend()
-                                .request("cohost.settings.get", json!({}))
-                                .await
-                                .ok()
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                let _ = this.update(cx, |pane, cx| {
-                    if let Some(value) = settings
-                        && let Some(settings) = CohostSettingsView::from_json(&value)
-                    {
-                        pane.avatar_name = settings.persona.as_ref().map(|p| p.name.clone());
-                        pane.settings = settings;
-                    }
-                    pane.consented = pane.studio.read_ui_settings(families::ai_consent);
-                    pane.posting_consented = pane
-                        .studio
-                        .read_ui_settings(families::buddy_auto_chat_consent);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         // The removal ledger: Sidekick's removal cards ask about it.
         let mut moderation = studio.moderation_operations();
         let operations = moderation.borrow().clone();
@@ -212,6 +239,7 @@ impl SidekickPane {
             #[cfg(debug_assertions)]
             seed_reconnect_platforms: Vec::new(),
         };
+        pane.refresh_settings(cx);
         pane.cohost_start(cx);
         pane
     }
@@ -803,5 +831,43 @@ impl Render for SidekickPane {
                         })),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use videorc_app_core::BackendEvent;
+    use videorc_app_core::client::EventsLagged;
+    use videorc_protocol::BackendConnection;
+
+    use super::backend_event_triggers_settings_refresh;
+
+    #[test]
+    fn backend_ready_and_lag_refresh_stream_manager_sidekick_settings() {
+        assert!(backend_event_triggers_settings_refresh(
+            &BackendEvent::Ready(BackendConnection {
+                host: "127.0.0.1".into(),
+                port: 12345,
+                token: "tok".into(),
+                pid: 42,
+                parent_pid: None,
+            })
+        ));
+        assert!(backend_event_triggers_settings_refresh(
+            &BackendEvent::EventsLagged(EventsLagged {
+                skipped: 1,
+                occurred_at: "2026-12-01T00:00:00Z".into(),
+            })
+        ));
+        assert!(backend_event_triggers_settings_refresh(
+            &BackendEvent::ClientLagged { skipped: 4 }
+        ));
+        assert!(!backend_event_triggers_settings_refresh(
+            &BackendEvent::Untyped {
+                event: "chat.message".into(),
+                payload: json!({}),
+            }
+        ));
     }
 }
