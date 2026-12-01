@@ -18160,11 +18160,18 @@ fn append_h264_encoding_args_for_platform_with_timing(
             // first the 8s output-progress gate fails (ogre renderD128,
             // 2026-09-27; libopenh264 and `-bf 0` both run clean).
             LinuxVaapiArgProfile::Standard => {
+                // Request VAAPI's fastest Target Usage (compression_level 7 on
+                // Intel iHD) so 60fps and 4K sessions avoid falling behind
+                // realtime in default balanced/quality mode. `linux_vaapi_probe_args`
+                // exercises this exact Standard set up front and falls back to
+                // Compat (without `-compression_level`) if a driver rejects it.
                 args.extend([
                     "-rc_mode".to_string(),
                     "VBR".to_string(),
                     "-bf".to_string(),
                     "0".to_string(),
+                    "-compression_level".to_string(),
+                    "7".to_string(),
                 ]);
             }
             // Driver-compat profile (Plan 053): chosen by the probe only after
@@ -18913,6 +18920,13 @@ fn windows_d3d11_fallback_needs_screen_preview(
 /// the request alone, before it waits on any source. Past them the session
 /// either takes the bridge or refuses to start, never the legacy path.
 fn compositor_encoder_bridge_ruled_out(params: &StartSessionParams) -> bool {
+    compositor_encoder_bridge_ruled_out_for_platform(params, cfg!(target_os = "linux"))
+}
+
+fn compositor_encoder_bridge_ruled_out_for_platform(
+    params: &StartSessionParams,
+    is_linux: bool,
+) -> bool {
     if !params.output.record_enabled && !params.output.stream_enabled {
         return true;
     }
@@ -18920,13 +18934,30 @@ fn compositor_encoder_bridge_ruled_out(params: &StartSessionParams) -> bool {
         params.output.record_enabled,
         params.output.stream_enabled,
     ) {
-        // Explicit developer env override — the only sanctioned legacy escape hatch.
+        // Explicit developer env override -- the only sanctioned legacy escape hatch.
         return true;
+    }
+    // On Linux, `VideoInput` has no legacy FFmpeg screen or camera capture
+    // inputs (real PipeWire portal screens and V4L2 cameras flow through the
+    // compositor), and routing 4K60 onto the legacy `-re testsrc2` path writes
+    // a truncated file whenever VAAPI encodes below 4K60 realtime (e.g. Intel
+    // UHD 630's ~85M px/s ceiling). Keep record-only Linux sessions up to
+    // 60fps (including `record-4k60-experimental`) on the encoder bridge so
+    // wall-clock pacing, pre-encode skipping, and real capture sources apply.
+    if linux_record_only_bridge_60fps_override(params, is_linux) {
+        return false;
     }
     // The bridge cap: record-only runs to 1440p60; livestreaming runs to
     // 1080p60 across every encoded role. Profiles outside those measured
     // envelopes retain the legacy path, and the session log says so.
     outside_compositor_bridge_60fps_envelope(params)
+}
+
+fn linux_record_only_bridge_60fps_override(params: &StartSessionParams, is_linux: bool) -> bool {
+    is_linux
+        && params.output.record_enabled
+        && !params.output.stream_enabled
+        && requested_compositor_bridge_fps(params) <= BRIDGE_60FPS_MAX_FPS
 }
 
 /// The request asks for more than 30 fps at a profile outside both measured
@@ -26012,8 +26043,11 @@ fn live_preview_filter(camera_input_index: Option<usize>, params: &StartSessionP
 }
 
 fn recording_preview_scale_filter() -> String {
+    // Decimate to preview cadence BEFORE scaling so high-resolution 60fps
+    // legacy sessions do not run 60 full-frame downscales/sec only to discard
+    // 55 of them.
     format!(
-        "scale=w={RECORDING_PREVIEW_WIDTH}:h={RECORDING_PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease,pad={RECORDING_PREVIEW_WIDTH}:{RECORDING_PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2,fps={RECORDING_PREVIEW_FPS}"
+        "fps={RECORDING_PREVIEW_FPS},scale=w={RECORDING_PREVIEW_WIDTH}:h={RECORDING_PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease,pad={RECORDING_PREVIEW_WIDTH}:{RECORDING_PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
     )
 }
 
@@ -36697,6 +36731,47 @@ mod tests {
         assert!(!record_only_bridge_60fps_eligible(&streaming));
     }
 
+    #[test]
+    fn linux_routes_record_only_4k60_through_the_compositor_bridge() {
+        let mut params = base_params(true, false);
+        params.output.video = video_preset_defaults(VideoPreset::Record4k60Experimental);
+        assert!(
+            !compositor_encoder_bridge_ruled_out_for_platform(&params, true),
+            "Linux record-only 4K60 must ride the encoder bridge"
+        );
+        assert!(
+            compositor_encoder_bridge_ruled_out_for_platform(&params, false),
+            "non-Linux 4K60 keeps its existing envelope rule"
+        );
+
+        let mut streaming = params.clone();
+        streaming.output.stream_enabled = true;
+        assert!(
+            compositor_encoder_bridge_ruled_out_for_platform(&streaming, true),
+            "Linux streaming 4K60 stays outside the 60fps bridge envelope"
+        );
+
+        let mut high_fps = params.clone();
+        high_fps.output.video.fps = 120;
+        assert!(
+            compositor_encoder_bridge_ruled_out_for_platform(&high_fps, true),
+            "Linux >60fps stays outside the 60fps bridge envelope"
+        );
+    }
+
+    #[test]
+    fn recording_preview_scale_filter_decimates_fps_before_scaling() {
+        let filter = recording_preview_scale_filter();
+        let fps_at = filter.find("fps=").expect("preview filter must pace fps");
+        let scale_at = filter
+            .find("scale=")
+            .expect("preview filter must scale to preview size");
+        assert!(
+            fps_at < scale_at,
+            "fps decimation must precede scale in {filter}"
+        );
+    }
+
     /// Issue #1062: a Windows request the envelope rules out of the bridge
     /// is refused with the choices that stay inside it, never recorded
     /// through software OpenH264 at a third of realtime.
@@ -43981,10 +44056,26 @@ mod tests {
             Some("/dev/dri/renderD128")
         );
         assert_eq!(arg_value(&bridge_args, "-c:v"), Some("h264_vaapi"));
+        assert_eq!(arg_value(&bridge_args, "-compression_level"), Some("7"));
         assert!(
             arg_value(&bridge_args, "-filter_complex")
                 .is_some_and(|filter| filter.contains("range=tv,format=nv12,hwupload[v_main]"))
         );
+        let compat_encoder = ResolvedFfmpegH264Encoder {
+            vaapi_arg_profile: LinuxVaapiArgProfile::Compat,
+            ..encoder.clone()
+        };
+        let compat_args = bridge_recording_ffmpeg_args_with_encoder(
+            &capture,
+            &params,
+            Some(Path::new("/tmp/videorc-linux-vaapi-compat.mkv")),
+            fifo_path,
+            EncoderBridgeVideoOutput::RawYuv420p,
+            &compat_encoder,
+        )
+        .expect("Linux VAAPI compat bridge args");
+        assert_eq!(arg_value(&compat_args, "-rc_mode"), Some("CBR"));
+        assert_eq!(arg_value(&compat_args, "-compression_level"), None);
         let device_position = bridge_args
             .iter()
             .position(|arg| arg == "-vaapi_device")
