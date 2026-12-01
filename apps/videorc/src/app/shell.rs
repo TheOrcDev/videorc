@@ -174,6 +174,10 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
         .px(px(size::GUTTER))
         .border_b_1()
         .border_color(hsla(t.border))
+        .window_control_area(gpui::WindowControlArea::Drag)
+        .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+            super::titlebar::handle_double_click(event, window);
+        })
         .child(
             div()
                 .min_w(px(0.))
@@ -2147,7 +2151,11 @@ impl Shell {
             .items_center()
             .justify_end()
             .pr(px(8.))
-            .child(
+            .window_control_area(gpui::WindowControlArea::Drag)
+            .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                super::titlebar::handle_double_click(event, window);
+            })
+            .child(super::titlebar::stop_double_click(
                 Button::new("sidebar-search")
                     .size(ButtonSize::Icon)
                     .variant(ButtonVariant::Ghost)
@@ -2159,7 +2167,7 @@ impl Shell {
                         hsla(t.muted_foreground),
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
-            );
+            ));
         // The zones (plan 174 D8, plan 235): the Studio slab leads, then the
         // labelled groups 16 px apart; Library and Settings sit in a bottom
         // block above the footer (owner 2026-11-20). The footer below runs

@@ -1652,7 +1652,10 @@ impl Render for FirstRunScreen {
                     .flex_none()
                     .w_full()
                     .h(px(size::TOOLBAR))
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                        crate::app::titlebar::handle_double_click(event, window);
+                    }),
             )
             .child(
                 div()

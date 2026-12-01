@@ -184,7 +184,9 @@ impl Render for ErrorPanels {
                     .font_family(FONT)
                     .bg(hsla(t.glass_solid))
                     .text_color(hsla(t.foreground))
-                    .child(WindowHeader::new("Videorc"))
+                    .child(crate::app::titlebar::wrap_header(WindowHeader::new(
+                        "Videorc",
+                    )))
                     .child(
                         div()
                             .flex_1()

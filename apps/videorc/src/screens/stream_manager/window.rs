@@ -1671,7 +1671,9 @@ impl Render for StreamManager {
                             }
                         },
                     ))
-                    .child(WindowHeader::new(TITLE).mac(mac))
+                    .child(crate::app::titlebar::wrap_header(
+                        WindowHeader::new(TITLE).mac(mac),
+                    ))
                     .children(self.history.as_ref().map(|(title, started)| {
                         let entity = cx.entity();
                         div()
