@@ -1021,3 +1021,194 @@ fn the_youtube_emote_catalog_passes_the_allowlist_with_safe_file_names() {
         );
     }
 }
+
+async fn start_custom_cdn<F, Fut>(handler: F) -> ChatImageFetcher
+where
+    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    let app = Router::new().fallback(move |uri: Uri| {
+        let handler = handler.clone();
+        async move { handler(uri.path().to_string()).await }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let origin = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    ChatImageFetcher::new(PublicOnlyResolver::system(), Some(origin)).unwrap()
+}
+
+/// Regression test for #2723: forces the exact check-then-act interleaving
+/// where caller B sees a disk miss, caller A completes its fetch, writes the
+/// file, and removes its in-flight slot, and only then does caller B take the
+/// in-flight lock. Caller B must still reuse the written file without a second
+/// upstream fetch.
+#[tokio::test]
+async fn concurrent_cache_check_then_act_window_fetches_once() {
+    let cdn = FakeCdn::start().await;
+    let root = TestTempDir::new("chat-images-2723-race");
+    let dir = root.join("avatar-cache");
+    let images = Arc::new(ChatImages::with_fetcher(dir.clone(), cdn.fetcher()));
+
+    let miss_count = Arc::new(AtomicUsize::new(0));
+    let b_missed = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+
+    let hook_misses = Arc::clone(&miss_count);
+    let hook_b_missed = Arc::clone(&b_missed);
+    let hook_release_b = Arc::clone(&release_b);
+    images.set_after_initial_miss(Arc::new(move || {
+        let idx = hook_misses.fetch_add(1, Ordering::SeqCst);
+        let b_missed = Arc::clone(&hook_b_missed);
+        let release_b = Arc::clone(&hook_release_b);
+        async move {
+            if idx == 0 {
+                // First caller (B) pauses right between initial disk miss and
+                // acquiring `in_flight`.
+                b_missed.notify_one();
+                release_b.notified().await;
+            }
+        }
+        .boxed()
+    }));
+
+    let b_images = Arc::clone(&images);
+    let b_task =
+        tokio::spawn(async move { b_images.cache(ChatImageKind::Avatar, EMOTE_URL).await });
+    b_missed.notified().await;
+
+    // Second caller (A) runs end-to-end while B is paused: fetches once, writes
+    // the cache file, and removes its in-flight entry.
+    let a_file = images
+        .cache(ChatImageKind::Avatar, EMOTE_URL)
+        .await
+        .expect("caller A caches image");
+    assert!(
+        images.in_flight.lock().unwrap().is_empty(),
+        "caller A removed its in-flight slot before releasing B"
+    );
+
+    // Now release B into the in-flight lock: it must re-check disk and avoid a
+    // second upstream fetch.
+    release_b.notify_one();
+    let b_file = b_task
+        .await
+        .expect("caller B joins")
+        .expect("caller B gets cached image");
+
+    assert_eq!(a_file, b_file);
+    assert_eq!(
+        cdn.hits("/static-cdn.jtvnw.net/emoticons/v2/smoke/default/dark/1.0"),
+        1,
+        "exact #2723 check-then-act interleaving must still perform only 1 HTTP fetch"
+    );
+    assert_eq!(std::fs::read(dir.join(&a_file)).unwrap(), png_bytes());
+}
+
+#[tokio::test]
+async fn concurrent_cache_same_url_fetches_once_under_stress() {
+    let cdn = FakeCdn::start().await;
+    for round in 0..30 {
+        let root = TestTempDir::new(&format!("chat-images-2723-stress-{round}"));
+        let dir = root.join("avatar-cache");
+        let images = Arc::new(ChatImages::with_fetcher(dir.clone(), cdn.fetcher()));
+        let before = cdn.hits("/static-cdn.jtvnw.net/emoticons/v2/smoke/default/dark/1.0");
+        let (r1, r2, r3, r4) = tokio::join!(
+            images.cache(ChatImageKind::Avatar, EMOTE_URL),
+            images.cache(ChatImageKind::Avatar, EMOTE_URL),
+            images.cache(ChatImageKind::Avatar, EMOTE_URL),
+            images.cache(ChatImageKind::Avatar, EMOTE_URL),
+        );
+        let expected = cache_file_name(EMOTE_URL);
+        assert_eq!(r1.unwrap(), expected);
+        assert_eq!(r2.unwrap(), expected);
+        assert_eq!(r3.unwrap(), expected);
+        assert_eq!(r4.unwrap(), expected);
+        assert_eq!(
+            cdn.hits("/static-cdn.jtvnw.net/emoticons/v2/smoke/default/dark/1.0") - before,
+            1,
+            "round {round} fetched more than once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_cache_independent_urls_do_not_block_each_other() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fetcher = start_custom_cdn({
+        let barrier = Arc::clone(&barrier);
+        let hits = Arc::clone(&hits);
+        move |_path| {
+            let barrier = Arc::clone(&barrier);
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                // Both distinct URLs must be in flight simultaneously to pass
+                // this barrier; serializing them would time out.
+                barrier.wait().await;
+                png_bytes().into_response()
+            }
+        }
+    })
+    .await;
+
+    let root = TestTempDir::new("chat-images-2723-independent");
+    let images = Arc::new(ChatImages::with_fetcher(root.join("cache"), fetcher));
+    let url_a = "https://static-cdn.jtvnw.net/emote.png";
+    let url_b = "https://yt3.ggpht.com/avatar.png";
+
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            images.cache(ChatImageKind::Avatar, url_a),
+            images.cache(ChatImageKind::Avatar, url_b),
+        )
+    })
+    .await
+    .expect("independent URLs must fetch concurrently without blocking each other");
+
+    assert_eq!(res_a.unwrap(), cache_file_name(url_a));
+    assert_eq!(res_b.unwrap(), cache_file_name(url_b));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failed_fetch_clears_inflight_slot_so_retry_succeeds() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let fetcher = start_custom_cdn({
+        let attempts = Arc::clone(&attempts);
+        move |_path| {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                } else {
+                    png_bytes().into_response()
+                }
+            }
+        }
+    })
+    .await;
+
+    let root = TestTempDir::new("chat-images-2723-retry");
+    let dir = root.join("cache");
+    let images = Arc::new(ChatImages::with_fetcher(dir.clone(), fetcher));
+
+    let first = images.cache(ChatImageKind::Avatar, EMOTE_URL).await;
+    assert!(first.is_err(), "first upstream 500 must fail");
+    assert!(
+        images.in_flight.lock().unwrap().is_empty(),
+        "failed fetch must remove its in-flight slot"
+    );
+
+    let second = images
+        .cache(ChatImageKind::Avatar, EMOTE_URL)
+        .await
+        .expect("retry after failure must succeed");
+    assert_eq!(second, cache_file_name(EMOTE_URL));
+    assert_eq!(std::fs::read(dir.join(&second)).unwrap(), png_bytes());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
