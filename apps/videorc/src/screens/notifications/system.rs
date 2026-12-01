@@ -81,32 +81,64 @@ impl Centre {
     /// Where the platform has no answer nothing goes, and the check stays
     /// quiet.
     fn start_idle_reports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let studio = self.hub.read(cx).studio.clone();
+        let mut snapshot = studio.watch();
+        let mut cloud = studio.cloud();
         cx.spawn_in(window, async move |this, cx| {
             let mut last_report: Option<std::time::Instant> = None;
             loop {
-                let alive = this.update(cx, |centre, cx| {
+                let Ok(live) = this.update(cx, |centre, cx| {
                     let live = centre.streaming(cx);
                     if !live {
                         last_report = None;
-                        return;
+                        return false;
                     }
                     let now = std::time::Instant::now();
-                    if !idle_report_due(live, last_report, now) {
-                        return;
+                    if idle_report_due(live, last_report, now) {
+                        last_report = Some(now);
+                        if let Some(idle) = crate::platform::idle::system_idle_seconds() {
+                            let hub = centre.hub.read(cx);
+                            let studio = hub.studio.clone();
+                            hub.runtime
+                                .spawn(async move { studio.report_system_idle(idle).await });
+                        }
                     }
-                    last_report = Some(now);
-                    let Some(idle) = crate::platform::idle::system_idle_seconds() else {
-                        return;
-                    };
-                    let hub = centre.hub.read(cx);
-                    let studio = hub.studio.clone();
-                    hub.runtime
-                        .spawn(async move { studio.report_system_idle(idle).await });
-                });
-                if alive.is_err() {
+                    true
+                }) else {
                     break;
+                };
+                if live {
+                    let open = tokio::select! {
+                        _ = cx.background_executor().timer(Duration::from_secs(1)) => true,
+                        changed = snapshot.changed() => {
+                            let _ = snapshot.borrow_and_update();
+                            changed.is_ok()
+                        }
+                        changed = cloud.changed() => {
+                            let _ = cloud.borrow_and_update();
+                            changed.is_ok()
+                        }
+                    };
+                    if !open {
+                        break;
+                    }
+                } else {
+                    // Parked with zero wakeups while offline: wake immediately
+                    // when Studio session state or cloud room state changes.
+                    let open = tokio::select! {
+                        changed = snapshot.changed() => {
+                            let _ = snapshot.borrow_and_update();
+                            changed.is_ok()
+                        }
+                        changed = cloud.changed() => {
+                            let _ = cloud.borrow_and_update();
+                            changed.is_ok()
+                        }
+                    };
+                    if !open {
+                        break;
+                    }
                 }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         })
         .detach();

@@ -203,6 +203,10 @@ pub struct TalkShowRoomHost {
     pending_scene: Option<(Option<SceneContent>, Vec<PreparedBackgroundAsset>)>,
     /// Live background phase clock continued across scene sends (S14).
     live_background: Option<LiveClockMemory>,
+    /// Gates the tile / own-camera polling tasks so they stay parked with zero
+    /// wakeups while no talk-show room is open and no synthetic gallery media
+    /// is seeded.
+    polling_active: tokio::sync::watch::Sender<bool>,
 }
 
 impl TalkShowRoomHost {
@@ -281,6 +285,7 @@ impl TalkShowRoomHost {
                         && host.room_media.as_ref() != Some(&media)
                     {
                         host.room_media = Some(media);
+                        host.sync_polling_active();
                         cx.notify();
                     }
 
@@ -307,12 +312,20 @@ impl TalkShowRoomHost {
         .detach();
         // R3: the people's pictures and the monitor's, polled one at a time
         // on the backend's loopback server while the room publishes them.
+        let (polling_active, mut remote_polling_rx) = tokio::sync::watch::channel(false);
+        let mut own_camera_polling_rx = polling_active.subscribe();
         let poll_studio = studio.clone();
         let poll_runtime = runtime.clone();
         let studio_for_own_camera = studio.clone();
         let runtime_for_own_camera = runtime.clone();
         cx.spawn(async move |this, cx| {
             loop {
+                if !*remote_polling_rx.borrow_and_update() {
+                    if remote_polling_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 cx.background_executor().timer(TILE_INTERVAL).await;
                 let Ok(wanted) = this.update(cx, |host, cx| host.wanted_feeds(cx)) else {
                     break;
@@ -362,6 +375,12 @@ impl TalkShowRoomHost {
         let own_runtime = runtime_for_own_camera.clone();
         cx.spawn(async move |this, cx| {
             loop {
+                if !*own_camera_polling_rx.borrow_and_update() {
+                    if own_camera_polling_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 cx.background_executor().timer(TILE_INTERVAL).await;
                 let Ok(wanted) = this.update(cx, |host, cx| host.own_camera_wanted(cx)) else {
                     break;
@@ -441,9 +460,23 @@ impl TalkShowRoomHost {
             last_scene_layout_revision: 0,
             pending_scene: None,
             live_background: None,
+            polling_active,
         };
         host.on_talk_show(&initial);
+        host.sync_polling_active();
         host
+    }
+
+    fn sync_polling_active(&self) {
+        let active = self.room_open() || self.room_media.is_some();
+        self.polling_active.send_if_modified(|current| {
+            if *current != active {
+                *current = active;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Whether the talk-show room is open for this show.
@@ -572,9 +605,11 @@ impl TalkShowRoomHost {
         match media {
             Some(media) if self.room_media.as_ref() != Some(&media) => {
                 self.room_media = Some(media);
+                self.sync_polling_active();
                 cx.notify();
             }
             None if !self.room_open() && self.room_media.take().is_some() => {
+                self.sync_polling_active();
                 cx.notify();
             }
             _ => {}
@@ -944,14 +979,24 @@ impl TalkShowRoomHost {
             self.sent = Default::default();
             self.refused = [false; SLOTS];
             self.pending_scene = None;
-            if self.room_media.take().is_some() || !self.frames.is_empty() {
+            let mut dropped = self.room_media.take().is_some();
+            if !self.frames.is_empty() {
                 for (_, (_, frame)) in self.frames.drain() {
                     cx.drop_image(frame, None);
                 }
+                dropped = true;
+            }
+            if let Some((_, frame)) = self.own_camera.take() {
+                cx.drop_image(frame, None);
+                dropped = true;
+            }
+            self.sync_polling_active();
+            if dropped {
                 cx.notify();
             }
             return;
         }
+        self.sync_polling_active();
         let held = self.devices_held();
         let snapshot = self.studio.snapshot();
         let capture = &snapshot.settings.capture;

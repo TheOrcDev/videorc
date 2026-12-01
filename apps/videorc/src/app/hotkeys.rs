@@ -34,13 +34,11 @@ use videorc_app_core::desktop::linux::portal_shortcuts::PORTAL_FAILED_REASON;
 use videorc_app_core::desktop::linux::portal_shortcuts::{PortalShortcut, PortalShortcutsResult};
 
 #[cfg(target_os = "linux")]
-use crate::platform::linux::shortcuts::PortalShortcutsHandle;
+use crate::platform::linux::shortcuts::{PortalEvent, PortalShortcutsHandle};
 
 /// `SHORTCUT_RECORDER_IDLE_MS`: an armed recorder with no disarm hands the
 /// keys back after this long.
 const RECORDER_IDLE: Duration = Duration::from_secs(30);
-/// How often the key presses are read on the main thread.
-const POLL: Duration = Duration::from_millis(30);
 
 /// Node's name for this platform (`process.platform`), which the core's
 /// key spellings follow.
@@ -313,6 +311,7 @@ struct State {
     portal_unavailable: Option<String>,
     actions: Rc<dyn ShortcutActions>,
     armed_at: Option<Instant>,
+    armed_tx: tokio::sync::watch::Sender<Option<Instant>>,
     result: GlobalShortcutsResult,
     logger: Logger,
     last_config: GlobalShortcutsConfig,
@@ -338,19 +337,23 @@ impl Hotkeys {
         let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
         let backend = shortcut_backend_kind(cfg!(target_os = "linux"), wayland);
         #[cfg(target_os = "linux")]
-        let (portal, portal_unavailable) = if backend == ShortcutBackendKind::WaylandPortal {
-            match crate::platform::linux::platform().portal_shortcuts() {
-                Ok(handle) => (Some(handle), None),
-                Err(error) => {
-                    logger.warn(format!(
-                        "[shortcuts] GlobalShortcuts portal didn't start: {error}"
-                    ));
-                    (None, Some(PORTAL_FAILED_REASON.to_string()))
+        let (portal, portal_events, portal_unavailable) =
+            if backend == ShortcutBackendKind::WaylandPortal {
+                match crate::platform::linux::platform().portal_shortcuts() {
+                    Ok(mut handle) => {
+                        let events = handle.take_events();
+                        (Some(handle), events, None)
+                    }
+                    Err(error) => {
+                        logger.warn(format!(
+                            "[shortcuts] GlobalShortcuts portal didn't start: {error}"
+                        ));
+                        (None, None, Some(PORTAL_FAILED_REASON.to_string()))
+                    }
                 }
-            }
-        } else {
-            (None, None)
-        };
+            } else {
+                (None, None, None)
+            };
         let gate = if backend == ShortcutBackendKind::GlobalHotkey {
             let unavailable =
                 unavailable_reason(cfg!(target_os = "linux"), false).map(str::to_string);
@@ -371,7 +374,9 @@ impl Hotkeys {
         } else {
             None
         };
+        let has_gate = gate.is_some();
         let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (armed_tx, mut armed_rx) = tokio::sync::watch::channel(None);
         let hotkeys = Self {
             state: Rc::new(RefCell::new(State {
                 gate,
@@ -385,6 +390,7 @@ impl Hotkeys {
                 portal_unavailable,
                 actions,
                 armed_at: None,
+                armed_tx,
                 result: Default::default(),
                 logger,
                 last_config: GlobalShortcutsConfig::default(),
@@ -392,18 +398,74 @@ impl Hotkeys {
                 notices_rx: Some(notices_rx),
             })),
         };
-        let pump = hotkeys.clone();
+        if has_gate {
+            // One parked thread blocks on the global-hotkey crossbeam receiver
+            // and forwards Pressed events into an async channel so the GPUI
+            // main thread wakes only when an actual global key fires (0 Hz
+            // while idle instead of a 30 ms poll).
+            let (pressed_tx, mut pressed_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            let _ = std::thread::Builder::new()
+                .name("videorc-hotkey-rx".into())
+                .spawn(move || {
+                    let receiver = GlobalHotKeyEvent::receiver();
+                    while let Ok(event) = receiver.recv() {
+                        if event.state == HotKeyState::Pressed && pressed_tx.send(event.id).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            let pump = hotkeys.clone();
+            cx.spawn(async move |_| {
+                while let Some(id) = pressed_rx.recv().await {
+                    pump.fire(id);
+                }
+            })
+            .detach();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mut portal_events) = portal_events {
+            // The shortcuts portal thread pushes binding outcomes and key
+            // activations over an async channel so Wayland stays at 0 Hz when
+            // idle instead of waking the main thread on a 30 ms timer.
+            let pump_portal = hotkeys.clone();
+            cx.spawn(async move |_| {
+                while let Some(event) = portal_events.recv().await {
+                    pump_portal.handle_portal_event(event);
+                }
+            })
+            .detach();
+        }
+        // The idle-disarm timer sleeps on the watch while disarmed and only
+        // arms a 30 s timer while the Settings shortcut recorder is armed.
+        let pump_idle = hotkeys.clone();
         cx.spawn(async move |cx| {
             loop {
-                cx.background_executor().timer(POLL).await;
-                while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-                    if event.state == HotKeyState::Pressed {
-                        pump.fire(event.id);
+                let armed_at = *armed_rx.borrow_and_update();
+                let Some(at) = armed_at else {
+                    if armed_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let remaining = RECORDER_IDLE.saturating_sub(at.elapsed());
+                if remaining.is_zero() {
+                    pump_idle.disarm_if_idle();
+                    if armed_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    changed = armed_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = cx.background_executor().timer(remaining) => {
+                        pump_idle.disarm_if_idle();
                     }
                 }
-                #[cfg(target_os = "linux")]
-                pump.poll_portal();
-                pump.disarm_if_idle();
             }
         })
         .detach();
@@ -509,14 +571,18 @@ impl Hotkeys {
                 portal_requested,
                 portal_dirty,
                 armed_at,
+                armed_tx,
                 result,
                 ..
             } = &mut *state;
             if armed {
                 if armed_at.is_none() {
-                    *armed_at = Some(Instant::now());
+                    let now = Instant::now();
+                    *armed_at = Some(now);
+                    let _ = armed_tx.send(Some(now));
                 }
             } else if armed_at.take().is_some() {
+                let _ = armed_tx.send(None);
                 let dirty = std::mem::take(portal_dirty);
                 result.deferred = false;
                 if dirty && let Some(portal) = portal.as_ref() {
@@ -528,6 +594,7 @@ impl Hotkeys {
         let State {
             gate,
             armed_at,
+            armed_tx,
             result: last_result,
             last_config,
             logger,
@@ -539,10 +606,13 @@ impl Hotkeys {
         };
         if armed {
             gate.arm();
-            *armed_at = Some(Instant::now());
+            let now = Instant::now();
+            *armed_at = Some(now);
+            let _ = armed_tx.send(Some(now));
         } else {
             let result = gate.disarm();
             *armed_at = None;
+            let _ = armed_tx.send(None);
             if let Some(result) = result {
                 *last_result = result.clone();
                 publish_registration_notice(last_config, &result, logger, notices);
@@ -615,44 +685,30 @@ impl Hotkeys {
     }
 
     #[cfg(target_os = "linux")]
-    fn poll_portal(&self) {
-        let (results, actions, armed) = {
-            let state = self.state.borrow();
-            let Some(portal) = state.portal.as_ref() else {
-                return;
-            };
-            let mut results = Vec::new();
-            while let Ok(result) = portal.results.try_recv() {
-                results.push(result);
-            }
-            let mut actions = Vec::new();
-            while let Ok(action) = portal.actions.try_recv() {
-                actions.push(action);
-            }
-            (results, actions, state.armed_at.is_some())
-        };
-        if !results.is_empty() {
-            let mut state = self.state.borrow_mut();
-            let State {
-                armed_at,
-                result: last_result,
-                last_config,
-                logger,
-                notices,
-                ..
-            } = &mut *state;
-            for portal_result in results {
+    fn handle_portal_event(&self, event: PortalEvent) {
+        match event {
+            PortalEvent::Result(portal_result) => {
+                let mut state = self.state.borrow_mut();
+                let State {
+                    armed_at,
+                    result: last_result,
+                    last_config,
+                    logger,
+                    notices,
+                    ..
+                } = &mut *state;
                 let mapped = portal_result_to_global(portal_result, armed_at.is_some());
                 *last_result = mapped.clone();
                 publish_registration_notice(last_config, &mapped, logger, notices);
             }
-        }
-        // Run outside the borrow: an action may change the keys. While the
-        // recorder is armed, portal activations are suppressed so recording a
-        // key never triggers the old action.
-        if !armed {
-            for action in actions {
-                self.run_action(&action);
+            PortalEvent::Action(action) => {
+                // Run outside the borrow: an action may change the keys. While
+                // the recorder is armed, portal activations are suppressed so
+                // recording a key never triggers the old action.
+                let armed = self.state.borrow().armed_at.is_some();
+                if !armed {
+                    self.run_action(&action);
+                }
             }
         }
     }

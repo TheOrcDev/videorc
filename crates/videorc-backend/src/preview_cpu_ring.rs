@@ -36,11 +36,14 @@
 //!   `preview.cpu.status` is a plain observation.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use videorc_preview_ring::{DEFAULT_SLOTS, RingWriter};
+use rayon::prelude::*;
+#[cfg(not(target_os = "linux"))]
+use videorc_preview_ring::DEFAULT_SLOTS;
+use videorc_preview_ring::RingWriter;
 use videorc_protocol::{PreviewCpuRing, PreviewCpuRingStatus};
 
 use crate::backend_authority::BackendRole;
@@ -436,6 +439,31 @@ struct Writer {
     generation: u64,
 }
 
+/// Linux zero-copy Wayland/X11 presenters pin the displayed + in-flight ring
+/// slots until the display server releases them, so Linux allocates 4 slots
+/// (displayed + in-flight + latest + writing) to guarantee 0 skipped frames.
+#[cfg(target_os = "linux")]
+const PREVIEW_RING_SLOTS: u32 = 4;
+#[cfg(not(target_os = "linux"))]
+const PREVIEW_RING_SLOTS: u32 = DEFAULT_SLOTS;
+
+/// Persistent worker pool for multi-band I420->BGRA conversion so frames never
+/// spawn/join fresh OS threads (`std::thread::scope`) 60 times a second.
+fn preview_ring_convert_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("videorc-ring-cvt-{index}"))
+            .build()
+            .expect("build preview ring conversion thread pool")
+    })
+}
+
 /// How long a replaced ring's memory file stays open after its retirement.
 const RETIRED_GRACE: Duration = Duration::from_secs(3);
 
@@ -561,7 +589,7 @@ impl Writer {
     /// wakes and asks for the new handle).
     fn replace_ring(&mut self, width: u32, height: u32) -> bool {
         self.generation += 1;
-        match RingWriter::create(self.generation, width, height, DEFAULT_SLOTS) {
+        match RingWriter::create(self.generation, width, height, PREVIEW_RING_SLOTS) {
             Ok(ring) => {
                 let info = *ring.info();
                 let handle = ring.handle().clone();
@@ -721,16 +749,15 @@ pub(crate) fn yuv420p_to_bgra_into(width: u32, height: u32, src: &[u8], dest: &m
         return;
     }
     let band_chroma_rows = chroma_height.div_ceil(bands);
-    std::thread::scope(|scope| {
-        for (index, band) in dest
-            .chunks_mut(band_chroma_rows * 2 * row_bytes)
+    let band_bytes = band_chroma_rows * 2 * row_bytes;
+    preview_ring_convert_pool().install(|| {
+        dest.par_chunks_mut(band_bytes)
             .enumerate()
-        {
-            let planes = &planes;
-            let start = index * band_chroma_rows;
-            let end = (start + band_chroma_rows).min(chroma_height);
-            scope.spawn(move || convert_chroma_rows(planes, start, end, band));
-        }
+            .for_each(|(index, band)| {
+                let start = index * band_chroma_rows;
+                let end = (start + band_chroma_rows).min(chroma_height);
+                convert_chroma_rows(&planes, start, end, band);
+            });
     });
 }
 
@@ -744,11 +771,21 @@ struct Planes<'a> {
     cr_plane: &'a [u8],
 }
 
-/// How many bands a frame of `chroma_height` chroma rows is split into: one
-/// for anything under 540 lines (the spawn would cost more than it saves),
-/// else up to four, never more than the cores the box has.
+/// How many bands a frame of `chroma_height` chroma rows is split into:
+/// - Single-threaded under 540 lines, and on x86_64 AVX2 up through 1080p
+///   (`chroma_height <= 540`) where one thread converts 1080p in ~0.3-1.5 ms
+///   without waking worker threads or thrashing cache lines.
+/// - Up to 4 persistent worker bands above that (1440p/4K or non-AVX2).
 fn band_count(chroma_height: usize) -> usize {
-    if chroma_height < 270 {
+    #[cfg(target_arch = "x86_64")]
+    let single_thread_ceiling = if std::arch::is_x86_feature_detected!("avx2") {
+        540
+    } else {
+        269
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let single_thread_ceiling = 269;
+    if chroma_height <= single_thread_ceiling {
         return 1;
     }
     let cores = std::thread::available_parallelism()
