@@ -16,10 +16,15 @@ use std::time::Duration;
 
 use crate::protocol::{CameraBackground, CameraBackgroundMode, CameraSystemEffect};
 
-/// D6: the newest mask must be younger than this (3 frames at 30 fps), or
-/// the stage outputs the cover.
-#[cfg_attr(not(test), allow(dead_code))]
+/// D6: the newest mask is considered fresh while younger than this (3 frames at 30 fps).
 pub const MAX_MASK_AGE: Duration = Duration::from_millis(100);
+
+/// Transient segmentation stalls between [`MAX_MASK_AGE`] and this grace window
+/// hold the last good already-composited frame for the active look instead of
+/// flashing an empty cover (never reusing an old mask on new raw camera pixels
+/// and never leaking raw pixels). Past this grace window, the stage fails
+/// closed to the cover.
+pub const STALL_COVER_GRACE: Duration = Duration::from_millis(500);
 
 /// What the operating system's own camera effect does to the picture before
 /// Videorc sees a frame: the camera status's `systemEffect` (plan 258 S4,
@@ -83,6 +88,10 @@ pub enum CameraBackgroundTreatment {
     Raw,
     /// The effect drawn with a fresh mask.
     Processed,
+    /// Transient stall between [`MAX_MASK_AGE`] and [`STALL_COVER_GRACE`] after
+    /// a valid composited frame exists for the current look: keep displaying
+    /// that last already-composited frame rather than making the person vanish.
+    HoldLastProcessed,
     /// D6's cover instead of the camera: the whole frame past Strong blur,
     /// the picture alone, or nothing for Cut out.
     Cover,
@@ -92,8 +101,10 @@ pub enum CameraBackgroundTreatment {
 
 /// The one-choice rule. `setting` is the camera's background (`None` reads
 /// as Off). Off is the only way to [`CameraBackgroundTreatment::Raw`]; a
-/// screen always keys; an effect is processed only with a mask younger than
-/// [`MAX_MASK_AGE`], and gets the cover otherwise, however the stage failed.
+/// screen always keys; an effect is processed with a fresh mask younger than
+/// [`MAX_MASK_AGE`], holds the last already-composited frame during a short
+/// transient stall younger than [`STALL_COVER_GRACE`], and fails closed to the
+/// cover on cold start, failure, unavailability, or any sustained stall.
 ///
 /// `system_effect` never changes the answer (D12): apps can't turn macOS's
 /// effects off, so Videorc's effect runs on top of them, and a system blur
@@ -117,6 +128,9 @@ pub fn camera_background_treatment(
             StageState::Running { mask_age } if mask_age < MAX_MASK_AGE => {
                 CameraBackgroundTreatment::Processed
             }
+            StageState::Running { mask_age } if mask_age < STALL_COVER_GRACE => {
+                CameraBackgroundTreatment::HoldLastProcessed
+            }
             StageState::Running { .. }
             | StageState::Starting
             | StageState::Failed
@@ -129,7 +143,7 @@ pub fn camera_background_treatment(
 mod tests {
     use super::*;
     use crate::protocol::{CameraBackgroundEdges, CameraBackgroundKey, CameraKeyEdges};
-    use CameraBackgroundTreatment::{Cover, Key, Processed, Raw};
+    use CameraBackgroundTreatment::{Cover, HoldLastProcessed, Key, Processed, Raw};
 
     const MODES: [CameraBackgroundMode; 7] = [
         CameraBackgroundMode::Off,
@@ -146,7 +160,7 @@ mod tests {
         SystemEffect::BackgroundReplacement,
     ];
 
-    fn stages() -> [(&'static str, StageState); 7] {
+    fn stages() -> [(&'static str, StageState); 9] {
         [
             ("unavailable", StageState::Unavailable),
             ("starting", StageState::Starting),
@@ -163,9 +177,21 @@ mod tests {
                 },
             ),
             (
-                "stale 100 ms",
+                "hold 100 ms",
                 StageState::Running {
                     mask_age: MAX_MASK_AGE,
+                },
+            ),
+            (
+                "hold 499 ms",
+                StageState::Running {
+                    mask_age: Duration::from_millis(499),
+                },
+            ),
+            (
+                "stale 500 ms",
+                StageState::Running {
+                    mask_age: STALL_COVER_GRACE,
                 },
             ),
             (
@@ -200,6 +226,7 @@ mod tests {
             (M::Off, _) => Raw,
             (M::Green | M::Blue, _) => Key,
             (_, "fresh" | "fresh 99 ms") => Processed,
+            (_, "hold 100 ms" | "hold 499 ms") => HoldLastProcessed,
             _ => Cover,
         }
     }
@@ -220,7 +247,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 7 * 3 * 7);
+        assert_eq!(rows, 7 * 3 * 9);
     }
 
     #[test]
@@ -255,7 +282,10 @@ mod tests {
                         "{mode:?} {name}"
                     );
                     if !is_screen && mode != CameraBackgroundMode::Off {
-                        assert!(matches!(got, Processed | Cover), "{mode:?} {name}");
+                        assert!(
+                            matches!(got, Processed | HoldLastProcessed | Cover),
+                            "{mode:?} {name}"
+                        );
                     }
                 }
             }
