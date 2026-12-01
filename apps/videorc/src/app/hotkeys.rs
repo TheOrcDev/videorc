@@ -438,28 +438,39 @@ impl Hotkeys {
         #[cfg(target_os = "linux")]
         {
             let shortcuts = to_portal_shortcuts(&requested);
-            if let Some(portal) = state.portal.as_ref() {
-                state.portal_requested = shortcuts.clone();
-                if state.armed_at.is_some() {
-                    state.portal_dirty = true;
-                    state.result = GlobalShortcutsResult {
+            let State {
+                portal,
+                portal_requested,
+                portal_dirty,
+                portal_unavailable,
+                armed_at,
+                result: last_result,
+                logger,
+                notices,
+                ..
+            } = &mut *state;
+            if let Some(portal) = portal.as_ref() {
+                *portal_requested = shortcuts.clone();
+                if armed_at.is_some() {
+                    *portal_dirty = true;
+                    *last_result = GlobalShortcutsResult {
                         deferred: true,
                         ..GlobalShortcutsResult::default()
                     };
                 } else {
-                    state.portal_dirty = false;
+                    *portal_dirty = false;
                     portal.apply(shortcuts);
                 }
                 return;
             }
-            if let Some(reason) = state.portal_unavailable.clone() {
+            if let Some(reason) = portal_unavailable.clone() {
                 let result = GlobalShortcutsResult {
                     registered: shortcuts.into_iter().map(|s| (s.id, false)).collect(),
-                    deferred: state.armed_at.is_some(),
+                    deferred: armed_at.is_some(),
                     unavailable: Some(reason),
                 };
-                state.result = result.clone();
-                publish_registration_notice(config, &result, &state.logger, &state.notices);
+                *last_result = result.clone();
+                publish_registration_notice(config, &result, logger, notices);
                 return;
             }
         }
@@ -493,15 +504,23 @@ impl Hotkeys {
         let mut state = self.state.borrow_mut();
         #[cfg(target_os = "linux")]
         if state.portal.is_some() || state.portal_unavailable.is_some() {
+            let State {
+                portal,
+                portal_requested,
+                portal_dirty,
+                armed_at,
+                result,
+                ..
+            } = &mut *state;
             if armed {
-                if state.armed_at.is_none() {
-                    state.armed_at = Some(Instant::now());
+                if armed_at.is_none() {
+                    *armed_at = Some(Instant::now());
                 }
-            } else if state.armed_at.take().is_some() {
-                let dirty = std::mem::take(&mut state.portal_dirty);
-                state.result.deferred = false;
-                if dirty && let Some(portal) = state.portal.as_ref() {
-                    portal.apply(state.portal_requested.clone());
+            } else if armed_at.take().is_some() {
+                let dirty = std::mem::take(portal_dirty);
+                result.deferred = false;
+                if dirty && let Some(portal) = portal.as_ref() {
+                    portal.apply(portal_requested.clone());
                 }
             }
             return;
@@ -614,15 +633,18 @@ impl Hotkeys {
         };
         if !results.is_empty() {
             let mut state = self.state.borrow_mut();
+            let State {
+                armed_at,
+                result: last_result,
+                last_config,
+                logger,
+                notices,
+                ..
+            } = &mut *state;
             for portal_result in results {
-                let mapped = portal_result_to_global(portal_result, state.armed_at.is_some());
-                state.result = mapped.clone();
-                publish_registration_notice(
-                    &state.last_config,
-                    &mapped,
-                    &state.logger,
-                    &state.notices,
-                );
+                let mapped = portal_result_to_global(portal_result, armed_at.is_some());
+                *last_result = mapped.clone();
+                publish_registration_notice(last_config, &mapped, logger, notices);
             }
         }
         // Run outside the borrow: an action may change the keys. While the
