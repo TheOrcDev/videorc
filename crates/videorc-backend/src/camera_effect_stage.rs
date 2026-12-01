@@ -34,7 +34,8 @@ use super::{PreviewCameraPixelFormat, PreviewCameraShared};
 #[cfg(test)]
 use crate::camera_background::MAX_MASK_AGE;
 use crate::camera_background::{
-    CameraBackgroundTreatment, StageState, SystemEffect, camera_background_treatment,
+    CameraBackgroundTreatment, STALL_COVER_GRACE, StageState, SystemEffect,
+    camera_background_treatment,
 };
 use crate::frame_store::{RetainedPixelBuffer, StoredFrame};
 use crate::protocol::{
@@ -303,6 +304,7 @@ struct Job {
     frame: Arc<EffectFrame>,
     look: EffectLook,
     generation: u64,
+    look_revision: u64,
     sequence: u64,
     captured_at: Instant,
 }
@@ -404,23 +406,36 @@ pub(crate) struct CameraEffectStage {
     /// Bumps on every arm, disarm and engine change: a frame drawn for an
     /// older generation is dropped, never published.
     generation: u64,
+    /// Bumps on every look change while armed so in-flight worker jobs for an
+    /// older mode or background image cannot overwrite the new look.
+    look_revision: u64,
+    /// The look of the last processed frame currently sitting in `frame_store`.
+    /// Transient stall holding is allowed only when this matches `self.look`.
+    held_frame_look: Option<EffectLook>,
     engine: Option<Arc<Engine>>,
     factory: EngineFactory,
     /// Tests drive the worker by hand.
     spawn_worker: bool,
+    latest_capture_at: Option<Instant>,
     last_processed_capture: Option<Instant>,
+    last_processed_sequence: u64,
     last_published_sequence: u64,
     cover_since: Option<Instant>,
     covering: bool,
+    holding_stale: bool,
+    hold_burst_frames: u64,
     last_mask_age: Option<Duration>,
     processed_frames: u64,
+    held_frames: u64,
+    stale_hold_bursts: u64,
     cover_frames: u64,
+    cover_fallbacks: u64,
     dropped_late: u64,
     segment_ms: TimingRing,
     compose_ms: TimingRing,
     compose_gpu_ms: TimingRing,
     /// The newest matte's age when the cover last took over from processed
-    /// frames: D6 says the first capture past 100 ms.
+    /// frames: the first capture past [`STALL_COVER_GRACE`].
     cover_after_mask_age: Option<Duration>,
     unavailable: Option<String>,
     last_error: Option<String>,
@@ -431,9 +446,12 @@ impl std::fmt::Debug for CameraEffectStage {
         f.debug_struct("CameraEffectStage")
             .field("look", &self.look)
             .field("generation", &self.generation)
+            .field("look_revision", &self.look_revision)
             .field("engine", &self.engine.is_some())
             .field("processed_frames", &self.processed_frames)
+            .field("held_frames", &self.held_frames)
             .field("cover_frames", &self.cover_frames)
+            .field("cover_fallbacks", &self.cover_fallbacks)
             .finish_non_exhaustive()
     }
 }
@@ -446,6 +464,7 @@ impl Default for CameraEffectStage {
 
 impl Drop for CameraEffectStage {
     fn drop(&mut self) {
+        self.log_session_summary("drop");
         if let Some(engine) = self.engine.take() {
             engine.shut_down();
         }
@@ -458,16 +477,25 @@ impl CameraEffectStage {
             setting: None,
             look: None,
             generation: 0,
+            look_revision: 0,
+            held_frame_look: None,
             engine: None,
             factory,
             spawn_worker,
+            latest_capture_at: None,
             last_processed_capture: None,
+            last_processed_sequence: 0,
             last_published_sequence: 0,
             cover_since: None,
             covering: false,
+            holding_stale: false,
+            hold_burst_frames: 0,
             last_mask_age: None,
             processed_frames: 0,
+            held_frames: 0,
+            stale_hold_bursts: 0,
             cover_frames: 0,
+            cover_fallbacks: 0,
             dropped_late: 0,
             segment_ms: TimingRing::default(),
             compose_ms: TimingRing::default(),
@@ -512,29 +540,76 @@ impl CameraEffectStage {
         }
     }
 
+    fn has_held_frame_for_current_look(&self) -> bool {
+        !self.covering
+            && self.last_processed_capture.is_some()
+            && self.held_frame_look.as_ref() == self.look.as_ref()
+    }
+
+    fn invalidate_held_frame(&mut self) {
+        self.last_processed_capture = None;
+        self.held_frame_look = None;
+        self.holding_stale = false;
+        self.hold_burst_frames = 0;
+        self.last_mask_age = None;
+    }
+
+    fn log_session_summary(&self, reason: &'static str) {
+        if self.processed_frames > 0
+            && (self.held_frames > 0 || self.cover_fallbacks > 0 || self.dropped_late > 0)
+        {
+            tracing::info!(
+                reason,
+                mode = ?self.look.as_ref().map(|look| look.mode),
+                processed_frames = self.processed_frames,
+                held_frames = self.held_frames,
+                stale_hold_bursts = self.stale_hold_bursts,
+                cover_frames = self.cover_frames,
+                cover_fallbacks = self.cover_fallbacks,
+                dropped_late = self.dropped_late,
+                segment_ms_p95 = ?self.segment_ms.p95(),
+                compose_ms_p95 = ?self.compose_ms.p95(),
+                "Camera background stage summary"
+            );
+        }
+    }
+
     fn disarm(&mut self) {
+        self.log_session_summary("disarm");
         self.setting = None;
         self.look = None;
         self.generation = self.generation.wrapping_add(1);
+        self.look_revision = self.look_revision.wrapping_add(1);
         if let Some(engine) = self.engine.take() {
             engine.shut_down();
         }
+        self.latest_capture_at = None;
         self.last_processed_capture = None;
+        self.held_frame_look = None;
+        self.last_processed_sequence = 0;
         self.cover_since = None;
         self.covering = false;
+        self.holding_stale = false;
+        self.hold_burst_frames = 0;
         self.last_mask_age = None;
         self.unavailable = None;
     }
 
-    /// Arm with a fresh engine. The first matte is cold (S0: 0.7–1.4 s), so
+    /// Arm with a fresh engine. The first matte is cold (S0: 0.7-1.4 s), so
     /// every frame until then is the cover.
     fn arm(&mut self, shared: Weak<StdMutex<PreviewCameraShared>>) {
         self.generation = self.generation.wrapping_add(1);
+        self.look_revision = self.look_revision.wrapping_add(1);
+        self.latest_capture_at = None;
         self.last_processed_capture = None;
+        self.held_frame_look = None;
+        self.last_processed_sequence = 0;
         self.unavailable = None;
         self.last_error = None;
         self.covering = false;
         self.cover_since = None;
+        self.holding_stale = false;
+        self.hold_burst_frames = 0;
         let engine = Engine::new();
         if self.spawn_worker {
             let factory = Arc::clone(&self.factory);
@@ -594,13 +669,41 @@ impl CameraEffectStage {
         })
     }
 
+    fn note_hold(&mut self, mode: CameraBackgroundMode, mask_age: Duration) {
+        self.held_frames = self.held_frames.saturating_add(1);
+        self.hold_burst_frames = self.hold_burst_frames.saturating_add(1);
+        if !self.holding_stale {
+            self.holding_stale = true;
+            self.stale_hold_bursts = self.stale_hold_bursts.saturating_add(1);
+            tracing::info!(
+                mode = ?mode,
+                mask_age_ms = duration_ms(mask_age),
+                grace_ms = duration_ms(STALL_COVER_GRACE),
+                stale_hold_bursts = self.stale_hold_bursts,
+                "Camera background segmentation stalled past fresh budget; holding last composited frame"
+            );
+        }
+    }
+
     fn note_cover(&mut self, now: Instant) {
         self.cover_frames = self.cover_frames.saturating_add(1);
         if !self.covering {
             self.covering = true;
             self.cover_since = Some(now);
+            let held_burst = self.hold_burst_frames;
+            self.holding_stale = false;
+            self.hold_burst_frames = 0;
             if self.last_processed_capture.is_some() {
                 self.cover_after_mask_age = self.last_mask_age;
+                self.cover_fallbacks = self.cover_fallbacks.saturating_add(1);
+                tracing::warn!(
+                    mode = ?self.look.as_ref().map(|look| look.mode),
+                    mask_age_ms = self.last_mask_age.map(duration_ms),
+                    held_frames = held_burst,
+                    total_cover_fallbacks = self.cover_fallbacks,
+                    last_error = self.last_error.as_deref().unwrap_or("none"),
+                    "Camera background fell back to privacy cover after sustained segmentation stall"
+                );
             }
         }
     }
@@ -608,6 +711,10 @@ impl CameraEffectStage {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn round_ms(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
 }
 
 fn lock_shared(
@@ -640,8 +747,11 @@ pub(crate) fn apply_look(
     guard.effect.setting = setting.cloned();
     guard.effect.look = Some(look.clone());
     if was_armed {
-        // A different blur or picture: the running engine draws the new look
-        // from the next frame on, and the store already holds no raw frame.
+        // A different blur or picture: keep the warm Vision engine, but bump
+        // look_revision and invalidate the held frame immediately so a stall
+        // cannot hold the previous mode or background image.
+        guard.effect.look_revision = guard.effect.look_revision.wrapping_add(1);
+        guard.effect.invalidate_held_frame();
         return;
     }
     guard.effect.arm(Arc::downgrade(shared));
@@ -668,6 +778,7 @@ pub(crate) struct PendingCover {
     frame: Arc<EffectFrame>,
     look: EffectLook,
     generation: u64,
+    look_revision: u64,
     sequence: u64,
     captured_at: Instant,
     engine: Option<Arc<Engine>>,
@@ -686,32 +797,51 @@ pub(crate) fn on_armed_capture(
     let system_effect = SystemEffect::from(guard.system_effect.as_ref());
     let stage = &mut guard.effect;
     let look = stage.look.clone()?;
+    stage.latest_capture_at = Some(captured_at);
     let frame = Arc::new(frame);
     if let Some(engine) = stage.engine.as_ref() {
         engine.offer(Job {
             frame: Arc::clone(&frame),
             look: look.clone(),
             generation: stage.generation,
+            look_revision: stage.look_revision,
             sequence,
             captured_at,
         });
     }
     let stage_state = stage.stage_state(captured_at);
-    if let StageState::Running { mask_age } = stage_state {
-        stage.last_mask_age = Some(mask_age);
-    }
+    let current_mask_age = match stage_state {
+        StageState::Running { mask_age } => {
+            stage.last_mask_age = Some(mask_age);
+            Some(mask_age)
+        }
+        _ => None,
+    };
     let treatment = camera_background_treatment(stage.setting.as_ref(), system_effect, stage_state);
     match treatment {
         // The worker publishes this frame with its own matte.
         CameraBackgroundTreatment::Processed => None,
-        // Armed means an effect: Raw and Key cannot come back here, and if
-        // they ever did the frame still gets the cover, never raw.
-        CameraBackgroundTreatment::Cover
+        // Transient stall with a valid already-composited frame for the active
+        // look: leave the depth-1 store untouched so the creator does not
+        // vanish during brief segmentation spikes, while never reusing an old
+        // mask on new raw camera pixels.
+        CameraBackgroundTreatment::HoldLastProcessed if stage.has_held_frame_for_current_look() => {
+            if let Some(mask_age) = current_mask_age {
+                stage.note_hold(look.mode, mask_age);
+            }
+            None
+        }
+        // Cold start, look change before first processed frame, sustained
+        // stall past STALL_COVER_GRACE, unavailable/failed engine, or any
+        // unexpected Raw/Key answer: fail closed to the privacy cover.
+        CameraBackgroundTreatment::HoldLastProcessed
+        | CameraBackgroundTreatment::Cover
         | CameraBackgroundTreatment::Raw
         | CameraBackgroundTreatment::Key => Some(PendingCover {
             frame,
             look,
             generation: stage.generation,
+            look_revision: stage.look_revision,
             sequence,
             captured_at,
             engine: stage.engine.clone(),
@@ -746,6 +876,7 @@ pub(crate) fn finish_cover(shared: &Arc<StdMutex<PreviewCameraShared>>, pending:
     }
     if !guard.effect.is_armed()
         || guard.effect.generation != pending.generation
+        || guard.effect.look_revision != pending.look_revision
         || pending.sequence <= guard.effect.last_published_sequence
     {
         return;
@@ -982,6 +1113,13 @@ impl Worker {
         if let Some(shared) = self.shared.upgrade() {
             let mut guard = lock_shared(&shared);
             if guard.effect.generation == self.generation {
+                if guard.effect.last_error.as_deref() != Some(error.as_str()) {
+                    tracing::warn!(
+                        mode = ?guard.effect.look.as_ref().map(|look| look.mode),
+                        error = %error,
+                        "Camera background segmentation error"
+                    );
+                }
                 guard.effect.last_error = Some(error);
             }
         }
@@ -1029,7 +1167,10 @@ impl Worker {
         let mut guard = lock_shared(&shared);
         let guard = &mut *guard;
         let stage = &mut guard.effect;
-        if !stage.is_armed() || stage.generation != job.generation {
+        if !stage.is_armed()
+            || stage.generation != job.generation
+            || stage.look_revision != job.look_revision
+        {
             return;
         }
         stage.segment_ms.push(segment_ms);
@@ -1037,19 +1178,55 @@ impl Worker {
         if let Some(gpu_ms) = output.gpu_ms {
             stage.compose_gpu_ms.push(gpu_ms);
         }
-        // Equal is this frame's own cover (the capture covered it while the
-        // matte was cold or stale): the processed frame replaces it. Older
-        // is a frame a newer one already superseded.
-        if job.sequence < stage.last_published_sequence {
+        // Drop a processed frame that lost a race to a newer processed frame,
+        // or a frame that finished so long after a cover took over that it is
+        // already past STALL_COVER_GRACE. A fresh processed frame completing
+        // one or two captures behind a cover (e.g. 4K Vision taking > 33-40 ms)
+        // must still replace the cover so the stage cannot livelock in cover.
+        let superseded_by_processed = job.sequence < stage.last_processed_sequence;
+        let stale_behind_cover = job.sequence < stage.last_published_sequence
+            && stage.latest_capture_at.is_some_and(|latest| {
+                latest.saturating_duration_since(job.captured_at) >= STALL_COVER_GRACE
+            });
+        if superseded_by_processed || stale_behind_cover {
             stage.dropped_late = stage.dropped_late.saturating_add(1);
             return;
         }
+        let was_holding_stale = stage.holding_stale;
+        let held_burst = stage.hold_burst_frames;
+        let was_cover_fallback = stage.covering && stage.last_processed_capture.is_some();
+        let cover_for_ms = stage
+            .cover_since
+            .map(|since| duration_ms(Instant::now().saturating_duration_since(since)));
         stage.last_processed_capture = Some(job.captured_at);
-        stage.last_published_sequence = job.sequence;
+        stage.held_frame_look = Some(job.look.clone());
+        stage.last_processed_sequence = job.sequence;
+        stage.last_published_sequence = stage.last_published_sequence.max(job.sequence);
         stage.processed_frames = stage.processed_frames.saturating_add(1);
         stage.covering = false;
         stage.cover_since = None;
+        stage.holding_stale = false;
+        stage.hold_burst_frames = 0;
         stage.last_error = None;
+        if was_holding_stale {
+            tracing::info!(
+                mode = ?job.look.mode,
+                held_frames = held_burst,
+                total_held_frames = stage.held_frames,
+                segment_ms = round_ms(segment_ms),
+                compose_ms = round_ms(compose_ms),
+                "Camera background segmentation resumed after holding composited frame"
+            );
+        } else if was_cover_fallback {
+            tracing::info!(
+                mode = ?job.look.mode,
+                cover_for_ms = ?cover_for_ms,
+                total_cover_fallbacks = stage.cover_fallbacks,
+                segment_ms = round_ms(segment_ms),
+                compose_ms = round_ms(compose_ms),
+                "Camera background segmentation recovered from cover fallback"
+            );
+        }
         publish_output(guard, output, job.sequence, job.captured_at);
     }
 }
@@ -1465,11 +1642,13 @@ mod tests {
         }
     }
 
-    /// Privacy invariant 3: a stalled or failed segmenter yields the cover
-    /// at the first capture whose newest matte is 100 ms old, never raw;
-    /// only Off brings raw frames back.
+    /// Privacy invariant 3: a transient stall between MAX_MASK_AGE and
+    /// STALL_COVER_GRACE holds the last already-composited frame without
+    /// vanishing the person; a sustained stall or failure yields the cover at
+    /// the first capture past STALL_COVER_GRACE, never raw; only Off brings
+    /// raw frames back.
     #[test]
-    fn invariant_3_a_stall_shows_the_cover_within_100_ms_and_only_off_returns_raw() {
+    fn invariant_3_a_stall_shows_the_cover_within_grace_and_only_off_returns_raw() {
         let mut harness = Harness::new();
         harness.apply(CameraBackgroundMode::Blur);
         for _ in 0..10 {
@@ -1479,23 +1658,41 @@ mod tests {
         assert_eq!(harness.latest_tag(), Some(PROCESSED));
         let last_matte = harness.clock;
         let mut covered_at = None;
+        let mut saw_hold = false;
         for _ in 0..30 {
             harness.capture(); // stalled: the worker never runs
             harness.assert_never_raw("stall");
+            let age = harness.clock.duration_since(last_matte);
+            if age >= MAX_MASK_AGE && age < STALL_COVER_GRACE {
+                assert_eq!(
+                    harness.latest_tag(),
+                    Some(PROCESSED),
+                    "transient stall at {age:?} should hold the last composited frame"
+                );
+                assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
+                saw_hold = true;
+            }
             if covered_at.is_none() && harness.latest_tag() == Some(COVER) {
                 covered_at = Some(harness.clock);
             }
         }
+        assert!(saw_hold, "expected transient stall hold before cover");
         let covered_at = covered_at.expect("the cover took over");
         let age = covered_at.duration_since(last_matte);
-        assert!(age >= MAX_MASK_AGE, "covered at {age:?}: too early");
+        assert!(age >= STALL_COVER_GRACE, "covered at {age:?}: too early");
         assert!(
-            age < MAX_MASK_AGE + FRAME,
-            "covered at {age:?}: later than one frame past 100 ms"
+            age < STALL_COVER_GRACE + FRAME,
+            "covered at {age:?}: later than one frame past grace"
         );
         let status = harness.status();
         assert_eq!(status.state, CameraBackgroundStageState::Cover);
         assert_eq!(status.cover_after_mask_age_ms, Some(duration_ms(age)));
+        {
+            let guard = harness.shared.lock().unwrap();
+            assert!(guard.effect.held_frames > 0);
+            assert_eq!(guard.effect.stale_hold_bursts, 1);
+            assert_eq!(guard.effect.cover_fallbacks, 1);
+        }
 
         // The worker recovers: processed again.
         harness.capture();
@@ -1503,9 +1700,10 @@ mod tests {
         assert_eq!(harness.latest_tag(), Some(PROCESSED));
         assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
 
-        // A failing segmenter: the cover, never raw, for as long as it fails.
+        // A failing segmenter: holds briefly, then fails closed to cover past
+        // STALL_COVER_GRACE, never raw, for as long as it fails.
         *harness.mode.lock().unwrap() = Mode::Error;
-        for _ in 0..10 {
+        for _ in 0..20 {
             harness.capture();
             harness.segment();
             harness.assert_never_raw("failing");
@@ -1523,6 +1721,129 @@ mod tests {
         harness.off();
         harness.capture();
         assert_eq!(harness.latest_tag(), Some(RAW));
+    }
+
+    #[test]
+    fn short_transient_vision_stall_holds_last_composited_frame_without_vanishing() {
+        for mode in [CameraBackgroundMode::Blur, CameraBackgroundMode::Image] {
+            let mut harness = Harness::new();
+            harness.apply(mode);
+            for _ in 0..5 {
+                harness.capture();
+                harness.segment();
+            }
+            assert_eq!(harness.latest_tag(), Some(PROCESSED));
+            let covers_before = harness.status().cover_frames;
+
+            // 8 stalled frames (~264 ms: well past 100 ms, inside 500 ms grace).
+            for _ in 0..8 {
+                harness.capture();
+                harness.assert_never_raw("short stall");
+                assert_eq!(
+                    harness.latest_tag(),
+                    Some(PROCESSED),
+                    "{mode:?}: person must not vanish during short Vision stall"
+                );
+            }
+            assert_eq!(harness.status().cover_frames, covers_before);
+            {
+                let guard = harness.shared.lock().unwrap();
+                assert!(guard.effect.held_frames >= 5);
+                assert_eq!(guard.effect.stale_hold_bursts, 1);
+                assert_eq!(guard.effect.cover_fallbacks, 0);
+            }
+
+            // Worker catches up cleanly without ever blinking to cover.
+            harness.segment();
+            assert_eq!(harness.latest_tag(), Some(PROCESSED));
+            assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
+            assert_eq!(harness.status().cover_frames, covers_before);
+        }
+    }
+
+    #[test]
+    fn mode_or_background_asset_change_invalidates_held_frame_immediately() {
+        let mut harness = Harness::new();
+        let mut image_a = setting(CameraBackgroundMode::Image);
+        image_a.asset_id = Some("builtin-bg-01".to_string());
+        apply_look(
+            &harness.shared,
+            Some(&image_a),
+            EffectLook::from_setting(Some(&image_a), Some(PathBuf::from("/bg/a.webp")), false),
+        );
+        harness.restart_worker();
+        harness.capture();
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+
+        // Capture a job for Image A that stays in flight while the user switches to Image B.
+        harness.capture();
+        let in_flight_a = harness
+            .shared
+            .lock()
+            .unwrap()
+            .effect
+            .engine
+            .as_ref()
+            .unwrap()
+            .take_job()
+            .unwrap();
+
+        let mut image_b = setting(CameraBackgroundMode::Image);
+        image_b.asset_id = Some("builtin-bg-02".to_string());
+        apply_look(
+            &harness.shared,
+            Some(&image_b),
+            EffectLook::from_setting(Some(&image_b), Some(PathBuf::from("/bg/b.webp")), false),
+        );
+
+        // Next capture during a stall must immediately publish Cover, never hold Image A.
+        harness.capture();
+        assert_eq!(harness.latest_tag(), Some(COVER));
+        assert_eq!(harness.shared.lock().unwrap().effect.held_frames, 0);
+
+        // Stale in-flight Image A job finishes later: must not overwrite Image B's cover.
+        harness.worker.as_mut().unwrap().step(in_flight_a);
+        assert_eq!(harness.latest_tag(), Some(COVER));
+
+        // Once Image B finishes segmenting, processed frames return.
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+
+        // Switching mode (Image -> Blur) also invalidates the held frame immediately.
+        harness.apply(CameraBackgroundMode::Blur);
+        harness.capture();
+        assert_eq!(harness.latest_tag(), Some(COVER));
+        assert_eq!(harness.shared.lock().unwrap().effect.held_frames, 0);
+    }
+
+    #[test]
+    fn slow_worker_finishing_behind_cover_recovers_without_livelock() {
+        let mut harness = Harness::new();
+        harness.apply(CameraBackgroundMode::Image);
+
+        // Cold start: capture 1 covers and queues job 1; capture 2 covers before job 1 finishes
+        // (simulating 4K Vision taking > 1 camera frame interval).
+        harness.capture();
+        let job_1 = harness
+            .shared
+            .lock()
+            .unwrap()
+            .effect
+            .engine
+            .as_ref()
+            .unwrap()
+            .take_job()
+            .unwrap();
+        harness.capture();
+        assert_eq!(harness.latest_tag(), Some(COVER));
+
+        // Job 1 is only 33 ms behind capture 2 (< STALL_COVER_GRACE): it must replace the cover
+        // instead of being dropped and livelocking the stage in cover mode.
+        harness.worker.as_mut().unwrap().step(job_1);
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+        assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
+        assert_eq!(harness.shared.lock().unwrap().effect.dropped_late, 0);
     }
 
     #[test]
@@ -1567,11 +1888,11 @@ mod tests {
             "the stale processed frame never lands"
         );
 
-        // Out of order: a newer cover is already published.
+        // Out of order behind a newer processed frame: dropped.
         let mut harness = Harness::new();
         harness.apply(CameraBackgroundMode::Blur);
         harness.capture();
-        let old = harness
+        let older_processed = harness
             .shared
             .lock()
             .unwrap()
@@ -1581,9 +1902,32 @@ mod tests {
             .unwrap()
             .take_job()
             .unwrap();
-        harness.capture(); // cover, sequence 2
+        harness.capture();
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+        harness.worker.as_mut().unwrap().step(older_processed);
+        assert_eq!(harness.shared.lock().unwrap().effect.dropped_late, 1);
+
+        // Truly stale worker frame (>= STALL_COVER_GRACE behind a cover): dropped.
+        let mut harness = Harness::new();
+        harness.apply(CameraBackgroundMode::Blur);
+        harness.capture();
+        let stale = harness
+            .shared
+            .lock()
+            .unwrap()
+            .effect
+            .engine
+            .as_ref()
+            .unwrap()
+            .take_job()
+            .unwrap();
+        for _ in 0..18 {
+            harness.capture(); // > 500 ms later, cover is active
+        }
+        assert_eq!(harness.latest_tag(), Some(COVER));
         let worker = harness.worker.as_mut().unwrap();
-        worker.step(old);
+        worker.step(stale);
         assert_eq!(harness.latest_tag(), Some(COVER));
         assert_eq!(harness.shared.lock().unwrap().effect.dropped_late, 1);
     }

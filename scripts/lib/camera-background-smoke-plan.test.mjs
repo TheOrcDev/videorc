@@ -147,16 +147,16 @@ describe('camera background smoke plan', () => {
     )
   })
 
-  it('holds the stall to D6: the cover at the first capture past 100 ms, then back', () => {
-    assert.equal(stallCoverBudgetMs(30), 134)
-    assert.equal(stallCoverBudgetMs(60), 117)
-    const good = { coverSeen: true, coverAfterMaskAgeMs: 101, recovered: true, fps: 30 }
+  it('holds the stall to D6: the cover at the first capture past 500 ms, then back', () => {
+    assert.equal(stallCoverBudgetMs(30), 534)
+    assert.equal(stallCoverBudgetMs(60), 517)
+    const good = { coverSeen: true, coverAfterMaskAgeMs: 501, recovered: true, fps: 30 }
     assert.equal(judgeStall(good).ok, true)
     assert.match(
-      judgeStall({ ...good, coverAfterMaskAgeMs: 400 }).failures[0],
-      /400 ms old matte; D6 allows 134 ms/
+      judgeStall({ ...good, coverAfterMaskAgeMs: 800 }).failures[0],
+      /800 ms old matte; D6 allows 534 ms/
     )
-    assert.match(judgeStall({ ...good, coverAfterMaskAgeMs: 40 }).failures[0], /early/)
+    assert.match(judgeStall({ ...good, coverAfterMaskAgeMs: 400 }).failures[0], /early/)
     assert.match(judgeStall({ ...good, coverSeen: false }).failures[0], /never said cover/)
     assert.match(judgeStall({ ...good, coverAfterMaskAgeMs: null }).failures[0], /matte age/)
     assert.match(judgeStall({ ...good, recovered: false }).failures[0], /never came back/)
