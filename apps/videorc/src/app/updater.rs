@@ -16,14 +16,12 @@ use std::sync::Arc;
 use gpui::{App, Global, SystemNotification};
 use tokio::sync::watch;
 use videorc_app_core::log::Logger;
+use videorc_app_core::notices::system::UPDATE_READY_TAG;
 use videorc_app_core::studio::scenes_section::session_active;
 use videorc_app_core::supervisor::SupervisorRestart;
 use videorc_app_core::updater::{UpdateStatus, Updater, update_ready_notification};
 
 use videorc_app_core::{BackendClient, BackendState, Studio};
-
-/// The update-ready notice's tag: a newer one replaces it.
-const UPDATE_READY_TAG: &str = "videorc-update-ready";
 
 /// Debug-only system notification capture so `P1554` (update-ready banner) and
 /// `P1558` (watchdog alert banner) can be verified without popping host banners.
@@ -85,6 +83,20 @@ pub fn show_system_notification_or_capture(notification: SystemNotification, cx:
     cx.show_system_notification(notification);
 }
 
+fn show_update_ready(version: &str, cx: &mut App) {
+    if let Some(notice) = update_ready_notification(version, capture_active(cx)) {
+        show_system_notification_or_capture(
+            SystemNotification {
+                tag: UPDATE_READY_TAG.into(),
+                title: notice.title.into(),
+                body: notice.body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
+    }
+}
+
 #[cfg(debug_assertions)]
 fn smoke_status_slot() -> &'static std::sync::Mutex<Option<UpdateStatus>> {
     static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<UpdateStatus>>> =
@@ -109,18 +121,8 @@ pub fn smoke_set_status(next: Option<UpdateStatus>, cx: &mut App) {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
     }
-    if let Some(UpdateStatus::Downloaded { version }) = &next
-        && let Some(notice) = update_ready_notification(version, capture_active(cx))
-    {
-        show_system_notification_or_capture(
-            SystemNotification {
-                tag: UPDATE_READY_TAG.into(),
-                title: notice.title.into(),
-                body: notice.body.into(),
-                actions: Vec::new(),
-            },
-            cx,
-        );
+    if let Some(UpdateStatus::Downloaded { version }) = &next {
+        show_update_ready(version, cx);
     }
     cx.refresh_windows();
 }
@@ -177,7 +179,7 @@ pub fn install(cx: &mut App, updater: Arc<Updater>, studio: Arc<Studio<BackendCl
     }
     cx.spawn(async move |cx| {
         let mut announced: Option<String> = None;
-        while status.changed().await.is_ok() {
+        loop {
             let now = status.borrow_and_update().clone();
             cx.update(|cx| {
                 // P1554: once per downloaded version, never while capturing.
@@ -185,20 +187,13 @@ pub fn install(cx: &mut App, updater: Arc<Updater>, studio: Arc<Studio<BackendCl
                     && announced.as_ref() != Some(version)
                 {
                     announced = Some(version.clone());
-                    if let Some(notice) = update_ready_notification(version, capture_active(cx)) {
-                        show_system_notification_or_capture(
-                            SystemNotification {
-                                tag: UPDATE_READY_TAG.into(),
-                                title: notice.title.into(),
-                                body: notice.body.into(),
-                                actions: Vec::new(),
-                            },
-                            cx,
-                        );
-                    }
+                    show_update_ready(version, cx);
                 }
                 cx.refresh_windows();
             });
+            if status.changed().await.is_err() {
+                break;
+            }
         }
     })
     .detach();

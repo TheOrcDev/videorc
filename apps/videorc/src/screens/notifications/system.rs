@@ -14,6 +14,7 @@ use gpui::{App, SystemNotification};
 use videorc_app_core::livestream::watchdog::WatchdogAlert;
 use videorc_app_core::livestream::watchdog_notify::{self as wn, Ask, Reason};
 use videorc_app_core::notices::sources::watchdog::subject_key;
+use videorc_app_core::notices::system::click_action;
 use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::studio::watchdog_alerts::idle_report_due;
 
@@ -46,11 +47,10 @@ impl Centre {
             stayed_open: HashMap::new(),
             armed: 0,
         });
-        // The app's one response handler (GPUI keeps the last one): a
-        // watchdog notification's click restores and opens the Studio in front.
+        // GPUI has one response handler for both the watchdog and updater.
         let hub = self.hub.clone();
         cx.on_system_notification_response(move |response, cx| {
-            handle_watchdog_notification_click(&response.tag, &hub, cx);
+            handle_system_notification_click(&response.tag, &hub, cx);
         });
         self.start_idle_reports(window, cx);
         let mut alerts = studio.watchdog();
@@ -335,19 +335,15 @@ impl Centre {
         cx: &mut Context<Self>,
     ) -> bool {
         let hub = self.hub.clone();
-        handle_watchdog_notification_click(tag, &hub, cx)
+        handle_system_notification_click(tag, &hub, cx)
     }
 }
 
-fn handle_watchdog_notification_click(tag: &str, hub: &Entity<Hub>, cx: &mut App) -> bool {
-    if wn::alert_of_tag(tag).is_none() {
+fn handle_system_notification_click(tag: &str, hub: &Entity<Hub>, cx: &mut App) -> bool {
+    let Some(action) = click_action(tag) else {
         return false;
-    }
+    };
     cx.defer(crate::app::exit::ExitGuard::show_main_window);
-    hub.update(cx, |_, cx| {
-        cx.emit(Navigate::Action(NoticeAction::OpenPage(
-            videorc_app_core::nav::PageId::Studio,
-        )))
-    });
+    hub.update(cx, |_, cx| cx.emit(Navigate::Action(action)));
     true
 }

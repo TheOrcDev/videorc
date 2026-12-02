@@ -605,6 +605,10 @@ fn main() -> Result<()> {
     // (macOS keeps the app running when it closes, `app::exit`).
     application.on_reopen(ExitGuard::show_main_window);
     application.run(move |cx: &mut App| {
+        // GPUI needs the identity as well as the process AUMID to create its
+        // WinRT toast notifier and deliver clicks to the notices hub.
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity(APP_ID, "Videorc");
         cx.set_global(app::links::LinksGlobal(smoke_links.clone()));
         cx.set_global(app::camera::CameraGlobal(smoke_camera.clone()));
         // The scene picker's Screen Recording alert reads it (P488).

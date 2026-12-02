@@ -29,6 +29,7 @@ pub mod kinds;
 pub mod policy;
 pub mod sources;
 pub mod store;
+pub mod system;
 pub mod types;
 
 mod toasts;
