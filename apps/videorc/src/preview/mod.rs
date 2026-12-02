@@ -41,6 +41,7 @@ use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
 use videorc_preview::words::{self, PreviewWords};
 
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 use crate::screens::first_run::ShellSurface;
 
 #[cfg(not(target_os = "macos"))]
@@ -244,20 +245,15 @@ pub fn follow_scene_without_preview(
 }
 
 /// The camera and screen may start after hydration and the setup decision.
+#[cfg(any(test, target_os = "windows"))]
 fn launch_captures_ready(has_scene: bool, devices_known: bool, surface: ShellSurface) -> bool {
     has_scene && devices_known && surface == ShellSurface::Workspace
 }
 
-/// Electron's `refreshPreview` at launch where the preview element commits
-/// the scene (every platform): the element's feed only commits it
-/// (`scene.load_from_capture_config` starts no capture), so the scene's
-/// camera and screen start here, once, as soon as the Studio has a scene,
-/// `devices.list` has answered, and the workspace is ready. Without it the
-/// camera never opened at launch: the Clips ring refused (`replay-sources-not-ready`), a
-/// camera scene's Record was refused for a camera with no frames, and its
-/// Preview waited for one, until a Camera pick. B1 gave Windows its element,
-/// so Windows' follower, which starts them where no element does, no longer
-/// runs there either.
+/// On Windows the preview element commits the scene but starts no capture.
+/// Start its camera and screen once the scene, devices, and workspace are
+/// ready, as Electron's `refreshPreview` does.
+#[cfg(target_os = "windows")]
 pub fn start_scene_captures_at_launch(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
@@ -673,10 +669,9 @@ impl Preview {
         self.permission_words().or_else(|| words::phase(self.phase))
     }
 
-    /// The preview element started: it commits the Studio's scene itself
-    /// (its captures start at launch, `start_scene_captures_at_launch`).
-    /// Without one (a failed start), the app's scene follower does both
-    /// (`follow_scene_without_preview`).
+    /// A started preview element commits the Studio's scene. On Windows,
+    /// its captures start separately at launch. If the element failed to
+    /// start, the Windows scene follower handles both.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn element_started(&self) -> bool {
         self.native.is_some()

@@ -336,8 +336,7 @@ impl<B: StudioBackend> Studio<B> {
 
     /// Electron's `refreshPreview` at launch (`ensureNativePreviewCamera`,
     /// then `ensureNativePreviewScreen`): the scene load (the preview
-    /// element's, or Windows' follower's) starts no capture.
-    /// Without them
+    /// element's, or Windows' follower's) starts no capture. Without them
     /// the Clips ring refused to start (`replay-sources-not-ready`: no
     /// camera frame) and a camera scene's Record waited on a camera nobody
     /// opened. Each start is the one an idle pick sends, so a capture that

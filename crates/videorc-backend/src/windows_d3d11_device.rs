@@ -4767,9 +4767,7 @@ mod runtime {
             .store(false, AtomicOrdering::Release);
         // This generation's last read-back frame is not the program any more:
         // the CPU preview ring goes back to the compositor's frames.
-        if media_runtime.cpu_readback.take().is_some() {
-            crate::preview_cpu_readback::readback().clear();
-        }
+        crate::preview_cpu_readback::readback().clear();
         drop(media_runtime);
         drop(texture_pool);
         drop(device);

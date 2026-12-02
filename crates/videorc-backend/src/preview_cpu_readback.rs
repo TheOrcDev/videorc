@@ -15,9 +15,9 @@
 //!   one of two staging textures and maps the previous copy with
 //!   `D3D11_MAP_FLAG_DO_NOT_WAIT`, so a frame the GPU has not finished is
 //!   skipped, never waited for (one frame of latency).
-//! - **Latest wins.** [`CpuPreviewReadback::publish`] keeps only the newest
-//!   frame and wakes the ring's writer, which takes it on its own thread
-//!   (and halves a large one there, off the media thread).
+//! - **Latest wins.** The media thread copies the mapped BGRA rows at full
+//!   size. [`CpuPreviewReadback::publish`] keeps only the newest frame and
+//!   wakes the ring writer. The writer halves large frames on its own thread.
 //!
 //! Process-wide: the media thread has no `AppState`, and there is one
 //! Preview ring per process.

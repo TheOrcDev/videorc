@@ -167,7 +167,7 @@ pub enum Phase {
     Disconnected,
     /// The first-frame contract is pending.
     Starting,
-    /// The chain agrees and advances.
+    /// The program is visible and advancing.
     Presenting,
     /// A healing action is running.
     Healing,
@@ -1422,6 +1422,12 @@ async fn watchdog(
             compositor_frame_scene_revision,
             metal_target_present: t.metal_target_present,
         };
+        let missing_sources = first_frame::presenting_without_live_sources(&snapshot);
+        if missing_sources && matches!(&mode, Mode::FirstFrame { .. }) {
+            mode = Mode::Presenting {
+                watch: PresentingWatch::default(),
+            };
+        }
         let mut next_mode = None;
         let next = match &mut mode {
             Mode::FirstFrame { started_at, ledger } => {
@@ -1468,6 +1474,9 @@ async fn watchdog(
                 *watch = next_watch;
                 match presenting {
                     Presenting::Presenting => base(Phase::Presenting, None),
+                    Presenting::Observing { reason } if missing_sources => {
+                        base(Phase::Presenting, Some(reason))
+                    }
                     // Below the threshold: silent, the status stays.
                     Presenting::Observing { .. } => {
                         let mut status = base(current.phase, current.reason.clone());

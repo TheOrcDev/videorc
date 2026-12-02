@@ -886,12 +886,10 @@ fn main() -> Result<()> {
                         preview.sync_cover_probe(cx);
                     });
                 }
-                // A started element commits the scene but starts no capture,
-                // so the scene's captures start at launch beside it, on
-                // every platform. Windows: when the element didn't start,
-                // nothing commits the scene either; the follower does both.
-                // Either way captures wait until first-run setup has decided
-                // whether to show and the workspace is available.
+                // On Windows a started element commits the scene and the
+                // launch task starts its captures. If the element failed,
+                // the follower does both. Captures wait for the workspace.
+                #[cfg(target_os = "windows")]
                 {
                     let (first_run_tx, first_run_rx) =
                         tokio::sync::watch::channel(first_run.read(cx).shell_surface());
@@ -904,15 +902,6 @@ fn main() -> Result<()> {
                         });
                     })
                     .detach();
-                    #[cfg(not(target_os = "windows"))]
-                    if preview.read(cx).element_started() {
-                        preview::start_scene_captures_at_launch(
-                            &studio,
-                            &preview_runtime,
-                            first_run_rx,
-                        );
-                    }
-                    #[cfg(target_os = "windows")]
                     match preview::scene_committer(preview::PreviewLife::at_start(
                         preview.read(cx).element_started(),
                     )) {

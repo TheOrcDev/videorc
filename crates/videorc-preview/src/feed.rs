@@ -402,6 +402,8 @@ pub struct Telemetry {
     pub cpu_last_source_sequence: Option<u64>,
     /// Source evidence for the last shown D3D11 read-back frame.
     pub cpu_source_live: Option<bool>,
+    /// The most recent frame ID known by the surface before our next CPU report.
+    cpu_presentation_id_floor: u64,
     /// S4.1d: the last frame's upload to the UI's bind, ms.
     pub cpu_upload_to_bind_ms: f64,
     /// S4.2c: what shows the CPU frames now (the presenter's surface, or
@@ -755,7 +757,10 @@ impl Telemetry {
         if new_frame {
             // Producer sequences can restart across rings or on hand-off.
             // The backend orders reports by this presenter-owned ID.
-            self.presented_frame_id = self.presented_frame_id.saturating_add(1);
+            self.presented_frame_id = self
+                .presented_frame_id
+                .max(self.cpu_presentation_id_floor)
+                .saturating_add(1);
         }
         self.cpu_last_source_sequence = Some(source_sequence);
         self.cpu_source_live = source_live;
@@ -1433,6 +1438,13 @@ fn set_surface(telemetry: &Arc<Mutex<Telemetry>>, status: &PreviewSurfaceStatus)
     if let Ok(mut t) = telemetry.lock() {
         t.backend_status = Some(status.clone());
         t.surface_live = status.state == PreviewSurfaceState::Live;
+        if t.cpu_route && t.surface_live {
+            // An adopted surface retains the previous feed's report ID. Seed
+            // the next report without counting the previous feed's frame as ours.
+            t.cpu_presentation_id_floor = t
+                .cpu_presentation_id_floor
+                .max(status.presented_frame_id.unwrap_or(0));
+        }
         t.surface_message = status.message.clone();
         t.surface_transport = Some(status.transport);
         t.surface_backing = Some(status.backing);
@@ -2807,6 +2819,32 @@ mod tests {
         let wire = serde_json::to_value(&resumed).unwrap();
         let reported: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(reported.presented_frame_id, resumed.presented_frame_id);
+    }
+
+    #[test]
+    fn the_first_cpu_report_is_newer_than_the_adopted_surfaces_last_frame() {
+        let telemetry = Arc::new(Mutex::new(Telemetry {
+            cpu_route: true,
+            ..Telemetry::default()
+        }));
+        let surface: PreviewSurfaceStatus = serde_json::from_value(json!({
+            "state": "live",
+            "source": "screen",
+            "transport": "cpu-shared-memory",
+            "targetFps": 30,
+            "width": 640,
+            "height": 360,
+            "framesRendered": 855,
+            "presentedFrameId": 8000,
+            "updatedAt": "2026-12-02T00:00:00Z",
+        }))
+        .unwrap();
+        set_surface(&telemetry, &surface);
+        let mut t = telemetry.lock().unwrap();
+        assert_eq!(t.present_params().presented_frame_id, None);
+        t.note_cpu_frame(1, Some(41), Some(true), true);
+        let report = t.present_params();
+        assert_eq!(report.presented_frame_id, Some(8001));
     }
 
     #[test]

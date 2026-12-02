@@ -214,6 +214,14 @@ fn preferred_action(snapshot: &Snapshot) -> HealingAction {
     HealingAction::PresentKick
 }
 
+/// Missing capture sources are a soft stall while the compositor and
+/// presenter still advance. Recovering the preview path would hide those frames.
+pub(crate) fn presenting_without_live_sources(snapshot: &Snapshot) -> bool {
+    snapshot.source_live == Some(false)
+        && snapshot.frames_advancing
+        && snapshot.presentation_advancing
+}
+
 /// `assessFirstFrame`: one tick of the startup contract.
 pub fn assess_first_frame(
     snapshot: &Snapshot,
@@ -227,6 +235,9 @@ pub fn assess_first_frame(
         return (Assessment::Met, ledger.clone());
     }
     let reason = blocked_reason(snapshot);
+    if presenting_without_live_sources(snapshot) {
+        return (Assessment::Pending { reason }, Ledger::default());
+    }
     if snapshot.elapsed_ms >= budgets.declare_fallback_after_ms {
         return (Assessment::Fallback { reason }, ledger.clone());
     }
@@ -339,6 +350,14 @@ pub fn assess_presenting(
         // Recovery resets everything, so the next stall gets a fresh ladder.
         return (Presenting::Presenting, PresentingWatch::default());
     }
+    if presenting_without_live_sources(snapshot) {
+        return (
+            Presenting::Observing {
+                reason: blocked_reason(snapshot),
+            },
+            PresentingWatch::default(),
+        );
+    }
     let mut next = watch.clone();
     next.broken_ticks += 1;
     next.stall_elapsed_ms += tick_ms;
@@ -396,20 +415,33 @@ mod tests {
     }
 
     #[test]
-    fn advancing_placeholder_frames_do_not_prove_live_sources() {
+    fn advancing_frames_with_missing_sources_keep_the_hint_for_thirty_seconds() {
         let missing = Snapshot {
             source_live: Some(false),
+            compositor_frame_scene_revision: None,
             ..snapshot()
         };
         assert!(!contract_met(&missing));
-        assert_eq!(
-            blocked_reason(&missing),
-            "Waiting for the Preview's capture sources."
-        );
-        assert!(!is_soft_stall(&Snapshot {
-            frames_advancing: false,
+        let mut watch = PresentingWatch::default();
+        for _ in 0..(30_000 / TICK_MS) {
+            let (assessment, next) =
+                assess_presenting(&missing, &watch, TICK_MS, &PresentingWatchBudgets::DEFAULT);
+            assert_eq!(
+                assessment,
+                Presenting::Observing {
+                    reason: "Waiting for the Preview's capture sources.".to_string(),
+                },
+            );
+            watch = next;
+        }
+
+        // Capture may also be missing when the very first frame is shown.
+        let startup = Snapshot {
+            elapsed_ms: 30_000,
             ..missing
-        }));
+        };
+        let (assessment, _) = first(&startup, &Ledger::default());
+        assert!(matches!(assessment, Assessment::Pending { .. }));
     }
 
     fn first(snapshot: &Snapshot, ledger: &Ledger) -> (Assessment, Ledger) {
