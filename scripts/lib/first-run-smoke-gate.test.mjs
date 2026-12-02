@@ -609,3 +609,73 @@ test('launch-quiet: a minute with no input shows no toast, and what Videorc foun
   const touched = evaluateFirstRunSmokeStep('launch-quiet', { ...quiet, pressed: true })
   assert.match(touched.failures.join('\n'), /pressed the window/)
 })
+
+test('linux first-run gate enforces P1454 no-auto-show and 4-step replay without permissions', () => {
+  const linuxFresh = { ...workspace, platform: 'linux', setupEver: false }
+  assert.equal(evaluateFirstRunSmokeStep('fresh', linuxFresh).pass, true)
+  assert.equal(evaluateFirstRunSmokeStep('fresh', { ...linuxFresh, setupEver: true }).pass, false)
+
+  const linuxReplayOpen = {
+    platform: 'linux',
+    setup: 'open',
+    mode: 'replay',
+    cardStep: 'goal',
+    position: '1/4',
+    sidebar: false,
+    primaryCount: 0,
+    goalOptions: ['record', 'stream', 'both'],
+    whatsNew: false,
+    whatsNewOverSetup: false,
+    recordRaw: null,
+    beforeRecordRaw: null
+  }
+  assert.equal(evaluateFirstRunSmokeStep('replay-open', linuxReplayOpen).pass, true)
+  assert.equal(
+    evaluateFirstRunSmokeStep('replay-open', { ...linuxReplayOpen, cardStep: 'permissions' }).pass,
+    false
+  )
+
+  assert.equal(
+    evaluateFirstRunSmokeStep('record-look', {
+      platform: 'linux',
+      setup: 'open',
+      mode: 'replay',
+      cardStep: 'look',
+      position: '2/3',
+      goal: 'record'
+    }).pass,
+    true
+  )
+  assert.equal(
+    evaluateFirstRunSmokeStep('destinations', {
+      ...observations.destinations,
+      platform: 'linux',
+      position: '4/4'
+    }).pass,
+    true
+  )
+  assert.equal(
+    evaluateFirstRunSmokeStep('replay-return', {
+      ...workspace,
+      platform: 'linux',
+      settingsGeneral: true,
+      recordRaw: null,
+      beforeRecordRaw: null,
+      configRaw: null,
+      beforeConfigRaw: null,
+      visitedSteps: ['goal', 'look', 'sound', 'destinations'],
+      pressedPrimary: 'Done'
+    }).pass,
+    true
+  )
+  assert.equal(
+    evaluateFirstRunSmokeStep('theme-walk', {
+      platform: 'linux',
+      theme: 'dark',
+      expectedTheme: 'dark',
+      visitedSteps: ['goal', 'look', 'sound', 'destinations'],
+      screenshots: ['1.png', '2.png', '3.png', '4.png']
+    }).pass,
+    true
+  )
+})

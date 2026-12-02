@@ -77,6 +77,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "select-microphone-device",
     "select-screen-device",
     "studio-ai-consent",
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
     "studio-background-remove",
     #[cfg(debug_assertions)]
     "studio-camera-state-seed",
@@ -84,10 +86,16 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     #[cfg(debug_assertions)]
     "studio-chat-seed",
     #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
     "studio-destinations-parity-seed",
     #[cfg(debug_assertions)]
     "studio-discord-parity-seed",
     "studio-go-live",
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
     "studio-live-audio-hold",
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
@@ -103,6 +111,8 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-room-fixture-devices",
     "studio-scene-apply",
     "studio-scene-background",
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
     "studio-scene-delete",
     "studio-scene-edit",
     "studio-scene-insert",
@@ -169,6 +179,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "comments-window-toggle",
     "deep-link-apple-event",
     "deep-links-state",
+    #[cfg(debug_assertions)]
+    "destinations-upcoming-parity-seed",
     "destroy-native-preview-surface",
     "dispatch-preview-shortcut",
     "drain-native-preview-host-commands",
@@ -198,6 +210,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "native-preview-surface-status",
     "notes-window-close",
     "notes-window-open",
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
     "notes-window-save-document",
     "notes-window-set-bounds",
     #[cfg(debug_assertions)]
@@ -207,6 +221,10 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "obs-import-read",
     "open-layout-tab",
     "open-tab",
+    #[cfg(debug_assertions)]
+    "os-integration-2-parity-seed",
+    #[cfg(debug_assertions)]
+    "os-integration-parity-seed",
     "permissions-recheck",
     "permissions-relaunch",
     "permissions-request",
@@ -235,15 +253,25 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "runtime-info",
     "scene-stage-gesture",
     "scene-stage-key",
+    #[cfg(debug_assertions)]
+    "scene-stage-parity-seed",
     "scene-stage-reveal",
     "scene-stage-select",
     "scene-stage-state",
     "scroll-studio",
     "session-player-geometry",
     "session-player-open",
+    #[cfg(debug_assertions)]
+    "shell-dialogs-parity-seed",
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
     "studio-dock-slot",
     // Gallery: scroll Studio to the Vertical stream panel (GPUI window).
     "studio-reveal-vertical-stream",
+    #[cfg(debug_assertions)]
+    "studio-room-picker-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-soundboard-parity-seed",
     "suspend-native-preview-surface",
     "ui-appearance",
     "ui-click",
@@ -836,6 +864,60 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn notes_window_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "notes-window-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_notes_window_parity_seed_command() {
+        let name = "notes-window-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn shell_dialogs_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "shell-dialogs-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_shell_dialogs_parity_seed_command() {
+        let name = "shell-dialogs-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stream_manager_cards_composer_seed_is_debug_only_unpackaged_command() {
+        let name = "stream-manager-cards-composer-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_stream_manager_cards_composer_seed_command() {
+        let name = "stream-manager-cards-composer-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn studio_camera_state_seed_is_debug_only_unpackaged_command() {
         let name = "studio-camera-state-seed";
         assert!(security::is_smoke_command(name));
@@ -957,6 +1039,188 @@ mod tests {
         let name = "studio-stream-manager-parity-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_cohost_parity_commands_are_debug_only_unpackaged() {
+        for name in ["studio-cohost-parity-seed", "studio-cohost-parity-calls"] {
+            assert!(security::is_smoke_command(name));
+            assert!(STUDIO_COMMANDS.contains(&name));
+            assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_cohost_parity_commands() {
+        for name in ["studio-cohost-parity-seed", "studio-cohost-parity-calls"] {
+            assert!(!security::is_smoke_command(name));
+            assert!(!STUDIO_COMMANDS.contains(&name));
+            assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_library_cloud_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-library-cloud-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_library_cloud_parity_seed_command() {
+        let name = "studio-library-cloud-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_avatar_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-avatar-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_avatar_parity_seed_command() {
+        let name = "studio-avatar-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_scene_banners_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-scene-banners-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_scene_banners_parity_seed_command() {
+        let name = "studio-scene-banners-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn scene_stage_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "scene-stage-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_scene_stage_parity_seed_command() {
+        let name = "scene-stage-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_room_picker_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-room-picker-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_room_picker_parity_seed_command() {
+        let name = "studio-room-picker-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_soundboard_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "studio-soundboard-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_soundboard_parity_seed_command() {
+        let name = "studio-soundboard-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn os_integration_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "os-integration-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_os_integration_parity_seed_command() {
+        let name = "os-integration-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn os_integration_2_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "os-integration-2-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_os_integration_2_parity_seed_command() {
+        let name = "os-integration-2-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn destinations_upcoming_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "destinations-upcoming-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_destinations_upcoming_parity_seed_command() {
+        let name = "destinations-upcoming-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 

@@ -7,8 +7,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent,
-    MouseUpEvent, SharedString, Toggled, Window, canvas, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, SharedString, Toggled, Window, canvas, div,
+    prelude::*, px, relative,
 };
 use gpui_base::ElementExt as _;
 use smallvec::SmallVec;
@@ -294,6 +295,7 @@ impl RenderOnce for SoundPad {
         };
         let face = fade(face);
 
+        let ring = chrome::focus_ring(t);
         let mode = self.mode;
         let playing = self.playing;
         let on_trigger = self.on_trigger.clone();
@@ -346,7 +348,39 @@ impl RenderOnce for SoundPad {
             .when(!inactive, |pad| {
                 let on_trigger_c = on_trigger.clone();
                 let on_stop_c = on_stop.clone();
+                // A tab stop with the kit ring: Enter and Space press the pad as a
+                // click does (a Hold pad plays while the key is down), so a
+                // keyboard user can play every sound.
+                let key_trigger = on_trigger.clone();
+                let key_stop = on_stop.clone();
+                let key_up_stop = on_stop.clone();
                 pad.cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(vec![ring]))
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.is_held
+                            || !matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            return;
+                        }
+                        if press_stops(mode, playing) {
+                            if let Some(on_stop) = &key_stop {
+                                on_stop(window, cx);
+                            }
+                        } else if let Some(on_trigger) = &key_trigger {
+                            on_trigger(window, cx);
+                        }
+                        cx.stop_propagation();
+                    })
+                    .on_key_up(move |event: &KeyUpEvent, window, cx| {
+                        if mode == SoundPadMode::Hold
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                            && let Some(on_stop) = &key_up_stop
+                        {
+                            on_stop(window, cx);
+                        }
+                    })
                     .on_click(move |_: &ClickEvent, window, cx| {
                         if mode == SoundPadMode::Hold {
                             return;

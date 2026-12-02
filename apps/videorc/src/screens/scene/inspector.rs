@@ -3,7 +3,9 @@
 //! view is the core's `inspector_view`; the camera's sections are in
 //! `camera.rs`, the overlay item's and the banners' in `banners.rs`.
 
-use gpui::{AnyElement, ClickEvent, Context, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, ElementId, Role, SharedString, Window, div, prelude::*, px,
+};
 use videorc_app_core::desktop::accelerator::accelerator_display_keys;
 use videorc_app_core::editor::inspector::{
     CROP_FIELDS, InspectorKind, InspectorView, TRANSFORM_FIELDS, TransformFieldsView,
@@ -13,6 +15,7 @@ use videorc_app_core::editor::stage::StageCrop;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::{Kbd, kbd_group};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::settings_row::SettingsRow;
@@ -25,12 +28,24 @@ use super::ScenePage;
 use super::controls::{Field, Knob};
 use super::editor::copy;
 
-/// A line in secondary text under a control.
-pub(super) fn meta_line(line: impl IntoElement, t: &Theme) -> gpui::Div {
+/// A line in secondary text under a control, exposed to assistive tech.
+pub(super) fn meta_line(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line)
+        .child(static_text(line))
+}
+
+/// Secondary text with an explicit id so repeated copy never collides.
+pub(super) fn meta_line_id(
+    id: impl Into<ElementId>,
+    line: impl Into<SharedString>,
+    t: &Theme,
+) -> gpui::Div {
+    div()
+        .type_scale(text::META)
+        .text_color(hsla(t.muted_foreground))
+        .child(static_text_with_id(id, line))
 }
 
 /// The inspector titles' icon (`AdjustIcon`, 16 px, muted).
@@ -65,7 +80,7 @@ impl ScenePage {
                     PanelSection::new("scene-inspector-empty")
                         .icon(adjust_icon(t))
                         .title(view.title.clone())
-                        .description(view.description.clone().unwrap_or_default()),
+                        .description_text(view.description.clone().unwrap_or_default()),
                 );
             }
             InspectorKind::FullCanvas | InspectorKind::Source => {
@@ -140,10 +155,15 @@ impl ScenePage {
                     Knob::ScreenSize,
                     copy::SCREEN_SIZE,
                     reason.is_some(),
-                    reason,
+                    None,
                     cx,
                 ))
-                .child(meta_line(inspector_copy::SCREEN_SIZE_HINT, t))
+                .children(reason.map(|line| meta_line_id("scene-screen-size-reason", line, t)))
+                .child(meta_line_id(
+                    "scene-screen-size-hint",
+                    inspector_copy::SCREEN_SIZE_HINT,
+                    t,
+                ))
                 .into_any_element(),
         )
     }
@@ -182,7 +202,7 @@ impl ScenePage {
             .title(copy::PLACEMENT)
             .heading_level(3);
         if let Some(description) = placement.description.clone() {
-            section = section.description(description);
+            section = section.description_text(description);
         }
         if let Some(enabled) = placement.reset {
             section = section.action(
@@ -206,8 +226,13 @@ impl ScenePage {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(self.knob_row(Knob::ScreenZoom, copy::ZOOM, !enabled, reason, cx))
-                    .child(meta_line(inspector_copy::SCREEN_ZOOM_HINT, t)),
+                    .child(self.knob_row(Knob::ScreenZoom, copy::ZOOM, !enabled, None, cx))
+                    .children(reason.map(|line| meta_line_id("scene-screen-zoom-reason", line, t)))
+                    .child(meta_line_id(
+                        "scene-screen-zoom-hint",
+                        inspector_copy::SCREEN_ZOOM_HINT,
+                        t,
+                    )),
             );
         }
         if let Some(crop) = &placement.crop {
@@ -244,6 +269,7 @@ impl ScenePage {
             } else {
                 inspector_copy::LOCK_ASPECT
             })
+            .accessibility_description(fields.lock_tip.clone())
             .tooltip(fields.lock_tip.clone())
             .disabled(!fields.lock_enabled)
             .child(icon(
@@ -281,9 +307,21 @@ impl ScenePage {
                     .child(lock),
             )
             .child(grid)
-            .child(meta_line(fields.pixel_line.clone(), t))
-            .children(fields.forced_line.map(|line| meta_line(line, t)))
-            .children(fields.disabled_line.map(|line| meta_line(line, t)))
+            .child(meta_line_id(
+                "scene-transform-pixels",
+                fields.pixel_line.clone(),
+                t,
+            ))
+            .children(
+                fields
+                    .forced_line
+                    .map(|line| meta_line_id("scene-transform-forced", line, t)),
+            )
+            .children(
+                fields
+                    .disabled_line
+                    .map(|line| meta_line_id("scene-transform-disabled", line, t)),
+            )
             .into_any_element()
     }
 
@@ -311,7 +349,13 @@ impl ScenePage {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(SectionLabel::new(copy::CROP))
+            .child(
+                div()
+                    .id("scene-crop-heading")
+                    .role(Role::Label)
+                    .aria_label(copy::CROP)
+                    .child(SectionLabel::new(copy::CROP)),
+            )
             .child(grid)
             .child(
                 div()
@@ -331,7 +375,7 @@ impl ScenePage {
                     .label(copy::RESET_CROP)
                     .size(ButtonSize::Xs)
                     .variant(ButtonVariant::Outline)
-                    .disabled(!enabled)
+                    .disabled(!enabled || !cropped)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !cropped {
                             return;

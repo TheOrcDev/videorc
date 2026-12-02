@@ -465,6 +465,29 @@ try {
       const ui = createUiDriver(smoke)
       await ui.openTab('layout', { waitFor: { id: `scene-row-${last.id}` } })
       await ui.focus({ id: `scene-row-${last.id}` })
+      // GPUI's ui-focus gives the focus with a click, and a click on a Scene
+      // row applies that scene (once the row's app is resolved; a row still
+      // resolving has no click). Put the program back by command, which leaves
+      // the row's focus alone: the check below is that the keyboard reorder
+      // itself never changes the program. The click's apply runs async, so
+      // first let it land (or see that none started).
+      const settleUntil = Date.now() + 3000
+      let afterFocus = await renderer.state()
+      while (
+        Date.now() < settleUntil &&
+        (afterFocus.pendingId || afterFocus.activeId === before.activeId)
+      ) {
+        await sleep(100)
+        afterFocus = await renderer.state()
+      }
+      if (afterFocus.activeId !== before.activeId || afterFocus.pendingId) {
+        await renderer.waitFor((state) => !state.pendingId, 'the focusing click settled')
+        await renderer.command('studio-scene-apply', { id: before.activeId })
+        await renderer.waitFor(
+          (state) => state.activeId === before.activeId && !state.pendingId,
+          'program back after the focusing click'
+        )
+      }
       await ui.press('ArrowUp', { modifiers: ['alt'] })
     } else
       await renderer.evaluate(`

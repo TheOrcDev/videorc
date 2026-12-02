@@ -745,6 +745,34 @@ mod tests {
     }
 
     #[test]
+    fn gpui_windows_uses_the_unpublished_status_without_probing_the_pilot() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let driver = FeedDriver::new(
+            Fixture {
+                primary: Some(Err(UpdateFailure::MissingFeed)),
+                pilot: Some(Ok(windows_feed("0.41.0", PACKAGE))),
+                asked: asked.clone(),
+                ..Fixture::default()
+            },
+            Version::parse("0.40.0").unwrap(),
+            UpdatePlatform::Windows,
+            WINDOWS_FEED_FILE,
+            Arc::new(Platform::default()),
+            new_log(),
+            inline(),
+        );
+        let updater = Updater::new(driver, UpdateStatus::Idle);
+        updater.check();
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Unsupported {
+                reason: Some(UnsupportedReason::WindowsFeedUnpublished),
+            }
+        );
+        assert_eq!(*asked.lock().unwrap(), ["feed primary latest.yml"]);
+    }
+
+    #[test]
     fn windows_driver_reads_latest_yml_and_falls_back_to_account_pilot_when_unpublished() {
         let platform = Arc::new(Platform::default());
         let asked = Arc::new(Mutex::new(Vec::new()));

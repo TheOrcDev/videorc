@@ -33,10 +33,10 @@ use videorc_app_core::editor::inspector::{
     scene_position_lock_reason, source_croppable,
 };
 use videorc_app_core::editor::stage::{
-    CameraCorner, CommitTicket, DraftChannel, DraftSend, DraftWanted, GestureKind, GestureStart,
-    Ghost, HandleId, HitTarget, KeyChord, Modifiers as StageModifiers, OVERLAY_ITEMS, PictureInput,
-    PixelSize, PresetCameraLayout, SelectionHit, Settled, StageCrop, StageEdits, StageGesture,
-    StageHit, StageItemBadge, StageMapping, StageRect, background_stage_margin,
+    Axis, CameraCorner, CommitTicket, DraftChannel, DraftSend, DraftWanted, GestureKind,
+    GestureStart, Ghost, HandleId, HitTarget, KeyChord, Modifiers as StageModifiers, OVERLAY_ITEMS,
+    PictureInput, PixelSize, PresetCameraLayout, SelectionHit, Settled, StageCrop, StageEdits,
+    StageGesture, StageHit, StageItemBadge, StageMapping, StageRect, background_stage_margin,
     banner_fills_canvas, banner_fit_rect, banner_stage_id, buddy_pet_box, clamp_overlay_rect,
     draft_params, effective_camera_mask_shape, hold_params, layer_fit, output_badge,
     overlay_item_label, overlay_orientation_key, overlay_stage_id, preset_camera_corner_rect,
@@ -274,14 +274,10 @@ impl StageView {
     }
 
     fn facts(&self, snap_on: bool) -> StageFacts {
-        let nudge = self.drag_enabled
-            && self
-                .selected_entry()
-                .is_some_and(|entry| !entry.item() && entry.editable);
         StageFacts {
             drag_enabled: self.drag_enabled,
             overlays_editable: self.overlays_editable,
-            nudge,
+            nudge: self.drag_enabled,
             effective_snap: !self.freeform || snap_on,
             crop_hint: self.crop_enabled
                 && self.resize_enabled
@@ -483,18 +479,59 @@ impl ScenePage {
                 })
             })
             .collect();
+        let handles: Vec<&'static str> = self
+            .stage
+            .canvas_pixels()
+            .zip(view.selected_entry())
+            .map(|(pixels, entry)| {
+                view.handles(entry, pixels)
+                    .into_iter()
+                    .map(HandleId::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
         let ghost = self.stage.gesture.as_ref().map(|active| {
+            let guides: Vec<Value> = active
+                .ghost
+                .guides
+                .iter()
+                .map(|guide| {
+                    json!({
+                        "axis": match guide.axis {
+                            Axis::X => "x",
+                            Axis::Y => "y",
+                        },
+                        "position": guide.position,
+                    })
+                })
+                .collect();
+            let crop = active.motion.crop.map(|crop| {
+                json!({
+                    "left": crop.left,
+                    "right": crop.right,
+                    "top": crop.top,
+                    "bottom": crop.bottom,
+                })
+            });
             json!({
                 "id": active.motion.source_id,
                 "rect": active.ghost.rect.json(),
                 "moved": active.moved,
+                "guides": guides,
+                "crop": crop,
+                "corner": active.corner.map(CameraCorner::as_str),
             })
         });
         json!({
             "canvas": canvas,
             "phase": self.stage.phase().as_str(),
             "live": self.stage.live,
+            "sceneEditMode": self.studio.snapshot().scene_edit_mode,
+            "freeform": view.freeform,
+            "freeformHint": self.stage.freeform_hint,
+            "snap": self.stage.snap,
             "selected": view.selected,
+            "handles": handles,
             "entries": entries,
             "ghost": ghost,
         })
@@ -818,13 +855,22 @@ impl ScenePage {
         self.pump_drafts(cx);
     }
 
+    /// Cancels a running gesture when the layer moved (scroll or resize).
+    pub(super) fn cancel_if_layer_moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = &self.stage.gesture
+            && self.stage.bounds.get() != Some(active.layer)
+        {
+            self.cancel_stage_gesture(cx);
+        }
+    }
+
     /// The stage's focus, and the window events that cancel a gesture,
     /// made once the stage first draws.
     fn ensure_stage_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(focus) = &self.stage.focus {
             return focus.clone();
         }
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         self.stage.focus = Some(focus.clone());
         let blur = cx.observe_window_activation(window, |page, window, cx| {
             if !window.is_window_active() {
@@ -1162,7 +1208,11 @@ impl ScenePage {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
-        if self.stage.gesture.is_none() {
+        let Some(active) = self.stage.gesture.as_ref() else {
+            return;
+        };
+        if self.stage.bounds.get() != Some(active.layer) {
+            self.cancel_stage_gesture(cx);
             return;
         }
         if self.sample_gesture(position, modifiers).is_none() {

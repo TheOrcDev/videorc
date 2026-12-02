@@ -10,6 +10,9 @@ use videorc_kit::sound_pad::{SoundPad, SoundPadGrid, SoundPadMode, SoundPadSize}
 /// Most pads in a row (`SoundPadBoard columns={6}`).
 pub const COLUMNS: usize = 6;
 
+/// Most pads in a row in the Stream Manager Sounds popover (`SoundPadBoard columns={4}`).
+pub const POPOVER_COLUMNS: usize = 4;
+
 /// The pad grid: six equal columns, fewer when a pad would be under 5.5rem.
 pub fn grid(
     sounds: &[Sound],
@@ -17,8 +20,52 @@ pub fn grid(
     disabled: bool,
     entity: gpui::WeakEntity<super::SoundboardSection>,
 ) -> AnyElement {
+    grid_with(
+        "sound-pad-board",
+        "sound-pad",
+        COLUMNS,
+        true,
+        sounds,
+        voices,
+        disabled,
+        entity,
+    )
+}
+
+/// The pad grid for the Stream Manager Sounds popover (`P1024`): four pads per
+/// row, no 1–9 key chips (digits belong to Studio), live playing ring and
+/// progress, and second-press-stops via Studio's `SoundboardSection`.
+pub(crate) fn popover_grid(
+    sounds: &[Sound],
+    voices: &std::collections::BTreeMap<String, SoundVoice>,
+    disabled: bool,
+    entity: gpui::WeakEntity<super::SoundboardSection>,
+) -> AnyElement {
+    grid_with(
+        "stream-manager-sound-pad-board",
+        "stream-manager-sound-pad",
+        POPOVER_COLUMNS,
+        false,
+        sounds,
+        voices,
+        disabled,
+        entity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grid_with(
+    board_id: &'static str,
+    pad_prefix: &'static str,
+    columns: usize,
+    show_hotkeys: bool,
+    sounds: &[Sound],
+    voices: &std::collections::BTreeMap<String, SoundVoice>,
+    disabled: bool,
+    entity: gpui::WeakEntity<super::SoundboardSection>,
+) -> AnyElement {
     let now_ms = wall_now_ms();
-    let mut board = SoundPadGrid::new("sound-pad-board").columns(COLUMNS);
+    let mut board = SoundPadGrid::new(board_id).columns(columns);
     for sound in sounds {
         let voice = voices.get(&sound.id);
         let playing = voice.is_some();
@@ -31,7 +78,7 @@ pub fn grid(
         let play_id = sound.id.clone();
         let stop_id = sound.id.clone();
         let mut pad = SoundPad::new(
-            (gpui::ElementId::from("sound-pad"), sound.id.clone()),
+            (gpui::ElementId::from(pad_prefix), sound.id.clone()),
             sound.name.clone(),
         )
         .mode(mode)
@@ -46,7 +93,7 @@ pub fn grid(
         .on_stop(move |_, cx| {
             let _ = stop_entity.update(cx, |section, cx| section.stop(stop_id.clone(), cx));
         });
-        if let Some(key) = sound.hotkey.clone() {
+        if show_hotkeys && let Some(key) = sound.hotkey.clone() {
             pad = pad.hotkey(key);
         }
         if let Some(progress) = progress {
@@ -57,7 +104,7 @@ pub fn grid(
     board.into_any_element()
 }
 
-fn pad_mode(mode: SoundMode) -> SoundPadMode {
+pub(crate) fn pad_mode(mode: SoundMode) -> SoundPadMode {
     match mode {
         SoundMode::OneShot => SoundPadMode::OneShot,
         SoundMode::Toggle => SoundPadMode::Toggle,
@@ -67,7 +114,7 @@ fn pad_mode(mode: SoundMode) -> SoundPadMode {
 }
 
 /// 0..=1 through a non-loop voice; loops / idle omit progress (kit default).
-fn voice_progress(voice: &SoundVoice, now_ms: u64) -> Option<f32> {
+pub(crate) fn voice_progress(voice: &SoundVoice, now_ms: u64) -> Option<f32> {
     if voice.r#loop || voice.duration_ms == 0 {
         return None;
     }
@@ -75,7 +122,7 @@ fn voice_progress(voice: &SoundVoice, now_ms: u64) -> Option<f32> {
     Some((elapsed / voice.duration_ms as f32).clamp(0.0, 1.0))
 }
 
-fn wall_now_ms() -> u64 {
+pub(crate) fn wall_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

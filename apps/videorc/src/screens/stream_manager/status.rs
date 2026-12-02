@@ -3,21 +3,25 @@
 //! from stream, Highlight position, Clip 30 s / 1 min, Banners, Sounds, Clear,
 //! Commands, Open Preview, notification bell, and Narrow (<640 px) More menu.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, FontWeight, IntoElement, Role, SharedString, Window, div,
-    prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, Context, Entity, FontWeight, IntoElement, Render, Role,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use videorc_app_core::chat::model::LiveChatProviderState;
 use videorc_app_core::chat::view::platform_label;
 use videorc_app_core::desktop::capture_protection::HideMethod;
+use videorc_app_core::protocol::SoundVoice;
+use videorc_app_core::soundboard::{copy as soundboard_words, voice_by_sound};
 use videorc_app_core::stream_manager::copy::{
     CAPTURE_PROTECTION_UNSUPPORTED, HIDDEN_FROM_STREAM_FOOTER, HIDE_FROM_STREAM,
     HIGHLIGHT_POSITION, MORE_ACTIONS, SHOW_HIGHLIGHTS_IN, hide_from_stream_hint, open_preview,
 };
 use videorc_app_core::stream_manager::send::{chat_state_label, waiting_provider_message};
 use videorc_app_core::studio::clips::clip_length_label;
+use videorc_app_core::studio::families::StatsLayout;
 use videorc_app_core::studio::sources::copy::{HIDE_SCREEN, SHOW_SCREEN};
 use videorc_kit::{
     button::{Button, ButtonSize, ButtonVariant},
@@ -25,22 +29,31 @@ use videorc_kit::{
     hover_card::HoverCard,
     icon::{IconName, icon},
     label::static_text_with_id,
-    pin_window_button::PinWindowButton,
+    pin_window_button::{PIN_WINDOW_LABEL, PinWindowButton},
     platform_glyph::PlatformMark,
+    popover::Popover,
     shortcut_keys::ShortcutKeys,
+    sound_pad::{SoundPad, SoundPadGrid, SoundPadMode, SoundPadSize},
     status_bar::{ACTION_ICON, StatusBar, StatusBarHint},
     status_bar_action::StatusBarAction,
     status_dot::{StatusDot, StatusTone},
-    theme::hsla,
+    theme::{self, hsla},
     tokens::Theme,
 };
 
 use super::layout::{Tier, full_labels, wide_labels};
+use crate::screens::studio::soundboard::{self, SoundboardSection};
 
 type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type ToggleClickAction = Rc<dyn Fn(bool, &ClickEvent, &mut Window, &mut App)>;
+type ClipAction = Rc<dyn Fn(u32, &mut Window, &mut App)>;
+type ScreenAction = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 type BannerAction = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 type SoundAction = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AnchorAction = Rc<dyn Fn(super::chat::HighlightAnchor, &mut Window, &mut App)>;
+type StatsLayoutAction = Rc<dyn Fn(StatsLayout, &mut App)>;
+
+const SHOW_OR_HIDE_STATS: &str = "Show or hide stats";
 
 const CLEAR: &str = "Clear";
 const CLEAR_VIEW: &str = "Clear view";
@@ -55,10 +68,30 @@ const SOUNDS_HINT: &str = "Play a sound (or type /sound)";
 const HIDE_ALL_BANNERS: &str = "Hide all banners";
 const LOADING_BANNERS: &str = "Loading banners…";
 const IMPORT_BANNERS: &str = "Import banners in Images";
-const STOP_ALL_SOUNDS: &str = "Stop all sounds";
-const LOADING_SOUNDS: &str = "Loading sounds…";
-const IMPORT_SOUNDS: &str = "Import sounds in Sounds";
+const LOADING_SOUNDS: &str = soundboard_words::LOADING;
+const NO_SOUNDS_YET: &str = "No sounds yet. Add them in Sounds.";
 const NOTIFICATIONS_LABEL: &str = "Notifications";
+/// Electron `notificationsMenuLabel` (`stream-manager-status-bar.tsx:91`).
+fn notifications_menu_label(unread: u32) -> String {
+    if unread == 0 {
+        NOTIFICATIONS_LABEL.to_string()
+    } else if unread > 9 {
+        format!("{NOTIFICATIONS_LABEL} (9+)")
+    } else {
+        format!("{NOTIFICATIONS_LABEL} ({unread})")
+    }
+}
+/// Synthetic keyboard click for Narrow menu checkboxes that forward to
+/// `status_bar`'s `on_pin` / `on_hide` callbacks without changing `status_bar`'s signature.
+fn menu_toggle_click_event() -> ClickEvent {
+    ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+        button: gpui::KeyboardButton::Enter,
+        bounds: Default::default(),
+    })
+}
+/// Electron `w-[26rem] max-w-[calc(100vw-1rem)]` (`stream-manager-status-bar.tsx:910`).
+const SOUNDS_POPOVER_MAX_WIDTH: f32 = 416.0;
+const SOUNDS_POPOVER_MIN_WIDTH: f32 = 200.0;
 
 /// One banner row for the Banners menu (id, name, shown).
 #[derive(Clone, Debug)]
@@ -131,6 +164,8 @@ pub fn status_bar(
     sounds: Option<Vec<SoundRow>>,
     on_sound: impl Fn(String, &mut Window, &mut App) + 'static,
     on_sound_stop_all: impl Fn(&mut Window, &mut App) + 'static,
+    stats_layout: StatsLayout,
+    on_stats_layout: impl Fn(StatsLayout, &mut App) + 'static,
 ) -> AnyElement {
     let tier = Tier::of(width);
     let labels = full_labels(width);
@@ -315,20 +350,12 @@ pub fn status_bar(
                         }
                     }),
             )
-            .child(
-                DropdownMenu::new("sounds-menu")
-                    .trigger(
-                        StatusBarAction::new("sounds", SOUNDS)
-                            .text(SOUNDS)
-                            .hint(SOUNDS_HINT),
-                    )
-                    .menu({
-                        let sounds = sounds.clone();
-                        let on_sound = on_sound.clone();
-                        let stop_all = on_sound_stop_all.clone();
-                        move |_, _| sounds_menu(sounds.as_ref(), on_sound.clone(), stop_all.clone())
-                    }),
-            )
+            .child(SoundsPopover {
+                width,
+                fallback_sounds: sounds.clone(),
+                on_sound: on_sound.clone(),
+                on_stop_all: on_sound_stop_all.clone(),
+            })
             .child(
                 StatusBarAction::new("clear-view", CLEAR_VIEW)
                     .text(CLEAR)
@@ -362,140 +389,38 @@ pub fn status_bar(
         let clip_long_menu = format!("Clip {}", clip_length_label(60));
         let preview_menu = open_preview();
         let notices_for_menu = notices.clone();
-        bar = bar
-            .child(
-                PinWindowButton::new("keep-on-top")
-                    .status_bar()
-                    .pinned(pinned)
-                    .on_pinned_change(on_pin),
-            )
-            .child(
-                StatusBarAction::new("hide-from-stream", HIDE_FROM_STREAM)
-                    .icon(action_icon(
-                        t,
-                        if hidden {
-                            IconName::EyeClosedFill
-                        } else {
-                            IconName::EyeClosed
-                        },
-                        hidden,
-                    ))
-                    .hint(hide_hint)
-                    .pressed(hidden)
-                    .disabled(unsupported)
-                    .on_click(move |ev, window, app| on_hide(!hidden, ev, window, app)),
-            )
-            .child(
-                DropdownMenu::new("more-actions-menu")
-                    .trigger(
-                        Button::new("more-actions")
-                            .icon(IconName::DotsThreeBold)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::IconXs)
-                            .accessibility_label(MORE_ACTIONS),
-                    )
-                    .menu({
-                        let clear = on_clear.clone();
-                        let clip = on_clip.clone();
-                        let screen = on_screen.clone();
-                        let on_anchor = on_anchor.clone();
-                        let banners = banners.clone();
-                        let on_banner = on_banner.clone();
-                        let hide_all = on_banner_hide_all.clone();
-                        let sounds = sounds.clone();
-                        let on_sound = on_sound.clone();
-                        let stop_all = on_sound_stop_all.clone();
-                        let screen_item = screen_label.to_string();
-                        let screen_off = screen_disabled;
-                        move |_, _| {
-                            let clear = clear.clone();
-                            let clip30 = clip.clone();
-                            let clip60 = clip.clone();
-                            let screen = screen.clone();
-                            let notices_menu = notices_for_menu.clone();
-                            let mut menu = Menu::new()
-                                .item(
-                                    MenuItem::new("Search chat")
-                                        .shortcut(MenuShortcut::Keys("secondary-f"))
-                                        .on_select(|window, app| {
-                                            window.dispatch_action(
-                                                Box::new(super::window::SearchChat),
-                                                app,
-                                            );
-                                        }),
-                                )
-                                .item(
-                                    MenuItem::new("Write in chat")
-                                        .shortcut(MenuShortcut::Keys("secondary-l"))
-                                        .on_select(|window, app| {
-                                            window.dispatch_action(
-                                                Box::new(super::window::WriteInChat),
-                                                app,
-                                            );
-                                        }),
-                                )
-                                .item(
-                                    MenuItem::new("Sidekick")
-                                        .shortcut(MenuShortcut::Keys("secondary-j"))
-                                        .on_select(|window, app| {
-                                            window.dispatch_action(
-                                                Box::new(super::window::ShowSidekick),
-                                                app,
-                                            );
-                                        }),
-                                )
-                                .separator()
-                                .item(
-                                    MenuItem::new(screen_item.clone())
-                                        .disabled(screen_off)
-                                        .on_select(move |window, app| {
-                                            screen(!screen_hidden, window, app)
-                                        }),
-                                )
-                                .submenu(
-                                    HIGHLIGHT_POSITION,
-                                    highlight_anchor_menu(anchor, on_anchor.clone()),
-                                );
-                            if clip_available {
-                                menu = menu
-                                    .item(
-                                        MenuItem::new(clip_short_menu.clone())
-                                            .on_select(move |window, app| clip30(30, window, app)),
-                                    )
-                                    .item(
-                                        MenuItem::new(clip_long_menu.clone())
-                                            .on_select(move |window, app| clip60(60, window, app)),
-                                    );
-                            }
-                            menu.submenu(
-                                BANNERS,
-                                banners_menu(banners.as_ref(), on_banner.clone(), hide_all.clone()),
-                            )
-                            .submenu(
-                                format!("{SOUNDS}…"),
-                                sounds_menu(sounds.as_ref(), on_sound.clone(), stop_all.clone()),
-                            )
-                            .item(MenuItem::new(CHAT_COMMANDS_LABEL).on_select(|_, app| {
-                                crate::app::shell::open_chat_commands_in_main(app);
-                            }))
-                            .item(MenuItem::new(preview_menu.clone()).on_select(|_, app| {
-                                crate::app::shell::open_preview_in_main(app);
-                            }))
-                            .item(
-                                MenuItem::new(NOTIFICATIONS_LABEL)
-                                    .shortcut(MenuShortcut::Keys("secondary-shift-b"))
-                                    .on_select(move |_, app| {
-                                        notices_menu.update(app, |centre, cx| centre.toggle(cx));
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                MenuItem::new(CLEAR_VIEW)
-                                    .on_select(move |window, app| clear(window, app)),
-                            )
-                        }
-                    }),
-            );
+        let on_pin: ToggleClickAction = Rc::new(on_pin);
+        let on_hide: ToggleClickAction = Rc::new(on_hide);
+        let on_stats_layout: StatsLayoutAction = Rc::new(on_stats_layout);
+        bar = bar.child(NarrowMoreAndSounds {
+            width,
+            pinned,
+            hidden,
+            hide_unsupported: unsupported,
+            clip_available,
+            clip_short_menu,
+            clip_long_menu,
+            preview_menu,
+            screen_item: screen_label.to_string(),
+            screen_hidden,
+            screen_disabled,
+            anchor,
+            banners,
+            sounds,
+            notices: notices_for_menu,
+            stats_layout,
+            on_pin,
+            on_hide,
+            on_clear,
+            on_clip,
+            on_screen,
+            on_anchor,
+            on_banner,
+            on_banner_hide_all,
+            on_sound,
+            on_sound_stop_all,
+            on_stats_layout,
+        });
     }
 
     bar.child(notices).into_any_element()
@@ -536,36 +461,456 @@ fn banners_menu(
     menu
 }
 
-fn sounds_menu(
-    sounds: Option<&Vec<SoundRow>>,
+fn sounds_popover_width(window_width: f32) -> f32 {
+    (window_width - 16.0).clamp(SOUNDS_POPOVER_MIN_WIDTH, SOUNDS_POPOVER_MAX_WIDTH)
+}
+
+/// Live body of the Stream Manager Sounds popover (`sounds-popover.tsx`,
+/// P1023–P1025). Observes Studio's `SoundboardSection` so playing rings,
+/// progress, `"Stop all"`, loading, and empty states stay live without
+/// duplicating backend subscriptions.
+struct SoundsPopoverBody {
+    soundboard: Option<Entity<SoundboardSection>>,
+    _observe: Option<Subscription>,
+    fallback_sounds: Option<Vec<SoundRow>>,
     on_sound: SoundAction,
-    stop_all: WindowAction,
-) -> Menu {
-    let mut menu = Menu::new();
-    match sounds {
-        None => {
-            menu = menu.item(MenuItem::new(LOADING_SOUNDS).disabled(true));
-        }
-        Some(list) if list.is_empty() => {
-            menu = menu.item(MenuItem::new(IMPORT_SOUNDS).on_select(|_, app| {
-                app.dispatch_action(&crate::app::menus::ShowSounds);
-            }));
-        }
-        Some(list) => {
-            for sound in list {
-                let id = sound.id.clone();
-                let play = on_sound.clone();
-                menu = menu.item(
-                    MenuItem::new(sound.name.clone())
-                        .on_select(move |window, app| play(id.clone(), window, app)),
-                );
-            }
-            menu = menu.separator().item(
-                MenuItem::new(STOP_ALL_SOUNDS).on_select(move |window, app| stop_all(window, app)),
-            );
+    on_stop_all: WindowAction,
+}
+
+impl SoundsPopoverBody {
+    fn new(
+        fallback_sounds: Option<Vec<SoundRow>>,
+        on_sound: SoundAction,
+        on_stop_all: WindowAction,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let soundboard = soundboard::shared(cx);
+        let _observe = soundboard
+            .as_ref()
+            .map(|sb| cx.observe(sb, |_, _, cx| cx.notify()));
+        Self {
+            soundboard,
+            _observe,
+            fallback_sounds,
+            on_sound,
+            on_stop_all,
         }
     }
-    menu
+
+    fn sync_fallback(
+        &mut self,
+        fallback_sounds: Option<Vec<SoundRow>>,
+        on_sound: SoundAction,
+        on_stop_all: WindowAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.soundboard.is_none()
+            && let Some(sb) = soundboard::shared(cx)
+        {
+            self._observe = Some(cx.observe(&sb, |_, _, cx| cx.notify()));
+            self.soundboard = Some(sb);
+        }
+        self.fallback_sounds = fallback_sounds;
+        self.on_sound = on_sound;
+        self.on_stop_all = on_stop_all;
+    }
+}
+
+impl Render for SoundsPopoverBody {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        let ink = hsla(t.foreground);
+        let muted = hsla(t.muted_foreground);
+
+        let (board_sounds, voices, disconnected, sb_entity) = match self.soundboard.as_ref() {
+            Some(sb) => {
+                let state = sb.read(cx);
+                let sounds = state.board().map(|b| b.sounds.clone());
+                let voices: BTreeMap<String, SoundVoice> = voice_by_sound(state.voices());
+                let disconnected = state.disconnected();
+                (sounds, voices, disconnected, Some(sb.clone()))
+            }
+            None => (None, BTreeMap::new(), None, None),
+        };
+        let playing = !voices.is_empty();
+        let stop_tooltip = disconnected
+            .filter(|_| playing)
+            .unwrap_or(soundboard_words::STOP_ALL);
+        let stop_sb = sb_entity.clone();
+        let stop_fallback = self.on_stop_all.clone();
+        let stop_button = Button::new("stream-manager-sounds-stop-all")
+            .variant(ButtonVariant::Outline)
+            .size(ButtonSize::Xs)
+            .disabled(!playing || disconnected.is_some())
+            .tooltip(stop_tooltip)
+            .accessibility_label(soundboard_words::STOP_ALL)
+            .child(icon(IconName::Stop, 14., ink))
+            .child(soundboard_words::STOP_ALL)
+            .on_click(move |_, window, cx| {
+                if let Some(sb) = stop_sb.as_ref() {
+                    sb.update(cx, |section, cx| section.stop_all(cx));
+                } else {
+                    stop_fallback(window, cx);
+                }
+            });
+        // Keep header height stable when idle (`StopAllSoundsButton` invisible).
+        let stop_slot = div()
+            .opacity(if playing { 1. } else { 0. })
+            .when(!playing, |el| el.invisible())
+            .child(stop_button);
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .child(static_text_with_id("stream-manager-sounds-title", SOUNDS)),
+            )
+            .child(stop_slot);
+
+        let body: AnyElement = if let Some(sb) = sb_entity {
+            match board_sounds {
+                None => div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(muted)
+                    .child(static_text_with_id(
+                        "stream-manager-sounds-loading",
+                        LOADING_SOUNDS,
+                    ))
+                    .into_any_element(),
+                Some(sounds) if sounds.is_empty() => div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(muted)
+                    .child(static_text_with_id(
+                        "stream-manager-sounds-empty",
+                        NO_SOUNDS_YET,
+                    ))
+                    .into_any_element(),
+                Some(sounds) => soundboard::pads::popover_grid(
+                    &sounds,
+                    &voices,
+                    disconnected.is_some(),
+                    sb.downgrade(),
+                ),
+            }
+        } else {
+            fallback_sounds_body(self.fallback_sounds.as_ref(), self.on_sound.clone(), muted)
+        };
+
+        div()
+            .id("stream-manager-sounds-body")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(header)
+            .child(body)
+    }
+}
+
+/// Fallback when Studio's `SoundboardSection` global is absent (e.g. isolated tests).
+fn fallback_sounds_body(
+    sounds: Option<&Vec<SoundRow>>,
+    on_sound: SoundAction,
+    muted: gpui::Hsla,
+) -> AnyElement {
+    match sounds {
+        None => div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(muted)
+            .child(static_text_with_id(
+                "stream-manager-sounds-loading",
+                LOADING_SOUNDS,
+            ))
+            .into_any_element(),
+        Some(list) if list.is_empty() => div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(muted)
+            .child(static_text_with_id(
+                "stream-manager-sounds-empty",
+                NO_SOUNDS_YET,
+            ))
+            .into_any_element(),
+        Some(list) => {
+            let mut board = SoundPadGrid::new("stream-manager-sound-pad-board")
+                .columns(soundboard::pads::POPOVER_COLUMNS);
+            for row in list {
+                let id = row.id.clone();
+                let play = on_sound.clone();
+                let label = videorc_app_core::soundboard::pad_label(&row.name, false);
+                board = board.child(
+                    SoundPad::new(
+                        (
+                            gpui::ElementId::from("stream-manager-sound-pad"),
+                            row.id.clone(),
+                        ),
+                        row.name.clone(),
+                    )
+                    .mode(SoundPadMode::OneShot)
+                    .size(SoundPadSize::Sm)
+                    .accessibility_label(label)
+                    .on_trigger(move |window, cx| play(id.clone(), window, cx)),
+                );
+            }
+            board.into_any_element()
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct SoundsPopover {
+    width: f32,
+    fallback_sounds: Option<Vec<SoundRow>>,
+    on_sound: SoundAction,
+    on_stop_all: WindowAction,
+}
+
+impl RenderOnce for SoundsPopover {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fallback = self.fallback_sounds;
+        let on_sound = self.on_sound;
+        let on_stop_all = self.on_stop_all;
+        let body = window.use_keyed_state("stream-manager-sounds-body", cx, {
+            let fallback = fallback.clone();
+            let on_sound = on_sound.clone();
+            let on_stop_all = on_stop_all.clone();
+            move |_, cx| SoundsPopoverBody::new(fallback, on_sound, on_stop_all, cx)
+        });
+        body.update(cx, |view, cx| {
+            view.sync_fallback(fallback, on_sound, on_stop_all, cx);
+        });
+        Popover::new("stream-manager-sounds")
+            .anchor(Anchor::BottomRight)
+            .width(sounds_popover_width(self.width))
+            .trigger_with(|open, _, _| {
+                StatusBarAction::new("sounds", SOUNDS)
+                    .text(SOUNDS)
+                    .hint(SOUNDS_HINT)
+                    .pressed(open)
+            })
+            .content(move |_, _| body.clone())
+    }
+}
+
+#[derive(IntoElement)]
+struct NarrowMoreAndSounds {
+    width: f32,
+    pinned: bool,
+    hidden: bool,
+    hide_unsupported: bool,
+    clip_available: bool,
+    clip_short_menu: String,
+    clip_long_menu: String,
+    preview_menu: String,
+    screen_item: String,
+    screen_hidden: bool,
+    screen_disabled: bool,
+    anchor: super::chat::HighlightAnchor,
+    banners: Option<Vec<BannerRow>>,
+    sounds: Option<Vec<SoundRow>>,
+    notices: Entity<crate::screens::notifications::Centre>,
+    stats_layout: StatsLayout,
+    on_pin: ToggleClickAction,
+    on_hide: ToggleClickAction,
+    on_clear: WindowAction,
+    on_clip: ClipAction,
+    on_screen: ScreenAction,
+    on_anchor: AnchorAction,
+    on_banner: BannerAction,
+    on_banner_hide_all: WindowAction,
+    on_sound: SoundAction,
+    on_sound_stop_all: WindowAction,
+    on_stats_layout: StatsLayoutAction,
+}
+
+impl RenderOnce for NarrowMoreAndSounds {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sounds_open =
+            window.use_keyed_state("stream-manager-sounds-narrow-open", cx, |_, _| false);
+        let is_open = *sounds_open.read(cx);
+        let body = window.use_keyed_state("stream-manager-sounds-narrow-body", cx, {
+            let fallback = self.sounds.clone();
+            let on_sound = self.on_sound.clone();
+            let on_stop_all = self.on_sound_stop_all.clone();
+            move |_, cx| SoundsPopoverBody::new(fallback, on_sound, on_stop_all, cx)
+        });
+        body.update(cx, |view, cx| {
+            view.sync_fallback(
+                self.sounds.clone(),
+                self.on_sound.clone(),
+                self.on_sound_stop_all.clone(),
+                cx,
+            );
+        });
+
+        let open_sounds = sounds_open.clone();
+        let on_open_change = sounds_open.clone();
+        let more = DropdownMenu::new("more-actions-menu")
+            .trigger(
+                Button::new("more-actions")
+                    .icon(IconName::DotsThreeBold)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconXs)
+                    .accessibility_label(MORE_ACTIONS),
+            )
+            .menu({
+                let pinned = self.pinned;
+                let hidden = self.hidden;
+                let hide_unsupported = self.hide_unsupported;
+                let on_pin = self.on_pin;
+                let on_hide = self.on_hide;
+                let clear = self.on_clear;
+                let clip = self.on_clip;
+                let screen = self.on_screen;
+                let on_anchor = self.on_anchor;
+                let banners = self.banners;
+                let on_banner = self.on_banner;
+                let hide_all = self.on_banner_hide_all;
+                let notices_for_menu = self.notices;
+                let stats_layout = self.stats_layout;
+                let on_stats_layout = self.on_stats_layout;
+                let screen_item = self.screen_item;
+                let screen_off = self.screen_disabled;
+                let screen_hidden = self.screen_hidden;
+                let anchor = self.anchor;
+                let clip_available = self.clip_available;
+                let clip_short_menu = self.clip_short_menu;
+                let clip_long_menu = self.clip_long_menu;
+                let preview_menu = self.preview_menu;
+                move |_, app| {
+                    let on_pin = on_pin.clone();
+                    let on_hide = on_hide.clone();
+                    let clear = clear.clone();
+                    let clip30 = clip.clone();
+                    let clip60 = clip.clone();
+                    let screen = screen.clone();
+                    let notices_menu = notices_for_menu.clone();
+                    let unread_notices = notices_for_menu.read(app).unread_count(app);
+                    let open_sounds = open_sounds.clone();
+                    let mut menu = Menu::new()
+                        .item(
+                            MenuItem::new("Search chat")
+                                .shortcut(MenuShortcut::Keys("secondary-f"))
+                                .on_select(|window, app| {
+                                    window
+                                        .dispatch_action(Box::new(super::window::SearchChat), app);
+                                }),
+                        )
+                        .item(
+                            MenuItem::new("Write in chat")
+                                .shortcut(MenuShortcut::Keys("secondary-l"))
+                                .on_select(|window, app| {
+                                    window
+                                        .dispatch_action(Box::new(super::window::WriteInChat), app);
+                                }),
+                        )
+                        .item(
+                            MenuItem::new("Sidekick")
+                                .shortcut(MenuShortcut::Keys("secondary-j"))
+                                .on_select(|window, app| {
+                                    window.dispatch_action(
+                                        Box::new(super::window::ShowSidekick),
+                                        app,
+                                    );
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            MenuItem::new(screen_item.clone())
+                                .shortcut(MenuShortcut::Keys("ctrl-alt-h"))
+                                .disabled(screen_off)
+                                .on_select(move |window, app| screen(!screen_hidden, window, app)),
+                        )
+                        .submenu(
+                            HIGHLIGHT_POSITION,
+                            highlight_anchor_menu(anchor, on_anchor.clone()),
+                        )
+                        .checkbox(PIN_WINDOW_LABEL, pinned, move |next, window, app| {
+                            let event = menu_toggle_click_event();
+                            on_pin(next, &event, window, app);
+                        })
+                        .checkbox(HIDE_FROM_STREAM, hidden, move |next, window, app| {
+                            let event = menu_toggle_click_event();
+                            on_hide(next, &event, window, app);
+                        })
+                        .disabled(hide_unsupported);
+                    if clip_available {
+                        menu = menu
+                            .item(
+                                MenuItem::new(clip_short_menu.clone())
+                                    .on_select(move |window, app| clip30(30, window, app)),
+                            )
+                            .item(
+                                MenuItem::new(clip_long_menu.clone())
+                                    .on_select(move |window, app| clip60(60, window, app)),
+                            );
+                    }
+                    menu.submenu(
+                        BANNERS,
+                        banners_menu(banners.as_ref(), on_banner.clone(), hide_all.clone()),
+                    )
+                    .item(
+                        MenuItem::new(format!("{SOUNDS}…")).on_select(move |window, app| {
+                            let open_sounds = open_sounds.clone();
+                            window.defer(app, move |_, app| {
+                                open_sounds.update(app, |open, cx| {
+                                    *open = true;
+                                    cx.notify();
+                                });
+                            });
+                        }),
+                    )
+                    .item(MenuItem::new(CHAT_COMMANDS_LABEL).on_select(|_, app| {
+                        crate::app::shell::open_chat_commands_in_main(app);
+                    }))
+                    .item(MenuItem::new(preview_menu.clone()).on_select(|_, app| {
+                        crate::app::shell::open_preview_in_main(app);
+                    }))
+                    .item(
+                        MenuItem::new(notifications_menu_label(unread_notices))
+                            .shortcut(MenuShortcut::Keys("secondary-shift-b"))
+                            .on_select(move |_, app| {
+                                notices_menu.update(app, |centre, cx| centre.toggle(cx));
+                            }),
+                    )
+                    .submenu(
+                        SHOW_OR_HIDE_STATS,
+                        super::stats::show_or_hide_stats_menu(stats_layout.clone(), {
+                            let on_stats_layout = on_stats_layout.clone();
+                            move |next, app| on_stats_layout(next, app)
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        MenuItem::new(CLEAR_VIEW).on_select(move |window, app| clear(window, app)),
+                    )
+                }
+            });
+
+        let popover = Popover::new("stream-manager-sounds-narrow")
+            .open(is_open)
+            .anchor(Anchor::BottomRight)
+            .width(sounds_popover_width(self.width))
+            .on_open_change(move |now_open, _, cx| {
+                on_open_change.update(cx, |open, cx| {
+                    *open = now_open;
+                    cx.notify();
+                });
+            })
+            .trigger_with(|_, _, _| div().w(px(0.)).h(px(24.)))
+            .content(move |_, _| body.clone());
+
+        div().flex().items_center().child(more).child(popover)
+    }
 }
 
 /// `providerTone`.
@@ -747,5 +1092,20 @@ mod tests {
             provider_capability_lines(&err),
             vec!["Kick: Failed", "Sign in again"]
         );
+    }
+
+    #[test]
+    fn sounds_popover_width_clamps_to_electron_range() {
+        assert_eq!(sounds_popover_width(1200.0), 416.0);
+        assert_eq!(sounds_popover_width(400.0), 384.0);
+        assert_eq!(sounds_popover_width(180.0), 200.0);
+    }
+
+    #[test]
+    fn notifications_menu_label_matches_electron_counts() {
+        assert_eq!(notifications_menu_label(0), "Notifications");
+        assert_eq!(notifications_menu_label(1), "Notifications (1)");
+        assert_eq!(notifications_menu_label(9), "Notifications (9)");
+        assert_eq!(notifications_menu_label(10), "Notifications (9+)");
     }
 }

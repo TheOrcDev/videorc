@@ -582,6 +582,19 @@ impl<B: StudioBackend> Studio<B> {
     /// changing rarely) for the Stream details picker. A failed read is the
     /// picker's to say, never a notification: nobody pressed anything.
     pub async fn load_x_live_categories(&self, refresh: bool) {
+        #[cfg(debug_assertions)]
+        if let Some(categories) = self
+            .details_now()
+            .smoke_x_live
+            .as_ref()
+            .and_then(|seed| seed.retry_categories.clone())
+        {
+            self.edit_platforms(|state| {
+                state.x_live_categories = categories;
+                state.x_live_categories_status = XLiveCategoriesStatus::Ready;
+            });
+            return;
+        }
         let account_id = self
             .platforms_now()
             .account("x")
@@ -623,6 +636,32 @@ impl<B: StudioBackend> Studio<B> {
         broadcast_id: String,
         changes: XLiveChanges,
     ) -> Result<XBroadcastUpdated, String> {
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self.details_now().smoke_x_live {
+            if let Some(result) = seed.update_result {
+                return result;
+            }
+            let categories = self.platforms_now().x_live_categories;
+            let live_category_id = changes
+                .live_category_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let live_category_name = live_category_id.as_deref().and_then(|id| {
+                categories
+                    .iter()
+                    .find(|category| category.id == id)
+                    .map(|category| category.name.clone())
+            });
+            return Ok(XBroadcastUpdated {
+                broadcast_id,
+                state: "live".to_string(),
+                share_url: String::new(),
+                title: changes.title,
+                live_category_id,
+                live_category_name,
+            });
+        }
         if !self.is_connected() {
             return Err(x_live_edit::X_UPDATE_OFFLINE.to_string());
         }

@@ -4,9 +4,10 @@
 //! sources, and so does a failed apply that has no words of its own.
 
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
+use gpui_base::Selectable as _;
 use serde_json::Value;
 use tokio::sync::oneshot;
-use videorc_app_core::protocol::DeviceKind;
+use videorc_app_core::protocol::{DeviceKind, DeviceStatus};
 use videorc_app_core::scenes::model::{SavedScene, normalize_scene_visual, scene_source_problems};
 use videorc_app_core::studio::scene_switch::ApplyOptions;
 use videorc_kit::button::{Button, ButtonVariant};
@@ -67,6 +68,78 @@ impl SceneDialogs {
             sources,
             without_background: false,
             error,
+            busy: false,
+        });
+        self.resolve.open(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_seed_resolve(
+        &mut self,
+        open: bool,
+        with_background: bool,
+        apply_failed: bool,
+        without_background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !open {
+            self.resolving = None;
+            self.resolve.close(window, cx);
+            cx.notify();
+            return;
+        }
+        let existing = self.studio.watch().borrow().scenes.scenes.first().cloned();
+        let seeded_background = if with_background {
+            serde_json::json!({ "assetId": "builtin-bg-01" })
+        } else {
+            Value::Null
+        };
+        let mut visual = if apply_failed {
+            serde_json::json!({
+                "layout": { "layoutPreset": "screen-only" },
+                "sources": {
+                    "testPattern": true,
+                },
+                "background": seeded_background,
+            })
+        } else {
+            serde_json::json!({
+                "layout": { "layoutPreset": "screen-camera" },
+                "sources": {
+                    "cameraId": "missing-camera-smoke",
+                    "cameraName": "Disconnected Camera",
+                    "screenId": "missing-screen-smoke",
+                    "screenName": "Disconnected Display",
+                    "testPattern": false,
+                },
+                "background": seeded_background,
+            })
+        };
+        let scene = if let Some(mut base) = existing {
+            if !with_background {
+                visual["background"] = Value::Null;
+            }
+            base.visual = visual;
+            base
+        } else {
+            SavedScene {
+                id: "smoke-resolve-scene".into(),
+                name: "Studio PiP".into(),
+                created_at: now_iso(),
+                updated_at: now_iso(),
+                visual,
+                audio: None,
+                cloud: None,
+            }
+        };
+        let sources = scene.visual["sources"].clone();
+        self.resolving = Some(Resolving {
+            scene,
+            sources,
+            without_background,
+            error: apply_failed.then_some(copy::FAILED),
             busy: false,
         });
         self.resolve.open(window, cx);
@@ -238,7 +311,10 @@ impl SceneDialogs {
             .iter()
             .filter(|device| device.kind == DeviceKind::Camera)
         {
-            camera = camera.option(device.id.clone(), device.name.clone());
+            camera = camera.option_item(
+                SelectOption::new(device.id.clone(), device.name.clone())
+                    .disabled(device.status != DeviceStatus::Available),
+            );
         }
 
         let screen_page = cx.entity().downgrade();
@@ -264,7 +340,9 @@ impl SceneDialogs {
         ] {
             for device in devices.iter().filter(|device| device.kind == kind) {
                 screen = screen.option_item(
-                    SelectOption::new(device.id.clone(), device.name.clone()).group(group),
+                    SelectOption::new(device.id.clone(), device.name.clone())
+                        .group(group)
+                        .disabled(device.status != DeviceStatus::Available),
                 );
             }
         }
@@ -294,7 +372,7 @@ impl SceneDialogs {
                         copy::WITHOUT_BACKGROUND
                     })
                     .variant(ButtonVariant::Outline)
-                    .lit(omitted)
+                    .selected(omitted)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(resolving) = &mut this.resolving {
                             resolving.without_background = !resolving.without_background;
@@ -307,6 +385,7 @@ impl SceneDialogs {
             body = body.child(
                 div()
                     .id("resolve-error")
+                    .role(gpui::Role::Status)
                     .type_scale(text::META)
                     .text_color(muted)
                     .child(static_text_with_id("resolve-error-text", error)),

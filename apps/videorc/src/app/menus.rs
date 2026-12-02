@@ -44,6 +44,7 @@ actions!(
         Zoom,
         CloseWindow,
         BringAllToFront,
+        PasteAndMatchStyle,
         StartSpeaking,
         StopSpeaking,
         ShowPage1,
@@ -149,7 +150,7 @@ fn role_item(role: MenuRole) -> RoleItem {
         MenuRole::Cut => RoleItem::Os(Box::new(text::Cut), OsAction::Cut),
         MenuRole::Copy => RoleItem::Os(Box::new(text::Copy), OsAction::Copy),
         MenuRole::Paste => RoleItem::Os(Box::new(text::Paste), OsAction::Paste),
-        MenuRole::PasteAndMatchStyle => RoleItem::Action(Box::new(text::Paste)),
+        MenuRole::PasteAndMatchStyle => RoleItem::Action(Box::new(PasteAndMatchStyle)),
         MenuRole::Delete => RoleItem::Action(Box::new(text::Delete)),
         MenuRole::SelectAll => RoleItem::Os(Box::new(text::SelectAll), OsAction::SelectAll),
         MenuRole::ToggleFullScreen => RoleItem::Action(Box::new(ToggleFullScreen)),
@@ -338,18 +339,124 @@ fn item_bindings(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>
     }
 }
 
+/// Whether an auxiliary window is enabled after checking its
+/// `VIDEORC_*_WINDOW=0` kill switch (Electron `main/index.ts`, P1506).
+pub fn window_enabled(window: WindowId) -> bool {
+    let env_name = match window {
+        WindowId::Preview => return true,
+        WindowId::Notes => "VIDEORC_NOTES_WINDOW",
+        WindowId::StreamManager => "VIDEORC_COMMENTS_WINDOW",
+        WindowId::Captions => "VIDEORC_CAPTIONS_WINDOW",
+    };
+    std::env::var(env_name).ok().as_deref() != Some("0")
+}
+
 /// The windows that exist; each handles its own command
 /// (`screens::stream_manager::window::install`, `screens::notes`,
 /// `screens::captions::reader::install`, and the Preview's in `main.rs`).
 /// Listing one gives it its Window menu item and its chord, bound in every
 /// window: ⇧⌘C for the Captions reader (P1506, P1559).
 fn windows() -> Vec<WindowId> {
-    vec![
+    [
         WindowId::Preview,
         WindowId::StreamManager,
         WindowId::Notes,
         WindowId::Captions,
     ]
+    .into_iter()
+    .filter(|window| window_enabled(*window))
+    .collect()
+}
+
+/// Debug-only smoke URL capture so Help -> "Release Notes" (`P1508`),
+/// Settings privacy panes (`P1543`), and Virtual Camera approval (`P1545`) can
+/// be verified end-to-end without opening an external browser or System Settings.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub struct SmokeOpenedUrls {
+    pub intercept: bool,
+    pub urls: Vec<String>,
+}
+
+#[cfg(debug_assertions)]
+impl gpui::Global for SmokeOpenedUrls {}
+
+#[cfg(debug_assertions)]
+fn smoke_url_slot() -> &'static std::sync::Mutex<SmokeOpenedUrls> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<SmokeOpenedUrls>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(SmokeOpenedUrls::default()))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_intercept_urls(intercept: bool) {
+    let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+    slot.intercept = intercept;
+    if intercept {
+        slot.urls.clear();
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_opened_urls() -> Vec<String> {
+    smoke_url_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .urls
+        .clone()
+}
+
+/// Opens `url` through the OS, or records it in `SmokeOpenedUrls` when debug
+/// URL interception is armed.
+pub fn open_url_or_capture(url: &str, cx: &App) {
+    #[cfg(debug_assertions)]
+    {
+        let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if slot.intercept {
+            slot.urls.push(url.to_string());
+            return;
+        }
+    }
+    cx.open_url(url);
+}
+
+#[cfg(debug_assertions)]
+fn smoke_os_release_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(debug_assertions)]
+pub fn smoke_set_os_release_override(release: Option<String>) {
+    *smoke_os_release_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = release;
+}
+
+/// The host kernel release (`uname -r`, e.g. `"24.3.0"` on macOS 15), cached
+/// once per process so macOS 13/14 vs macOS 15+ System Settings URLs match.
+pub fn host_os_release() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(overridden) = smoke_os_release_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return Some(overridden);
+    }
+    static RELEASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    RELEASE
+        .get_or_init(|| {
+            std::process::Command::new("uname")
+                .arg("-r")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .clone()
 }
 
 /// Only the menu labels change. Digit actions are bound once and resolve
@@ -389,43 +496,70 @@ pub fn install(cx: &mut App) {
         cx.bind_keys(menu_less_bindings(cx, &windows(), true));
     }
     cx.on_action(|_: &ShowStreamManager, cx| {
-        crate::screens::stream_manager::window::show(cx);
+        if window_enabled(WindowId::StreamManager) {
+            cx.defer(|cx| {
+                super::exit::ExitGuard::show_main_window(cx);
+                crate::screens::stream_manager::window::show(cx);
+            });
+        }
     });
     // Quit and Close Window on the main window ask first while on air.
-    cx.on_action(|_: &Quit, cx| super::exit::ExitGuard::request_quit(cx));
+    cx.on_action(|_: &Quit, cx| cx.defer(super::exit::ExitGuard::request_quit));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
+    cx.on_action(|_: &BringAllToFront, cx| {
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::bring_all_to_front();
+        cx.activate(true);
+    });
+    cx.on_action(|_: &PasteAndMatchStyle, cx| {
+        let Some(window) = cx.active_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(text::Paste), cx);
+            });
+        });
+    });
     cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
     cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window| window.zoom_window()));
     cx.on_action(|_: &ToggleFullScreen, cx| {
         with_active_window(cx, |window| window.toggle_fullscreen())
     });
-    cx.on_action(|_: &CloseWindow, cx| super::exit::ExitGuard::close_active_window(cx));
-    cx.on_action(|_: &OpenReleaseNotes, cx| cx.open_url(&release_notes_url(crate::APP_VERSION)));
+    cx.on_action(|_: &CloseWindow, cx| cx.defer(super::exit::ExitGuard::close_active_window));
+    cx.on_action(|_: &OpenReleaseNotes, cx| {
+        let url = release_notes_url(crate::APP_VERSION);
+        open_url_or_capture(&url, cx);
+    });
     #[cfg(target_os = "macos")]
     {
         cx.on_action(|_: &StartSpeaking, cx| {
-            let text = cx.active_window().and_then(|window| {
-                window
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            cx.defer(move |cx| {
+                let text = window
                     .update(cx, |_, window, cx| super::speech::focused_text(window, cx))
                     .ok()
-                    .flatten()
+                    .flatten();
+                if let Some(text) = text
+                    && let Err(error) = crate::platform::macos::speech::start_speaking(&text)
+                {
+                    eprintln!("[videorc-app] Start Speaking: {error}");
+                }
             });
-            if let Some(text) = text
-                && let Err(error) = crate::platform::macos::speech::start_speaking(&text)
-            {
-                eprintln!("[videorc-app] Start Speaking: {error}");
-            }
         });
         cx.on_action(|_: &StopSpeaking, _| crate::platform::macos::speech::stop_speaking());
     }
 }
 
-fn with_active_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window)) {
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static) {
     if let Some(window) = cx.active_window() {
-        let _ = window.update(cx, |_, window, _| f(window));
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| f(window));
+        });
     }
 }
 
@@ -474,5 +608,22 @@ mod tests {
             );
         }
         assert!(windows.contains(&(WindowId::Captions, Some("CmdOrCtrl+Shift+C".to_string()))));
+    }
+
+    #[test]
+    fn paste_and_match_style_is_distinct_from_paste() {
+        use videorc_app_core::desktop::menu::MenuRole;
+        let paste_name = match super::role_item(MenuRole::Paste) {
+            super::RoleItem::Os(action, _) | super::RoleItem::Action(action) => action.name(),
+            super::RoleItem::Services => panic!("Paste cannot be Services"),
+        };
+        let match_style_name = match super::role_item(MenuRole::PasteAndMatchStyle) {
+            super::RoleItem::Os(action, _) | super::RoleItem::Action(action) => action.name(),
+            super::RoleItem::Services => panic!("PasteAndMatchStyle cannot be Services"),
+        };
+        assert_ne!(
+            paste_name, match_style_name,
+            "PasteAndMatchStyle must use a distinct action so its Option+Shift+Cmd+V chord does not collide with Paste"
+        );
     }
 }

@@ -82,6 +82,7 @@ pub struct SmokeStreamManagerSeed {
     pub dashboard: Option<SmokeDashboardSeed>,
     pub chat: Option<crate::chat::model::LiveChatSnapshotWire>,
     pub clip_available: Option<bool>,
+    pub command_failures: Option<Vec<crate::livestream::chat_commands::ChatCommandReplyFailed>>,
 }
 
 /// A buffer-only session never owns the window (plan 181).
@@ -486,15 +487,7 @@ impl DashboardRelay {
         let alerts: Vec<Value> = view
             .alerts
             .iter()
-            .map(|alert| {
-                json!({
-                    "id": alert.id,
-                    "title": alert.title,
-                    "detail": alert.detail,
-                    "state": alert.state,
-                    "severity": alert.severity,
-                })
-            })
+            .filter_map(|alert| serde_json::to_value(alert).ok())
             .collect();
         let payload = json!({
             "sessionId": view.session_id,
@@ -588,6 +581,7 @@ impl<B: StudioBackend> Studio<B> {
             self.dashboard_tx.send_replace(LiveDashboard::default());
             self.live_chat_tx
                 .send_replace(crate::chat::LiveChat::default());
+            self.seed_chat_command_failures_for_smoke(Vec::new());
             return;
         }
         if let Some(available) = seed.clip_available {
@@ -650,6 +644,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut chat = crate::chat::LiveChat::default();
             chat.apply_snapshot(snapshot, true);
             self.live_chat_tx.send_replace(chat);
+        }
+        if let Some(failures) = seed.command_failures {
+            self.seed_chat_command_failures_for_smoke(failures);
         }
     }
 

@@ -98,6 +98,10 @@ struct KeyParams {
     // The speck cleanup, mirroring scene_geometry's CHROMA_KEY_SPECK_*:
     // (cell in keyed texels, ring in cells, kept_alpha, reserved).
     float4 speck;
+    // Guided luma matte refinement, mirroring scene_geometry's
+    // CHROMA_KEY_MATTE_*: (cell in keyed texels or 0 when skipped, radius in
+    // cells, epsilon, reserved).
+    float4 matte;
 };
 vertex VOut v_main(uint vid [[vertex_id]], const device float4* verts [[buffer(0)]]) {
     VOut out;
@@ -229,6 +233,7 @@ static float3 window_row(threadgroup const uchar4* window, int side, int wx, int
 // full-size keyed picture, no mips.
 kernel void k_key_reduce(texture2d<float, access::read> cam [[texture(0)]],
                          texture2d<float, access::write> reduced [[texture(1)]],
+                         texture2d<float, access::write> guide [[texture(2)]],
                          constant KeyParams& p [[buffer(0)]],
                          uint2 gid [[thread_position_in_grid]],
                          uint2 lid [[thread_position_in_threadgroup]],
@@ -253,6 +258,7 @@ kernel void k_key_reduce(texture2d<float, access::read> cam [[texture(0)]],
     int2 block_origin = int2(lid) * block + 2;
     float4 kept = p.chroma_key_edges;
     float4 sum = float4(0.0);
+    float luma_sum = 0.0;
     float count = 0.0;
     for (int i = 0; i < block; ++i) {
         int x = cam_origin.x + i;
@@ -286,12 +292,15 @@ kernel void k_key_reduce(texture2d<float, access::read> cam [[texture(0)]],
                 alpha = 0.0;
             }
             float4 texel = float4(window[wy * side + wx]) / 255.0;
+            luma_sum += dot(texel.rgb, float3(77.0, 150.0, 29.0) / 256.0);
             alpha *= texel.a;
             sum += float4(texel.rgb * alpha, alpha);
             count += 1.0;
         }
     }
-    reduced.write(sum / max(count, 1.0), gid);
+    float inv = 1.0 / max(count, 1.0);
+    reduced.write(sum * inv, gid);
+    guide.write(float4(luma_sum * inv, 0.0, 0.0, 0.0), gid);
 }
 // The speck cleanup (scene_geometry::ChromaKeySpecks) between the two
 // passes, one thread per cell of speck.x x speck.x keyed texels. Step 1: a
@@ -405,25 +414,158 @@ kernel void k_spill_blur(texture2d<float, access::read> means [[texture(0)]],
     }
     smoothed.write(float4(sum / 16.0), gid);
 }
+// Guided luma matte refinement (scene_geometry::ChromaKeyMatte) between the
+// two passes, one thread per cell of matte.x x matte.x keyed texels.
+// Step 1: cell means of unkeyed luma I and speck-cleaned alpha p.
+kernel void k_matte_cover(texture2d<float, access::read> guide [[texture(0)]],
+                          texture2d<float, access::read> reduced [[texture(1)]],
+                          texture2d<float, access::read> specks [[texture(2)]],
+                          texture2d<float, access::write> cells [[texture(3)]],
+                          constant KeyParams& p [[buffer(0)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= cells.get_width() || gid.y >= cells.get_height()) {
+        return;
+    }
+    int cell = max(int(p.matte.x + 0.5), 1);
+    uint speck_cell = uint(max(int(p.speck.x + 0.5), 1));
+    int2 size = int2(reduced.get_width(), reduced.get_height());
+    int2 origin = int2(gid) * cell;
+    float sum_i = 0.0;
+    float sum_p = 0.0;
+    float count = 0.0;
+    for (int j = 0; j < cell && origin.y + j < size.y; ++j) {
+        for (int i = 0; i < cell && origin.x + i < size.x; ++i) {
+            uint2 pos = uint2(origin + int2(i, j));
+            sum_i += guide.read(pos).r;
+            bool dropped = specks.read(pos / speck_cell).r > 0.5;
+            sum_p += dropped ? 0.0 : reduced.read(pos).a;
+            count += 1.0;
+        }
+    }
+    float inv = count > 0.0 ? (1.0 / count) : 0.0;
+    cells.write(float4(sum_i * inv, sum_p * inv, 0.0, 0.0), gid);
+}
+// Step 2: local linear coefficients (a, b) over the (2*R + 1)^2 cell window.
+kernel void k_matte_ab(texture2d<float, access::read> cells [[texture(0)]],
+                       texture2d<float, access::write> ab [[texture(1)]],
+                       constant KeyParams& p [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    int2 size = int2(cells.get_width(), cells.get_height());
+    if (int(gid.x) >= size.x || int(gid.y) >= size.y) {
+        return;
+    }
+    int radius = max(int(p.matte.y + 0.5), 1);
+    float sum_i = 0.0;
+    float sum_p = 0.0;
+    float sum_ii = 0.0;
+    float sum_ip = 0.0;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int2 at = clamp(int2(gid) + int2(dx, dy), int2(0), size - 1);
+            float2 ip = cells.read(uint2(at)).rg;
+            sum_i += ip.x;
+            sum_p += ip.y;
+            sum_ii += ip.x * ip.x;
+            sum_ip += ip.x * ip.y;
+        }
+    }
+    float inv = 1.0 / float((2 * radius + 1) * (2 * radius + 1));
+    float mean_i = sum_i * inv;
+    float mean_p = sum_p * inv;
+    float var_i = max(sum_ii * inv - mean_i * mean_i, 0.0);
+    float cov_ip = sum_ip * inv - mean_i * mean_p;
+    float a = cov_ip / (var_i + p.matte.z);
+    float b = mean_p - a * mean_i;
+    ab.write(float4(a, b, 0.0, 0.0), gid);
+}
+// Step 3: box-averaged (mean_a, mean_b) over the (2*R + 1)^2 cell window.
+kernel void k_matte_blur(texture2d<float, access::read> ab [[texture(0)]],
+                         texture2d<float, access::write> smoothed [[texture(1)]],
+                         constant KeyParams& p [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    int2 size = int2(ab.get_width(), ab.get_height());
+    if (int(gid.x) >= size.x || int(gid.y) >= size.y) {
+        return;
+    }
+    int radius = max(int(p.matte.y + 0.5), 1);
+    float2 sum = float2(0.0);
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            int2 at = clamp(int2(gid) + int2(dx, dy), int2(0), size - 1);
+            sum += ab.read(uint2(at)).rg;
+        }
+    }
+    float inv = 1.0 / float((2 * radius + 1) * (2 * radius + 1));
+    smoothed.write(float4(sum * inv, 0.0, 0.0), gid);
+}
 // Plan 233 pass 2: the colour treatment on each keyed texel's average
-// colour, as one bilinear tap of the camera got it before: despill, then
-// the camera look. The despill (scene_geometry::chroma_key_edge_despill_rgb)
-// is the larger of Spill removal (the key channel toward the other two's
-// max) and the edge despill (toward max(other, (red + other) / 2), by the
-// texel's proximity to the keyed-out area: the smoothed spill cells read
-// bilinearly at the texel's centre, gained). A texel in a dropped speck cell
-// (k_speck_drop) is keyed out. Premultiplied in and out.
+// colour, as one bilinear tap of the camera got it before: guided matte
+// refinement (when matte.x > 0), kept-neighbour colour recovery for
+// noise-eaten edge texels, despill, then the camera look. The despill
+// (scene_geometry::chroma_key_edge_despill_rgb) is the larger of Spill
+// removal (the key channel toward the other two's max) and the edge despill
+// (toward max(other, (red + other) / 2), by the texel's proximity to the
+// keyed-out area: the smoothed spill cells read bilinearly at the texel's
+// centre, gained). A texel in a dropped speck cell (k_speck_drop) is keyed
+// out. Premultiplied in and out.
 fragment float4 f_key_finish(VOut in [[stage_in]],
                              texture2d<float> keyed [[texture(0)]],
                              texture2d<float> specks [[texture(1)]],
                              texture2d<float> spill [[texture(2)]],
+                             texture2d<float> guide [[texture(3)]],
+                             texture2d<float> matte [[texture(4)]],
                              constant KeyParams& p [[buffer(0)]]) {
-    float4 texel = keyed.read(uint2(in.pos.xy));
-    uint cell = uint(max(int(p.speck.x + 0.5), 1));
-    if (texel.a <= 0.0 || specks.read(uint2(in.pos.xy) / cell).r > 0.5) {
+    uint2 pos = uint2(in.pos.xy);
+    uint speck_cell = uint(max(int(p.speck.x + 0.5), 1));
+    if (specks.read(pos / speck_cell).r > 0.5) {
         return float4(0.0);
     }
-    float3 color = texel.rgb / texel.a;
+    float4 texel = keyed.read(pos);
+    float alpha = texel.a;
+    if (p.matte.x > 0.5) {
+        float2 uv = (float2(pos) + 0.5) / float2(keyed.get_width(), keyed.get_height());
+        float4 kept = p.chroma_key_edges;
+        if (uv.x < kept.x || uv.x > kept.z || uv.y < kept.y || uv.y > kept.w) {
+            return float4(0.0);
+        }
+        float matte_cell = max(floor(p.matte.x + 0.5), 1.0);
+        float2 mcells = float2(matte.get_width(), matte.get_height());
+        float2 mat = clamp((floor(in.pos.xy) + 0.5) / matte_cell - 0.5, float2(0.0), mcells - 1.0);
+        uint2 mfirst = uint2(floor(mat));
+        uint2 msecond = min(mfirst + 1, uint2(mcells) - 1);
+        float2 mw = mat - float2(mfirst);
+        float2 mtop = mix(matte.read(mfirst).rg, matte.read(uint2(msecond.x, mfirst.y)).rg, mw.x);
+        float2 mbot = mix(matte.read(uint2(mfirst.x, msecond.y)).rg, matte.read(msecond).rg, mw.x);
+        float2 ab = mix(mtop, mbot, mw.y);
+        float luma = guide.read(pos).r;
+        alpha = clamp(ab.x * luma + ab.y, 0.0, 1.0);
+    }
+    if (alpha <= 0.0) {
+        return float4(0.0);
+    }
+    float3 color;
+    if (texel.a > 1e-4) {
+        color = texel.rgb / texel.a;
+    } else {
+        int radius = max(int(p.matte.y + 0.5), 1);
+        int step = max(int(p.matte.x + 0.5), 1);
+        int2 ksize = int2(keyed.get_width(), keyed.get_height());
+        float4 nbr = float4(0.0);
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                int2 at = clamp(int2(pos) + int2(dx, dy) * step, int2(0), ksize - 1);
+                uint2 uat = uint2(at);
+                if (specks.read(uat / speck_cell).r > 0.5) {
+                    continue;
+                }
+                nbr += keyed.read(uat);
+            }
+        }
+        if (nbr.a <= 1e-4) {
+            return float4(0.0);
+        }
+        color = nbr.rgb / nbr.a;
+    }
     float spill_cell = max(floor(p.edge_despill.y + 0.5), 1.0);
     float2 cells = float2(spill.get_width(), spill.get_height());
     float2 at = clamp((floor(in.pos.xy) + 0.5) / spill_cell - 0.5, float2(0.0), cells - 1.0);
@@ -452,7 +594,7 @@ fragment float4 f_key_finish(VOut in [[stage_in]],
             + (p.camera_look.y - 1.0) * (y - 0.5)
             + p.camera_look.z * (color - y), 0.0, 1.0);
     }
-    return float4(color * texel.a, texel.a);
+    return float4(color * alpha, alpha);
 }
 "#;
 
@@ -496,6 +638,9 @@ struct KeyParams {
     /// The speck cleanup: (cell in keyed texels, ring in cells, kept_alpha,
     /// reserved).
     speck: [f32; 4],
+    /// Guided luma matte refinement: (cell in keyed texels or 0 when skipped,
+    /// radius in cells, epsilon, reserved).
+    matte: [f32; 4],
 }
 
 /// Per-quad chroma key in shader units, converted once from
@@ -542,6 +687,7 @@ impl GpuChromaKey {
         block: u32,
         speck_cell: usize,
         spill_cell: usize,
+        matte_cell: usize,
         camera_look: Option<[f32; 3]>,
     ) -> KeyParams {
         KeyParams {
@@ -563,8 +709,32 @@ impl GpuChromaKey {
                 CHROMA_KEY_SPECK_PARAMS[1],
                 0.0,
             ],
+            matte: [
+                matte_cell as f32,
+                CHROMA_KEY_MATTE_PARAMS[0],
+                CHROMA_KEY_MATTE_PARAMS[1],
+                0.0,
+            ],
         }
     }
+}
+
+/// Mirrors scene_geometry's CHROMA_KEY_MATTE_RADIUS and
+/// CHROMA_KEY_MATTE_EPSILON as `(radius_cells, epsilon)`. Pinned equal by the
+/// compositor test.
+pub(crate) const CHROMA_KEY_MATTE_PARAMS: [f32; 2] = [3.0, 2.0e-3];
+
+/// Mirrors `scene_geometry::chroma_key_matte_cell`: the guided matte cell in
+/// keyed texels (`1/1080` of the camera's short side over the block), or `0`
+/// when skipped on deeply reduced slots and tiny fixtures. Pinned equal by the
+/// compositor test.
+pub(crate) fn gpu_chroma_key_matte_cell(
+    source_width: usize,
+    source_height: usize,
+    block: usize,
+) -> usize {
+    let raw = source_width.min(source_height) as f64 * (1.0 / 1080.0) / block.max(1) as f64;
+    if raw < 0.6 { 0 } else { raw.round() as usize }
 }
 
 /// Mirrors scene_geometry's CHROMA_KEY_EDGE_DESPILL_PROXIMITY_GAIN: mirrored
@@ -1313,6 +1483,9 @@ pub struct MetalSceneCompositor {
     /// The spill zone's two kernels between the two passes: `k_spill_cover`,
     /// `k_spill_blur`.
     spill_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 2],
+    /// Guided luma matte refinement's three kernels between the two passes:
+    /// `k_matte_cover`, `k_matte_ab`, `k_matte_blur`.
+    matte_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
     /// Plan 233: the keyed cameras' textures, per source slot.
     keyed_cameras: Vec<Option<KeyedCameraTexture>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -1390,6 +1563,9 @@ struct KeyedCameraTexture {
     /// Pass 1's target: keyed, reduced and premultiplied, before the colour
     /// treatment.
     reduced: Retained<MetalTexture>,
+    /// Pass 1's unkeyed BT.601 luma guide (R32Float, 0..=1) for guided matte
+    /// refinement.
+    guide: Retained<MetalTexture>,
     /// Pass 2's target: what the quad draws.
     finished: Retained<MetalTexture>,
     /// The speck cleanup's cell (keyed texels) and its three cell grids:
@@ -1400,6 +1576,11 @@ struct KeyedCameraTexture {
     /// alpha, smoothed (R32Float, one texel a cell).
     spill_cell: usize,
     spill_cells: [Retained<MetalTexture>; 2],
+    /// Guided matte cell (keyed texels, or 0 when skipped) and its three
+    /// cell grids: `(I, p)` means, `(a, b)` coefficients, smoothed `(a, b)`
+    /// (RG32Float, one texel a cell; 1×1 placeholder when `matte_cell == 0`).
+    matte_cell: usize,
+    matte_cells: [Retained<MetalTexture>; 3],
 }
 
 impl KeyedCameraTexture {
@@ -1838,6 +2019,11 @@ impl MetalSceneCompositor {
             build_compute_pipeline(&device, &library, "k_spill_cover")?,
             build_compute_pipeline(&device, &library, "k_spill_blur")?,
         ];
+        let matte_pipelines = [
+            build_compute_pipeline(&device, &library, "k_matte_cover")?,
+            build_compute_pipeline(&device, &library, "k_matte_ab")?,
+            build_compute_pipeline(&device, &library, "k_matte_blur")?,
+        ];
         let key_finish_pipeline = build_pipeline_from(
             &device,
             &library,
@@ -1866,6 +2052,7 @@ impl MetalSceneCompositor {
             key_finish_pipeline,
             speck_pipelines,
             spill_pipelines,
+            matte_pipelines,
             keyed_cameras: Vec::new(),
             sampler,
             linear_sampler,
@@ -2447,9 +2634,10 @@ impl MetalSceneCompositor {
         let height = source.height.div_ceil(block).max(1);
         let speck_cell = gpu_chroma_key_speck_cell(source.width, source.height, block);
         let spill_cell = gpu_chroma_key_spill_cell(source.width, source.height, block);
-        // Pass 1 is a compute kernel writing `reduced`; the speck kernels
-        // write their cell grids; pass 2 renders into `finished`; the quad
-        // samples `finished`.
+        let matte_cell = gpu_chroma_key_matte_cell(source.width, source.height, block);
+        // Pass 1 is a compute kernel writing `reduced` + `guide`; the speck,
+        // spill and guided-matte kernels write their cell grids; pass 2
+        // renders into `finished`; the quad samples `finished`.
         let usage = MTLTextureUsage::RenderTarget
             | MTLTextureUsage::ShaderRead
             | MTLTextureUsage::ShaderWrite;
@@ -2473,11 +2661,27 @@ impl MetalSceneCompositor {
             )
             .ok_or(())
         };
+        let make_matte_cells = || {
+            let (mw, mh) = if matte_cell > 0 {
+                (width.div_ceil(matte_cell), height.div_ceil(matte_cell))
+            } else {
+                (1, 1)
+            };
+            make_texture_with_format(
+                &self.device,
+                mw,
+                mh,
+                MTLPixelFormat::RG32Float,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+            )
+            .ok_or(())
+        };
         let mut slot = match self.keyed_cameras[index].take().filter(|cached| {
             cached.width == width
                 && cached.height == height
                 && cached.speck_cell == speck_cell
                 && cached.spill_cell == spill_cell
+                && cached.matte_cell == matte_cell
         }) {
             Some(slot) => slot,
             None => KeyedCameraTexture {
@@ -2497,6 +2701,14 @@ impl MetalSceneCompositor {
                     usage,
                 )
                 .ok_or(())?,
+                guide: make_texture_with_format(
+                    &self.device,
+                    width,
+                    height,
+                    MTLPixelFormat::R32Float,
+                    MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+                )
+                .ok_or(())?,
                 finished: make_texture_with_format(
                     &self.device,
                     width,
@@ -2513,6 +2725,12 @@ impl MetalSceneCompositor {
                 ],
                 spill_cell,
                 spill_cells: [make_spill_cells()?, make_spill_cells()?],
+                matte_cell,
+                matte_cells: [
+                    make_matte_cells()?,
+                    make_matte_cells()?,
+                    make_matte_cells()?,
+                ],
             },
         };
         let camera = match keyed_slot_id(source) {
@@ -2524,12 +2742,19 @@ impl MetalSceneCompositor {
                 .map(|cached| &*cached.texture),
         }
         .ok_or(())?;
-        let params = key.key_params(block as u32, speck_cell, spill_cell, source.camera_look);
+        let params = key.key_params(
+            block as u32,
+            speck_cell,
+            spill_cell,
+            matte_cell,
+            source.camera_look,
+        );
         encode_key_reduce(
             command_buffer,
             &self.key_reduce_pipeline,
             camera,
             &slot.reduced,
+            &slot.guide,
             &params,
             block,
         )?;
@@ -2547,11 +2772,28 @@ impl MetalSceneCompositor {
             &slot.spill_cells,
             &params,
         )?;
+        if matte_cell > 0 {
+            encode_matte_passes(
+                command_buffer,
+                &self.matte_pipelines,
+                &slot.guide,
+                &slot.reduced,
+                &slot.speck_cells[2],
+                &slot.matte_cells,
+                &params,
+            )?;
+        }
         encode_key_pass(
             &self.device,
             command_buffer,
             &self.key_finish_pipeline,
-            &[&slot.reduced, &slot.speck_cells[2], &slot.spill_cells[1]],
+            &[
+                &slot.reduced,
+                &slot.speck_cells[2],
+                &slot.spill_cells[1],
+                &slot.guide,
+                &slot.matte_cells[2],
+            ],
             &slot.finished,
             &params,
         )?;
@@ -3570,6 +3812,7 @@ fn encode_key_reduce(
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
     camera: &MetalTexture,
     reduced: &MetalTexture,
+    guide: &MetalTexture,
     params: &KeyParams,
     block: usize,
 ) -> Result<(), ()> {
@@ -3581,6 +3824,7 @@ fn encode_key_reduce(
             unsafe {
                 encoder.setTexture_atIndex(Some(camera), 0);
                 encoder.setTexture_atIndex(Some(reduced), 1);
+                encoder.setTexture_atIndex(Some(guide), 2);
                 encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
             }
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
@@ -3646,6 +3890,61 @@ fn encode_cell_passes(
             },
         );
     }
+    encoder.endEncoding();
+    Ok(())
+}
+
+/// Guided luma matte refinement's three cell kernels (`k_matte_cover`,
+/// `k_matte_ab`, `k_matte_blur`) in one serial compute encoder.
+fn encode_matte_passes(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    pipelines: &[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
+    guide: &MetalTexture,
+    reduced: &MetalTexture,
+    specks: &MetalTexture,
+    cells: &[Retained<MetalTexture>; 3],
+    params: &KeyParams,
+) -> Result<(), ()> {
+    let Some(params_ptr) = NonNull::new(std::ptr::from_ref(params) as *mut c_void) else {
+        return Err(());
+    };
+    let encoder = command_buffer.computeCommandEncoder().ok_or(())?;
+    let grid = MTLSize {
+        width: cells[0].width().div_ceil(8),
+        height: cells[0].height().div_ceil(8),
+        depth: 1,
+    };
+    let threads = MTLSize {
+        width: 8,
+        height: 8,
+        depth: 1,
+    };
+    // Step 1: cell means of (guide luma, speck-cleaned alpha).
+    encoder.setComputePipelineState(&pipelines[0]);
+    unsafe {
+        encoder.setTexture_atIndex(Some(guide), 0);
+        encoder.setTexture_atIndex(Some(reduced), 1);
+        encoder.setTexture_atIndex(Some(specks), 2);
+        encoder.setTexture_atIndex(Some(&*cells[0]), 3);
+        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+    // Step 2: local linear coefficients (a, b).
+    encoder.setComputePipelineState(&pipelines[1]);
+    unsafe {
+        encoder.setTexture_atIndex(Some(&*cells[0]), 0);
+        encoder.setTexture_atIndex(Some(&*cells[1]), 1);
+        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+    // Step 3: smoothed (mean_a, mean_b).
+    encoder.setComputePipelineState(&pipelines[2]);
+    unsafe {
+        encoder.setTexture_atIndex(Some(&*cells[1]), 0);
+        encoder.setTexture_atIndex(Some(&*cells[2]), 1);
+        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
     encoder.endEncoding();
     Ok(())
 }
@@ -4338,6 +4637,9 @@ mod tests {
             "kernel void k_speck_cover(",
             "kernel void k_speck_ring(",
             "kernel void k_speck_drop(",
+            "kernel void k_matte_cover(",
+            "kernel void k_matte_ab(",
+            "kernel void k_matte_blur(",
             "fragment float4 f_key_finish(",
         ] {
             assert!(SHADER_SOURCE.contains(pass), "{pass} missing");

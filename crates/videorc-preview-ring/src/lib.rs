@@ -205,6 +205,10 @@ const AT_RETIRED: usize = 88;
 const AT_FRAMES_WRITTEN: usize = 96;
 const AT_FRAMES_SKIPPED: usize = 104;
 const AT_TOTAL_BYTES: usize = 112;
+/// Bitmask of slots pinned by a zero-copy display server (Wayland compositor
+/// before `wl_buffer.release` or X11 server before `ShmCompletion`). Bit `s`
+/// set means `RingWriter::begin` must not overwrite slot `s`.
+const AT_PINNED_SLOTS: usize = 120;
 // Slot descriptor offsets (bytes, from the descriptor's start).
 const SLOT_STATE: usize = 0;
 const SLOT_FRAME_ID: usize = 8;
@@ -418,13 +422,21 @@ impl RingWriter {
         self.layout.u64_at(AT_READER_LEASE).load(Ordering::SeqCst)
     }
 
-    /// Picks a slot that is neither the latest nor leased and marks it
-    /// writing. `None` when every other slot is busy (counted as skipped);
-    /// with three slots that cannot happen for one reader.
+    /// Bitmask of slots pinned by a zero-copy display server.
+    pub fn pinned_slots(&self) -> u64 {
+        self.layout.u64_at(AT_PINNED_SLOTS).load(Ordering::SeqCst)
+    }
+
+    /// Picks a slot that is neither the latest, leased, nor display-pinned and
+    /// marks it writing. `None` when every other slot is busy (counted as
+    /// skipped); with three slots (or four when a zero-copy presenter pins up
+    /// to two buffers in flight) that cannot happen for one reader.
     pub fn begin(&mut self) -> Option<SlotWrite<'_>> {
         let latest_slot = self.layout.u32_at(AT_LATEST_SLOT).load(Ordering::Acquire);
+        let pinned = self.pinned_slots();
         for slot in 0..self.info.slot_count {
-            if slot == latest_slot {
+            let slot_bit = 1_u64.checked_shl(slot).unwrap_or(0);
+            if slot == latest_slot || (pinned & slot_bit) != 0 {
                 continue;
             }
             let state = self.layout.slot_u32(slot, SLOT_STATE);
@@ -434,12 +446,14 @@ impl RingWriter {
             if previous_id != 0 && previous_id == self.reader_lease() {
                 continue;
             }
-            // Mark first, then look at the lease again (the Dekker pair with
-            // the reader's lease-then-validate).
+            // Mark first, then look at both the lease and display pins again
+            // (the Dekker pair with the reader/presenter).
             state.store(SLOT_STATE_WRITING, Ordering::SeqCst);
             frame_id.store(0, Ordering::SeqCst);
-            if previous_id != 0 && previous_id == self.reader_lease() {
-                // The reader took it meanwhile: give it back untouched.
+            if (self.pinned_slots() & slot_bit) != 0
+                || (previous_id != 0 && previous_id == self.reader_lease())
+            {
+                // The reader or display server took it meanwhile: give it back untouched.
                 frame_id.store(previous_id, Ordering::SeqCst);
                 state.store(previous_state, Ordering::SeqCst);
                 continue;
@@ -589,6 +603,38 @@ impl RingReader {
         self.layout.region.fd()
     }
 
+    /// Pins `slot` so [`RingWriter::begin`] leaves it untouched until
+    /// [`Self::unpin_slot`] or [`Self::clear_pins`]. Call while holding a
+    /// [`LeasedFrame`] for `slot` so there is no race window between lease
+    /// drop and pin.
+    pub fn pin_slot(&self, slot: u32) {
+        if slot < self.info.slot_count
+            && let Some(bit) = 1_u64.checked_shl(slot)
+        {
+            self.layout
+                .u64_at(AT_PINNED_SLOTS)
+                .fetch_or(bit, Ordering::SeqCst);
+        }
+    }
+
+    /// Releases a display pin placed on `slot`.
+    pub fn unpin_slot(&self, slot: u32) {
+        if slot < self.info.slot_count
+            && let Some(bit) = 1_u64.checked_shl(slot)
+        {
+            self.layout
+                .u64_at(AT_PINNED_SLOTS)
+                .fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Clears every display pin on this ring.
+    pub fn clear_pins(&self) {
+        self.layout
+            .u64_at(AT_PINNED_SLOTS)
+            .store(0, Ordering::Release);
+    }
+
     /// Sleeps until a frame newer than `after` is published, the ring is
     /// retired, or `timeout` passes.
     pub fn wait_newer(&self, after: u64, timeout: Duration) -> Wait {
@@ -663,6 +709,96 @@ impl RingReader {
             lease.store(0, Ordering::SeqCst);
         }
         None
+    }
+}
+
+impl Drop for RingReader {
+    fn drop(&mut self) {
+        self.clear_pins();
+    }
+}
+
+/// Linux zero-copy presenter view over just the ring's header page
+/// (`AT_PINNED_SLOTS`): pins a slot while the display server holds it
+/// (`wl_buffer.release` / `ShmCompletion`) and clears its own pins on drop.
+#[cfg(target_os = "linux")]
+pub struct RingSlotPins {
+    ptr: *mut u8,
+    slot_count: u32,
+    owned_mask: AtomicU64,
+}
+
+// SAFETY: `ptr` is a live `MAP_SHARED` mapping of the ring's 4096-byte header
+// page; all accesses go through `AT_PINNED_SLOTS` (`AtomicU64`).
+#[cfg(target_os = "linux")]
+unsafe impl Send for RingSlotPins {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for RingSlotPins {}
+
+#[cfg(target_os = "linux")]
+impl RingSlotPins {
+    pub fn map(fd: std::os::fd::BorrowedFd<'_>, slot_count: u32) -> Result<Self, RingError> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: maps the 4096-byte header page of an open ring memfd.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                HEADER_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(RingError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            slot_count,
+            owned_mask: AtomicU64::new(0),
+        })
+    }
+
+    fn word(&self) -> &AtomicU64 {
+        // SAFETY: `AT_PINNED_SLOTS` is 8-byte aligned inside the 4096-byte header page.
+        unsafe { AtomicU64::from_ptr(self.ptr.add(AT_PINNED_SLOTS).cast::<u64>()) }
+    }
+
+    pub fn pin(&self, slot: u32) {
+        if slot < self.slot_count
+            && let Some(bit) = 1_u64.checked_shl(slot)
+        {
+            self.owned_mask.fetch_or(bit, Ordering::Relaxed);
+            self.word().fetch_or(bit, Ordering::SeqCst);
+        }
+    }
+
+    pub fn unpin(&self, slot: u32) {
+        if slot < self.slot_count
+            && let Some(bit) = 1_u64.checked_shl(slot)
+        {
+            self.owned_mask.fetch_and(!bit, Ordering::Relaxed);
+            self.word().fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mask = self.owned_mask.swap(0, Ordering::AcqRel);
+        if mask != 0 {
+            self.word().fetch_and(!mask, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RingSlotPins {
+    fn drop(&mut self) {
+        self.clear();
+        // SAFETY: `ptr` came from a successful `HEADER_BYTES` `mmap` in `Self::map`.
+        unsafe {
+            libc::munmap(self.ptr.cast(), HEADER_BYTES);
+        }
     }
 }
 
@@ -916,6 +1052,74 @@ mod tests {
                 bytes: 8192,
             };
             assert!(RingReader::open(&handle).is_err());
+        }
+
+        #[test]
+        fn pinned_slots_are_never_overwritten_and_four_slots_keep_zero_skips() {
+            let mut writer = RingWriter::create(11, 32, 8, 4).unwrap();
+            let reader = RingReader::open(writer.handle()).unwrap();
+
+            // Write frame 1 into slot A and pin it (simulating displayed buffer).
+            let mut w1 = writer.begin().unwrap();
+            w1.pixels_mut().fill(0x11);
+            w1.publish(1, now_micros());
+            let slot_a = {
+                let leased = reader.lease_latest().unwrap();
+                let slot = leased.slot();
+                reader.pin_slot(slot);
+                slot
+            };
+
+            // Write frame 2 into slot B and pin it too (in-flight commit before A releases).
+            let mut w2 = writer.begin().unwrap();
+            w2.pixels_mut().fill(0x22);
+            w2.publish(2, now_micros());
+            let slot_b = {
+                let leased = reader.lease_latest().unwrap();
+                let slot = leased.slot();
+                assert_ne!(slot, slot_a);
+                reader.pin_slot(slot);
+                slot
+            };
+
+            // With 2 pinned slots on a 4-slot ring, the writer still writes frames 3..10
+            // using the remaining 2 slots with 0 skips and never overwrites slot_a or slot_b.
+            for seq in 3..=10 {
+                let mut w = writer.begin().expect("4-slot ring keeps a free slot");
+                assert_ne!(w.slot, slot_a);
+                assert_ne!(w.slot, slot_b);
+                w.pixels_mut().fill((seq & 0xff) as u8);
+                w.publish(seq, now_micros());
+            }
+            assert_eq!(writer.frames_skipped(), 0);
+            assert_eq!(writer.pinned_slots(), (1_u64 << slot_a) | (1_u64 << slot_b));
+
+            // Pinning a 3rd slot leaves latest + 3 pinned = 4 busy -> writer skips safely
+            // instead of corrupting any pinned slot.
+            let slot_c = {
+                let leased = reader.lease_latest().unwrap();
+                let slot = leased.slot();
+                reader.pin_slot(slot);
+                slot
+            };
+            assert_ne!(slot_c, slot_a);
+            assert_ne!(slot_c, slot_b);
+            // Write one more into the 4th slot so latest != any pinned slot.
+            let mut w_last = writer.begin().unwrap();
+            w_last.pixels_mut().fill(0x99);
+            w_last.publish(11, now_micros());
+            // Now 3 pinned + 1 latest = all 4 occupied.
+            assert!(writer.begin().is_none());
+            assert_eq!(writer.frames_skipped(), 1);
+
+            // Unpinning one slot immediately restores writing.
+            reader.unpin_slot(slot_a);
+            let w_after = writer.begin().expect("unpinned slot becomes writable");
+            assert_eq!(w_after.slot, slot_a);
+            w_after.publish(12, now_micros());
+
+            reader.clear_pins();
+            assert_eq!(writer.pinned_slots(), 0);
         }
     }
 }

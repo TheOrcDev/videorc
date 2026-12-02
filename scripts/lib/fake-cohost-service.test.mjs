@@ -220,6 +220,18 @@ describe('fake co-host planner', () => {
     assert.equal(planned.flags[0].severity, 'medium')
   })
 
+  it('flags at the severity a smoke asks for (high makes a voice highlight ask first)', () => {
+    const body = tickBody({ messages: [message('lane-a', 2)] })
+    const high = planCohostTick(body, {
+      mintId: () => 'q_x',
+      flagMarker: '#2',
+      flagSeverity: 'high'
+    })
+    assert.equal(high.flags[0].severity, 'high')
+    const plain = planCohostTick(body, { mintId: () => 'q_x', flagMarker: '#2' })
+    assert.equal(plain.flags[0].severity, 'medium')
+  })
+
   it('rejects contract violations with the documented codes', () => {
     assert.equal(validateCohostTickRequest(tickBody()), null)
     assert.equal(

@@ -138,6 +138,9 @@ impl Render for FloatingPreview {
             .border_color(hsla(DARK.border))
             .font_family(FONT)
             .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                crate::app::titlebar::handle_double_click(event, window);
+            })
             .child(
                 div()
                     .type_scale(text::META)

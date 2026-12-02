@@ -845,17 +845,21 @@ async function hydrateRendererActiveSession(smoke, expectedState = 'recording') 
   if (gpuiApp) {
     const ui = createUiDriver(smoke)
     await ui.openTab('studio')
+    // What the last poll saw, so a timeout says which half never arrived.
+    const seen = { state: null, label: null }
     await waitFor(
       async () => {
         const state = await smokeCommand(smoke, 'studio-state')
-        return (
-          state.status?.state === expectedState &&
-          (await ui.waitFor({ id: 'open-health' })).label === 'On air'
-        )
+        seen.state = state.status?.state ?? null
+        seen.label = (await ui.waitFor({ id: 'open-health' })).label ?? null
+        return seen.state === expectedState && seen.label === 'On air'
       },
       timeoutMs,
       `the Studio to show ${expectedState} and On air`
-    )
+    ).catch((error) => {
+      error.message += ` Last seen: studio state ${JSON.stringify(seen.state)}, open-health label ${JSON.stringify(seen.label)}.`
+      throw error
+    })
     return
   }
   const hydrated = await smokeCommand(smoke, 'eval-js', {

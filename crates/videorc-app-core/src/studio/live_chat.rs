@@ -59,6 +59,7 @@ pub struct SmokeChatSeed {
     pub on_air: Option<bool>,
     pub snapshot: Option<LiveChatSnapshotWire>,
     pub message: Option<LiveChatMessage>,
+    pub mark_incomplete: bool,
     pub highlight: Option<SmokeChatHighlightSeed>,
     pub clear: bool,
 }
@@ -102,6 +103,11 @@ impl<B: StudioBackend> Studio<B> {
             let mut chat = self.live_chat_tx.borrow().clone();
             let counts = studio_chat_counts(&message);
             chat.apply_message(message, counts);
+            self.publish_live_chat(chat);
+        }
+        if seed.mark_incomplete {
+            let mut chat = self.live_chat_tx.borrow().clone();
+            chat.mark_incomplete();
             self.publish_live_chat(chat);
         }
         if let Some(highlight) = seed.highlight {

@@ -21,11 +21,16 @@ mod x_details;
 mod x_live;
 mod youtube_consent;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::screens::dialogs::after_open_change;
-use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px, relative};
+use gpui::{
+    Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div, point,
+    prelude::*, px, relative,
+};
 use serde_json::json;
 use videorc_app_core::livestream::DetailsState;
 use videorc_app_core::livestream::cloud_view::{self, SectionView as CloudSectionView};
@@ -158,6 +163,30 @@ pub struct DestinationsPanel {
     schedule: Option<schedule::ScheduleEditor>,
     /// Live on X while an X broadcast is on air (plan 260 L2).
     x_live_edit: Option<x_live::XLiveEdit>,
+    /// Tracks X live category loads so `rebuild` notifies when `platforms_rx`
+    /// transitions `Idle -> Loading -> Ready/Failed` without changing `setup`.
+    x_live_categories: Vec<videorc_app_core::livestream::x_categories::XLiveCategory>,
+    x_live_categories_status: videorc_app_core::livestream::x_categories::XLiveCategoriesStatus,
+    /// Setup tab scroll handle and Cloud section focus/reveal state (`cloud-section-focus`, S1.6c C5).
+    setup_scroll: ScrollHandle,
+    cloud_focus: FocusHandle,
+    reveal_cloud: Rc<Cell<bool>>,
+    #[cfg(debug_assertions)]
+    smoke_upcoming: Option<SmokeUpcomingOverride>,
+}
+
+/// Debug-only local override for Destinations -> Upcoming parity proof
+/// (`P842`, `P844`, `P846`-`P859`) without calling live YouTube/X APIs or
+/// modifying off-limits `scheduled.rs` files.
+#[cfg(debug_assertions)]
+#[derive(Clone, Default)]
+struct SmokeUpcomingOverride {
+    state: ScheduledState,
+    session_active: bool,
+    candidates: std::collections::BTreeMap<String, Vec<upcoming_dialogs::Candidate>>,
+    candidates_error: Option<String>,
+    start_targets: Option<Vec<serde_json::Value>>,
+    actions: Vec<String>,
 }
 
 /// Electron's vertical `Field` in an open destination's card (Server URL,
@@ -310,6 +339,9 @@ impl DestinationsPanel {
             thumbnail_probe: None,
             schedule: None,
             x_live_edit: None,
+            x_live_categories: Vec::new(),
+            x_live_categories_status:
+                videorc_app_core::livestream::x_categories::XLiveCategoriesStatus::Idle,
             upcoming_view: upcoming::UpcomingView::default(),
             repairs: upcoming::Repairs::new(),
             cancel_target: None,
@@ -319,9 +351,53 @@ impl DestinationsPanel {
             starting: None,
             start_dialog: DialogHandle::new(false),
             question_busy: false,
+            setup_scroll: ScrollHandle::new(),
+            cloud_focus: cx.focus_handle(),
+            reveal_cloud: Rc::new(Cell::new(false)),
+            #[cfg(debug_assertions)]
+            smoke_upcoming: None,
         };
         panel.rebuild_from_studio();
         panel
+    }
+
+    /// Switches to Setup and schedules scrolling/focusing the Videorc Cloud
+    /// section into view (`cloud-section-focus`, plan 260 S1.6c C5).
+    pub fn reveal_cloud(&mut self, cx: &mut Context<Self>) {
+        self.tab = DestinationsTab::Setup;
+        self.reveal_cloud.set(true);
+        cx.notify();
+    }
+
+    fn cloud_reveal_probe(&self) -> impl IntoElement {
+        let reveal = self.reveal_cloud.clone();
+        let scroll = self.setup_scroll.clone();
+        let focus = self.cloud_focus.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if !reveal.get() {
+                    return;
+                }
+                reveal.set(false);
+                window.focus(&focus, cx);
+                let view = scroll.bounds();
+                let offset = scroll.offset();
+                if let Some(y) = cloud_reveal_offset(
+                    (f32::from(view.top()), f32::from(view.bottom())),
+                    (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                    f32::from(offset.y),
+                    f32::from(scroll.max_offset().y),
+                ) {
+                    scroll.set_offset(point(offset.x, px(y)));
+                }
+                window.refresh();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn build_setup(studio: &AppStudio, memory: &PageMemory) -> SetupView {
@@ -346,6 +422,9 @@ impl DestinationsPanel {
 
     fn rebuild_from_studio(&mut self) {
         self.setup = Self::build_setup(&self.studio, &self.memory);
+        let platforms = self.studio.platforms_now();
+        self.x_live_categories = platforms.x_live_categories;
+        self.x_live_categories_status = platforms.x_live_categories_status;
         let cloud = self.studio.cloud_now();
         self.cloud = cloud_view::section_view(
             cloud.status.as_ref(),
@@ -364,6 +443,8 @@ impl DestinationsPanel {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let before_setup = self.setup.clone();
+        let before_x_categories = self.x_live_categories.clone();
+        let before_x_status = self.x_live_categories_status;
         let before_cloud = self.cloud.clone();
         let before_details = self.details.clone();
         let before_chat = self.chat_commands.clone();
@@ -373,6 +454,8 @@ impl DestinationsPanel {
         let before_ready = self.ready.clone();
         self.rebuild_from_studio();
         if self.setup != before_setup
+            || self.x_live_categories != before_x_categories
+            || self.x_live_categories_status != before_x_status
             || self.cloud != before_cloud
             || self.details != before_details
             || self.chat_commands != before_chat
@@ -392,7 +475,11 @@ impl DestinationsPanel {
     fn set_tab(&mut self, tab: DestinationsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            if tab == DestinationsTab::Upcoming {
+            #[cfg(debug_assertions)]
+            let skip_focus = self.smoke_upcoming.is_some();
+            #[cfg(not(debug_assertions))]
+            let skip_focus = false;
+            if tab == DestinationsTab::Upcoming && !skip_focus {
                 let studio = self.studio.clone();
                 self.runtime.spawn(async move {
                     studio.scheduled_focus().await;
@@ -400,6 +487,239 @@ impl DestinationsPanel {
             }
             cx.notify();
         }
+    }
+
+    /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
+    /// Destinations -> Upcoming (`P842`, `P844`, `P846`-`P859`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_seed_upcoming(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+        use videorc_app_core::livestream::scheduled::{Capabilities, Event};
+
+        for key in params.keys() {
+            if !matches!(
+                key.as_str(),
+                "clear"
+                    | "view"
+                    | "loaded"
+                    | "refreshing"
+                    | "error"
+                    | "lastCheckedAt"
+                    | "pending"
+                    | "events"
+                    | "capabilities"
+                    | "sessionActive"
+                    | "candidates"
+                    | "candidatesError"
+                    | "startTargets"
+                    | "interceptUrls"
+            ) {
+                return Err(format!(
+                    "destinations-upcoming-parity-seed: unknown parameter {key:?}."
+                ));
+            }
+        }
+
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            self.smoke_upcoming = None;
+            self.repairs.clear();
+            self.upcoming_view = upcoming::UpcomingView::Upcoming;
+            self.cancel_target = None;
+            if self.cancel_dialog.is_open() {
+                self.cancel_dialog.close(window, cx);
+            }
+            self.recovering = None;
+            if self.recover_dialog.is_open() {
+                self.recover_dialog.close(window, cx);
+            }
+            self.starting = None;
+            if self.start_dialog.is_open() {
+                self.start_dialog.close(window, cx);
+            }
+            self.schedule = None;
+            crate::app::menus::smoke_set_intercept_urls(false);
+            cx.notify();
+            return Ok(json!({ "ok": true, "cleared": true }));
+        }
+
+        if let Some(val) = params.get("interceptUrls") {
+            let intercept = val
+                .as_bool()
+                .ok_or("destinations-upcoming-parity-seed: interceptUrls must be a bool.")?;
+            crate::app::menus::smoke_set_intercept_urls(intercept);
+        }
+
+        if let Some(view) = params.get("view").and_then(Value::as_str) {
+            self.upcoming_view = match view {
+                "upcoming" => upcoming::UpcomingView::Upcoming,
+                "past" => upcoming::UpcomingView::Past,
+                other => {
+                    return Err(format!(
+                        "destinations-upcoming-parity-seed: unknown view {other:?}."
+                    ));
+                }
+            };
+        }
+
+        let has_state_keys = params.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "loaded"
+                    | "refreshing"
+                    | "error"
+                    | "lastCheckedAt"
+                    | "pending"
+                    | "events"
+                    | "capabilities"
+                    | "sessionActive"
+                    | "candidates"
+                    | "candidatesError"
+                    | "startTargets"
+            )
+        });
+        if has_state_keys {
+            let ov = self.smoke_upcoming.get_or_insert_with(|| {
+                let mut state = ScheduledState::default();
+                state.loaded = true;
+                SmokeUpcomingOverride {
+                    state,
+                    ..SmokeUpcomingOverride::default()
+                }
+            });
+            if let Some(val) = params.get("loaded") {
+                ov.state.loaded = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: loaded must be a bool.")?;
+            }
+            if let Some(val) = params.get("refreshing") {
+                ov.state.refreshing = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: refreshing must be a bool.")?;
+            }
+            if let Some(val) = params.get("error") {
+                ov.state.error = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: error must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("lastCheckedAt") {
+                ov.state.last_checked_at = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: lastCheckedAt must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("pending") {
+                let arr = val
+                    .as_array()
+                    .ok_or("destinations-upcoming-parity-seed: pending must be an array.")?;
+                ov.state.pending = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+            if let Some(val) = params.get("events") {
+                ov.state.events =
+                    serde_json::from_value::<Vec<Event>>(val.clone()).map_err(|e| {
+                        format!("destinations-upcoming-parity-seed: invalid events: {e}")
+                    })?;
+            }
+            if let Some(val) = params.get("capabilities") {
+                ov.state.capabilities = match val {
+                    Value::Null => None,
+                    other => Some(
+                        serde_json::from_value::<Capabilities>(other.clone()).map_err(|e| {
+                            format!("destinations-upcoming-parity-seed: invalid capabilities: {e}")
+                        })?,
+                    ),
+                };
+            }
+            if let Some(val) = params.get("sessionActive") {
+                ov.session_active = val
+                    .as_bool()
+                    .ok_or("destinations-upcoming-parity-seed: sessionActive must be a bool.")?;
+            }
+            if let Some(val) = params.get("candidates") {
+                let map = val
+                    .as_object()
+                    .ok_or("destinations-upcoming-parity-seed: candidates must be an object.")?;
+                ov.candidates.clear();
+                for (event_id, rows) in map {
+                    let parsed = rows
+                        .as_array()
+                        .ok_or(
+                            "destinations-upcoming-parity-seed: candidates values must be arrays.",
+                        )?
+                        .iter()
+                        .filter_map(upcoming_dialogs::Candidate::from_json)
+                        .collect();
+                    ov.candidates.insert(event_id.clone(), parsed);
+                }
+            }
+            if let Some(val) = params.get("candidatesError") {
+                ov.candidates_error = match val {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: candidatesError must be string or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+            if let Some(val) = params.get("startTargets") {
+                ov.start_targets = match val {
+                    Value::Null => None,
+                    Value::Array(arr) => Some(arr.clone()),
+                    _ => {
+                        return Err(
+                            "destinations-upcoming-parity-seed: startTargets must be array or null."
+                                .into(),
+                        );
+                    }
+                };
+            }
+        }
+
+        cx.notify();
+        let (actions, event_count) = self
+            .smoke_upcoming
+            .as_ref()
+            .map(|ov| (ov.actions.clone(), ov.state.events.len()))
+            .unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "tab": match self.tab {
+                DestinationsTab::Setup => "setup",
+                DestinationsTab::Upcoming => "upcoming",
+                DestinationsTab::Discord => "discord",
+            },
+            "view": match self.upcoming_view {
+                upcoming::UpcomingView::Upcoming => "upcoming",
+                upcoming::UpcomingView::Past => "past",
+            },
+            "actions": actions,
+            "eventCount": event_count,
+            "openedUrls": crate::app::menus::smoke_opened_urls(),
+            "clipboard": cx.read_from_clipboard().and_then(|c| c.text()),
+        }))
     }
 
     fn toggle_expanded(&mut self, id: String, cx: &mut Context<Self>) {
@@ -755,7 +1075,7 @@ impl DestinationsPanel {
             ));
         trailing = trailing.child(controls);
 
-        let mut card = div().child(
+        let mut card = div().id(destination_card_id(&dest.id)).child(
             ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
                 .icon(crate::screens::platform_glyph(&dest.platform))
                 .context(dest.context.clone())
@@ -1405,7 +1725,14 @@ impl Render for DestinationsPanel {
                     .children(self.compatibility_alert(&self.ready.clone(), window, cx))
                     .child(self.quality_section(window, cx));
                 if let Some(cloud) = self.cloud.clone() {
-                    trail = trail.child(self.cloud_section(&cloud, window, cx));
+                    trail = trail.child(
+                        div()
+                            .id("destinations-cloud-reveal")
+                            .relative()
+                            .track_focus(&self.cloud_focus)
+                            .child(self.cloud_section(&cloud, window, cx))
+                            .child(self.cloud_reveal_probe()),
+                    );
                 }
                 let premium = Self::watchdog_premium(&self.studio);
                 if let Some(watchdog) = Self::watchdog_view(&self.watchdog, premium) {
@@ -1416,7 +1743,7 @@ impl Render for DestinationsPanel {
                     .child(self.stream_report_section(&report, window, cx))
                     .child(self.ready_section(&self.ready.clone(), window, cx));
                 let page_width = window.viewport_size().width - px(SIDEBAR_WIDTH);
-                if page_width >= px(SETUP_SPLIT_MIN) {
+                let content = if page_width >= px(SETUP_SPLIT_MIN) {
                     div()
                         .flex()
                         .w_full()
@@ -1435,14 +1762,33 @@ impl Render for DestinationsPanel {
                         .child(lead)
                         .child(trail.border_t_1().border_color(hsla(t.border)))
                         .into_any_element()
-                }
+                };
+                div()
+                    .id("destinations-setup-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.setup_scroll)
+                    .child(content)
+                    .into_any_element()
             }
             // Upcoming and Discord keep the gutter they had (not in this
             // design pass).
-            DestinationsTab::Upcoming => div()
-                .p(px(size::GUTTER))
-                .child(self.upcoming_body(&self.scheduled.clone(), window, cx))
-                .into_any_element(),
+            DestinationsTab::Upcoming => {
+                #[cfg(debug_assertions)]
+                let state = self
+                    .smoke_upcoming
+                    .as_ref()
+                    .map(|ov| ov.state.clone())
+                    .unwrap_or_else(|| self.scheduled.clone());
+                #[cfg(not(debug_assertions))]
+                let state = self.scheduled.clone();
+                div()
+                    .p(px(size::GUTTER))
+                    .child(self.upcoming_body(&state, window, cx))
+                    .into_any_element()
+            }
             DestinationsTab::Discord => {
                 let details = self.studio.details_now();
                 let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1504,5 +1850,85 @@ impl Render for DestinationsPanel {
             .child(cancel_event)
             .child(recover_event)
             .child(start_event)
+    }
+}
+
+/// Computes the vertical scroll offset needed to bring the Cloud section into
+/// view (`scrollIntoView({ block: 'nearest' })`), or `None` when already fully
+/// visible or when the viewport cannot scroll.
+fn cloud_reveal_offset(
+    view: (f32, f32),
+    bounds: (f32, f32),
+    offset_y: f32,
+    max_y: f32,
+) -> Option<f32> {
+    let (view_top, view_bottom) = view;
+    let (top, bottom) = bounds;
+    let max_scroll = max_y.max(0.0);
+    if max_scroll <= 0.0 || view_bottom <= view_top {
+        return None;
+    }
+    if top >= view_top && bottom <= view_bottom {
+        return None;
+    }
+    let delta = if top < view_top {
+        view_top - top
+    } else {
+        view_bottom - bottom
+    };
+    Some((offset_y + delta).clamp(-max_scroll, 0.0))
+}
+
+/// Per-destination wrapper element ID so sibling expanded detail nodes (such as
+/// repeated `Badge::new("Connected")` static text nodes across two expanded
+/// OAuth cards) receive distinct GPUI `GlobalElementId` / AccessKit node IDs.
+fn destination_card_id(dest_id: &str) -> SharedString {
+    SharedString::from(format!("dest-card-{dest_id}"))
+}
+
+#[cfg(test)]
+mod cloud_focus_tests {
+    use super::{cloud_reveal_offset, destination_card_id};
+
+    #[test]
+    fn destination_card_ids_scope_each_card_uniquely() {
+        let ids = ["youtube", "twitch", "kick", "x", "youtube-vertical"];
+        let card_ids: Vec<_> = ids.iter().map(|id| destination_card_id(id)).collect();
+        for (i, a) in card_ids.iter().enumerate() {
+            assert_ne!(
+                a.as_ref(),
+                format!("dest-{}", ids[i]),
+                "card wrapper ID must stay distinct from inner ListRow ID"
+            );
+            for (j, b) in card_ids.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "each destination card needs a distinct wrapper ID");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_reveal_offset_scrolls_cloud_section_into_view() {
+        // Already visible: no scroll needed.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (120.0, 320.0), 0.0, 500.0),
+            None
+        );
+        // Below viewport: scrolls down just enough to reveal bottom edge.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (500.0, 750.0), 0.0, 500.0),
+            Some(-150.0)
+        );
+        // Above viewport: scrolls up to reveal top edge.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (-120.0, 80.0), -200.0, 500.0),
+            Some(-80.0)
+        );
+        // Clamped to scroll range.
+        assert_eq!(
+            cloud_reveal_offset((0.0, 600.0), (900.0, 1200.0), 0.0, 400.0),
+            Some(-400.0)
+        );
     }
 }

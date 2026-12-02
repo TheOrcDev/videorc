@@ -289,8 +289,13 @@ pub fn dashboard_cloud_from_status(
     })
 }
 
-/// The fields `reduceDashboardAlerts` compares two alerts by.
-const ALERT_KEYS: [&str; 5] = ["id", "title", "detail", "state", "severity"];
+/// The fields `reduceDashboardAlerts` compares two alerts by, including the
+/// check, target, source, timestamp, and fixes relayed to the Stream Manager's
+/// watchdog alert chip (`P946`).
+const ALERT_KEYS: [&str; 11] = [
+    "id", "check", "title", "detail", "state", "severity", "since", "source", "platform",
+    "targetId", "fixes",
+];
 
 fn parse_ms(at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(at)

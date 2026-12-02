@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, ObjectFit, SharedString, Window, div, img, prelude::*, px,
+};
 use videorc_app_core::captions::SESSION_LOCK_REASON;
 use videorc_app_core::livestream::go_live_copy::USE_FOR_GO_LIVE_LABEL;
 use videorc_app_core::livestream::scheduled::{
@@ -19,6 +21,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
@@ -93,47 +96,42 @@ impl DestinationsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(line),
+                    .child(static_text_with_id("upcoming-last-checked", line)),
             );
         }
-        let refresh_icon = if state.refreshing {
-            Spinner::new("upcoming-refreshing")
-                .size(16.)
-                .into_any_element()
+        let refresh_button = if state.refreshing {
+            Button::new("upcoming-refresh")
+                .variant(ButtonVariant::Outline)
+                .accessibility_label(copy::REFRESHING)
+                .disabled(true)
+                .child(Spinner::new("upcoming-refreshing").size(16.).hidden(true))
+                .child(copy::REFRESHING)
         } else {
-            icon(IconName::ArrowsClockwise, 16., hsla(t.foreground)).into_any_element()
-        };
-        actions = actions
-            .child(
-                Button::new("upcoming-refresh")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(state.refreshing || busy)
-                    .child(refresh_icon)
-                    .child(if state.refreshing {
-                        copy::REFRESHING
-                    } else {
-                        copy::REFRESH
-                    })
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, _, cx| entity.update(cx, |this, _| this.refresh_scheduled())
-                    }),
-            )
-            .child(
-                Tabs::new("upcoming-views")
-                    .tab(copy::UPCOMING)
-                    .tab(copy::PAST)
-                    .selected(view.index())
-                    .on_select({
-                        let entity = entity.clone();
-                        move |index, _, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.upcoming_view = UpcomingView::from_index(index);
-                                cx.notify();
-                            })
-                        }
-                    }),
-            );
+            Button::new("upcoming-refresh")
+                .variant(ButtonVariant::Outline)
+                .label(copy::REFRESH)
+                .icon(IconName::ArrowClockwise)
+                .disabled(busy)
+        }
+        .on_click({
+            let entity = entity.clone();
+            move |_, _, cx| entity.update(cx, |this, cx| this.refresh_scheduled(cx))
+        });
+        actions = actions.child(refresh_button).child(
+            Tabs::new("upcoming-views")
+                .tab(copy::UPCOMING)
+                .tab(copy::PAST)
+                .selected(view.index())
+                .on_select({
+                    let entity = entity.clone();
+                    move |index, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.upcoming_view = UpcomingView::from_index(index);
+                            cx.notify();
+                        })
+                    }
+                }),
+        );
         let header = div()
             .flex()
             .items_center()
@@ -148,17 +146,22 @@ impl DestinationsPanel {
                     .gap(px(2.))
                     .child(
                         div()
+                            .id("upcoming-header-title")
+                            .role(gpui::Role::Heading)
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(t.foreground))
-                            .child(title),
+                            .child(static_text_with_id("upcoming-title-text", title)),
                     )
                     .child(
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(description),
+                            .child(static_text_with_id(
+                                "upcoming-description-text",
+                                description,
+                            )),
                     ),
             )
             .child(actions);
@@ -174,10 +177,12 @@ impl DestinationsPanel {
         if !state.loaded {
             return page
                 .child(
-                    Skeleton::new("upcoming-loading")
+                    div()
+                        .id("upcoming-loading-status")
+                        .role(gpui::Role::Status)
+                        .aria_label("Loading upcoming streams…")
                         .w_full()
-                        .h(px(80.))
-                        .rounded(px(radius::CHIP)),
+                        .child(Skeleton::new("upcoming-loading").w_full().h(px(80.))),
                 )
                 .into_any_element();
         }
@@ -188,7 +193,15 @@ impl DestinationsPanel {
         page.into_any_element()
     }
 
-    pub(super) fn refresh_scheduled(&self) {
+    pub(super) fn refresh_scheduled(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            ov.actions.push("refresh".to_string());
+            ov.state.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
+            cx.notify();
+            return;
+        }
+        let _ = cx;
         let studio = self.studio.clone();
         self.runtime.spawn(async move {
             studio.refresh_scheduled().await;
@@ -216,18 +229,29 @@ impl DestinationsPanel {
             .child(crate::screens::platform_glyph(&section.provider))
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "scheduled-{}-heading",
+                        section.provider
+                    )))
+                    .role(gpui::Role::Heading)
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(t.foreground))
-                    .child(label),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("scheduled-{}-title", section.provider)),
+                        label,
+                    )),
             );
         if !section.events.is_empty() {
             head = head.child(
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(section.events.len().to_string()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("scheduled-{}-count", section.provider)),
+                        section.events.len().to_string(),
+                    )),
             );
         }
         if !past {
@@ -260,7 +284,10 @@ impl DestinationsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(copy::drafts_stay(reason)),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("scheduled-{}-unavailable", section.provider)),
+                        copy::drafts_stay(reason),
+                    )),
             );
         }
         if section.events.is_empty() {
@@ -274,7 +301,10 @@ impl DestinationsPanel {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("scheduled-{}-empty", section.provider)),
+                            line,
+                        )),
                 )
                 .into_any_element();
         }
@@ -302,27 +332,59 @@ impl DestinationsPanel {
         let label = scheduled::provider_label(&provider);
         let noun = scheduled::provider_noun(&provider);
         let title = event.requested.title.clone();
+        #[cfg(debug_assertions)]
+        let session_active = self.studio.scheduled_go_live_locked()
+            || self
+                .smoke_upcoming
+                .as_ref()
+                .is_some_and(|ov| ov.session_active);
+        #[cfg(not(debug_assertions))]
         let session_active = self.studio.scheduled_go_live_locked();
         let repair = scheduled::start_repair(event);
 
-        // The tile: the platform's mark (Electron shows the event's thumbnail
-        // there once it has one; the picture itself is a follow-up).
-        let tile = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(px(80.))
-            .h(px(45.))
-            .rounded(px(radius::CHIP))
-            .bg(hsla(with_alpha(t.foreground, 0.05)))
-            .child(crate::screens::platform_glyph(&provider));
+        // The tile: the event's managed thumbnail when present on disk,
+        // otherwise the platform's mark (P849).
+        let thumb_path = event
+            .requested
+            .thumbnail_asset_id
+            .as_deref()
+            .and_then(|asset_id| {
+                #[cfg(debug_assertions)]
+                super::thumbnail::ensure_smoke_thumbnail_fixture(&self.user_data_dir, asset_id);
+                super::thumbnail::scheduled_thumbnail_path(&self.user_data_dir, asset_id)
+            });
+        let tile = if let Some(path) = thumb_path {
+            div()
+                .id(SharedString::from(format!("event-thumb-{}", event.id)))
+                .role(gpui::Role::Image)
+                .aria_label(copy::THUMBNAIL_ALT)
+                .flex_none()
+                .w(px(80.))
+                .h(px(45.))
+                .overflow_hidden()
+                .rounded(px(radius::CHIP))
+                .bg(hsla(with_alpha(t.foreground, 0.05)))
+                .child(img(path).w(px(80.)).h(px(45.)).object_fit(ObjectFit::Cover))
+        } else {
+            div()
+                .id(SharedString::from(format!("event-thumb-{}", event.id)))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(80.))
+                .h(px(45.))
+                .rounded(px(radius::CHIP))
+                .bg(hsla(with_alpha(t.foreground, 0.05)))
+                .child(crate::screens::platform_glyph(&provider))
+        };
 
         let chip = match scheduled::lifecycle_chip(event) {
-            Chip::Tag(text) | Chip::Live(text) => Badge::new(text).variant(BadgeVariant::Outline),
+            Chip::Tag(text) => Badge::new(text).variant(BadgeVariant::Outline),
+            Chip::Live(text) => Badge::new(text).variant(BadgeVariant::Live),
             Chip::Status(text, "good") => Badge::new(text).variant(BadgeVariant::Success),
             Chip::Status(text, "warn") => Badge::new(text).variant(BadgeVariant::Warning),
-            Chip::Status(text, _) => Badge::new(text).variant(BadgeVariant::Outline),
+            Chip::Status(text, _) => Badge::new(text).variant(BadgeVariant::Neutral),
         };
         let mut headline = div()
             .flex()
@@ -337,7 +399,10 @@ impl DestinationsPanel {
                     .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla(t.foreground))
-                    .child(title.clone()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("event-title-{}", event.id)),
+                        title.clone(),
+                    )),
             )
             .child(chip);
         if let Some(privacy) = scheduled::privacy_label(event) {
@@ -349,27 +414,30 @@ impl DestinationsPanel {
         // it (Electron truncates the whole line, the time included).
         let mut meta = div()
             .id(SharedString::from(format!("event-meta-{}", event.id)))
+            .role(gpui::Role::Group)
             .flex()
             .min_w(px(0.))
             .items_center()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .child(event.account_label.clone()),
-            )
+            .child(div().min_w(px(0.)).truncate().child(static_text_with_id(
+                SharedString::from(format!("event-account-{}", event.id)),
+                event.account_label.clone(),
+            )))
             .child(
                 div()
                     .flex_none()
                     .whitespace_nowrap()
-                    .child(format!(" · {}", scheduled::when_label(event))),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("event-when-{}", event.id)),
+                        format!(" · {}", scheduled::when_label(event)),
+                    )),
             );
         if let Some(synced) = event.last_synced_at.as_deref() {
-            meta = meta.tooltip(tooltip(copy::last_checked_at(&scheduled::local_date_time(
-                synced,
-            ))));
+            let checked = copy::last_checked_at(&scheduled::local_date_time(synced));
+            meta = meta
+                .aria_description(checked.clone())
+                .tooltip(tooltip(checked));
         }
 
         let mut body = div()
@@ -407,12 +475,18 @@ impl DestinationsPanel {
             );
         }
         if event.operation_state.as_deref() == Some("pending") {
+            let updating = copy::updating(noun);
             body = body.child(
                 div()
                     .id(SharedString::from(format!("event-updating-{}", event.id)))
+                    .role(gpui::Role::Status)
+                    .aria_label(updating.clone())
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(copy::updating(noun)),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("event-updating-text-{}", event.id)),
+                        updating,
+                    )),
             );
         }
 
@@ -426,7 +500,7 @@ impl DestinationsPanel {
                     .variant(ButtonVariant::Outline)
                     .disabled(pending)
                     .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, _| this.event_action("schedule", &event))
+                        entity.update(cx, |this, cx| this.event_action("schedule", &event, cx))
                     }),
             );
         }
@@ -456,7 +530,9 @@ impl DestinationsPanel {
                         entity.update(cx, |this, cx| this.start_event(event.clone(), window, cx))
                     });
             if session_active {
-                button = button.tooltip(SESSION_LOCK_REASON);
+                button = button
+                    .accessibility_description(SESSION_LOCK_REASON)
+                    .tooltip(SESSION_LOCK_REASON);
             }
             actions = actions.child(button);
         } else if event.lifecycle == "draft" {
@@ -469,7 +545,7 @@ impl DestinationsPanel {
                     .variant(ButtonVariant::Outline)
                     .disabled(!provider_available || pending)
                     .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, _| this.event_action("schedule", &event))
+                        entity.update(cx, |this, cx| this.event_action("schedule", &event, cx))
                     }),
             );
         }
@@ -519,30 +595,32 @@ impl DestinationsPanel {
                         this.open_schedule(provider, Some(edit_event.clone()), window, cx)
                     });
                 })
+                .icon(|c| icon(IconName::PencilSimple, 16., c))
                 .disabled(pending),
             );
             let (event, entity) = (event.clone(), entity.clone());
             items.push(
                 KebabMenuItem::new("duplicate", copy::DUPLICATE, move |_, cx| {
-                    entity.update(cx, |this, _| this.event_action("duplicate", &event));
+                    entity.update(cx, |this, cx| this.event_action("duplicate", &event, cx));
                 })
+                .icon(|c| icon(IconName::Copy, 16., c))
                 .disabled(pending),
             );
         }
         if let Some(url) = event.watch_url.clone() {
             let copied = url.clone();
-            items.push(KebabMenuItem::new(
-                "copy-link",
-                copy::COPY_LINK,
-                move |_, cx| {
+            items.push(
+                KebabMenuItem::new("copy-link", copy::COPY_LINK, move |_, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
-                },
-            ));
-            items.push(KebabMenuItem::new(
-                "open",
-                copy::open_on(label),
-                move |_, cx| cx.open_url(&url),
-            ));
+                })
+                .icon(|c| icon(IconName::LinkSimple, 16., c)),
+            );
+            items.push(
+                KebabMenuItem::new("open", copy::open_on(label), move |_, cx| {
+                    crate::app::menus::open_url_or_capture(&url, cx);
+                })
+                .icon(|c| icon(IconName::ArrowSquareOut, 16., c)),
+            );
         }
         if editable {
             // A draft only moves to Past (nothing is deleted), so it says so.
@@ -553,13 +631,15 @@ impl DestinationsPanel {
             };
             let destructive = event.provider_event_id.is_some();
             let (event, entity) = (event.clone(), entity.clone());
-            items.push(
-                KebabMenuItem::new("cancel", words, move |window, cx| {
-                    entity.update(cx, |this, cx| this.ask_cancel(event.clone(), window, cx))
-                })
-                .destructive(destructive)
-                .disabled(pending),
-            );
+            let mut item = KebabMenuItem::new("cancel", words, move |window, cx| {
+                entity.update(cx, |this, cx| this.ask_cancel(event.clone(), window, cx))
+            })
+            .destructive(destructive)
+            .disabled(pending);
+            if destructive {
+                item = item.icon(|c| icon(IconName::Trash, 16., c));
+            }
+            items.push(item);
         }
         items
     }
@@ -580,7 +660,39 @@ impl DestinationsPanel {
         let error = ui.error.clone().or(saved_error);
         let action = repair.action;
         let button_id = SharedString::from(format!("repair-{}", event.id));
+        let event_id = event.id.clone();
         let event = event.clone();
+        let button_label = match action {
+            RepairAction::Fix => "Fix time",
+            RepairAction::Edit => copy::EDIT,
+        };
+        let mut button = Button::new(button_id)
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Outline)
+            .disabled(pending || ui.fixing)
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |this, cx| match action {
+                    RepairAction::Edit => this.open_schedule(
+                        event.provider().to_string(),
+                        Some(event.clone()),
+                        window,
+                        cx,
+                    ),
+                    RepairAction::Fix => this.fix_time(event.clone(), cx),
+                })
+            });
+        if ui.fixing && matches!(action, RepairAction::Fix) {
+            button = button
+                .accessibility_label(button_label)
+                .child(
+                    Spinner::new(SharedString::from(format!("repair-fixing-{event_id}")))
+                        .size(12.)
+                        .hidden(true),
+                )
+                .child(button_label);
+        } else {
+            button = button.label(button_label);
+        }
         let line = div()
             .flex()
             .items_center()
@@ -592,43 +704,85 @@ impl DestinationsPanel {
                     .flex_1()
                     .type_scale(text::META)
                     .text_color(hsla(t.foreground))
-                    .child(repair.line.clone()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("repair-line-{event_id}")),
+                        repair.line.clone(),
+                    )),
             )
-            .child(
-                Button::new(button_id)
-                    .label(match action {
-                        RepairAction::Fix => "Fix time",
-                        RepairAction::Edit => copy::EDIT,
-                    })
-                    .size(ButtonSize::Xs)
-                    .variant(ButtonVariant::Outline)
-                    .disabled(pending || ui.fixing)
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |this, cx| match action {
-                            RepairAction::Edit => this.open_schedule(
-                                event.provider().to_string(),
-                                Some(event.clone()),
-                                window,
-                                cx,
-                            ),
-                            RepairAction::Fix => this.fix_time(event.clone(), cx),
-                        })
-                    }),
-            );
+            .child(button);
         let mut column = div().flex().flex_col().gap(px(4.)).child(line);
         if let Some(error) = error {
             column = column.child(
                 div()
+                    .id(SharedString::from(format!("repair-error-{event_id}")))
+                    .role(gpui::Role::Alert)
+                    .aria_label(error.clone())
                     .type_scale(text::META)
                     .text_color(hsla(t.destructive))
-                    .child(error),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("repair-error-text-{event_id}")),
+                        error,
+                    )),
             );
         }
         column.into_any_element()
     }
 
     /// An action on one event at its saved revision (`perform`).
-    pub(super) fn event_action(&self, action: &str, event: &Event) {
+    pub(super) fn event_action(&mut self, action: &str, event: &Event, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            ov.actions.push(format!("{action}:{}", event.id));
+            match action {
+                "schedule" => {
+                    if let Some(row) = ov.state.events.iter_mut().find(|e| e.id == event.id) {
+                        if row.thumbnail_state.as_deref() == Some("error") {
+                            row.thumbnail_state = Some("uploaded".to_string());
+                            row.error = None;
+                        } else if row.lifecycle == "draft" {
+                            row.lifecycle = "scheduled".to_string();
+                            if row.provider_event_id.is_none() {
+                                row.provider_event_id = Some(format!("prov-{}", row.id));
+                            }
+                            if row.watch_url.is_none() {
+                                row.watch_url = Some(format!(
+                                    "https://studio.youtube.com/video/prov-{}/livestreaming",
+                                    row.id
+                                ));
+                            }
+                        }
+                    }
+                }
+                "duplicate" => {
+                    if let Some(source) = ov.state.events.iter().find(|e| e.id == event.id).cloned()
+                    {
+                        let mut copy = source;
+                        copy.id = format!("{}-copy", copy.id);
+                        copy.lifecycle = "draft".to_string();
+                        copy.provider_event_id = None;
+                        copy.watch_url = None;
+                        copy.create_uncertain = false;
+                        copy.preparation = None;
+                        copy.operation_state = Some("idle".to_string());
+                        copy.error = None;
+                        copy.requested.title = format!("{} (Copy)", copy.requested.title);
+                        ov.state.events.push(copy);
+                    }
+                }
+                "recover" => {
+                    if let Some(row) = ov.state.events.iter_mut().find(|e| e.id == event.id) {
+                        row.create_uncertain = false;
+                        row.preparation = None;
+                        row.operation_state = Some("idle".to_string());
+                        row.error = None;
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        let _ = cx;
         let studio = self.studio.clone();
         let action = action.to_string();
         let params = serde_json::json!({
@@ -643,6 +797,17 @@ impl DestinationsPanel {
     /// Fix time: the saved metadata sent again, through the scheduled update.
     fn fix_time(&mut self, event: Event, cx: &mut Context<Self>) {
         let id = event.id.clone();
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            ov.actions.push(format!("fix-time:{id}"));
+            if let Some(row) = ov.state.events.iter_mut().find(|e| e.id == id) {
+                row.times = None;
+                row.error = None;
+            }
+            self.repairs.remove(&id);
+            cx.notify();
+            return;
+        }
         if self.repairs.get(&id).is_some_and(|ui| ui.fixing) {
             return;
         }

@@ -193,7 +193,7 @@ fn main() -> Result<()> {
             None
         }
     };
-    let (handoff_tx, handoff_rx) = mpsc::channel::<Vec<String>>();
+    let (handoff_tx, mut handoff_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     if let Some(primary) = instance.as_mut()
         && let Err(error) = primary.serve(move |links| {
             let _ = handoff_tx.send(links);
@@ -459,6 +459,27 @@ fn main() -> Result<()> {
     // ("Waiting for the screen preview to start."), as in Electron with
     // VIDEORC_DISABLE_AUTO_PREVIEW=1.
     studio.set_clips_auto_preview(false);
+    // Keep the Clips ring's start gates in step with `StartGates::of_snapshot`
+    // (entitlements + destination readiness) whenever Studio snapshots change.
+    {
+        let initial_gates =
+            videorc_app_core::studio::inspector::StartGates::of_snapshot(&studio.snapshot());
+        studio.set_clips_start_gates(initial_gates.clone());
+        let clips_studio = studio.clone();
+        let mut snapshots = studio.watch();
+        runtime.handle().spawn(async move {
+            let mut last = initial_gates;
+            while snapshots.changed().await.is_ok() {
+                let next = videorc_app_core::studio::inspector::StartGates::of_snapshot(
+                    &snapshots.borrow_and_update(),
+                );
+                if next != last {
+                    last = next.clone();
+                    clips_studio.set_clips_start_gates(next);
+                }
+            }
+        });
+    }
     // The bundled pictures, registered with the backend at every READY.
     app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
     // Videorc Camera's extension: activated when the backend's switch is on.
@@ -468,6 +489,7 @@ fn main() -> Result<()> {
         client.subscribe(),
         logger.clone(),
     );
+    let smoke_camera = camera_controller.clone();
     let deep_links: links::Links = Arc::new(DeepLinks::new(client.clone(), logger.clone()));
     // An AppImage installs no desktop entry: this launch writes the user's
     // (`videorc.desktop`, `x-scheme-handler/videorc`) so a browser's
@@ -508,10 +530,31 @@ fn main() -> Result<()> {
     drop(runtime.spawn_blocking(move || {
         videorc_app_core::desktop::agent_bridge::refresh_copy(&refresh_bridge)
     }));
+    // P1519, P1520: subscribe to link effects before receiving CLI links so
+    // a cold-launch link never drops its effect with zero subscribers.
+    let mut link_effects = deep_links.effects();
     links::receive(&deep_links, &args.links, LinkSource::CommandLine);
 
     let backend_state = supervisor.state();
     let connection_state = client.state();
+    // P1517: resume any waiting OAuth/deep-link completions once the backend connects.
+    {
+        let mut resume_conn = client.state();
+        let resume_links = deep_links.clone();
+        runtime.spawn(async move {
+            loop {
+                if resume_conn.changed().await.is_err() {
+                    break;
+                }
+                if matches!(
+                    *resume_conn.borrow_and_update(),
+                    videorc_app_core::ConnectionState::Connected { .. }
+                ) {
+                    resume_links.resume_waiting();
+                }
+            }
+        });
+    }
     // The preview (plan 260 S2.3a, L1): started in the main window, stopped
     // before the backend at quit.
     let preview_runtime = runtime.handle().clone();
@@ -531,7 +574,6 @@ fn main() -> Result<()> {
     // The main window's frame, saved in the data directory.
     let stream_manager_frame = StreamManagerFrame::new(&paths.user_data_dir, logger.clone());
     let notes_frame = NotesFrame::new(&paths.user_data_dir, logger.clone());
-    #[cfg(target_os = "macos")]
     let preview_frame = preview::frame::PreviewFrame::new(&paths.user_data_dir, logger.clone());
     let captions_frame =
         screens::captions::reader::CaptionsFrame::new(&paths.user_data_dir, logger.clone());
@@ -547,9 +589,6 @@ fn main() -> Result<()> {
     let health_logger = logger.clone();
     let first_run_logger = logger.clone();
     let handoff_links = deep_links.clone();
-    // P1519, P1520: what a link asks of the window, subscribed before the
-    // app runs so a link that starts it is not lost.
-    let mut link_effects = deep_links.effects();
     // The quit while on air: the guard follows the backend's events.
     let exit_events = client.subscribe();
     let exit_runtime = runtime.handle().clone();
@@ -566,7 +605,12 @@ fn main() -> Result<()> {
     // (macOS keeps the app running when it closes, `app::exit`).
     application.on_reopen(ExitGuard::show_main_window);
     application.run(move |cx: &mut App| {
+        // GPUI needs the identity as well as the process AUMID to create its
+        // WinRT toast notifier and deliver clicks to the notices hub.
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity(APP_ID, "Videorc");
         cx.set_global(app::links::LinksGlobal(smoke_links.clone()));
+        cx.set_global(app::camera::CameraGlobal(smoke_camera.clone()));
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);
@@ -814,7 +858,6 @@ fn main() -> Result<()> {
                     window,
                     cx,
                 );
-                #[cfg(target_os = "macos")]
                 preview.update(cx, |preview, _| {
                     preview.remember_window(preview_frame.clone())
                 });
@@ -826,10 +869,11 @@ fn main() -> Result<()> {
                 {
                     let first_run = first_run.clone();
                     let go_live = go_live.clone();
-                    preview.update(cx, |preview, _| {
+                    preview.update(cx, |preview, cx| {
                         preview.set_cover_probe(move |cx| {
                             first_run.read(cx).is_open() || go_live.read(cx).is_showing()
-                        })
+                        });
+                        preview.sync_cover_probe(cx);
                     });
                 }
                 // Windows: when the preview element didn't start, nothing
@@ -1172,7 +1216,6 @@ fn main() -> Result<()> {
         // P1549: a Preview left floating floats again once the workspace
         // shows (Electron's `restorePreviewWindowOnLaunch`, held while
         // first-run setup fills the window).
-        #[cfg(target_os = "macos")]
         if let Some(preview) = preview_slot.borrow().clone() {
             if first_run.read(cx).is_open() {
                 let pending = std::cell::Cell::new(true);
@@ -1228,18 +1271,28 @@ fn main() -> Result<()> {
             }
         })
         .detach();
+        // Global `cx.on_action` listeners run inside GPUI's
+        // `active_window.update(...)` during `dispatch_action_on_node`, while
+        // `main_window` is already borrowed. Deferring lets `main_window.update`
+        // run immediately after the action dispatch releases the window borrow.
         cx.on_action(move |_: &menus::ShowSettings, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(None, window, cx)
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(None, window, cx)
+                });
             });
         });
         cx.on_action(move |_: &menus::ShowShortcuts, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
-                    window,
-                    cx,
-                )
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(
+                        Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
+                        window,
+                        cx,
+                    )
+                });
             });
         });
         // About Videorc (P1494): macOS's own About panel, as Electron's
@@ -1251,12 +1304,15 @@ fn main() -> Result<()> {
                 platform::macos::show_about_panel();
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::About),
-                    window,
-                    cx,
-                )
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(
+                        Some(videorc_app_core::settings_page::SettingsTab::About),
+                        window,
+                        cx,
+                    )
+                });
             });
         });
         // Window → Preview and ⌘P (P1506, P052): an open Preview closes, a
@@ -1268,30 +1324,41 @@ fn main() -> Result<()> {
             let Some(preview) = toggle_preview.borrow().clone() else {
                 return;
             };
-            let _ = main_window.update(cx, |_, window, _| window.activate_window());
-            preview.update(cx, |preview, cx| preview.toggle_open(cx));
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                preview.update(cx, |preview, cx| preview.toggle_open(cx));
+            });
         });
         cx.on_action(move |_: &menus::ShowImages, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_page(PageId::Assets, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_page(PageId::Assets, window, cx);
+                    window.activate_window();
+                });
             });
         });
         cx.on_action(move |_: &menus::ShowSounds, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_page(PageId::Sounds, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_page(PageId::Sounds, window, cx);
+                    window.activate_window();
+                });
             });
         });
         // View → the pages and ⌘1–⌘0 (P1499–P1503, P1559): the page as its
         // sidebar row opens it, from any window; the main window comes up.
         let show_page = move |key: videorc_app_core::desktop::menu::PageKey, cx: &mut App| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                let Some(page) = PageId::from_menu_key(key, shell.guests_shown(cx)) else {
-                    return;
-                };
-                shell.open_page(page, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    let Some(page) = PageId::from_menu_key(key, shell.guests_shown(cx)) else {
+                        return;
+                    };
+                    shell.open_page(page, window, cx);
+                    window.activate_window();
+                });
             });
         };
         {
@@ -1350,6 +1417,7 @@ fn main() -> Result<()> {
                     Err(_) => break,
                 };
                 cx.update(|cx| {
+                    ExitGuard::show_main_window(cx);
                     let _ = main_window.update(cx, |shell, window, cx| match effect {
                         LinkEffect::ShowMainWindow => window.activate_window(),
                         LinkEffect::ShowBuddy { open_creator } => {
@@ -1364,25 +1432,22 @@ fn main() -> Result<()> {
 
         // A second launch brings the window up.
         cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let mut handed = false;
-                while let Ok(handed_links) = handoff_rx.try_recv() {
+            while let Some(handed_links) = handoff_rx.recv().await {
+                eprintln!(
+                    "[videorc-app] a second launch handed over {} link(s)",
+                    handed_links.len()
+                );
+                links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
+                while let Ok(more_links) = handoff_rx.try_recv() {
                     eprintln!(
                         "[videorc-app] a second launch handed over {} link(s)",
-                        handed_links.len()
+                        more_links.len()
                     );
-                    links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
-                    handed = true;
+                    links::receive(&handoff_links, &more_links, LinkSource::SecondInstance);
                 }
-                if handed {
-                    cx.update(|cx| {
-                        let _ = main_window.update(cx, |_, window, _| window.activate_window());
-                        cx.activate(true);
-                    });
-                }
+                cx.update(|cx| {
+                    ExitGuard::show_main_window(cx);
+                });
             }
         })
         .detach();
@@ -1486,6 +1551,7 @@ mod backend_event_filter_tests {
             "agents.status",
             "cloud.state",
             "session.log",
+            "cohost.act.result",
         ] {
             assert!(
                 events.contains(&wanted),

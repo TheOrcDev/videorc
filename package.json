@@ -208,6 +208,7 @@
     "smoke:session-markers": "node scripts/with-build-slot.mjs cargo build -p videorc-backend && node scripts/smoke-session-markers.mjs",
     "smoke:buddy-commands": "node scripts/with-build-slot.mjs cargo build -p videorc-backend && node scripts/smoke-buddy-commands.mjs",
     "smoke:buddy-act": "node scripts/smoke-buddy-act-app.mjs",
+    "smoke:gpui-stream-manager-cards": "node scripts/smoke-gpui-stream-manager-cards.mjs",
     "smoke:captions-live": "node scripts/smoke-captions-live-app.mjs",
     "smoke:captions-dual-orientation": "node scripts/smoke-captions-dual-orientation-app.mjs",
     "captions:contact-sheet": "node scripts/caption-style-contact-sheet.mjs",

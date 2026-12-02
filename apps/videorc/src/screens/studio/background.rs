@@ -194,6 +194,7 @@ struct Tile {
     label: SharedString,
     selected: bool,
     disabled: bool,
+    disabled_reason: Option<SharedString>,
     /// Its picture; none for Choose image…, which shows the image icon.
     art: Option<Art>,
 }
@@ -216,6 +217,7 @@ impl RenderOnce for BackgroundTile {
             label,
             selected,
             disabled,
+            disabled_reason,
             art,
         } = self.tile;
         let t = self.t;
@@ -234,6 +236,9 @@ impl RenderOnce for BackgroundTile {
                 gpui::Toggled::True
             } else {
                 gpui::Toggled::False
+            })
+            .when_some(disabled_reason, |face, reason| {
+                face.aria_description(reason)
             })
             .group(id.clone())
             .flex()
@@ -319,6 +324,7 @@ pub fn tiles_grid(
                     label: SharedString::from(choice.label.clone()),
                     selected: selected == Some(&choice.id),
                     disabled: choice.disabled_reason.is_some(),
+                    disabled_reason: choice.disabled_reason.map(SharedString::from),
                     art: Some(choice_art(&choice.id, choice.picture.as_deref())),
                 },
                 t,
@@ -337,13 +343,25 @@ pub fn tiles_grid(
                     }),
                     selected: false,
                     disabled: false,
+                    disabled_reason: None,
                     art: None,
                 },
                 t,
                 move |window, cx| open(window, cx),
             ));
         }
-        column = column.child(SectionLabel::new(group.label())).child(grid);
+        let group_label = group.label();
+        column = column
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "camera-background-group-{group_label}"
+                    )))
+                    .role(gpui::Role::Label)
+                    .aria_label(group_label)
+                    .child(SectionLabel::new(group_label)),
+            )
+            .child(grid);
     }
     column.into_any_element()
 }
@@ -368,6 +386,7 @@ pub fn image_tiles(
                 label: SharedString::from(choice.label.clone()),
                 selected: selected == Some(&choice.id),
                 disabled: choice.disabled_reason.is_some(),
+                disabled_reason: choice.disabled_reason.map(SharedString::from),
                 art: Some(choice_art(&choice.id, choice.picture.as_deref())),
             },
             t,
@@ -455,7 +474,10 @@ pub fn picker_body(
             div()
                 .type_scale(text::SECTION)
                 .text_color(hsla(t.foreground))
-                .child(LABEL),
+                .child(videorc_kit::label::static_text_with_id(
+                    "camera-background-popover-title",
+                    LABEL,
+                )),
         )
         .child(viewer(frame, &fallback, t))
         .child(tiles_grid(

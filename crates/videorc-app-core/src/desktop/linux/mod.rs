@@ -5,9 +5,14 @@
 //! tokens in the Secret Service. The IO and D-Bus calls live in
 //! `apps/videorc/src/platform/` (S2.1); here they are traits with fakes.
 
+#[cfg(target_os = "linux")]
 pub mod desktop_entry;
 pub mod portal_shortcuts;
+#[cfg(target_os = "linux")]
 pub mod secret_store;
+#[cfg(target_os = "linux")]
 pub mod setup;
+#[cfg(target_os = "linux")]
 pub mod sleep_inhibit;
+#[cfg(target_os = "linux")]
 pub mod v4l2loopback;

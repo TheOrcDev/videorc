@@ -45,9 +45,30 @@ export const WINDOWS_RECORD_LATENCY_BUDGETS = Object.freeze({
   calibratedFrom: 'docs/acceptance/2026-11-12-windows-record-latency-calibration.md'
 })
 
+/**
+ * Linux budgets calibrated on ogre (Intel Core i7-8750H, Intel UHD 630 iHD
+ * VAAPI, btrfs + dm-crypt, GPUI app + debug dev backend, Clips ring on):
+ * 4 runs x 5 cycles across Wayland and X11. Linux WAL FULL fsyncs (~210 ms
+ * across start) and Intel iHD VAAPI flush (250-300 ms on stop) sit slightly
+ * above Apple Silicon's 350 ms / 300 ms bounds even on a cool host.
+ */
+export const LINUX_RECORD_LATENCY_BUDGETS = Object.freeze({
+  // Cool ogre warm p95: 405-474 ms (542 ms under post-build thermal throttle).
+  warmStartClickToRecordingP95Ms: 750,
+  // Cool ogre cold max: 425-506 ms (718 ms under post-build thermal throttle).
+  coldStartClickToRecordingMs: 1500,
+  // Cool ogre stop p95: 331-350 ms (250-300 ms VAAPI flush + MKV/DB commit).
+  stopClickToIdleP95Ms: 600,
+  // Cool ogre finalization p95: 738-768 ms (1140 ms under thermal throttle).
+  finalizationIdleToFinalizedP95Ms: 5000,
+  calibratedFrom: 'docs/acceptance/2026-12-01-linux-record-latency-calibration.md'
+})
+
 /** The budget set the gate enforces on `platform` (a `process.platform` value). */
 export function recordLatencyBudgetsFor(platform) {
-  return platform === 'win32' ? WINDOWS_RECORD_LATENCY_BUDGETS : RECORD_LATENCY_BUDGETS
+  if (platform === 'win32') return WINDOWS_RECORD_LATENCY_BUDGETS
+  if (platform === 'linux') return LINUX_RECORD_LATENCY_BUDGETS
+  return RECORD_LATENCY_BUDGETS
 }
 
 // Same-kind remote intents are debounced per family (remote_control.rs); start

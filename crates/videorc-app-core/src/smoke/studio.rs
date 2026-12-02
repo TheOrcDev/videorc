@@ -110,6 +110,16 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-discord-parity-seed",
     #[cfg(debug_assertions)]
     "studio-stream-manager-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -1386,6 +1396,128 @@ impl StudioSmoke {
             }
         }
 
+        if let Some(value) = params.get("xCategory") {
+            if value.is_null() {
+                seed.x_category = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("studio-destinations-parity-seed xCategory.id must be a string.")?;
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("studio-destinations-parity-seed xCategory.name must be a string.")?;
+                seed.x_category = Some(Some((id.to_string(), name.to_string())));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed xCategory must be an object or null.".into(),
+                );
+            }
+        }
+
+        if let Some(value) = params.get("xLiveCategories") {
+            let categories: Vec<crate::livestream::x_categories::XLiveCategory> =
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    format!("studio-destinations-parity-seed xLiveCategories did not read: {error}")
+                })?;
+            seed.x_live_categories = Some(categories);
+        }
+
+        if let Some(value) = params.get("xLiveCategoriesStatus") {
+            use crate::livestream::x_categories::XLiveCategoriesStatus;
+            let status = match value.as_str() {
+                Some("idle") => XLiveCategoriesStatus::Idle,
+                Some("loading") => XLiveCategoriesStatus::Loading,
+                Some("ready") => XLiveCategoriesStatus::Ready,
+                Some("failed") => XLiveCategoriesStatus::Failed,
+                _ => {
+                    return Err(
+                        "studio-destinations-parity-seed xLiveCategoriesStatus must be idle, loading, ready, or failed."
+                            .into(),
+                    );
+                }
+            };
+            seed.x_live_categories_status = Some(status);
+        }
+
+        if let Some(value) = params.get("draftTitle") {
+            let title = value
+                .as_str()
+                .ok_or("studio-destinations-parity-seed draftTitle must be a string.")?;
+            seed.draft_title = Some(title.to_string());
+        }
+
+        if let Some(value) = params.get("xLive") {
+            if value.is_null() {
+                seed.x_live = Some(None);
+            } else if let Some(obj) = value.as_object() {
+                let broadcast_id = obj
+                    .get("broadcastId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("smoke-x-broadcast")
+                    .to_string();
+                let account_id = obj
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let pending = obj.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                let failure = obj
+                    .get("failure")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let update_result = match obj.get("updateResult") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(res)) => {
+                        if let Some(err) = res.get("error").and_then(Value::as_str) {
+                            Some(Err(err.to_string()))
+                        } else {
+                            let ok: crate::livestream::x_live_edit::XBroadcastUpdated =
+                                serde_json::from_value(Value::Object(res.clone())).map_err(
+                                    |error| {
+                                        format!(
+                                            "studio-destinations-parity-seed xLive.updateResult did not read: {error}"
+                                        )
+                                    },
+                                )?;
+                            Some(Ok(ok))
+                        }
+                    }
+                    Some(_) => {
+                        return Err(
+                            "studio-destinations-parity-seed xLive.updateResult must be an object or null."
+                                .into(),
+                        );
+                    }
+                };
+                let retry_categories = match obj.get("retryCategories") {
+                    None | Some(Value::Null) => None,
+                    Some(cats) => Some(
+                        serde_json::from_value::<
+                            Vec<crate::livestream::x_categories::XLiveCategory>,
+                        >(cats.clone())
+                        .map_err(|error| {
+                            format!(
+                                "studio-destinations-parity-seed xLive.retryCategories did not read: {error}"
+                            )
+                        })?,
+                    ),
+                };
+                seed.x_live = Some(Some(crate::livestream::SmokeXLiveParityOverride {
+                    broadcast_id,
+                    account_id,
+                    pending,
+                    failure,
+                    update_result,
+                    retry_categories,
+                }));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed xLive must be an object or null.".into(),
+                );
+            }
+        }
+
         if let Some(value) = params.get("thumbnailAssetId") {
             if value.is_null() {
                 seed.thumbnail_asset_id = Some(None);
@@ -1545,6 +1677,140 @@ impl StudioSmoke {
             "providerCount": chat.providers.len(),
             "messageCount": chat.messages.len(),
             "clipAvailable": self.studio.clip_available_now(),
+        }))
+    }
+
+    /// Debug-only smoke seam (`studio-cohost-parity-seed`): seeds local
+    /// Co-host pane states and intercepts Co-host/overlay/highlight/entitlements
+    /// RPCs with zero cloud AI spend (`P1256`-`P1280`).
+    #[cfg(debug_assertions)]
+    async fn cohost_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        use crate::client::cohost_parity_mock::SmokeCohostParitySeed;
+        use crate::studio::live_chat::SmokeChatSeed;
+        use crate::studio::settings::{SettingWrite, keys};
+
+        let seed: SmokeCohostParitySeed = serde_json::from_value(Value::Object(params))
+            .map_err(|error| format!("studio-cohost-parity-seed params did not read: {error}"))?;
+        let clear = seed.clear;
+        if clear {
+            self.studio.backend().seed_cohost_parity_mock(&seed);
+            self.studio.seed_chat_for_smoke(SmokeChatSeed {
+                clear: true,
+                ..Default::default()
+            });
+            return Ok(json!({ "seeded": false, "cleared": true, "emitted": 0 }));
+        }
+
+        let mut writes: Vec<SettingWrite> = Vec::new();
+        if let Some(consent) = seed.ai_consent {
+            writes.push(write_ai_consent(consent));
+        }
+        if let Some(posting) = seed.posting_consent {
+            writes.push(SettingWrite::text(
+                keys::BUDDY_AUTO_CHAT_CONSENT,
+                if posting { "1" } else { "0" },
+            ));
+        }
+        if let Some(nudge) = seed.nudge_dismissed {
+            writes.push(SettingWrite::text(
+                keys::COHOST_NUDGE_DISMISSED,
+                if nudge { "1" } else { "0" },
+            ));
+        }
+        if let Some(listen) = seed.listen_prompt_dismissed {
+            writes.push(SettingWrite::text(
+                keys::COHOST_LISTEN_PROMPT_DISMISSED,
+                if listen { "1" } else { "0" },
+            ));
+        }
+        if !writes.is_empty() {
+            self.settings_ready().await?;
+            self.studio
+                .write_settings(writes)
+                .await
+                .map_err(|error| format!("Co-host parity settings write failed: {error}"))?;
+        }
+        if seed.on_air.is_some() || seed.chat.is_some() {
+            self.studio.seed_chat_for_smoke(SmokeChatSeed {
+                on_air: seed.on_air,
+                snapshot: seed.chat.clone(),
+                ..Default::default()
+            });
+        }
+        let emitted = self.studio.backend().seed_cohost_parity_mock(&seed);
+        Ok(json!({
+            "seeded": true,
+            "cleared": false,
+            "emitted": emitted,
+        }))
+    }
+
+    /// Debug-only smoke seam (`studio-cohost-parity-calls`): returns the RPC
+    /// mutation calls recorded by the local Co-host parity mock.
+    #[cfg(debug_assertions)]
+    fn cohost_parity_calls(&self) -> Result<Value, String> {
+        let calls = self.studio.backend().cohost_parity_mock_calls();
+        Ok(json!({ "calls": calls }))
+    }
+
+    /// Debug-only smoke seam (`studio-library-cloud-parity-seed`): seeds or
+    /// clears Library player/markers, Library Cloud recordings/markers/ISO/
+    /// archive, and Output Cloud Clips states for parity proofs (`P1352`-`P1377`).
+    #[cfg(debug_assertions)]
+    fn library_cloud_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::cloud_clips::SmokeLibraryCloudSeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-library-cloud-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        let has_player = seed.player.is_some();
+        let has_cloud = seed.cloud.is_some();
+        let has_cloud_clips = seed.cloud_clips.is_some();
+        self.studio.seed_library_cloud_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasPlayer": has_player,
+            "hasCloud": has_cloud,
+            "hasCloudClips": has_cloud_clips,
+        }))
+    }
+
+    /// Debug-only smoke seam (`studio-avatar-parity-seed`): seeds or clears
+    /// Avatar onboarding (`P1077`-`P1093`) and Alive creator (`P1133`-`P1149`)
+    /// states locally with zero cloud AI spend.
+    #[cfg(debug_assertions)]
+    fn avatar_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::SmokeAvatarParitySeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-avatar-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        let has_onboarding = seed.onboarding.is_some();
+        let has_creator = seed.creator.is_some();
+        self.studio.seed_avatar_parity_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
+            "hasOnboarding": has_onboarding,
+            "hasCreator": has_creator,
+        }))
+    }
+
+    /// Debug-only smoke seam (`studio-scene-banners-parity-seed`): seeds or
+    /// clears Scene inspector, Camera Background, Overlay inspector, and
+    /// Banners/Images edge states (`P543`-`P615`).
+    #[cfg(debug_assertions)]
+    fn scene_banners_parity_seed(&self, params: Map<String, Value>) -> Result<Value, String> {
+        let seed: crate::studio::SmokeSceneBannersParitySeed =
+            serde_json::from_value(Value::Object(params)).map_err(|error| {
+                format!("studio-scene-banners-parity-seed params did not read: {error}")
+            })?;
+        let clear = seed.clear;
+        self.studio.seed_scene_banners_parity_for_smoke(seed);
+        Ok(json!({
+            "seeded": !clear,
+            "cleared": clear,
         }))
     }
 }
@@ -1784,6 +2050,16 @@ impl SmokeCommandHandler for StudioSmoke {
                 "studio-discord-parity-seed" => self.discord_parity_seed(params).await,
                 #[cfg(debug_assertions)]
                 "studio-stream-manager-parity-seed" => self.stream_manager_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-cohost-parity-seed" => self.cohost_parity_seed(params).await,
+                #[cfg(debug_assertions)]
+                "studio-cohost-parity-calls" => self.cohost_parity_calls(),
+                #[cfg(debug_assertions)]
+                "studio-library-cloud-parity-seed" => self.library_cloud_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-avatar-parity-seed" => self.avatar_parity_seed(params),
+                #[cfg(debug_assertions)]
+                "studio-scene-banners-parity-seed" => self.scene_banners_parity_seed(params),
                 other => Err(format!("The Studio smoke handler does not take {other}.")),
             }
         })

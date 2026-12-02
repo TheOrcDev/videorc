@@ -615,10 +615,14 @@ impl QuickSettingsSection {
             _ => None,
         };
         let shown = images_picked_first(&images, picked);
+        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            self.studio.cloud_now().status.as_ref(),
+        )
+        .open;
         let tiles = choices(&ChoicesInput {
             images: &shown,
             camera_selected,
-            room_open: false,
+            room_open,
             platform: Some(runtime_platform()),
             image_limit: Some(POPOVER_IMAGES),
         });
@@ -671,10 +675,14 @@ impl QuickSettingsSection {
             .sources
             .camera_id
             .is_some();
+        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            self.studio.cloud_now().status.as_ref(),
+        )
+        .open;
         let image_choices = choices(&ChoicesInput {
             images: &bundled_images(&videorc_app_core::bundled::current().backgrounds),
             camera_selected,
-            room_open: false,
+            room_open,
             platform: Some(runtime_platform()),
             image_limit: None,
         })

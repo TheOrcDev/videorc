@@ -14,6 +14,7 @@ use gpui::{App, SystemNotification};
 use videorc_app_core::livestream::watchdog::WatchdogAlert;
 use videorc_app_core::livestream::watchdog_notify::{self as wn, Ask, Reason};
 use videorc_app_core::notices::sources::watchdog::subject_key;
+use videorc_app_core::notices::system::click_action;
 use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::studio::watchdog_alerts::idle_report_due;
 
@@ -46,21 +47,10 @@ impl Centre {
             stayed_open: HashMap::new(),
             armed: 0,
         });
-        // The app's one response handler (GPUI keeps the last one): a
-        // watchdog notification's click opens the Studio in front.
+        // GPUI has one response handler for both the watchdog and updater.
         let hub = self.hub.clone();
-        let main = window.window_handle();
         cx.on_system_notification_response(move |response, cx| {
-            if wn::alert_of_tag(&response.tag).is_none() {
-                return;
-            }
-            cx.activate(true);
-            let _ = main.update(cx, |_, window, _| window.activate_window());
-            hub.update(cx, |_, cx| {
-                cx.emit(Navigate::Action(NoticeAction::OpenPage(
-                    videorc_app_core::nav::PageId::Studio,
-                )))
-            });
+            handle_system_notification_click(&response.tag, &hub, cx);
         });
         self.start_idle_reports(window, cx);
         let mut alerts = studio.watchdog();
@@ -91,32 +81,64 @@ impl Centre {
     /// Where the platform has no answer nothing goes, and the check stays
     /// quiet.
     fn start_idle_reports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let studio = self.hub.read(cx).studio.clone();
+        let mut snapshot = studio.watch();
+        let mut cloud = studio.cloud();
         cx.spawn_in(window, async move |this, cx| {
             let mut last_report: Option<std::time::Instant> = None;
             loop {
-                let alive = this.update(cx, |centre, cx| {
+                let Ok(live) = this.update(cx, |centre, cx| {
                     let live = centre.streaming(cx);
                     if !live {
                         last_report = None;
-                        return;
+                        return false;
                     }
                     let now = std::time::Instant::now();
-                    if !idle_report_due(live, last_report, now) {
-                        return;
+                    if idle_report_due(live, last_report, now) {
+                        last_report = Some(now);
+                        if let Some(idle) = crate::platform::idle::system_idle_seconds() {
+                            let hub = centre.hub.read(cx);
+                            let studio = hub.studio.clone();
+                            hub.runtime
+                                .spawn(async move { studio.report_system_idle(idle).await });
+                        }
                     }
-                    last_report = Some(now);
-                    let Some(idle) = crate::platform::idle::system_idle_seconds() else {
-                        return;
-                    };
-                    let hub = centre.hub.read(cx);
-                    let studio = hub.studio.clone();
-                    hub.runtime
-                        .spawn(async move { studio.report_system_idle(idle).await });
-                });
-                if alive.is_err() {
+                    true
+                }) else {
                     break;
+                };
+                if live {
+                    let open = tokio::select! {
+                        _ = cx.background_executor().timer(Duration::from_secs(1)) => true,
+                        changed = snapshot.changed() => {
+                            let _ = snapshot.borrow_and_update();
+                            changed.is_ok()
+                        }
+                        changed = cloud.changed() => {
+                            let _ = cloud.borrow_and_update();
+                            changed.is_ok()
+                        }
+                    };
+                    if !open {
+                        break;
+                    }
+                } else {
+                    // Parked with zero wakeups while offline: wake immediately
+                    // when Studio session state or cloud room state changes.
+                    let open = tokio::select! {
+                        changed = snapshot.changed() => {
+                            let _ = snapshot.borrow_and_update();
+                            changed.is_ok()
+                        }
+                        changed = cloud.changed() => {
+                            let _ = cloud.borrow_and_update();
+                            changed.is_ok()
+                        }
+                    };
+                    if !open {
+                        break;
+                    }
                 }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         })
         .detach();
@@ -257,11 +279,71 @@ impl Centre {
         }
         notices.ledger.mark(&alert.id, now);
         let (title, body) = wn::notification_words(alert);
-        cx.show_system_notification(SystemNotification {
-            tag: wn::tag(&alert.id).into(),
-            title: title.into(),
-            body: body.into(),
-            actions: Vec::new(),
-        });
+        crate::app::updater::show_system_notification_or_capture(
+            SystemNotification {
+                tag: wn::tag(&alert.id).into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
     }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_fire_watchdog_notification(
+        &mut self,
+        alert: &WatchdogAlert,
+        main_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = now_ms();
+        let Some(notices) = self.watchdog_notices.as_mut() else {
+            return false;
+        };
+        let ask = Ask {
+            reason: Reason::Opened,
+            critical: alert.severity == "critical",
+            open_seconds: wn::open_seconds(alert, now),
+            main_focused,
+            toast_showing: false,
+            enabled: true,
+            last_shown_at: notices.ledger.last_shown_at(&alert.id),
+            now_ms: now,
+        };
+        if wn::decide(&ask).is_err() {
+            return false;
+        }
+        notices.ledger.mark(&alert.id, now);
+        let (title, body) = wn::notification_words(alert);
+        crate::app::updater::show_system_notification_or_capture(
+            SystemNotification {
+                tag: wn::tag(&alert.id).into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            },
+            cx,
+        );
+        true
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_click_watchdog_notification(
+        &self,
+        tag: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let hub = self.hub.clone();
+        handle_system_notification_click(tag, &hub, cx)
+    }
+}
+
+fn handle_system_notification_click(tag: &str, hub: &Entity<Hub>, cx: &mut App) -> bool {
+    let Some(action) = click_action(tag) else {
+        return false;
+    };
+    cx.defer(crate::app::exit::ExitGuard::show_main_window);
+    hub.update(cx, |_, cx| cx.emit(Navigate::Action(action)));
+    true
 }

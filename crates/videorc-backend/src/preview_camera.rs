@@ -719,6 +719,71 @@ pub struct PreviewCameraShared {
     /// Plan 258 S3: the camera effect stage. Kept behind this lock, so the
     /// store's lock is the stage's: a raw publish and an arm never race.
     effect: effect_stage::CameraEffectStage,
+    /// Last monotonic capture instant published on macOS after CMIO host-PTS
+    /// compensation, preventing backward timestamp jumps across callbacks.
+    #[cfg(target_os = "macos")]
+    last_captured_at: Option<Instant>,
+    /// Ensures the initial CMIO host-PTS alignment log prints once per session.
+    #[cfg(target_os = "macos")]
+    logged_host_pts_alignment: bool,
+}
+
+/// Upper bound for backing out macOS CMIO / UVCAssistant host-side delivery
+/// delay between `CMSampleBufferGetPresentationTimeStamp` and callback entry.
+/// Clamping to 250 ms handles extreme load spikes while keeping `captured_at`
+/// tightly bounded.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const MAX_CAMERA_HOST_PTS_LAG: Duration = Duration::from_millis(250);
+
+/// Maximum positive host-clock delta still considered to be in the same host
+/// clock domain as `CMClockGetHostTimeClock()`. Deltas past 1 s indicate a
+/// non-host device timebase (for example 0-based virtual camera timestamps)
+/// and fall back to callback time rather than injecting a fake 250 ms shift.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const MAX_COMPARABLE_CAMERA_HOST_PTS_LAG_SECS: f64 = 1.0;
+
+/// Small negative host-clock skew tolerated as zero lag (for example minor
+/// rate-conversion jitter between `synchronizationClock` and host time).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const MAX_CAMERA_HOST_PTS_AHEAD_SKEW_SECS: f64 = 0.050;
+
+/// Resolves the monotonic capture instant for a camera frame from the host
+/// clock delta `(host_now_seconds - host_pts_seconds)`.
+///
+/// Falls back to `callback_at` (reporting `None` lag) when either timestamp is
+/// missing/non-finite or outside the comparable host-clock window. Never moves
+/// into the future past `callback_at` and never moves backward before
+/// `previous_captured_at`.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn resolve_camera_captured_at(
+    callback_at: Instant,
+    host_now_seconds: Option<f64>,
+    host_pts_seconds: Option<f64>,
+    previous_captured_at: Option<Instant>,
+) -> (Instant, Option<Duration>) {
+    let clamp_monotonic = |candidate: Instant| {
+        previous_captured_at.map_or(candidate, |previous| candidate.max(previous))
+    };
+    let (Some(host_now), Some(host_pts)) = (host_now_seconds, host_pts_seconds) else {
+        return (clamp_monotonic(callback_at), None);
+    };
+    if !host_now.is_finite() || !host_pts.is_finite() {
+        return (clamp_monotonic(callback_at), None);
+    }
+    let lag_secs = host_now - host_pts;
+    if !lag_secs.is_finite()
+        || lag_secs < -MAX_CAMERA_HOST_PTS_AHEAD_SKEW_SECS
+        || lag_secs > MAX_COMPARABLE_CAMERA_HOST_PTS_LAG_SECS
+    {
+        return (clamp_monotonic(callback_at), None);
+    }
+    let lag = if lag_secs <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(lag_secs).min(MAX_CAMERA_HOST_PTS_LAG)
+    };
+    let candidate = callback_at.checked_sub(lag).unwrap_or(callback_at);
+    (clamp_monotonic(candidate), Some(lag))
 }
 
 impl PreviewCameraShared {
@@ -7005,7 +7070,7 @@ mod macos {
     };
     use objc2_core_foundation::{CFString, CFType};
     use objc2_core_media::{
-        CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions,
+        CMClock, CMSampleBuffer, CMSyncConvertTime, CMTime, CMVideoFormatDescriptionGetDimensions,
         kCMSampleBufferAttachmentKey_DroppedFrameReason,
         kCMSampleBufferDroppedFrameReason_Discontinuity,
         kCMSampleBufferDroppedFrameReason_FrameWasLate,
@@ -7038,6 +7103,7 @@ mod macos {
 
     struct CameraDelegateIvars {
         shared: Arc<StdMutex<PreviewCameraShared>>,
+        sync_clock: StdMutex<Option<Retained<CMClock>>>,
     }
 
     define_class!(
@@ -7056,7 +7122,13 @@ mod macos {
                 sample_buffer: &CMSampleBuffer,
                 _connection: &AVCaptureConnection,
             ) {
-                copy_sample_buffer(sample_buffer, &self.ivars().shared);
+                let sync_clock = self
+                    .ivars()
+                    .sync_clock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                copy_sample_buffer(sample_buffer, &self.ivars().shared, sync_clock.as_deref());
             }
 
             #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
@@ -7080,8 +7152,30 @@ mod macos {
 
     impl CameraPreviewDelegate {
         fn new(shared: Arc<StdMutex<PreviewCameraShared>>) -> Retained<Self> {
-            let delegate = Self::alloc().set_ivars(CameraDelegateIvars { shared });
+            let delegate = Self::alloc().set_ivars(CameraDelegateIvars {
+                shared,
+                sync_clock: StdMutex::new(None),
+            });
             unsafe { msg_send![super(delegate), init] }
+        }
+
+        fn set_sync_clock(&self, clock: Option<Retained<CMClock>>) {
+            *self
+                .ivars()
+                .sync_clock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = clock;
+        }
+    }
+
+    fn session_sync_clock(session: &AVCaptureSession) -> Option<Retained<CMClock>> {
+        if session.respondsToSelector(objc2::sel!(synchronizationClock)) {
+            unsafe { session.synchronizationClock() }
+        } else {
+            #[allow(deprecated)]
+            unsafe {
+                session.masterClock()
+            }
         }
     }
 
@@ -7342,7 +7436,11 @@ mod macos {
                 }
                 session.addOutput(&output);
                 session.commitConfiguration();
+                delegate.set_sync_clock(session_sync_clock(&session));
                 session.startRunning();
+                if let Some(clock) = session_sync_clock(&session) {
+                    delegate.set_sync_clock(Some(clock));
+                }
                 Ok(negotiated_camera_fps(
                     active_camera_fps(&device),
                     Some(configured_fps),
@@ -7670,10 +7768,18 @@ mod macos {
     fn copy_sample_buffer(
         sample_buffer: &CMSampleBuffer,
         shared: &Arc<StdMutex<PreviewCameraShared>>,
+        sync_clock: Option<&CMClock>,
     ) {
         let callback_started_at = Instant::now();
-        let sample_pts_seconds =
-            cm_time_seconds(unsafe { sample_buffer.presentation_time_stamp() });
+        let host_clock = unsafe { CMClock::host_time_clock() };
+        let host_now_seconds = cm_time_seconds(unsafe { host_clock.time() });
+        let raw_sample_pts = unsafe { sample_buffer.presentation_time_stamp() };
+        let sample_pts_seconds = cm_time_seconds(raw_sample_pts);
+        let host_pts = match sync_clock {
+            Some(clock) => unsafe { CMSyncConvertTime(raw_sample_pts, clock, &host_clock) },
+            None => raw_sample_pts,
+        };
+        let host_pts_seconds = cm_time_seconds(host_pts);
         // Plan 258 S3: read once here so an armed BGRA frame skips the CPU
         // copy; the publish below checks again under the same lock as arming.
         let effect_armed = {
@@ -7797,6 +7903,27 @@ mod macos {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
+        let (captured_at, host_pts_lag) = super::resolve_camera_captured_at(
+            callback_started_at,
+            host_now_seconds,
+            host_pts_seconds,
+            guard.last_captured_at,
+        );
+        guard.last_captured_at = Some(captured_at);
+        if !guard.logged_host_pts_alignment {
+            guard.logged_host_pts_alignment = true;
+            match host_pts_lag {
+                Some(lag) => tracing::info!(
+                    initial_lag_ms = lag.as_millis() as u64,
+                    sync_clock_present = sync_clock.is_some(),
+                    "Native camera CMIO host-PTS alignment active"
+                ),
+                None => tracing::info!(
+                    sync_clock_present = sync_clock.is_some(),
+                    "Native camera CMIO host-PTS unavailable or outside host domain; using callback clock"
+                ),
+            }
+        }
         guard.frames_captured = guard.frames_captured.saturating_add(1);
         guard.capture_pixel_format = Some(pixel_format);
         guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -7827,7 +7954,7 @@ mod macos {
                 height,
                 pixels,
             };
-            let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, now);
+            let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, captured_at);
             drop(guard);
             if let Some(pending) = pending {
                 effect_stage::finish_cover(shared, pending);
@@ -7845,7 +7972,7 @@ mod macos {
             width,
             height,
             PreviewCameraPixelFormat::Bgra8,
-            now,
+            captured_at,
             bytes,
             None,
             source_pixel_buffer,
@@ -12603,5 +12730,74 @@ Error opening input file video=HP HD Camera."#;
                 .chunks_exact(4)
                 .all(|pixel| pixel == [10, 20, 30, 255])
         );
+    }
+
+    #[test]
+    fn resolve_camera_captured_at_backs_out_host_pts_lag() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        let (captured_at, lag) =
+            resolve_camera_captured_at(callback_at, Some(1000.024), Some(1000.000), None);
+        let lag = lag.expect("valid host PTS lag");
+        assert!(lag >= Duration::from_millis(23) && lag <= Duration::from_millis(25));
+        assert_eq!(callback_at.duration_since(captured_at), lag);
+    }
+
+    #[test]
+    fn resolve_camera_captured_at_clamps_extreme_host_spike_to_cap() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        let (captured_at, lag) =
+            resolve_camera_captured_at(callback_at, Some(500.420), Some(500.000), None);
+        assert_eq!(lag, Some(MAX_CAMERA_HOST_PTS_LAG));
+        assert_eq!(
+            callback_at.duration_since(captured_at),
+            MAX_CAMERA_HOST_PTS_LAG
+        );
+    }
+
+    #[test]
+    fn resolve_camera_captured_at_rejects_non_host_clock_domains_and_invalid_values() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        for (host_now, host_pts) in [
+            (None, Some(100.0)),
+            (Some(100.0), None),
+            (Some(f64::NAN), Some(100.0)),
+            (Some(100.0), Some(f64::INFINITY)),
+            // 0-based virtual camera PTS against host uptime: must not inject fake 250 ms lag.
+            (Some(432_000.0), Some(0.033)),
+            // Large negative skew outside host domain.
+            (Some(100.0), Some(110.0)),
+        ] {
+            let (captured_at, lag) =
+                resolve_camera_captured_at(callback_at, host_now, host_pts, None);
+            assert_eq!(lag, None, "host_now={host_now:?} host_pts={host_pts:?}");
+            assert_eq!(captured_at, callback_at);
+        }
+    }
+
+    #[test]
+    fn resolve_camera_captured_at_clamps_small_negative_skew_to_zero() {
+        let base = Instant::now();
+        let callback_at = base + Duration::from_secs(1);
+        let (captured_at, lag) =
+            resolve_camera_captured_at(callback_at, Some(100.000), Some(100.005), None);
+        assert_eq!(lag, Some(Duration::ZERO));
+        assert_eq!(captured_at, callback_at);
+    }
+
+    #[test]
+    fn resolve_camera_captured_at_preserves_monotonicity() {
+        let base = Instant::now();
+        let cb1 = base + Duration::from_secs(1);
+        let (cap1, _) = resolve_camera_captured_at(cb1, Some(100.010), Some(100.000), None);
+        // Frame 2 arrives 33 ms later but reports a 60 ms lag (candidate would be 17 ms earlier than cap1).
+        let cb2 = cb1 + Duration::from_millis(33);
+        let (cap2, lag2) =
+            resolve_camera_captured_at(cb2, Some(100.060), Some(100.000), Some(cap1));
+        assert!(lag2.is_some());
+        assert_eq!(cap2, cap1);
+        assert!(cap2 >= cap1);
     }
 }

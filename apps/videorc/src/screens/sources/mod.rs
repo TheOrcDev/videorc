@@ -390,13 +390,27 @@ fn more_button(
         .on_click(on_click)
 }
 
-fn fill_select(id: impl Into<gpui::ElementId>, picker: &PickerView, disabled: bool) -> Select {
+fn picker_accessibility_label(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Capture => page_copy::SCREEN_PICKER,
+        SourceKind::Camera => section_copy::CAMERA,
+        SourceKind::Microphone => audio_mixer::copy::MICROPHONE,
+    }
+}
+
+fn fill_select(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    picker: &PickerView,
+    disabled: bool,
+) -> Select {
     let selected = picker
         .items
         .iter()
         .find(|item| item.selected && item.heading.is_empty())
         .map(|item| item.value.clone());
     let mut select = Select::new(id)
+        .accessibility_label(label)
         .placeholder(if picker.placeholder {
             picker.label.clone()
         } else {
@@ -1170,11 +1184,13 @@ impl SourcesPanel {
     ) -> AnyElement {
         let entity = cx.entity();
         let mut block = div().flex().flex_col().min_w(px(0.)).gap(px(6.)).child(
-            fill_select(id, picker, disabled).on_change(move |value, _, cx| {
-                entity.update(cx, |panel, cx| {
-                    panel.select_device(kind, value.to_string(), cx);
-                });
-            }),
+            fill_select(id, picker_accessibility_label(kind), picker, disabled).on_change(
+                move |value, _, cx| {
+                    entity.update(cx, |panel, cx| {
+                        panel.select_device(kind, value.to_string(), cx);
+                    });
+                },
+            ),
         );
         if !picker.list_status.is_empty() {
             block = block.child(self.muted_line(t, picker.list_status.clone()));
@@ -1893,5 +1909,23 @@ impl Render for SourcesPanel {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_accessibility_labels_match_electron_device_pickers() {
+        assert_eq!(
+            picker_accessibility_label(SourceKind::Capture),
+            "Screen / window"
+        );
+        assert_eq!(picker_accessibility_label(SourceKind::Camera), "Camera");
+        assert_eq!(
+            picker_accessibility_label(SourceKind::Microphone),
+            "Microphone"
+        );
     }
 }

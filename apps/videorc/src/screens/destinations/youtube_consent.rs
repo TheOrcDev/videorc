@@ -20,13 +20,13 @@ use crate::screens::dialogs::after_open_change;
 use super::DestinationsPanel;
 
 impl DestinationsPanel {
-    pub(super) fn open_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.youtube_consent_accepted = false;
         self.youtube_consent.open(window, cx);
         cx.notify();
     }
 
-    pub(super) fn close_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.youtube_consent_accepted = false;
         if self.youtube_consent.is_open() {
             self.youtube_consent.close(window, cx);
@@ -58,7 +58,6 @@ impl DestinationsPanel {
             page_copy::YOUTUBE_CONSENT_TITLE,
         )
         .description(page_copy::YOUTUBE_CONSENT_DESCRIPTION)
-        .close_button(false)
         .on_open_change({
             let entity = entity.clone();
             move |open, _, window, cx| {

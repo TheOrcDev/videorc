@@ -57,17 +57,14 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use videorc_preview_ring::RingInfo;
 use videorc_protocol::PreviewSurfaceBacking;
 
-use crate::LayerRect;
+use crate::{ChildSurfaceMapping, LayerRect, SurfaceMappingAction};
 
 /// How long `attach` waits for the thread to connect and build the child.
 const ATTACH_WAIT: Duration = Duration::from_secs(5);
-/// Wayland: how long a frame waits for the compositor to release one of the
-/// presenter's own buffers before it is dropped (the ring's lease is never
-/// what waits for a release).
+/// Wayland/X11: how long a frame waits for the display server to release a
+/// ring slot if it was still busy (normally instant because `RingWriter`
+/// skips display-pinned slots).
 const RELEASE_WAIT: Duration = Duration::from_millis(250);
-/// Wayland: the presenter's own buffers: the one on screen, one the
-/// compositor may still hold, one to fill.
-const OWN_BUFFERS: usize = 3;
 /// The thread's idle poll: it wakes for a command, a server event, or this.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// X11: how long the drop lets the thread end by itself after its Quit
@@ -618,18 +615,6 @@ impl Mapped {
             .ok_or_else(|| "mmap gave a null mapping".to_string())
     }
 
-    /// `len` bytes at `offset`, when they are inside the mapping.
-    ///
-    /// # Safety
-    /// Nothing may write those bytes while the slice lives (a ring slot: the
-    /// reader holds its lease).
-    unsafe fn slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
-        let end = offset.checked_add(len)?;
-        // SAFETY: inside the mapping; the caller rules out writers.
-        (end <= self.len)
-            .then(|| unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(offset), len) })
-    }
-
     /// `len` bytes at `offset` of a mapping this process alone writes.
     fn slice_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
         let end = offset.checked_add(len)?;
@@ -637,30 +622,6 @@ impl Mapped {
         // self` keeps this the one slice.
         (end <= self.len)
             .then(|| unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(offset), len) })
-    }
-}
-
-impl Mapped {
-    /// Copies `len` bytes from `from` to `to` inside a mapping this process
-    /// alone writes; the two ranges must not overlap. False when either is
-    /// outside the mapping or they overlap.
-    fn copy_within(&mut self, from: usize, to: usize, len: usize) -> bool {
-        let (Some(from_end), Some(to_end)) = (from.checked_add(len), to.checked_add(len)) else {
-            return false;
-        };
-        if from_end > self.len || to_end > self.len || (from < to_end && to < from_end) {
-            return false;
-        }
-        // SAFETY: both ranges are inside the mapping and disjoint; only this
-        // thread writes it, and `&mut self` keeps this the one access.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.ptr.as_ptr().add(from),
-                self.ptr.as_ptr().add(to),
-                len,
-            );
-        }
-        true
     }
 }
 
@@ -728,20 +689,34 @@ mod wayland {
     use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use std::os::fd::AsFd;
+    use std::sync::Arc;
     use std::sync::mpsc::TryRecvError;
 
+    use videorc_preview_ring::RingSlotPins;
+
     use super::{
-        Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, OWN_BUFFERS, Placement, RELEASE_WAIT,
-        RingMapping, Stacking, own_memory, poll_readable, report,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Placement,
+        RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory, poll_readable,
+        report,
     };
     use crate::chrome::ChromeScene;
 
-    /// The dispatch state: which of the presenter's own buffers the
-    /// compositor has given back.
+    /// The dispatch state: which ring slots the compositor has given back
+    /// (zero-copy over the ring's memfd, pinned via [`RingSlotPins`] until
+    /// `wl_buffer.release`).
     struct State {
+        ring_generation: u64,
         released: Vec<bool>,
+        pins: Option<Arc<RingSlotPins>>,
         /// The chrome's own buffers, likewise.
         chrome_released: Vec<bool>,
+    }
+
+    /// A video buffer's ring generation and slot index so a late release from a
+    /// retired ring never unpins a slot in the new ring.
+    struct VideoBuffer {
+        generation: u64,
+        slot: usize,
     }
 
     /// A chrome buffer's index (its own user data, so its release never
@@ -819,19 +794,24 @@ mod wayland {
         }
     }
 
-    impl Dispatch<WlBuffer, usize> for State {
+    impl Dispatch<WlBuffer, VideoBuffer> for State {
         fn event(
             state: &mut Self,
             _: &WlBuffer,
             event: wl_buffer::Event,
-            index: &usize,
+            buffer: &VideoBuffer,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
             if let wl_buffer::Event::Release = event
-                && let Some(released) = state.released.get_mut(*index)
+                && state.ring_generation == buffer.generation
             {
-                *released = true;
+                if let Some(released) = state.released.get_mut(buffer.slot) {
+                    *released = true;
+                }
+                if let Some(pins) = state.pins.as_ref() {
+                    pins.unpin(buffer.slot as u32);
+                }
             }
         }
     }
@@ -846,14 +826,13 @@ mod wayland {
     delegate_noop!(State: ignore WpViewporter);
     delegate_noop!(State: ignore WpViewport);
 
-    /// One ring's frames: the ring itself, read-only (the leased slot is
-    /// copied out of it), and the presenter's own buffers of its frame size.
+    /// Zero-copy `wl_shm` pool mapped directly over the shared-memory ring's
+    /// memfd (one `WlBuffer` per ring slot, pinned via [`RingSlotPins`] until
+    /// `wl_buffer.release`).
     struct Pool {
         info: videorc_preview_ring::RingInfo,
-        ring: Mapped,
+        pins: Arc<RingSlotPins>,
         _ring_fd: std::os::fd::OwnedFd,
-        frames: Mapped,
-        _frames_fd: std::os::fd::OwnedFd,
         _pool: WlShmPool,
         buffers: Vec<WlBuffer>,
     }
@@ -877,7 +856,7 @@ mod wayland {
         viewport: WpViewport,
         pool: Option<Pool>,
         placement: Option<Placement>,
-        hidden: bool,
+        mapping: ChildSurfaceMapping,
         /// The own buffer last attached (it holds the last frame shown), so a
         /// show after a hide attaches it again.
         attached: Option<usize>,
@@ -936,7 +915,9 @@ mod wayland {
                 conn,
                 queue,
                 state: State {
+                    ring_generation: 0,
                     released: Vec::new(),
+                    pins: None,
                     chrome_released: Vec::new(),
                 },
                 shm,
@@ -945,7 +926,7 @@ mod wayland {
                 viewport,
                 pool: None,
                 placement: None,
-                hidden: false,
+                mapping: ChildSurfaceMapping::default(),
                 attached: None,
                 compositor,
                 subcompositor,
@@ -994,103 +975,100 @@ mod wayland {
         }
 
         fn set_ring(&mut self, ring: Option<RingMapping>) -> Result<(), String> {
+            self.state.pins = None;
             self.pool = None;
             self.attached = None;
             self.child.attach(None, 0, 0);
             self.child.commit();
             let Some(ring) = ring else {
+                self.state.ring_generation = 0;
+                self.state.released.clear();
                 return Ok(());
             };
             let info = ring.info;
-            let frame_bytes = info.frame_bytes();
-            let ring_map = Mapped::map(ring.fd.as_fd(), info.total_bytes as usize, false)
-                .map_err(|error| format!("mapping the ring: {error}"))?;
-            let frames_len = frame_bytes * OWN_BUFFERS;
-            let pool_len = i32::try_from(frames_len)
-                .map_err(|_| format!("{frames_len} bytes is too large for a wl_shm pool"))?;
-            let frames_fd = own_memory(frames_len)?;
-            let frames = Mapped::map(frames_fd.as_fd(), frames_len, true)
-                .map_err(|error| format!("mapping the subsurface's buffers: {error}"))?;
+            let pool_len = i32::try_from(info.total_bytes).map_err(|_| {
+                format!("{} bytes is too large for a wl_shm pool", info.total_bytes)
+            })?;
+            let pins = Arc::new(
+                RingSlotPins::map(ring.fd.as_fd(), info.slot_count)
+                    .map_err(|error| format!("mapping the ring's pin header: {error}"))?,
+            );
             let qh = self.queue.handle();
-            let pool = self.shm.create_pool(frames_fd.as_fd(), pool_len, &qh, ());
-            let buffers: Vec<WlBuffer> = (0..OWN_BUFFERS)
-                .map(|index| {
+            let pool = self.shm.create_pool(ring.fd.as_fd(), pool_len, &qh, ());
+            let buffers: Vec<WlBuffer> = (0..info.slot_count)
+                .map(|slot| {
                     pool.create_buffer(
-                        (index * frame_bytes) as i32,
+                        info.slot_start(slot) as i32,
                         info.width as i32,
                         info.height as i32,
                         info.stride as i32,
                         wl_shm::Format::Argb8888,
                         &qh,
-                        index,
+                        VideoBuffer {
+                            generation: info.generation,
+                            slot: slot as usize,
+                        },
                     )
                 })
                 .collect();
-            self.state.released = vec![true; OWN_BUFFERS];
+            self.state.ring_generation = info.generation;
+            self.state.released = vec![true; info.slot_count as usize];
+            self.state.pins = Some(pins.clone());
             self.pool = Some(Pool {
                 info,
-                ring: ring_map,
+                pins,
                 _ring_fd: ring.fd,
-                frames,
-                _frames_fd: frames_fd,
                 _pool: pool,
                 buffers,
             });
             Ok(())
         }
 
-        /// A buffer the compositor has released, preferring one that is not
-        /// on screen.
-        fn free_buffer(&self) -> Option<usize> {
-            let released = |index: &usize| self.state.released.get(*index).copied() == Some(true);
-            (0..OWN_BUFFERS)
-                .filter(released)
-                .find(|index| Some(*index) != self.attached)
-                .or_else(|| (0..OWN_BUFFERS).find(released))
-        }
-
-        /// Copies the leased `slot` into a released buffer of the
-        /// presenter's own; the buffer's index. Once this returns, the ring's
-        /// slot is not read again, so its lease may go.
-        fn fill(&mut self, slot: u32, bell: &Doorbell) -> Result<usize, String> {
-            let mut index = self.free_buffer();
-            if index.is_none() {
+        /// Waits for `slot` to be released by the compositor (normally already
+        /// true because `RingWriter` skips display-pinned slots) and pins it
+        /// directly in the ring before the reader's lease drops (zero copy).
+        fn pin_slot(&mut self, slot: u32, bell: &Doorbell) -> Result<usize, String> {
+            let slot_count = self
+                .pool
+                .as_ref()
+                .ok_or("no ring is mapped for the subsurface")?
+                .info
+                .slot_count;
+            if slot >= slot_count {
+                return Err(format!("slot {slot} is outside the ring"));
+            }
+            let index = slot as usize;
+            if self.state.released.get(index).copied() != Some(true) {
                 let deadline = Instant::now() + RELEASE_WAIT;
-                while index.is_none() && Instant::now() < deadline {
+                while self.state.released.get(index).copied() != Some(true)
+                    && Instant::now() < deadline
+                {
                     // A rung bell would wake the poll at once and spin; the
                     // commands it announces wait in the inbox for `run`.
                     bell.drain();
                     self.dispatch_for(bell, Duration::from_millis(5))?;
-                    index = self.free_buffer();
                 }
             }
-            let index = index.ok_or_else(|| {
-                format!(
-                    "the compositor still holds every buffer of the subsurface after {RELEASE_WAIT:?}"
-                )
-            })?;
-            let pool = self
-                .pool
-                .as_mut()
-                .ok_or("no ring is mapped for the subsurface")?;
-            if slot >= pool.info.slot_count {
-                return Err(format!("slot {slot} is outside the ring"));
+            if self.state.released.get(index).copied() != Some(true) {
+                return Err(format!(
+                    "the compositor still holds slot {slot} of the subsurface after {RELEASE_WAIT:?}"
+                ));
             }
-            let frame_bytes = pool.info.frame_bytes();
-            // SAFETY: the reader holds this slot's lease until the report,
-            // which is sent after this copy, so the writer leaves it alone.
-            let source = unsafe { pool.ring.slice(pool.info.slot_start(slot), frame_bytes) }
-                .ok_or_else(|| format!("slot {slot} is outside the mapped ring"))?;
-            let target = pool
-                .frames
-                .slice_mut(index * frame_bytes, frame_bytes)
-                .ok_or_else(|| format!("buffer {index} is outside the subsurface's memory"))?;
-            target.copy_from_slice(source);
+            if let Some(pool) = self.pool.as_ref() {
+                pool.pins.pin(slot);
+            }
             Ok(index)
         }
 
-        fn place(&mut self, placement: Placement) {
-            self.placement = Some(placement);
+        fn unmap_child(&mut self) {
+            self.attached = None;
+            self.child.attach(None, 0, 0);
+            self.viewport.set_destination(-1, -1);
+            self.child.commit();
+            let _ = self.queue.flush();
+        }
+
+        fn apply_visible_placement(&self, placement: Placement) {
             let rect = placement.rect;
             self.subsurface
                 .set_position(rect.x.round() as i32, rect.y.round() as i32);
@@ -1100,37 +1078,33 @@ mod wayland {
             );
             // The destination is the child's state and applies on its
             // commit; the position applies with the parent's next commit
-            // (Slint's redraw of the new layout).
+            // (the UI's redraw of the new layout).
             self.child.commit();
         }
 
-        /// Shows the last frame again after a hide. A buffer is attached
-        /// again only once its earlier `release` has been consumed: the one
-        /// that was on screen may still be the compositor's (the release of
-        /// the commit before the hide not yet read), and a stale release
-        /// arriving after a new attach would mark it free while that commit
-        /// still uses it. So a busy last buffer is copied into a released
-        /// one, and that one is attached.
-        fn reshow(&mut self, last: usize) -> bool {
-            if self.state.released.get(last).copied() == Some(true) {
-                return self.attach_buffer(last);
+        fn place(&mut self, placement: Placement) {
+            self.placement = Some(placement);
+            match self.mapping.set_rect(placement.rect) {
+                SurfaceMappingAction::Unmap => {
+                    self.unmap_child();
+                    self.chrome_hidden(true);
+                }
+                SurfaceMappingAction::Map => {
+                    self.apply_visible_placement(placement);
+                    self.chrome_hidden(false);
+                }
+                SurfaceMappingAction::None => {
+                    if self.mapping.can_present() {
+                        self.apply_visible_placement(placement);
+                    } else if placement.rect.is_non_empty() {
+                        // Store the updated subsurface position while hidden without
+                        // committing a positive viewport destination on an unmapped surface.
+                        let rect = placement.rect;
+                        self.subsurface
+                            .set_position(rect.x.round() as i32, rect.y.round() as i32);
+                    }
+                }
             }
-            // `free_buffer` only returns released buffers, so never `last`.
-            let Some(index) = self.free_buffer() else {
-                // All three are the compositor's: the next frame shows.
-                return false;
-            };
-            let Some(pool) = self.pool.as_mut() else {
-                return false;
-            };
-            let frame_bytes = pool.info.frame_bytes();
-            if !pool
-                .frames
-                .copy_within(last * frame_bytes, index * frame_bytes, frame_bytes)
-            {
-                return false;
-            }
-            self.attach_buffer(index)
         }
 
         fn attach_buffer(&mut self, index: usize) -> bool {
@@ -1176,17 +1150,28 @@ mod wayland {
                         }
                         Command::Place(placement) => self.place(placement),
                         Command::Hidden(hidden) => {
-                            if self.hidden != hidden {
-                                self.hidden = hidden;
-                                if hidden {
-                                    self.child.attach(None, 0, 0);
-                                    self.child.commit();
-                                } else if let Some(last) = self.attached {
-                                    // The last frame again, until the next
-                                    // one lands.
-                                    self.reshow(last);
+                            match self.mapping.set_hidden(hidden) {
+                                SurfaceMappingAction::Unmap => {
+                                    self.unmap_child();
+                                    self.chrome_hidden(true);
                                 }
-                                self.chrome_hidden(hidden);
+                                SurfaceMappingAction::Map => {
+                                    if let Some(placement) = self.placement {
+                                        self.apply_visible_placement(placement);
+                                    }
+                                    // When unhiding on zero-copy ring buffers, the
+                                    // previously attached ring slot may have been
+                                    // released and overwritten while hidden; the
+                                    // element kicks `cpu_frames` on show so the
+                                    // latest slot is freshly leased and pinned.
+                                    self.chrome_hidden(false);
+                                    let _ = self.queue.flush();
+                                }
+                                SurfaceMappingAction::None => {
+                                    if hidden {
+                                        self.chrome_hidden(true);
+                                    }
+                                }
                             }
                         }
                         Command::Chrome(scene) => self.set_chrome(scene),
@@ -1207,7 +1192,7 @@ mod wayland {
                                 ));
                                 continue;
                             }
-                            if self.hidden || self.placement.is_none() {
+                            if !self.mapping.can_present() {
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1218,7 +1203,25 @@ mod wayland {
                                 ));
                                 continue;
                             }
-                            let index = match self.fill(slot, bell) {
+                            let slot_index = slot as usize;
+                            if self.attached == Some(slot_index)
+                                && self.state.released.get(slot_index).copied() == Some(false)
+                            {
+                                // This exact pinned ring slot is already attached
+                                // and displayed on the subsurface (e.g. a Kick
+                                // while no newer frame was written); `RingWriter`
+                                // cannot overwrite it until `wl_buffer.release`.
+                                let _ = reply.send(report(
+                                    frame_id,
+                                    started_at,
+                                    Some(Instant::now()),
+                                    true,
+                                    false,
+                                    None,
+                                ));
+                                continue;
+                            }
+                            let index = match self.pin_slot(slot, bell) {
                                 Ok(index) => index,
                                 Err(error) => {
                                     let _ = reply.send(report(
@@ -1232,10 +1235,13 @@ mod wayland {
                                     continue;
                                 }
                             };
-                            // The ring's slot is copied: the report lets its
-                            // lease go. The buffer stays the compositor's
-                            // until its `release`.
+                            // The ring slot is now pinned in `AT_PINNED_SLOTS`:
+                            // the report lets the reader's lease go while the
+                            // slot stays protected until `wl_buffer.release`.
                             if !self.attach_buffer(index) {
+                                if let Some(pool) = self.pool.as_ref() {
+                                    pool.pins.unpin(slot);
+                                }
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1344,6 +1350,7 @@ mod wayland {
                 }
                 layer.attached = None;
                 layer.surface.attach(None, 0, 0);
+                layer.viewport.set_destination(-1, -1);
                 layer.surface.commit();
             } else {
                 if layer.pending.is_none() {
@@ -1357,7 +1364,7 @@ mod wayland {
         /// the video is hidden or both buffers are still the compositor's
         /// (the next loop tries again).
         fn flush_chrome(&mut self) {
-            if self.hidden {
+            if !self.mapping.can_present() {
                 return;
             }
             let qh = self.queue.handle();
@@ -1491,6 +1498,7 @@ mod x11 {
     use std::sync::mpsc::{Receiver, TryRecvError};
     use std::time::{Duration, Instant};
 
+    use videorc_preview_ring::RingSlotPins;
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::render::{self, ConnectionExt as _};
@@ -1500,17 +1508,15 @@ mod x11 {
     use x11rb::rust_connection::RustConnection;
 
     use super::{
-        Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, OWN_BUFFERS, Placement, RELEASE_WAIT,
-        RingMapping, SETUP_WAIT, own_memory, poll_readable, report, shutdown_socket,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, NativeHandles, Placement, RELEASE_WAIT,
+        RingMapping, SETUP_WAIT, SurfaceMappingAction, poll_readable, report, shutdown_socket,
     };
 
-    /// One ring's frames on the X side: the ring itself, read-only (the
-    /// leased slot is copied out of it), the presenter's own frames in a
-    /// segment the server maps, and the pixmap they are put into.
+    /// Zero-copy MIT-SHM segment attached directly to the shared-memory ring's
+    /// memfd; slots are pinned via [`RingSlotPins`] until `ShmCompletion`.
     struct Segment {
         info: videorc_preview_ring::RingInfo,
-        ring: Mapped,
-        frames: Mapped,
+        pins: RingSlotPins,
         segment: u32,
         pixmap: u32,
         picture: u32,
@@ -1528,8 +1534,7 @@ mod x11 {
         placement: Option<Placement>,
         /// The child's size in device pixels.
         child_size: (u32, u32),
-        hidden: bool,
-        mapped: bool,
+        mapping: ChildSurfaceMapping,
         /// Per own frame: the sequence number of the put the server may
         /// still be reading it for. Cleared by its `ShmCompletion` or by the
         /// X error that refused the put; only a clear frame is written.
@@ -1634,9 +1639,8 @@ mod x11 {
                 segment: None,
                 placement: None,
                 child_size: (1, 1),
-                hidden: false,
-                mapped: false,
-                busy: vec![None; OWN_BUFFERS],
+                mapping: ChildSurfaceMapping::default(),
+                busy: Vec::new(),
             })
         }
 
@@ -1683,22 +1687,30 @@ mod x11 {
             {
                 match event {
                     Event::ShmCompletion(done) => {
-                        // Which own frame the server has finished reading:
-                        // the put's offset in this ring's segment.
+                        // Which ring slot the server has finished reading:
+                        // the put's offset in the ring's shared segment.
                         if let Some(segment) = self.segment.as_ref()
                             && done.shmseg == segment.segment
+                            && u64::from(done.offset) >= segment.info.slot_offset
+                            && segment.info.slot_bytes > 0
                         {
-                            let index = done.offset as usize / segment.info.frame_bytes().max(1);
-                            if let Some(busy) = self.busy.get_mut(index) {
+                            let slot = ((u64::from(done.offset) - segment.info.slot_offset)
+                                / segment.info.slot_bytes)
+                                as usize;
+                            if let Some(busy) = self.busy.get_mut(slot) {
                                 *busy = None;
+                                segment.pins.unpin(slot as u32);
                             }
                         }
                     }
                     Event::Error(error) => {
-                        // A refused put reads nothing: its frame is free.
-                        for busy in &mut self.busy {
+                        // A refused put reads nothing: its slot is free.
+                        for (slot, busy) in self.busy.iter_mut().enumerate() {
                             if busy.is_some_and(|sequence| sequence as u16 == error.sequence) {
                                 *busy = None;
+                                if let Some(segment) = self.segment.as_ref() {
+                                    segment.pins.unpin(slot as u32);
+                                }
                             }
                         }
                         eprintln!(
@@ -1729,20 +1741,18 @@ mod x11 {
                 let _ = self.conn.free_pixmap(old.pixmap);
                 let _ = self.conn.shm_detach(old.segment);
             }
-            // The old segment's frames are never written again (the server
-            // unmaps its own mapping once it is done with them).
-            self.busy = vec![None; OWN_BUFFERS];
+            self.busy.clear();
             let Some(ring) = ring else {
                 let _ = self.conn.flush();
                 return Ok(());
             };
             let info = ring.info;
-            let ring_map = Mapped::map(ring.fd.as_fd(), info.total_bytes as usize, false)
-                .map_err(|error| format!("mapping the ring: {error}"))?;
-            let frames_len = info.frame_bytes() * OWN_BUFFERS;
-            let frames_fd = own_memory(frames_len)?;
-            let frames = Mapped::map(frames_fd.as_fd(), frames_len, true)
-                .map_err(|error| format!("mapping the child window's frames: {error}"))?;
+            let pins = RingSlotPins::map(ring.fd.as_fd(), info.slot_count)
+                .map_err(|error| format!("mapping the ring's pin header: {error}"))?;
+            let shm_fd = ring
+                .fd
+                .try_clone()
+                .map_err(|error| format!("cloning the ring fd for MIT-SHM: {error}"))?;
             let segment = self
                 .conn
                 .generate_id()
@@ -1751,7 +1761,7 @@ mod x11 {
                 &self.conn,
                 "shm_attach_fd (MIT-SHM 1.2 fd passing)",
                 move |conn| {
-                    conn.shm_attach_fd(segment, frames_fd, true)
+                    conn.shm_attach_fd(segment, shm_fd, true)
                         .map_err(|error| format!("sending: {error}"))?
                         .check()
                         .map_err(|error| error.to_string())
@@ -1785,10 +1795,10 @@ mod x11 {
             self.conn
                 .render_set_picture_filter(picture, b"bilinear", &[])
                 .map_err(|error| format!("set_picture_filter: {error}"))?;
+            self.busy = vec![None; info.slot_count as usize];
             self.segment = Some(Segment {
                 info,
-                ring: ring_map,
-                frames,
+                pins,
                 segment,
                 pixmap,
                 picture,
@@ -1831,6 +1841,18 @@ mod x11 {
 
         fn place(&mut self, placement: Placement) -> Result<(), String> {
             self.placement = Some(placement);
+            let action = self.mapping.set_rect(placement.rect);
+            if !placement.rect.is_non_empty() {
+                if action == SurfaceMappingAction::Unmap {
+                    self.conn
+                        .unmap_window(self.child)
+                        .map_err(|error| format!("unmap_window: {error}"))?;
+                    self.conn
+                        .flush()
+                        .map_err(|error| format!("flush: {error}"))?;
+                }
+                return Ok(());
+            }
             let scale = placement.scale.max(1.0);
             let rect = placement.rect;
             let (x, y) = (
@@ -1853,11 +1875,10 @@ mod x11 {
                 .map_err(|error| format!("configure_window: {error}"))?;
             self.child_size = (w, h);
             self.apply_transform()?;
-            if !self.hidden && !self.mapped {
+            if action == SurfaceMappingAction::Map {
                 self.conn
                     .map_window(self.child)
                     .map_err(|error| format!("map_window: {error}"))?;
-                self.mapped = true;
             }
             self.conn
                 .flush()
@@ -1865,58 +1886,50 @@ mod x11 {
             Ok(())
         }
 
-        /// Copies the leased `slot` into an own frame the server is not
-        /// reading; the frame's index. Once this returns, the ring's slot is
-        /// not read again, so its lease may go.
-        fn fill(&mut self, slot: u32, bell: &Doorbell) -> Result<usize, String> {
-            let free = |busy: &[Option<u64>]| busy.iter().position(Option::is_none);
-            let mut index = free(self.busy.as_slice());
-            if index.is_none() {
+        /// Waits for `slot` to be free on the X server (normally already free
+        /// because `RingWriter` skips display-pinned slots) and pins it
+        /// directly in the ring before the reader's lease drops (zero copy).
+        fn pin_slot(&mut self, slot: u32, bell: &Doorbell) -> Result<usize, String> {
+            let slot_count = self
+                .segment
+                .as_ref()
+                .ok_or("no ring is attached for the child window")?
+                .info
+                .slot_count;
+            if slot >= slot_count {
+                return Err(format!("slot {slot} is outside the ring"));
+            }
+            let index = slot as usize;
+            if self.busy.get(index).copied().flatten().is_some() {
                 let deadline = Instant::now() + RELEASE_WAIT;
-                while index.is_none() && Instant::now() < deadline {
+                while self.busy.get(index).copied().flatten().is_some() && Instant::now() < deadline
+                {
                     // A rung bell would wake the poll at once and spin; the
                     // commands it announces wait in the inbox for `run`.
                     bell.drain();
                     self.wait_for(bell, Duration::from_millis(5))?;
-                    index = free(self.busy.as_slice());
                 }
             }
-            let index = index.ok_or_else(|| {
-                format!("the X server is still reading every frame of the child window after {RELEASE_WAIT:?}")
-            })?;
-            let segment = self
-                .segment
-                .as_mut()
-                .ok_or("no ring is attached for the child window")?;
-            if slot >= segment.info.slot_count {
-                return Err(format!("slot {slot} is outside the ring"));
+            if self.busy.get(index).copied().flatten().is_some() {
+                return Err(format!(
+                    "the X server is still reading slot {slot} of the child window after {RELEASE_WAIT:?}"
+                ));
             }
-            let frame_bytes = segment.info.frame_bytes();
-            // SAFETY: the reader holds this slot's lease until the report,
-            // which is sent after this copy, so the writer leaves it alone.
-            let source = unsafe {
-                segment
-                    .ring
-                    .slice(segment.info.slot_start(slot), frame_bytes)
+            if let Some(segment) = self.segment.as_ref() {
+                segment.pins.pin(slot);
             }
-            .ok_or_else(|| format!("slot {slot} is outside the mapped ring"))?;
-            let target = segment
-                .frames
-                .slice_mut(index * frame_bytes, frame_bytes)
-                .ok_or_else(|| format!("frame {index} is outside the child window's memory"))?;
-            target.copy_from_slice(source);
             Ok(index)
         }
 
-        /// Puts own frame `index` into the pixmap; the put's sequence number.
-        fn put(&self, index: usize) -> Result<u64, String> {
+        /// Puts ring `slot` directly into the pixmap; the put's sequence number.
+        fn put(&self, slot: u32) -> Result<u64, String> {
             let segment = self
                 .segment
                 .as_ref()
                 .ok_or("no ring is attached for the child window")?;
             let info = segment.info;
-            let offset = u32::try_from(index * info.frame_bytes())
-                .map_err(|_| format!("frame {index} is past MIT-SHM's 32-bit offsets"))?;
+            let offset = u32::try_from(info.slot_start(slot))
+                .map_err(|_| format!("slot {slot} is past MIT-SHM's 32-bit offsets"))?;
             let cookie = self
                 .conn
                 .shm_put_image(
@@ -1938,7 +1951,7 @@ mod x11 {
                 )
                 .map_err(|error| format!("shm_put_image: {error}"))?;
             // Dropping the cookie sends a refusal to the event queue, where
-            // `drain_events` frees the frame by this number.
+            // `drain_events` frees the slot by this number.
             Ok(cookie.sequence_number())
         }
 
@@ -1990,27 +2003,31 @@ mod x11 {
                                 eprintln!("[preview] x11 presenter: {error}");
                             }
                         }
-                        Command::Hidden(hidden) => {
-                            if self.hidden != hidden {
-                                self.hidden = hidden;
-                                let outcome = if hidden {
-                                    self.mapped = false;
-                                    self.conn.unmap_window(self.child).map(|_| ())
-                                } else if self.placement.is_some() {
-                                    self.mapped = true;
-                                    self.conn.map_window(self.child).map(|_| ())
-                                } else {
-                                    Ok(())
-                                };
-                                if let Err(error) = outcome.and_then(|_| self.conn.flush()) {
+                        Command::Hidden(hidden) => match self.mapping.set_hidden(hidden) {
+                            SurfaceMappingAction::Unmap => {
+                                if let Err(error) = self
+                                    .conn
+                                    .unmap_window(self.child)
+                                    .map(|_| ())
+                                    .and_then(|_| self.conn.flush())
+                                {
                                     eprintln!("[preview] x11 presenter: {error}");
                                 }
-                                if !hidden {
-                                    let _ = self.composite();
-                                    let _ = self.conn.flush();
-                                }
                             }
-                        }
+                            SurfaceMappingAction::Map => {
+                                if let Err(error) = self
+                                    .conn
+                                    .map_window(self.child)
+                                    .map(|_| ())
+                                    .and_then(|_| self.conn.flush())
+                                {
+                                    eprintln!("[preview] x11 presenter: {error}");
+                                }
+                                let _ = self.composite();
+                                let _ = self.conn.flush();
+                            }
+                            SurfaceMappingAction::None => {}
+                        },
                         Command::Present {
                             slot,
                             frame_id,
@@ -2028,7 +2045,7 @@ mod x11 {
                                 ));
                                 continue;
                             }
-                            if self.hidden || self.placement.is_none() {
+                            if !self.mapping.can_present() {
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -2039,11 +2056,19 @@ mod x11 {
                                 ));
                                 continue;
                             }
-                            let shown = self.fill(slot, bell).and_then(|index| {
-                                // The ring's slot is copied: the report lets
-                                // its lease go. The own frame stays the
-                                // server's until its completion.
-                                let sequence = self.put(index)?;
+                            let shown = self.pin_slot(slot, bell).and_then(|index| {
+                                // The ring slot is pinned in `AT_PINNED_SLOTS`:
+                                // the report lets the reader's lease go while
+                                // the slot stays protected until `ShmCompletion`.
+                                let sequence = match self.put(slot) {
+                                    Ok(sequence) => sequence,
+                                    Err(error) => {
+                                        if let Some(segment) = self.segment.as_ref() {
+                                            segment.pins.unpin(slot);
+                                        }
+                                        return Err(error);
+                                    }
+                                };
                                 if let Some(busy) = self.busy.get_mut(index) {
                                     *busy = Some(sequence);
                                 }

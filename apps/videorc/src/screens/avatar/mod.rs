@@ -22,6 +22,8 @@ mod persona;
 pub(crate) mod pictures;
 pub(crate) mod preview;
 mod reactions;
+#[cfg(debug_assertions)]
+mod smoke_seed;
 mod status;
 mod test_dialog;
 
@@ -238,6 +240,8 @@ pub struct AvatarScreen {
     delete_handle: DialogHandle,
     delete_want_open: bool,
     delete_was_open: bool,
+    #[cfg(debug_assertions)]
+    smoke_avatar_seed: Option<videorc_app_core::studio::SmokeAvatarParitySeed>,
 }
 
 impl AvatarScreen {
@@ -251,7 +255,26 @@ impl AvatarScreen {
         let tab = Tab::from_id(UiLocal::in_dir(&user_data_dir).avatar_tab());
         let invitation_dismissed = studio.read_ui_settings(families::buddy_invitation_dismissed);
         let consented = studio.read_ui_settings(families::ai_consent);
-        let screen = Self {
+        #[cfg(debug_assertions)]
+        {
+            let mut seed_rx = studio.smoke_avatar_parity();
+            cx.spawn(async move |this, cx| {
+                while seed_rx.changed().await.is_ok() {
+                    let seed = seed_rx.borrow_and_update().clone();
+                    if this
+                        .update(cx, |screen, cx| screen.apply_smoke_avatar_seed(seed, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_avatar_parity_now();
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut screen = Self {
             studio,
             runtime,
             user_data_dir,
@@ -299,7 +322,13 @@ impl AvatarScreen {
             delete_handle: DialogHandle::new(false),
             delete_want_open: false,
             delete_was_open: false,
+            #[cfg(debug_assertions)]
+            smoke_avatar_seed: None,
         };
+        #[cfg(debug_assertions)]
+        if initial_smoke_seed.is_some() {
+            screen.apply_smoke_avatar_seed(initial_smoke_seed, cx);
+        }
         screen.refresh(cx);
         screen.watch(cx);
         screen
@@ -387,6 +416,10 @@ impl AvatarScreen {
     /// The persona, the cached library (no network) and the overlay's
     /// switches.
     fn refresh(&self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.smoke_avatar_seed.is_some() {
+            return;
+        }
         self.refresh_packs(cx);
         self.refresh_look(cx);
         // The settings land on their own: a slow read below (the web's

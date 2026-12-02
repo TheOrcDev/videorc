@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
+  LINUX_RECORD_LATENCY_BUDGETS,
   RECORD_LATENCY_BUDGETS,
   evaluateRecordLatencyBudget,
   nextCycleDelayMs,
@@ -99,7 +100,11 @@ describe('record latency budget', () => {
     // calibration document exists: budgets carry headroom over the observed
     // p95 recorded there, so a missing or renamed note means the numbers are
     // no longer traceable. Each platform's set names its own note.
-    for (const budgets of [RECORD_LATENCY_BUDGETS, WINDOWS_RECORD_LATENCY_BUDGETS]) {
+    for (const budgets of [
+      RECORD_LATENCY_BUDGETS,
+      WINDOWS_RECORD_LATENCY_BUDGETS,
+      LINUX_RECORD_LATENCY_BUDGETS
+    ]) {
       assert.equal(typeof budgets.calibratedFrom, 'string')
       const calibrationPath = join(process.cwd(), budgets.calibratedFrom)
       assert.ok(existsSync(calibrationPath), `${budgets.calibratedFrom} must exist`)
@@ -119,12 +124,25 @@ describe('record latency budget', () => {
     }
   })
 
-  it('enforces the Windows set on Windows and the macOS set elsewhere', () => {
-    // #1068: Windows starts pay the Media Foundation bridge bring-up, so it
-    // has its own calibration; Linux keeps the shared set until it has one.
+  it('enforces platform-calibrated budgets on Windows, Linux, and macOS', () => {
+    // #1068: Windows starts pay the Media Foundation bridge bring-up; Linux
+    // pays WAL FULL fsyncs on start and a 250-300 ms VAAPI flush on stop.
     assert.equal(recordLatencyBudgetsFor('win32'), WINDOWS_RECORD_LATENCY_BUDGETS)
+    assert.equal(recordLatencyBudgetsFor('linux'), LINUX_RECORD_LATENCY_BUDGETS)
     assert.equal(recordLatencyBudgetsFor('darwin'), RECORD_LATENCY_BUDGETS)
-    assert.equal(recordLatencyBudgetsFor('linux'), RECORD_LATENCY_BUDGETS)
+    // Cool ogre Linux measurements pass; a >= 1 s start or stop stall fails.
+    const linuxCool = summarizeRecordCycles([
+      { cold: true, clickToRecordingMs: 506, stopClickToIdleMs: 322, idleToFinalizedMs: 733 },
+      { cold: false, clickToRecordingMs: 405, stopClickToIdleMs: 331, idleToFinalizedMs: 738 }
+    ])
+    assert.deepEqual(evaluateRecordLatencyBudget(linuxCool, LINUX_RECORD_LATENCY_BUDGETS), {
+      pass: true,
+      failures: []
+    })
+    const linuxStall = {
+      warm: { clickToRecordingMs: { n: 4, p95: 1050 }, stopClickToIdleMs: { n: 4, p95: 953 } }
+    }
+    assert.equal(evaluateRecordLatencyBudget(linuxStall, LINUX_RECORD_LATENCY_BUDGETS).pass, false)
     // The Windows warm bound still fails the start #1068 was opened against.
     const issue1068Start = {
       warm: { clickToRecordingMs: { n: 4, p95: 2165 }, stopClickToIdleMs: { n: 4, p95: 255 } }

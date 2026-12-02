@@ -181,6 +181,55 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // screencapture). Compiled out of release builds: no handler, no name; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "notes-window-set-capture-protection",
+    // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
+    // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
+    // Debug-only parity seed for Global Dialogs (What's New, End livestream, ConfirmDialog, Root/Page error panels,
+    // Sidekick/YouTube consent, OBS import, AgentsWatcher notice). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "shell-dialogs-parity-seed",
+    // Debug-only parity seed for Scene Canvas / Freeform Stage & Resolve scene sources (layout-only mode and
+    // Resolve dialog states with background and failed apply). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "scene-stage-parity-seed",
+    // Debug-only parity seed for Studio Room sounds/audio routing and Scene/Studio Picker device states
+    // (Screen Recording alerts, Apps loading, empty states, window list). Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-room-picker-parity-seed",
+    // Debug-only parity seed for Studio Soundboard (P341-P346) and Stream Manager
+    // Sounds popover (P1023-P1025): inspects live board/voices or seeds loading,
+    // empty, disconnected, or playing-voice states. Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-soundboard-parity-seed",
+    // Debug-only parity seed for macOS OS integration (menu URL capture, live exit guard, dynamic Guests
+    // menu toggle, Dock reopen/close, global shortcut registration notices). Compiled out of release
+    // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-parity-seed",
+    // Debug-only parity seed for macOS OS integration part 2 (permissions/relaunch
+    // override, capture/cloud-room sleep guard override, synthetic camera extension
+    // phase report, window protection inspection, updater & watchdog notification
+    // capture/status override). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-2-parity-seed",
+    // Debug-only parity seed for Destinations -> Upcoming view (`P842`, `P844`,
+    // `P846`-`P859`: loading, error, refreshing, capabilities, event states,
+    // local recovery candidates, and Go Live destination target matching).
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "destinations-upcoming-parity-seed",
+    // Debug-only parity seed for Stream Manager cards, composer, tabs, Person
+    // card, and Co-host triage accessibility (`P952`-`P954`, `P971`-`P982`,
+    // `P990`-`P1006`, `P1259`, `P1261`, `P1262`, `P1268`). Compiled out of
+    // release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
     // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
     // what Electron's smokes seed with `eval-js` before a reload
     // (`smoke:buddy-act`).
@@ -347,6 +396,30 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // release builds and never in packaged apps.
     #[cfg(debug_assertions)]
     "studio-stream-manager-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Co-host pane states and
+    // intercepts Co-host/overlay/highlight/entitlements RPCs with zero cloud AI
+    // spend (`P1256`-`P1280`). Compiled out of release builds and never in
+    // packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    // Debug-only parity/smoke seam: seeds fake Library player/markers, Library
+    // Cloud recordings/markers/ISO/archive, and Output Cloud Clips states
+    // (`P1352`-`P1377`) locally without hitting cloud servers. Compiled out of
+    // release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Avatar onboarding (`P1077`-`P1093`)
+    // and Alive creator (`P1133`-`P1149`) states with zero cloud AI spend. Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
+    // Debug-only parity/smoke seam: seeds Scene inspector, Camera Background,
+    // Overlay inspector, and Banners/Images edge states (`P543`-`P615`). Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,

@@ -7,6 +7,7 @@ use gpui::{AnyElement, App, FontWeight, IntoElement, SharedString, Window, div, 
 use smallvec::SmallVec;
 
 use crate::balanced_text::BalancedText;
+use crate::label::static_text_with_id;
 use crate::theme::{Appearance, hsla, resolve};
 
 #[derive(IntoElement)]
@@ -74,13 +75,14 @@ impl RenderOnce for Empty {
             .items_center()
             .gap(px(4.0))
             .when_some(self.title, |header, title| {
+                let id = SharedString::from(format!("empty-title/{title}"));
                 header.child(
                     div()
                         .text_size(px(14.0))
                         .line_height(px(20.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground))
-                        .child(title),
+                        .child(static_text_with_id(id, title)),
                 )
             })
             .when_some(self.description, |header, description| {

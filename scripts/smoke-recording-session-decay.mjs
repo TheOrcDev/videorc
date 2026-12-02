@@ -32,7 +32,7 @@
 // in time) become the hard freshness gate.
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -67,6 +67,7 @@ const outputDirectory = resolve(
     process.env.VIDEORC_CAPTURE_DECAY_LONG_RECORDING_OUTPUT_DIR ??
     join(tmpdir(), `videorc-session-decay-${Date.now()}`)
 )
+mkdirSync(outputDirectory, { recursive: true })
 const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-session-decay-user-data-'))
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobePath = siblingFfprobePath(ffmpegPath) ?? 'ffprobe'

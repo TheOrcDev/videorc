@@ -4,9 +4,10 @@
 //! and fixture-tested; only the discovery entry points touch the file system.
 //! `.bak` twins are the corruption fallback.
 //!
-//! Admin only (`obs.discover`, `obs.read`, `obs.readStreamKey`): Electron main
-//! asks, then issues the recording folder's capability and imports image
-//! sources before the renderer sees the setup. The stream key never rides
+//! Admin only (`obs.discover`, `obs.read`, `obs.readStreamKey`): the backend
+//! reads OBS's config files and, when `prepareForRenderer` is set, remembers
+//! the recording folder, issues its capability and imports image sources into
+//! managed backgrounds before returning the setup. The stream key never rides
 //! `obs.read`; `obs.readStreamKey` hands it out once, at apply time.
 
 use std::collections::HashMap;
@@ -309,6 +310,44 @@ pub(crate) enum ObsSourceKind {
     Other,
 }
 
+/// Managed background copy imported by the backend during `obs.read` (plan 260 S1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObsManagedBackground {
+    pub id: String,
+    pub name: String,
+    pub asset_path: String,
+    pub thumbnail_path: String,
+    pub file_name: String,
+}
+
+impl ObsManagedBackground {
+    fn from_import(source_path: &str, imported: crate::thumbnails::BackgroundImport) -> Self {
+        let thumbnail_file = imported
+            .thumbnail_file_name
+            .as_deref()
+            .unwrap_or(&imported.asset_file_name);
+        Self {
+            id: imported.id,
+            name: background_asset_name_from_path(source_path),
+            asset_path: managed_background_asset_url(&imported.asset_file_name),
+            thumbnail_path: managed_background_asset_url(thumbnail_file),
+            file_name: path_file_name(source_path),
+        }
+    }
+}
+
+/// Authorized recording folder selection issued by the backend during `obs.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObsRecordingDirectory {
+    pub capability_id: String,
+    pub kind: crate::resource_authority::ResourceCapabilityKind,
+    pub display_name: String,
+    pub expires_in_ms: u64,
+    pub directory_handle_id: String,
+}
+
 /// One OBS input source, reduced to the kinds Videorc can reason about.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -321,9 +360,11 @@ pub(crate) struct ObsSource {
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub application_hint: Option<String>,
-    /// Main imports it and sends the renderer the managed copy instead.
+    /// Present for raw `obs.read`; cleared and replaced by `managed_background` when `prepare_for_renderer` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_background: Option<ObsManagedBackground>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +384,7 @@ impl ObsSource {
             device_name: None,
             application_hint: None,
             file_path: None,
+            managed_background: None,
             volume: None,
             muted: None,
             preset_width: None,
@@ -413,9 +455,11 @@ pub(crate) struct ObsSetup {
     #[serde(serialize_with = "serialize_js_number")]
     pub output_height: f64,
     pub fps: u32,
-    /// Main turns it into a capability and drops it before the renderer.
+    /// Present for raw `obs.read`; replaced by `recording_directory` when `prepare_for_renderer` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_directory: Option<ObsRecordingDirectory>,
     pub sources: Vec<ObsSource>,
     pub scenes: Vec<ObsScene>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -450,10 +494,12 @@ impl ObsDiscovery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ObsReadParams {
     pub collection: String,
     pub profile: String,
+    #[serde(default)]
+    pub prepare_for_renderer: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -870,6 +916,7 @@ pub(crate) fn read_obs_setup(
         output_height: size_or(video.get("OutputCY").or(video.get("BaseCY")), 1080.0),
         fps: parse_obs_fps(&video),
         recording_path,
+        recording_directory: None,
         sources: parsed.sources,
         scenes: parsed.scenes,
         global_mic_device_name: parsed.global_mic_device_name,
@@ -894,6 +941,97 @@ pub(crate) fn read_obs_stream_key(profile: &str, root: &Path) -> Option<String> 
     .key
 }
 
+fn path_file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+}
+
+fn background_asset_name_from_path(path: &str) -> String {
+    let base = path_file_name(path);
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base.as_str(),
+    };
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        "Background".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_supported_background_file(path: &str) -> bool {
+    let base = path_file_name(path);
+    let Some(dot) = base.rfind('.') else {
+        return false;
+    };
+    if dot == 0 {
+        return false;
+    }
+    matches!(
+        base[dot..].to_ascii_lowercase().as_str(),
+        ".png" | ".jpg" | ".jpeg" | ".webp"
+    )
+}
+
+fn managed_background_asset_url(file_name: &str) -> String {
+    let mut encoded = String::with_capacity(file_name.len());
+    for byte in file_name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("videorc-asset://background/{encoded}")
+}
+
+/// Prepare a parsed OBS setup for renderer consumption (plan 260 S1.5):
+/// strips raw filesystem paths, remembers and authorizes the recording folder,
+/// and imports supported image sources into managed background assets.
+pub(crate) async fn prepare_setup_for_renderer(
+    state: &crate::state::AppState,
+    setup: &mut ObsSetup,
+    background_dir_override: Option<&Path>,
+) {
+    if let Some(recording_path) = setup.recording_path.take()
+        && let Ok(handle) = state.database.remember_output_directory(&recording_path)
+        && let Ok(capability) = state.resource_authority.issue(
+            crate::resource_authority::IssueResourceCapabilityParams {
+                kind: crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+                path: recording_path,
+                ttl_ms: None,
+                use_count: None,
+            },
+        )
+    {
+        setup.recording_directory = Some(ObsRecordingDirectory {
+            capability_id: capability.capability_id,
+            kind: capability.kind,
+            display_name: handle.display_name,
+            expires_in_ms: capability.expires_in_ms,
+            directory_handle_id: handle.directory_handle_id,
+        });
+    }
+
+    for source in &mut setup.sources {
+        let Some(source_path) = source.file_path.take() else {
+            continue;
+        };
+        if source.kind != ObsSourceKind::Image
+            || !is_supported_background_file(&source_path)
+            || !Path::new(&source_path).is_file()
+        {
+            continue;
+        }
+        if let Ok(imported) =
+            crate::import_background_into_dir(state, &source_path, background_dir_override).await
+        {
+            source.managed_background =
+                Some(ObsManagedBackground::from_import(&source_path, imported));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The RPCs, off the async workers
 // ---------------------------------------------------------------------------
@@ -904,12 +1042,20 @@ pub(crate) async fn discover_for_rpc() -> ObsDiscovery {
         .unwrap_or_else(|_| ObsDiscovery::unavailable())
 }
 
-pub(crate) async fn read_setup_for_rpc(params: ObsReadParams) -> Result<Option<ObsSetup>, String> {
-    tokio::task::spawn_blocking(move || {
+pub(crate) async fn read_setup_for_rpc(
+    state: &crate::state::AppState,
+    params: ObsReadParams,
+) -> Result<Option<ObsSetup>, String> {
+    let prepare = params.prepare_for_renderer;
+    let mut setup = tokio::task::spawn_blocking(move || {
         read_obs_setup(&params.collection, &params.profile, &process_obs_root())
     })
     .await
-    .map_err(|error| format!("The OBS read stopped: {error}"))?
+    .map_err(|error| format!("The OBS read stopped: {error}"))??;
+    if prepare && let Some(ref mut setup) = setup {
+        prepare_setup_for_renderer(state, setup, None).await;
+    }
+    Ok(setup)
 }
 
 pub(crate) async fn read_stream_key_for_rpc(params: ObsReadStreamKeyParams) -> Option<String> {

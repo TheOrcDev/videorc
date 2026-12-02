@@ -261,7 +261,7 @@ const FILTERED_EMPTY_SEED = {
 const openStreamManager = (bounds, seed) => [
   { cmd: ['studio-stream-manager-parity-seed', seed], wait: 300 },
   { cmd: ['comments-window-open'], wait: 800 },
-  { cmd: ['comments-window-set-bounds', bounds], wait: 600 }
+  { cmd: ['comments-window-set-bounds', bounds], optional: true, wait: 600 }
 ]
 
 const closeStreamManager = [RESET_HIDDEN, RESET_ANCHOR, CLEAR_SEED, CLOSE_SM]

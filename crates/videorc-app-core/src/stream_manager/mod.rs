@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod buddy;
+pub mod cards;
 pub mod completions;
 pub mod copy;
 pub mod dashboard;
