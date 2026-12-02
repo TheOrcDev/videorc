@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { BrowserWindow } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // updater.ts against a mocked electron-updater (#2596 review, B5): what a packaged
@@ -305,18 +306,26 @@ describe('the bridge and HTML banners (plan 260 D17, R3)', () => {
     })
   })
 
-  it('a GPUI app downloaded before an HTML banner was added never installs', async () => {
+  it('hides and restores install when an HTML banner is added and removed after download', async () => {
     const updater = await launch({ marker: true, banners: [] })
+    const { sendElectronEvent } = await import('./secure-ipc')
     const acquire = vi.fn()
+    const webContents = { isDestroyed: () => false }
     updater.registerUpdaterIpc(
-      () => null,
+      () => ({ webContents }) as BrowserWindow,
       () => false,
       acquire
     )
+    const getStatus = await ipcHandler('updates:get-status')
+    const downloaded = { phase: 'downloaded', version: '0.40.1' }
+    const held = { phase: 'bridge-held', reason: 'html-banner' }
     updaterEvent('update-downloaded')({ version: '0.40.1' })
+    expect(await getStatus()).toEqual(downloaded)
     expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(true)
 
     updater.setBridgeBanners([HTML_BANNER])
+    expect(await getStatus()).toEqual(held)
+    expect(sendElectronEvent).toHaveBeenLastCalledWith(webContents, 'app:update-status', held)
     expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(false)
     const install = await ipcHandler('updates:install')
     await install()
@@ -325,7 +334,24 @@ describe('the bridge and HTML banners (plan 260 D17, R3)', () => {
 
     // Deleted again: it installs at the next quit as before.
     updater.setBridgeBanners([])
+    expect(await getStatus()).toEqual(downloaded)
+    expect(sendElectronEvent).toHaveBeenLastCalledWith(webContents, 'app:update-status', downloaded)
     expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(true)
+  })
+
+  it('finishes a GPUI download on hold if the banner list becomes unknown mid-download', async () => {
+    const updater = await launch({ marker: true, banners: [] })
+    updaterEvent('download-progress')({ percent: 50 })
+    updater.setBridgeBanners(null)
+    updaterEvent('update-downloaded')({ version: '0.40.1' })
+    expect(updater.updaterDiagnostics().status).toEqual({
+      phase: 'bridge-held',
+      reason: 'banners-unknown'
+    })
+    expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(false)
+
+    updater.setBridgeBanners([IMAGE_BANNER])
+    expect(updater.updaterDiagnostics().status).toEqual({ phase: 'downloaded', version: '0.40.1' })
   })
 
   it('a rehearsal held after the hand-over skips the check, never asking videorc.com', async () => {

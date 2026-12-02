@@ -83,10 +83,9 @@ let bridgeFeed: BridgeFeedSelection | null = null
 let bridgeHold: BridgeBannerHold = 'unknown'
 // Whether autoUpdater currently points at the GPUI app's feed.
 let bridgeFeedApplied = false
-// Whether the update on disk came from the GPUI app's feed: it never installs
-// while the install is held (an HTML banner added after the download).
 let checkingGpuiFeed = false
-let downloadedFromGpuiFeed = false
+// Keep the staged GPUI version so it can become installable again when the hold lifts.
+let downloadedGpuiVersion: string | null = null
 // The background check, so the hand-over can start as soon as the hold lifts,
 // and whether that recheck waits for a check still running (the launch check,
 // held, may still be asking Electron's feed when the banner list arrives).
@@ -144,11 +143,19 @@ function feedUrls(): Record<UpdateFeedRoute, string> {
 
 // A downloaded GPUI app never installs while the install is held.
 function gpuiInstallHeld(): boolean {
-  return downloadedFromGpuiFeed && bridgeHold !== 'free'
+  return downloadedGpuiVersion !== null && bridgeHold !== 'free'
 }
 
 function syncInstallOnQuit(): void {
   autoUpdater.autoInstallOnAppQuit = !gpuiInstallHeld()
+}
+
+function setDownloadedStatus(version: string): void {
+  setStatus(
+    gpuiInstallHeld()
+      ? { phase: 'bridge-held', reason: bridgeHold === 'held' ? 'html-banner' : 'banners-unknown' }
+      : updateStatusFromEvent({ type: 'downloaded', version })
+  )
 }
 
 // At the start of every check on the bridge build: point autoUpdater at the GPUI
@@ -210,6 +217,10 @@ export function setBridgeBanners(banners: readonly { kind?: string }[] | null): 
         ? "bridge build: this install has an HTML banner, so it stays on Electron's feed"
         : 'bridge build: the banner list is not known'
   )
+  if (downloadedGpuiVersion !== null) {
+    setDownloadedStatus(downloadedGpuiVersion)
+    return
+  }
   // The launch check ran held (the backend connects after it): check again now,
   // or as soon as the check still running settles.
   if (next === 'free' && was !== 'free' && runBackgroundCheck) {
@@ -515,9 +526,13 @@ function attachUpdaterListeners(): void {
     setStatus(updateStatusFromEvent({ type: 'progress', percent: progress.percent }))
   })
   autoUpdater.on('update-downloaded', (info: UpdateInfo) => {
-    downloadedFromGpuiFeed = checkingGpuiFeed
+    downloadedGpuiVersion = checkingGpuiFeed ? info.version : null
     syncInstallOnQuit()
-    setStatus(updateStatusFromEvent({ type: 'downloaded', version: info.version }))
+    setDownloadedStatus(info.version)
+    if (gpuiInstallHeld()) {
+      updaterLog.info(`${info.version} downloaded; installation is on hold.`)
+      return
+    }
     updaterLog.info(`${info.version} downloaded; ready to install.`)
     // Non-blocking heads-up for the background flow (the user may not be in
     // Settings). Accurate for the manual flow too — they can restart now or it
