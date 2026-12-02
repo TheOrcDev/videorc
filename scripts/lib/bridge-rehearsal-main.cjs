@@ -4,7 +4,9 @@
 // "electron", so `app.isPackaged` is true, with the real updater.ts bundled next
 // to it as updater.cjs. No window, no backend: it starts the updater the way the
 // app does, waits for the check to settle, writes what it saw to verdict.json
-// and quits.
+// and quits. With no backend it reports the scenario's banner list itself
+// (REHEARSAL_BANNERS), as the app's main does once the backend sends it: the
+// bridge holds its hand-over until it knows (plan 260 D17, R3).
 const { app } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -24,7 +26,8 @@ const SETTLED = new Set(['downloaded', 'not-available', 'error', 'unsupported'])
 app.on('window-all-closed', () => {})
 
 app.whenReady().then(async () => {
-  const { initAutoUpdater, updaterDiagnostics } = require('./updater.cjs')
+  const { initAutoUpdater, setBridgeBanners, updaterDiagnostics } = require('./updater.cjs')
+  setBridgeBanners(JSON.parse(process.env.REHEARSAL_BANNERS || '[]'))
   initAutoUpdater({ log: note })
   const deadline = Date.now() + Number(process.env.REHEARSAL_WAIT_MS || 120000)
   let settledAt = null

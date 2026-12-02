@@ -59,6 +59,15 @@ export function updateRowView(status: UpdateStatus, captureActive: boolean): Upd
           disabledReason: captureActive ? UPDATE_INSTALL_BLOCKED : null
         }
       }
+    case 'bridge-held':
+      return {
+        kind: 'row',
+        description:
+          status.reason === 'html-banner'
+            ? 'The switch to the new Videorc app is on hold because you use an HTML banner.'
+            : 'Videorc is waiting to check your banners before switching to the new app.',
+        control: null
+      }
     case 'not-available':
       return {
         kind: 'row',

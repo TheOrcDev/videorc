@@ -110,6 +110,7 @@ export function shouldBackgroundRecheck(status: UpdateStatus): boolean {
     case 'checking':
     case 'downloading':
     case 'downloaded':
+    case 'bridge-held':
       return false
     case 'unsupported':
       return (

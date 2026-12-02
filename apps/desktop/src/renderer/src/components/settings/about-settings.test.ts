@@ -83,6 +83,22 @@ describe('AboutSettings', () => {
     expect(container.textContent).toContain('installs the next time you quit Videorc')
   })
 
+  it('replaces Restart & install with the HTML banner explanation until the hold lifts', async () => {
+    const downloaded = { phase: 'downloaded', version: '0.9.141' } as const
+    mocked.status = downloaded
+    await render()
+    expect(button('Restart & install 0.9.141')?.disabled).toBe(false)
+
+    mocked.status = { phase: 'bridge-held', reason: 'html-banner' }
+    await render()
+    expect(container.textContent).toContain('you use an HTML banner')
+    expect(button('Restart & install 0.9.141')).toBeUndefined()
+
+    mocked.status = downloaded
+    await render()
+    expect(button('Restart & install 0.9.141')?.disabled).toBe(false)
+  })
+
   // Plan 174 S3.18 (I-1, D9): the support bundle lives on Health; About
   // links to it instead of keeping a second export button.
   it('sends the support bundle to its one home on Health', async () => {

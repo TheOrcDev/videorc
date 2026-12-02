@@ -120,6 +120,29 @@ export function bridgeFeedSelection(options: {
 }
 
 /**
+ * Whether the bridge build may hand this install over (plan 260 D17, the
+ * owner's R3): an install that has an HTML banner stays on Electron's feed until
+ * the GPUI app can draw HTML banners (the page host), so nobody loses a banner
+ * they use with no way back but a manual download.
+ *
+ * - `unknown`: main hasn't read the banner list yet (the backend isn't
+ *   connected). Held, so a launch check never hands over on a guess.
+ * - `held`: at least one HTML banner (`kind: 'html'`; an image banner has no
+ *   `kind`).
+ * - `free`: the list is read and has no HTML banner.
+ */
+export type BridgeBannerHold = 'unknown' | 'held' | 'free'
+
+export function bridgeBannerHold(
+  banners: readonly { kind?: string }[] | null | undefined
+): BridgeBannerHold {
+  if (!banners) {
+    return 'unknown'
+  }
+  return banners.some((banner) => banner.kind === 'html') ? 'held' : 'free'
+}
+
+/**
  * The feed a check reads and whether it is pinned in code (so no
  * `app-update.yml` is needed). `updater.ts` asks this for every check.
  *
@@ -129,10 +152,12 @@ export function bridgeFeedSelection(options: {
  */
 export function updaterFeed(
   bridge: BridgeFeedSelection | null,
-  pilotFeedActive: boolean
+  pilotFeedActive: boolean,
+  hold: BridgeBannerHold = 'free'
 ): { urls: Record<UpdateFeedRoute, string>; pinned: boolean } {
   return {
-    urls: bridge?.urls ?? UPDATE_FEED_URLS,
+    // A held bridge build reads Electron's feed, like any other Electron build.
+    urls: bridge && hold === 'free' ? bridge.urls : UPDATE_FEED_URLS,
     pinned: pilotFeedActive || bridge !== null
   }
 }
