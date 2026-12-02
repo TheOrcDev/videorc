@@ -1048,7 +1048,7 @@ until the runtime, visual and accessibility checks above can run.
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
 | P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [ ] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [ ] |
-| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [x] | [ ] | [ ] |
+| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [ ] | [ ] | [ ] |
 | P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [ ] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
@@ -1225,7 +1225,7 @@ until the runtime, visual and accessibility checks above can run.
 | P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [ ] | [x] |
 | P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [ ] | [x] |
 | P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [ ] | [x] |
-| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [x] | [ ] | [ ] |
+| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [ ] | [ ] | [ ] |
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [ ] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [ ] |

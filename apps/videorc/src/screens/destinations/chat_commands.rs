@@ -158,23 +158,37 @@ impl DestinationsPanel {
             .last(true);
 
         if store.load_failed {
+            let studio = self.studio.clone();
+            let runtime = self.runtime.clone();
             section = section.child(
                 div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.destructive))
-                    .child("Couldn't load chat commands."),
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(FieldError::new("Couldn't read your chat commands."))
+                    .child(
+                        Button::new("chat-commands-retry")
+                            .label("Try again")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(move |_, _, _| {
+                                let studio = studio.clone();
+                                runtime.spawn(async move { studio.reload_chat_commands().await });
+                            }),
+                    ),
             );
         }
 
         let Some(state) = store.state.as_ref() else {
-            return section
-                .child(
+            if !store.load_failed {
+                section = section.child(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
                         .child("Loading chat commands…"),
-                )
-                .into_any_element();
+                );
+            }
+            return section.into_any_element();
         };
 
         section = section.child(
