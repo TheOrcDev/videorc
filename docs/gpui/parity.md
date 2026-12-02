@@ -317,7 +317,7 @@ until the runtime, visual and accessibility checks above can run.
 | P153 | Disabled-reason tooltips | Hover/focus tells why Record or Go Live is off | `renderer/components/studio/session-panel.tsx:167` | [x] | [ ] | [x] |
 | P154 | Stop note "Your recording stops too." | Explains End livestream also stops recording | `renderer/components/studio/session-panel.tsx:200` | [x] | [ ] | [x] |
 | P155 | Blocked reason line + jump link | One line why start is blocked, link to fix page | `renderer/components/studio/session-panel.tsx:233` | [x] | [ ] | [x] |
-| P156 | Alert "Stopping is taking longer than expected" | Explains Force stop when stop overruns | `renderer/components/studio/session-panel.tsx:210` | [x] | [ ] | [ ] |
+| P156 | Alert "Stopping is taking longer than expected" | Explains Force stop when stop overruns | `renderer/components/studio/session-panel.tsx:210` | [x] | [ ] | [x] |
 | P157 | "End livestream?" dialog (shell) | Confirms ending livestream; "Keep streaming"/hand-off options | `renderer/components/end-livestream-dialog.tsx:81` | [x] | [ ] | [x] |
 | P158 | Go Live confirmation dialog (shell) | Opened by Go Live; ⌘Enter confirms | `renderer/lib/shortcuts.ts:64` | [x] | [ ] | [x] |
 
@@ -400,15 +400,15 @@ until the runtime, visual and accessibility checks above can run.
 | P206 | Takeover hold hint | Why takeover is silencing the mic | `renderer/components/studio/audio-section.tsx:408` | [x] | [ ] | [ ] |
 | P207 | Microphone "Gain" fader | −24…+24 dB, detent 0; readout resets "Reset to 0 dB" | `renderer/components/audio/gain-faders.tsx:42` | [x] | [ ] | [x] |
 | P208 | Session level unavailable line | Says bus sends no level | `renderer/components/studio/audio-section.tsx:416` | [x] | [ ] | [ ] |
-| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* | `renderer/components/studio/audio-section.tsx:490` | [x] | [ ] | [ ] |
-| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [ ] | [ ] |
+| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* | `renderer/components/studio/audio-section.tsx:490` | [x] | [ ] | [x] |
+| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [ ] | [x] |
 | P211 | System audio status chip | On/Off/joining state words *(as above)* | `renderer/components/studio/audio-section.tsx:505` | [x] | [ ] | [ ] |
 | P212 | System audio meter | Level while recording/live/Clips bus runs *(as above)* | `renderer/components/studio/audio-section.tsx:511` | [x] | [ ] | [ ] |
 | P213 | Clips-off idle line | Says level shows only with Clips/session *(as above)* | `renderer/components/studio/audio-section.tsx:220` | [x] | [ ] | [ ] |
-| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [ ] |
+| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [x] |
 | P215 | Alert "System audio needs Screen Recording permission." + "Open Permissions" | Permission missing; opens Settings → Permissions *(macOS (permission))* | `renderer/components/studio/audio-section.tsx:464` | [x] | n/a | n/a |
 | P216 | Issue alert + "Open Permissions" (unavailable) | System audio unavailable fix *(macOS only)* | `renderer/components/studio/audio-section.tsx:470` | [x] | n/a | n/a |
-| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [ ] | [ ] |
+| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [ ] | [x] |
 | P218 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/studio/audio-section.tsx:240` | [x] | [ ] | [ ] |
 | P219 | "Open Audio" focus target | Notifications land on mic picker | `renderer/components/studio/audio-section.tsx:82` | [x] | [ ] | [x] |
 
@@ -657,7 +657,7 @@ until the runtime, visual and accessibility checks above can run.
 | P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* | `renderer/lib/source-permissions.ts:63` | [x] | [ ] | [ ] |
 | P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [ ] | [ ] |
 | P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [ ] | [ ] |
-| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [ ] |
+| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [x] |
 
 ### Video column (video-sources.tsx)
 
@@ -703,12 +703,12 @@ until the runtime, visual and accessibility checks above can run.
 | P439 | More: "Keep microphone ready" switch | Warm mic while Studio visible *(macOS only (CoreAudio ids, :269))* | `renderer/components/sources/sources-audio-mixer.tsx:493` | [x] | n/a | n/a |
 | P440 | More: "Calibrate" (Stimulus, "Import JSON…", "Apply") | A/V sync measurement import *(dev builds only (:256))* | `renderer/components/sources/sources-audio-mixer.tsx:624` | dev | dev | dev |
 | P441 | "System audio" row | "Everything your Mac/PC plays, except Videorc." *(macOS; hidden Linux/older Windows (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* | `renderer/components/sources/sources-audio-mixer.tsx:813` | [x] | [ ] | [ ] |
-| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [ ] | [ ] |
+| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [ ] | [x] |
 | P443 | System audio meter / idle line | Level while bus runs *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:816` | [x] | [ ] | [ ] |
-| P444 | System audio "Gain" fader | Gain with reset *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [ ] |
+| P444 | System audio "Gain" fader | Gain with reset *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [x] |
 | P445 | Issue alert + "Open Permissions" | Unavailable: opens Settings → Permissions *(macOS only)* | `renderer/components/sources/sources-audio-mixer.tsx:748` | [x] | n/a | n/a |
-| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [ ] | [ ] |
-| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [ ] | [ ] |
+| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [ ] | [x] |
+| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [ ] | [x] |
 | P448 | More: tips list | Tab capture, headphones; volume note *(volume bullet macOS only (:801))* | `renderer/components/sources/sources-audio-mixer.tsx:795` | [x] | [ ] | [ ] |
 | P449 | "Sounds" row meter / "Level shows while recording or live." | Soundboard mix level | `renderer/components/sources/sources-audio-mixer.tsx:919` | [x] | [ ] | [x] |
 | P450 | "Level" fader ("Sounds level") | Trims all sounds; saves on release | `renderer/components/sources/sources-audio-mixer.tsx:928` | [x] | [ ] | [x] |
@@ -1517,7 +1517,7 @@ until the runtime, visual and accessibility checks above can run.
 | P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [ ] | [x] |
 | P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [ ] |
 | P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [ ] | [x] |
-| P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [ ] |
+| P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [x] |
 | P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [ ] | [x] |
 | P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [ ] | [x] |
 | P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [ ] | [x] |
@@ -1691,7 +1691,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [ ] | [x] |
 | P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [ ] | [x] |
 | P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [ ] | [x] |
-| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [ ] |
+| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [x] |
 | P1122 | "Create" | Opens the Alive creator | `renderer/components/buddy-avatar-section.tsx:441` | [x] | [ ] | [x] |
 | P1123 | "Import moves…" | Imports a page-pet folder | `renderer/components/buddy-avatar-section.tsx:453` | [x] | [ ] | [x] |
 | P1124 | "Remove" + confirm "Remove {pack}?" ("Keep it" / "Remove") | Deletes the worn move pack | `renderer/components/buddy-avatar-section.tsx:524` | [x] | [ ] | [x] |
@@ -1946,7 +1946,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1313 | "{name} key" select (None, 1–9) | Assigns a pad hotkey | `renderer/components/sounds-section.tsx:314` | [x] | [ ] | [x] |
 | P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [ ] | [x] |
 | P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [ ] | [x] |
-| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [ ] |
+| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [x] |
 | P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [x] |
 | P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [x] |
 
