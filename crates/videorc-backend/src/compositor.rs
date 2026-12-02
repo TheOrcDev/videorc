@@ -25465,7 +25465,7 @@ mod tests {
                 source_pixel_buffer: None,
                 source_d3d11_texture: None,
                 recycle_pool: None,
-                captured_at: Instant::now(),
+                captured_at: sustained_camera_fixture_time(),
             });
         let screen_frame =
             crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
@@ -25595,7 +25595,7 @@ mod tests {
                 source_pixel_buffer: None,
                 source_d3d11_texture: None,
                 recycle_pool: None,
-                captured_at: Instant::now(),
+                captured_at: sustained_camera_fixture_time(),
             });
         let screen_frame = edge_marked_screen_frame();
         let mut bytes = vec![0; raw_yuv420p_len(90, 160)];
