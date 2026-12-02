@@ -30,8 +30,98 @@ import { connectBackend, request } from './smoke-recording-session.mjs'
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 180000)
 const presentBudgetMs = Number(process.env.VIDEORC_GPUI_PREVIEW_BUDGET_MS ?? 20000)
+const DEFAULT_SAMPLE_MS = 1000
+const ENDURANCE_POLL_INTERVAL_MS = 10000
 const near = (a, b, limit = 1) =>
   typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) <= limit
+
+/**
+ * Resolves the docked sample window from `VIDEORC_PREVIEW_SURFACE_SAMPLE_MS`.
+ * `smoke:preview-endurance` passes 600000 (10 minutes); `smoke:preview-surface`
+ * leaves it unset and keeps the fast 1000 ms check.
+ */
+export function resolveDockedSampleMs(raw = process.env.VIDEORC_PREVIEW_SURFACE_SAMPLE_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SAMPLE_MS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid VIDEORC_PREVIEW_SURFACE_SAMPLE_MS: ${raw}`)
+  }
+  return Math.max(DEFAULT_SAMPLE_MS, Math.round(parsed))
+}
+
+/**
+ * Samples preview presentation across `durationMs` in bounded intervals so an
+ * endurance run proves continuous liveness rather than a single 1 s check.
+ */
+export async function sampleSustainedPresentation({
+  where,
+  durationMs,
+  pollIntervalMs = ENDURANCE_POLL_INTERVAL_MS,
+  readSurface,
+  readBackendStatus,
+  wait = sleep,
+  now = () => Date.now(),
+  onProgress
+}) {
+  const startedAt = now()
+  const deadline = startedAt + durationMs
+  const initial = await readBackendStatus()
+  if (initial?.state !== 'live') {
+    throw new Error(`${where}: the backend's surface is ${initial?.state}`)
+  }
+  const firstFrameId = initial?.presentedFrameId ?? 0
+  let previousFrameId = firstFrameId
+  let lastStatus = initial
+  let lastSurface = null
+  let intervals = 0
+  let lastLogAt = startedAt
+
+  while (true) {
+    const remaining = deadline - now()
+    if (remaining <= 0 && intervals > 0) break
+    const stepMs = Math.max(1, Math.min(pollIntervalMs, Math.max(remaining, 1)))
+    await wait(stepMs)
+    intervals += 1
+    const surface = await readSurface()
+    const mismatch = boundsMismatch(surface)
+    if (mismatch) throw new Error(`${where}: ${mismatch}`)
+    const status = await readBackendStatus()
+    if (status?.state !== 'live') {
+      throw new Error(`${where}: the backend's surface is ${status?.state} after ${now() - startedAt} ms`)
+    }
+    const currentFrameId = status?.presentedFrameId ?? 0
+    const delta = currentFrameId - previousFrameId
+    if (!(delta > 0)) {
+      throw new Error(
+        `${where}: the backend's surface presented nothing during interval ${intervals} (${stepMs} ms)`
+      )
+    }
+    previousFrameId = currentFrameId
+    lastStatus = status
+    lastSurface = surface
+    const elapsedMs = now() - startedAt
+    if (onProgress && durationMs >= 30000 && now() - lastLogAt >= 30000) {
+      lastLogAt = now()
+      onProgress({
+        elapsedMs,
+        durationMs,
+        totalFrames: currentFrameId - firstFrameId,
+        intervalFrames: delta,
+        droppedFrames: status?.droppedFrames ?? 0,
+        compositorFrameLag: status?.compositorFrameLag ?? 0
+      })
+    }
+    if (now() >= deadline) break
+  }
+
+  return {
+    surface: lastSurface,
+    status: lastStatus,
+    advanced: previousFrameId - firstFrameId,
+    elapsedMs: now() - startedAt,
+    intervals
+  }
+}
 
 /** Why the last-sent bounds don't describe the slot, or null. Pure. */
 export function boundsMismatch(surface) {
@@ -68,7 +158,7 @@ export async function runGpuiPreviewSurface() {
   const presenting = (seen) => seen?.phase === 'presenting' && seen?.closed !== true
 
   /** The backend record live and advancing, and the sent bounds on the slot. */
-  const placed = async (where) => {
+  const placed = async (where, sampleMs = DEFAULT_SAMPLE_MS) => {
     const until = Date.now() + 3000
     let why
     let surface
@@ -79,13 +169,21 @@ export async function runGpuiPreviewSurface() {
       if (Date.now() > until) throw new Error(`${where}: ${why}`)
       await sleep(150)
     }
-    const first = await rpc('preview.surface.status')
-    await sleep(1000)
-    const last = await rpc('preview.surface.status')
-    const advanced = (last?.presentedFrameId ?? 0) - (first?.presentedFrameId ?? 0)
-    if (last?.state !== 'live') throw new Error(`${where}: the backend's surface is ${last?.state}`)
-    if (!(advanced > 0)) throw new Error(`${where}: the backend's surface presented nothing in 1 s`)
-    return `${surface.slot?.width ?? surface.bounds.width}x${surface.bounds.height}, +${advanced} frames, dropped ${last?.droppedFrames ?? '?'}, lag ${last?.compositorFrameLag ?? '?'}`
+    const result = await sampleSustainedPresentation({
+      where,
+      durationMs: sampleMs,
+      readSurface: () => command('native-preview-surface-status'),
+      readBackendStatus: () => rpc('preview.surface.status'),
+      onProgress: ({ elapsedMs, durationMs, totalFrames, droppedFrames, compositorFrameLag }) => {
+        console.log(
+          `gpui-preview-surface: ${where} ${(elapsedMs / 1000).toFixed(0)}s/${(durationMs / 1000).toFixed(0)}s — +${totalFrames} frames, dropped ${droppedFrames}, lag ${compositorFrameLag}`
+        )
+      }
+    })
+    const finalSurface = result.surface ?? surface
+    const last = result.status
+    const durationSuffix = sampleMs > DEFAULT_SAMPLE_MS ? ` over ${(result.elapsedMs / 1000).toFixed(1)}s` : ''
+    return `${finalSurface.slot?.width ?? finalSurface.bounds.width}x${finalSurface.bounds.height}, +${result.advanced} frames${durationSuffix}, dropped ${last?.droppedFrames ?? '?'}, lag ${last?.compositorFrameLag ?? '?'}`
   }
   const step = async (name, run) => {
     try {
@@ -102,7 +200,8 @@ export async function runGpuiPreviewSurface() {
       budgetMs: presentBudgetMs,
       label: describePreview
     })
-    await step('docked', () => placed('docked'))
+    const dockedSampleMs = resolveDockedSampleMs()
+    await step('docked', () => placed('docked', dockedSampleMs))
     await step('docked, after main-window resizes', async () => {
       const results = []
       for (const size of [
