@@ -21,8 +21,8 @@ use std::rc::Rc;
 use gpui::{App, Bounds, Pixels, Window, WindowBounds, px, size};
 use serde_json::{Map, Value};
 use videorc_app_core::desktop::window_frames::{
-    PREVIEW_WINDOW_PREFS_FILE, PreviewWindowPrefs, Rect, WindowPrefsFile, clamp_frame_to_work_area,
-    close_prefs, persistence_enabled,
+    PREVIEW_WINDOW_PREFS_FILE, PreviewWindowPrefs, Rect, WindowPrefsFile,
+    clamp_restored_frame_to_work_area, close_prefs, persistence_enabled,
 };
 use videorc_app_core::{Level, Logger};
 
@@ -124,7 +124,11 @@ impl PreviewFrame {
         let Some(remembered) = inner.last.or(saved) else {
             return Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
         };
-        let frame = clamp_frame_to_work_area(remembered, &displays(cx));
+        let frame = clamp_restored_frame_to_work_area(
+            remembered,
+            (f64::from(MIN_WIDTH), f64::from(MIN_HEIGHT)),
+            &displays(cx),
+        );
         inner.logger.log(
             Level::Info,
             &format!("[windows] preview frame restored: {frame:?} (saved {remembered:?})"),

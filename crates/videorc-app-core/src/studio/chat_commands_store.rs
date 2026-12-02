@@ -79,6 +79,14 @@ impl<B: StudioBackend> Studio<B> {
         self.chat_commands_tx.borrow().clone()
     }
 
+    /// Debug-only smoke seam: replace the chat-command reply failures list.
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_command_failures_for_smoke(&self, failures: Vec<ChatCommandReplyFailed>) {
+        self.edit_chat_commands(|store| {
+            store.failures = failures;
+        });
+    }
+
     fn edit_chat_commands(&self, edit: impl FnOnce(&mut ChatCommandsStore)) {
         self.chat_commands_tx.send_if_modified(|store| {
             let before = store.clone();

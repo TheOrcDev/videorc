@@ -1846,6 +1846,7 @@ impl<B: StudioBackend> Studio<B> {
                 .filter(|background| background.is_object())
                 .cloned();
             inner.scenes.switch.working_background = background.clone();
+            inner.sync_background_registry_for_commit(background.as_ref());
             inner.scenes.switch.origin = committed.origin;
             // A scene going on stream is not an edit of it (D3): its commit
             // saves nothing, even when it was already on.

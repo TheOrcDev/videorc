@@ -20,6 +20,9 @@ pub const BACKEND_KEY: &str = "backend";
 /// `BACKEND_ERROR_KEY` and its title.
 pub const BACKEND_ERROR_KEY: &str = "backend-error";
 pub const BACKEND_ERROR_TITLE: &str = "Videorc hit a problem";
+/// `APP_CRASH_KEY` and its title (plan 260 S4.M2).
+pub const APP_CRASH_KEY: &str = "app-crash";
+pub const APP_CRASH_TITLE: &str = "Videorc quit unexpectedly";
 /// `CAPTIONS_KEY`.
 pub const CAPTIONS_KEY: &str = "captions";
 /// `OUTPUT_TOO_HEAVY_KEY`.
@@ -150,6 +153,23 @@ pub fn backend_error() -> Input {
         title: BACKEND_ERROR_TITLE.into(),
         detail: Some("Export a support bundle from Health if it repeats.".into()),
         actions: vec![open_health()],
+        ..Input::default()
+    }
+}
+
+/// Previous GPUI app crash (plan 260 S4.M2): recorded by the panic hook into
+/// `app-crashes.json` and shown behind the bell on the next launch, never as a
+/// toast at launch.
+pub fn app_crashed_previously(_record: &crate::app_crash_log::AppCrashRecord) -> Input {
+    Input {
+        key: APP_CRASH_KEY.into(),
+        kind: "backend-error".into(),
+        title: APP_CRASH_TITLE.into(),
+        detail: Some(
+            "A crash log was saved. Export a support bundle from Health if it repeats.".into(),
+        ),
+        actions: vec![open_health()],
+        once: true,
         ..Input::default()
     }
 }
@@ -403,6 +423,40 @@ mod tests {
                 .take_effects()
                 .iter()
                 .any(|effect| matches!(effect, Effect::Show { .. }))
+        );
+    }
+
+    #[test]
+    fn previous_app_crash_waits_behind_the_bell_and_never_pops_a_toast() {
+        let crash = crate::app_crash_log::build_app_crash_record(
+            "0.38.0",
+            "main",
+            "forced panic in studio",
+            Some("apps/videorc/src/main.rs:10:5"),
+            None,
+        );
+        let mut store = Store::new(1_000, crate::notices::LAUNCH_QUIET_MS);
+        store.publish(app_crashed_previously(&crash), 1_000);
+        assert!(
+            !store
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Show { .. })),
+            "app crash notice must never pop a toast at launch"
+        );
+        assert_eq!(store.count().unread, 1);
+        assert_eq!(store.count().tone, Some(Tone::Warning));
+        let entry = store
+            .snapshot()
+            .iter()
+            .find(|entry| entry.key == APP_CRASH_KEY)
+            .expect("app-crash bell entry");
+        assert_eq!(entry.title, APP_CRASH_TITLE);
+        assert_eq!(entry.actions.len(), 1);
+        assert_eq!(entry.actions[0].id, "open-health");
+        assert_eq!(
+            app_press(APP_CRASH_KEY, "open-health"),
+            Some(AppPress::OpenHealth)
         );
     }
 

@@ -38,6 +38,8 @@ import { UiDriverSelectorError, gpuiSelectorFor } from './ui-driver-map.mjs'
 export const UI_DRIVER_DEFAULT_WAIT_MS = 8000
 /** How much longer than its wait a command's request may take. */
 const REQUEST_SLACK_MS = 15_000
+// The GPUI driver's answer when the main window drew no frame to build its tree.
+const MAIN_TREE_MISSING = /The main window's accessibility tree did not arrive/
 const GONE_POLL_MS = 100
 
 /**
@@ -212,8 +214,23 @@ export function createUiDriver(
 ) {
   if (app !== 'gpui' && app !== 'electron') throw new Error(`Not a smoke app: ${app}`)
   const gpui = app === 'gpui'
-  const send = (command, params, waitMs = 0) =>
+  const sendOnce = (command, params, waitMs = 0) =>
     request(smoke, command, params, { timeoutMs: waitMs + REQUEST_SLACK_MS })
+  // GPUI builds the tree only in a drawn frame, and macOS draws no frame for
+  // a main window another app's windows cover (the shared Mac: the owner
+  // working in front). Bring it forward once and ask again.
+  const send = async (command, params, waitMs = 0) => {
+    try {
+      return await sendOnce(command, params, waitMs)
+    } catch (error) {
+      if (!gpui || !MAIN_TREE_MISSING.test(error?.message ?? '')) throw error
+      console.warn(
+        `[ui-driver] ${command}: the main window drew no tree; brought it forward, asking again`
+      )
+      await sendOnce('main-window-focus', {})
+      return sendOnce(command, params, waitMs)
+    }
+  }
   const page = async (code, params = {}, waitMs = 0) => {
     const answer = await send(
       'eval-js',

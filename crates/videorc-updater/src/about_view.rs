@@ -133,7 +133,7 @@ pub fn update_row_view(status: &UpdateStatus, capture_active: bool) -> UpdateRow
         UpdateStatus::Unsupported {
             reason: Some(UnsupportedReason::WindowsFeedUnpublished),
         } => row(
-            "No Windows update is published for you yet. Sign in to get Windows Alpha updates on their own, or download the newest build from your account page.",
+            "No Windows update is published yet. Download the newest build from your account page.",
             Some(UpdateRowControl::Link {
                 label: "Open account page",
                 page: "account",

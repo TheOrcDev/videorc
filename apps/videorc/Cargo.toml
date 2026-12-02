@@ -82,7 +82,7 @@ x11rb = { version = "0.13", features = ["screensaver"] }
 # QuartzCore bindings and AppKit's quartz-core feature.
 objc2 = { version = "0.6.4" }
 objc2-foundation = "0.3.2"
-objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal"] }
 # First-run setup's moving backdrop (`screens/first_run/backdrop.rs`): the
 # backend's Liquid Chrome pass drawn into a layer of the app's own, as the
@@ -104,13 +104,18 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # `GetForegroundWindow` + process image path), and the smoke driver's
 # `WM_GETOBJECT` to its own window. `Win32_Globalization`: the user
 # locale and time format dates follow (`platform::system_date_style`).
+# `Wdk_System_SystemServices` + `Win32_System_SystemInformation`: the real
+# build (`RtlGetVersion`) for the Windows 11 floor (P1522).
 windows-sys = { version = "0.61", features = [
+  "Wdk_System_SystemServices",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 # The camera and microphone grants (`media_access`): WinRT's

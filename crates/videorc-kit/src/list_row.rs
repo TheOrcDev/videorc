@@ -380,6 +380,9 @@ impl RenderOnce for ListRow {
                 // Electron's single `bg-accent`).
                 gpui_base::Button::new(self.id)
                     .disabled(self.disabled)
+                    // The row's own name: without it the accessibility tree
+                    // holds an unnamed button around the words (P596).
+                    .accessibility_label(row_name)
                     .w_full()
                     .rounded(px(corner))
                     // A selected row's content already wears the accent;

@@ -24,10 +24,13 @@ pub mod menus;
 pub mod permissions;
 pub mod posters;
 pub mod remote_keys;
+pub mod runtime_info;
 pub mod shell;
 pub mod sleep;
 #[cfg(target_os = "macos")]
 pub mod speech;
+pub mod tab_focus;
+pub mod titlebar;
 pub mod update_chip;
 pub mod update_feed;
 pub mod updater;

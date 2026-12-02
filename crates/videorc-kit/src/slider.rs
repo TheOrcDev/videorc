@@ -114,7 +114,9 @@ impl RenderOnce for Slider {
         // The keys work while this handle has focus; one per slider state.
         let focus: FocusHandle = window
             .use_keyed_state(ElementId::View(self.state.entity_id()), cx, |_, cx| {
-                cx.focus_handle()
+                // A tab stop, so Tab reaches the slider and the arrow keys
+                // move it (gpui's default handle is not one).
+                cx.focus_handle().tab_stop(true)
             })
             .read(cx)
             .clone();
@@ -122,6 +124,26 @@ impl RenderOnce for Slider {
             let state = self.state.read(cx);
             (f32::from(state.bounds().size.width), state.percentage().end)
         };
+        // The track's width is measured while it paints, so the first frame
+        // reads 0 and puts the thumb at the left end whatever the value is
+        // (the banner Opacity slider at 100%, P605). Ask for one more frame
+        // now the width is known: a refresh made inside the render is lost,
+        // a requested next frame is not. A few tries, so a slider that never
+        // gets a width (hidden, zero-sized) cannot redraw for ever.
+        if width <= 0.0 {
+            let tries = window.use_keyed_state(
+                ElementId::NamedInteger("slider-measure".into(), self.state.entity_id().as_u64()),
+                cx,
+                |_, _| 0u8,
+            );
+            let draw_again = tries.update(cx, |tries, _| {
+                *tries += 1;
+                *tries <= 4
+            });
+            if draw_again {
+                window.request_animation_frame();
+            }
+        }
         // Edge alignment: the thumb travels the track less its own width,
         // and the range ends under the thumb's centre.
         let travel = (width - THUMB).max(0.0);

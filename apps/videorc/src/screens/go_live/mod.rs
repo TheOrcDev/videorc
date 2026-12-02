@@ -4,37 +4,44 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, Entity, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div, prelude::*,
+    px,
+};
 use gpui_base::actions::Confirm;
 use gpui_base::input::InputEvent;
-use videorc_app_core::desktop::permissions::PermissionPlatform;
 use videorc_app_core::livestream::accounts::{destination_label, platform_label};
-use videorc_app_core::livestream::captions_preflight::{self, go_live_readiness};
 use videorc_app_core::livestream::copy as dest_copy;
 use videorc_app_core::livestream::details::Privacy;
 use videorc_app_core::livestream::go_live_copy as copy;
 use videorc_app_core::livestream::go_live_privacy;
 use videorc_app_core::livestream::golive::{self, CaptionsStatus, DialogView};
-use videorc_app_core::livestream::plan;
 use videorc_app_core::livestream::targets::{self, Target};
+use videorc_app_core::livestream::x_categories::{
+    self as x, X_CATEGORIES_FAILED, X_CATEGORIES_LOADING, X_CATEGORIES_RETRY,
+    X_CATEGORY_ACCESSIBLE_LABEL, X_NO_CATEGORY_LABEL, XLiveCategoriesStatus, XLiveCategory,
+};
 use videorc_app_core::shortcuts::shortcut_accelerator;
-use videorc_app_core::studio::captions_readiness::captions_platform_unavailable_reason;
-use videorc_app_core::studio::go_live::GoLiveState;
+use videorc_app_core::studio::go_live::{GoLiveState, go_live_captions_readiness};
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::StatusBadge;
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
-use videorc_kit::button::{Button, ButtonVariant};
+use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::icon::IconName;
 use videorc_kit::input::InputState;
+use videorc_kit::label::{Label, static_text, static_text_with_id};
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::section_label::SectionLabel;
+use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::StatusTone;
 use videorc_kit::textarea::TextareaState;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
+
+use crate::screens::dialogs::after_open_change;
 
 pub type AppStudio = Studio<BackendClient>;
 
@@ -62,14 +69,18 @@ pub struct GoLiveDialog {
     description_issue: Option<String>,
     entitlement: Option<String>,
     captions: CaptionsStatus,
-    /// "Go live without captions this time".
-    suppress_captions: bool,
     /// Stream details' title and description, editing the Studio's draft.
     inputs: Option<(Entity<InputState>, Entity<TextareaState>)>,
     /// The fields took the draft's words for this opening.
     seeded: bool,
     /// The instant YouTube destination's privacy, when one goes live.
     instant_youtube: Option<Privacy>,
+    /// Whether an instant (unscheduled) X destination goes live (`P1562`).
+    instant_x: bool,
+    x_category_id: Option<String>,
+    x_category_name: Option<String>,
+    x_live_categories: Vec<XLiveCategory>,
+    x_live_categories_status: XLiveCategoriesStatus,
     /// `nonPublicPrivacyLine` per destination row (instant YouTube only).
     privacy_lines: Vec<(String, String)>,
     title_counter: String,
@@ -88,11 +99,13 @@ impl GoLiveDialog {
         cx.spawn(async move |this, cx| {
             let mut go_live_rx = studio_watch.go_live();
             let mut details_rx = studio_watch.details();
+            let mut platforms_rx = studio_watch.platforms();
             let mut studio_rx = studio_watch.watch();
             loop {
                 tokio::select! {
                     changed = go_live_rx.changed() => if changed.is_err() { break },
                     changed = details_rx.changed() => if changed.is_err() { break },
+                    changed = platforms_rx.changed() => if changed.is_err() { break },
                     changed = studio_rx.changed() => if changed.is_err() { break },
                 }
                 let _ = this.update(cx, |panel, cx| {
@@ -119,10 +132,14 @@ impl GoLiveDialog {
             description_issue: None,
             entitlement: None,
             captions: CaptionsStatus::Hidden,
-            suppress_captions: false,
             inputs: None,
             seeded: false,
             instant_youtube: None,
+            instant_x: false,
+            x_category_id: None,
+            x_category_name: None,
+            x_live_categories: Vec::new(),
+            x_live_categories_status: XLiveCategoriesStatus::Idle,
             privacy_lines: Vec::new(),
             title_counter: String::new(),
             body_focus: cx.focus_handle(),
@@ -152,6 +169,7 @@ impl GoLiveDialog {
         let state = self.studio.go_live_now();
         let snapshot = self.studio.snapshot();
         let details = self.studio.details_now();
+        let platforms = self.studio.platforms_now();
         let capture = &snapshot.settings.capture_doc;
         let all_targets = targets::targets(capture);
         let excluded: Vec<Target> = all_targets
@@ -168,37 +186,13 @@ impl GoLiveDialog {
             .and_then(|s| s.get("throughVideorcCloud"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let captions_enabled = capture
-            .get("captions")
-            .and_then(|c| c.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let platform = match PermissionPlatform::current() {
-            PermissionPlatform::Other => "linux",
-            _ => "darwin",
-        };
-        let platform_unavailable = captions_platform_unavailable_reason(platform);
-        let recording = plan::recording_video(capture);
-        let stream_plan = plan::go_live_plan(capture, &recording, false);
-        let output_rule = captions_preflight::session_output_readiness(
-            captions_preflight::BurnTarget::Stream,
-            capture
-                .get("recordEnabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            capture
-                .get("streamEnabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            &recording,
-            std::slice::from_ref(&stream_plan.stream_video),
-        );
-        let readiness = go_live_readiness(
-            captions_enabled,
-            self.suppress_captions,
-            None,
-            output_rule,
-            platform_unavailable,
+        // The captions as the agent's `go_live` judges them too: the
+        // preflight's capabilities and "Go live without captions", which the
+        // Studio keeps for the start and the session it begins.
+        let readiness = go_live_captions_readiness(
+            capture,
+            snapshot.captions_suppressed_for_session,
+            state.ai_capabilities.as_ref(),
         );
         let captions = golive::captions_status(&readiness);
         let gate = golive::confirm_gate(
@@ -231,6 +225,17 @@ impl GoLiveDialog {
                 t.platform == "youtube" && t.scheduled_event_id.as_deref().is_none_or(str::is_empty)
             })
             .then(|| go_live_privacy::effective_instant_youtube_privacy(details.draft.as_ref()));
+        let instant_x = sent.iter().any(|t| {
+            t.platform == "x" && t.scheduled_event_id.as_deref().is_none_or(str::is_empty)
+        });
+        let x_target = details
+            .draft
+            .as_ref()
+            .and_then(|d| d.target_overrides.iter().find(|t| t.platform == "x"));
+        let x_category_id = x_target.and_then(|t| t.x_category_id.clone());
+        let x_category_name = x_target.and_then(|t| t.x_category_name.clone());
+        let x_live_categories = platforms.x_live_categories.clone();
+        let x_live_categories_status = platforms.x_live_categories_status;
         let sent_refs: Vec<&Target> = sent.iter().collect();
         let privacy_lines: Vec<(String, String)> = go_live_privacy::non_public_youtube(
             &sent_refs,
@@ -259,6 +264,11 @@ impl GoLiveDialog {
         );
         let changed = self.state != state
             || self.instant_youtube != instant_youtube
+            || self.instant_x != instant_x
+            || self.x_category_id != x_category_id
+            || self.x_category_name != x_category_name
+            || self.x_live_categories != x_live_categories
+            || self.x_live_categories_status != x_live_categories_status
             || self.privacy_lines != privacy_lines
             || self.title_counter != title_counter
             || self.view != gate.view
@@ -285,10 +295,14 @@ impl GoLiveDialog {
         self.entitlement = gate.entitlement;
         self.captions = captions;
         self.instant_youtube = instant_youtube;
+        self.instant_x = instant_x;
+        self.x_category_id = x_category_id;
+        self.x_category_name = x_category_name;
+        self.x_live_categories = x_live_categories;
+        self.x_live_categories_status = x_live_categories_status;
         self.privacy_lines = privacy_lines;
         self.title_counter = title_counter;
         if !self.state.open {
-            self.suppress_captions = false;
             self.seeded = false;
         }
         if changed {
@@ -368,6 +382,97 @@ impl GoLiveDialog {
                 draft.default_privacy = privacy;
             }
         });
+    }
+
+    fn set_x_category(&self, value: String, items: Vec<x::XCategoryItem>) {
+        self.studio.patch_target_metadata_draft("x", |draft| {
+            x::apply_x_category(draft, &value, &items);
+        });
+    }
+
+    /// `XCategoryField` inside Go Live's Stream details when an instant X
+    /// destination is going live (`P1562`).
+    fn x_category_field(
+        &self,
+        t: &videorc_kit::tokens::Theme,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = "go-live-x-category";
+        let status = self.x_live_categories_status;
+        let pick = x::x_category_pick(
+            &self.x_live_categories,
+            status,
+            self.x_category_id.as_deref(),
+            self.x_category_name.as_deref(),
+        );
+        let select_disabled = disabled || pick.unavailable;
+        let loading_empty =
+            status == XLiveCategoriesStatus::Loading && self.x_category_id.is_none();
+        let mut select = Select::new(id)
+            .accessibility_label(X_CATEGORY_ACCESSIBLE_LABEL)
+            .full_width(true)
+            .disabled(select_disabled)
+            .placeholder(if status == XLiveCategoriesStatus::Loading {
+                X_CATEGORIES_LOADING
+            } else {
+                X_NO_CATEGORY_LABEL
+            })
+            .value((!loading_empty).then(|| SharedString::from(pick.value.clone())));
+        for item in &pick.items {
+            select = select.option(item.value.clone(), item.label.clone());
+        }
+        let items = pick.items.clone();
+        let entity = cx.entity();
+        let select = select.on_change(move |value, _, cx| {
+            let value = value.to_string();
+            let items = items.clone();
+            entity.update(cx, |this, cx| {
+                this.set_x_category(value, items);
+                this.rebuild(cx);
+            });
+        });
+
+        let mut field = div()
+            .id(SharedString::from(format!("{id}-field")))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(Label::new(x::X_CATEGORY_LABEL).disabled(select_disabled))
+            .child(select);
+        if let Some(note) = pick.note {
+            let failed = note == X_CATEGORIES_FAILED;
+            let mut line = div()
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .gap(px(4.))
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text_with_id(
+                    SharedString::from(format!("{id}-note")),
+                    note,
+                ));
+            if failed {
+                let studio = self.studio.clone();
+                let runtime = self.runtime.clone();
+                line = line.child(
+                    Button::new(SharedString::from(format!("{id}-retry")))
+                        .label(X_CATEGORIES_RETRY)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .disabled(disabled)
+                        .on_click(move |_, _, _| {
+                            let studio = studio.clone();
+                            runtime.spawn(async move {
+                                studio.load_x_live_categories(true).await;
+                            });
+                        }),
+                );
+            }
+            field = field.child(line);
+        }
+        field
     }
 
     fn sync_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,31 +851,41 @@ impl Render for GoLiveDialog {
         // title's and description's errors sit under their fields.
         if let (true, Some((title, description))) = (self.has_instant, self.inputs.as_ref()) {
             let entity = cx.entity();
+            let fields_disabled = pending || self.studio.details_now().draft.is_none();
             body = body.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .child(SectionLabel::new(dest_copy::STREAM_DETAILS))
-                    .child(crate::screens::broadcast_fields::broadcast_info_fields(
-                        t,
-                        crate::screens::broadcast_fields::Fields {
-                            id: "go-live",
-                            title,
-                            title_counter: self.title_counter.clone(),
-                            title_error: self.title_issue.clone(),
-                            description,
-                            description_error: self.description_issue.clone(),
-                            privacy: self.instant_youtube,
-                            disabled: pending || self.studio.details_now().draft.is_none(),
-                        },
-                        move |privacy, _, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.set_instant_privacy(privacy);
-                                cx.notify();
-                            })
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            .child(crate::screens::broadcast_fields::broadcast_info_fields(
+                                t,
+                                crate::screens::broadcast_fields::Fields {
+                                    id: "go-live",
+                                    title,
+                                    title_counter: self.title_counter.clone(),
+                                    title_error: self.title_issue.clone(),
+                                    description,
+                                    description_error: self.description_issue.clone(),
+                                    privacy: self.instant_youtube,
+                                    disabled: fields_disabled,
+                                },
+                                move |privacy, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.set_instant_privacy(privacy);
+                                        cx.notify();
+                                    })
+                                },
+                            ))
+                            .when(self.instant_x, |fields| {
+                                fields.child(self.x_category_field(t, fields_disabled, cx))
+                            }),
+                    ),
             );
         } else {
             if let Some(issue) = &self.title_issue {
@@ -803,7 +918,7 @@ impl Render for GoLiveDialog {
                                 .variant(ButtonVariant::Outline)
                                 .on_click(move |_, _, cx| {
                                     entity.update(cx, |this, cx| {
-                                        this.suppress_captions = true;
+                                        this.studio.set_captions_suppressed_for_session(true);
                                         this.rebuild(cx);
                                     })
                                 }),
@@ -875,7 +990,7 @@ impl Render for GoLiveDialog {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(copy::NO_DESTINATION_ON),
+                    .child(static_text(copy::NO_DESTINATION_ON)),
             );
         } else {
             body = body.child(self.destination_rows(t, cx));
@@ -929,7 +1044,7 @@ impl Render for GoLiveDialog {
         let keys = entity.clone();
         let body = body
             .track_focus(&self.body_focus)
-            .capture_action(|_: &Confirm, _, cx| cx.stop_propagation())
+            .on_action(|_: &Confirm, _, cx| cx.stop_propagation())
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let stroke = &event.keystroke;
                 if stroke.key == "enter" && (stroke.modifiers.platform || stroke.modifiers.control)
@@ -939,9 +1054,18 @@ impl Render for GoLiveDialog {
                 }
             });
 
+        let owner = entity.downgrade();
         Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
             .size(DialogSize::Xl)
             .description(copy::GO_LIVE_DESCRIPTION)
+            .on_open_change(move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&owner, window, cx, |this, _, _| {
+                        this.dismissing = true;
+                        this.cancel();
+                    });
+                }
+            })
             .child(body)
             .footer(
                 Button::new("go-live-cancel")

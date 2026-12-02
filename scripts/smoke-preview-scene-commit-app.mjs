@@ -185,14 +185,19 @@ async function setGpuiMargin(smoke, wanted) {
   const ui = createUiDriver(smoke, { app: 'gpui' })
   const margin = { role: 'slider', name: 'Margin' }
   await ui.openTab('layout', { waitFor: margin })
-  // Scroll the slider into the top of the window by wheeling over a node in
-  // its own column (the inspector scrolls apart from the lead column; the
-  // window's centre may be over the other one). The window's node carries
-  // no bounds, so "in view" is a band any window size shows.
-  const inView = (bounds) => bounds && bounds.y >= 96 && bounds.y + bounds.height <= 520
+  // Scroll the slider into view by wheeling over a node in its own column
+  // (the inspector scrolls apart from the lead column; the window's centre
+  // may be over the other one). "In view" is inside the window's own height
+  // (below the toolbar, above the status bar), so a tall window that already
+  // shows the slider does not ask for a scroll its page cannot give (a 1080 px
+  // window laid the slider at y 816, outside the old fixed 96..520 band, and
+  // the page had nothing to scroll).
+  const windowBounds = (await smokeCommand(smoke, 'main-window-id')).bounds
+  const bottom = windowBounds?.height ? windowBounds.height - 40 : 520
+  const inView = (bounds) => bounds && bounds.y >= 96 && bounds.y + bounds.height <= bottom
   let node = await ui.waitFor(margin)
   for (let turn = 0; turn < 16 && node.bounds && !inView(node.bounds); turn += 1) {
-    const anchor = columnAnchor(await ui.tree(), node.bounds)
+    const anchor = columnAnchor(await ui.tree(), node.bounds, bottom)
     if (!anchor) break
     await ui.scroll(anchor, { dy: node.bounds.y < 96 ? -200 : 200 })
     await sleep(200)
@@ -253,7 +258,7 @@ async function setGpuiMargin(smoke, wanted) {
 
 /** A labelled node in view in the same column as `target`, as a driver
  * selector, to wheel over. */
-function columnAnchor(tree, target) {
+function columnAnchor(tree, target, bottom = 520) {
   let found = null
   const walk = (node) => {
     if (found || !node) return
@@ -264,7 +269,7 @@ function columnAnchor(tree, target) {
       node.role &&
       Math.abs(b.x - target.x) < 48 &&
       b.y >= 96 &&
-      b.y + b.height <= 520
+      b.y + b.height <= bottom
     ) {
       found = { role: node.role, name: node.label }
       return

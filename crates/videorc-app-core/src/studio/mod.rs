@@ -76,6 +76,7 @@ pub mod audio_levels;
 pub mod audio_mixer;
 pub mod audio_section;
 pub mod backend;
+pub mod backgrounds;
 pub mod camera_background;
 pub mod camera_background_art;
 pub mod camera_background_frames;
@@ -144,6 +145,8 @@ pub mod sources_audio;
 pub mod sources_page;
 pub mod sources_section;
 mod stream_details;
+#[cfg(debug_assertions)]
+pub use stream_details::{SmokeDestinationsParitySeed, SmokeDiscordParitySeed};
 pub mod stream_report_store;
 pub mod takeover_microphone;
 pub mod takeover_mute;
@@ -510,6 +513,54 @@ pub struct CaptureExclusionAnswer {
     pub message: Option<String>,
 }
 
+/// Debug-only parity seed (`studio-avatar-parity-seed`) for Avatar onboarding
+/// (`P1077`-`P1093`) and Alive creator (`P1133`-`P1149`) with zero AI spend.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeAvatarParitySeed {
+    pub clear: bool,
+    pub signed_in: Option<bool>,
+    pub entitled: Option<bool>,
+    pub consented: Option<bool>,
+    pub capabilities: Option<Value>,
+    pub onboarding: Option<Value>,
+    pub creator: Option<Value>,
+}
+
+/// Debug-only parity seed (`studio-scene-banners-parity-seed`) for Scene
+/// inspector, Camera Background, Overlay inspector, and Banners/Images
+/// (`P543`-`P615`) edge states.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmokeSceneBannersParitySeed {
+    pub clear: bool,
+    pub offline: Option<bool>,
+    /// `"loading"` or `"empty"` for Scene & Images banners lists.
+    pub banners_mode: Option<String>,
+    /// Inject a synthetic Screen source with 1920x1080 picture aspect so
+    /// P551/P552/P553/P554 can be proven without Screen Recording TCC.
+    pub screen_source: Option<bool>,
+    /// Optional initial left crop fraction (0.0..0.45) for the synthetic Screen
+    /// source so P554 "Reset crop" is proven in its enabled state.
+    pub screen_crop_left: Option<f64>,
+    /// Clear scene sources and selection so P543 Empty "Inspector" renders.
+    pub empty_scene: Option<bool>,
+    /// `"locked"` (accepts_live_scene_edits = None), `"unavailable"`
+    /// (Some(false)), or `"live"` (Some(true)) while simulating an active
+    /// session (P542, P548).
+    pub live_edit_mode: Option<String>,
+    /// Keep camera source on scene while clearing camera_id so P573/P580
+    /// "Choose a camera..." disabled reasons render.
+    pub camera_missing: Option<bool>,
+    /// Empty the Choose an image dialog list so P586 empty state renders.
+    pub choose_image_empty: Option<bool>,
+    /// Seed 10 background slots and open the "Replace which background?"
+    /// dialog on ImagesPanel without blocking on the OS file picker (P588).
+    pub open_replace_background: Option<bool>,
+}
+
 /// Everything the Studio knows, as one value. The other areas add their
 /// state as they land (S1.6b to S1.6e).
 #[derive(Debug, Clone)]
@@ -541,6 +592,12 @@ pub struct StudioSnapshot {
     /// S1.6b part 5b: the caption service's status (`captions.status`), for
     /// the Captions row; `None` until it is read.
     pub captions_status: Option<Value>,
+    /// "Go live without captions this time" (`suppressCaptionsForSession`):
+    /// chosen in the Go Live dialog, or by an agent's `go_live` with
+    /// `withoutCaptions`, for the next start and the session it starts. The
+    /// captions runtime stays off for it; the saved switch never changes.
+    /// Off again once that session has ended.
+    pub captions_suppressed_for_session: bool,
     /// The plan as the backend last said it (`entitlements.get`, then
     /// `entitlements.updated`): the entitlement gates of Record and Go Live
     /// read it. `None` until read, which gates as Basic.
@@ -572,6 +629,14 @@ pub struct StudioSnapshot {
     /// The Output page's performance check: its state, the rung it is on,
     /// and the hold a check this app started puts on the ring and preview.
     pub performance: performance_check::PerformanceView,
+    /// The persisted 10-slot background library (`videorc.backgroundAssets`).
+    pub background_registry: crate::assets::background_registry::BackgroundAssetRegistry,
+    #[cfg(debug_assertions)]
+    pub smoke_empty_takeovers: bool,
+    #[cfg(debug_assertions)]
+    pub smoke_screen_privacy: Option<videorc_protocol::ScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    pub smoke_room_screen_privacy: Option<scene_on_stream::RoomScreenPrivacy>,
 }
 
 /// What a start did.
@@ -607,6 +672,14 @@ pub(crate) struct StartVia {
     /// waiting stop run (`platformLifecycleOwnerRef.current = { sessionId,
     /// streaming }` in `runStartSession`).
     pub(crate) owner: Option<Value>,
+}
+
+/// "Go live without captions this time": for the next start, then for the
+/// session that start began (by its id), so it ends with that session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptionsSkip {
+    NextStart,
+    Session(String),
 }
 
 /// S3.1a: a start on its way, and how a second caller hears its answer.
@@ -728,6 +801,11 @@ struct Inner {
     capture: CaptureMemory,
     /// The other settings views, read again only when the cache changed.
     views: Option<(u64, StudioSettings, UiFamilies)>,
+    /// Reconciled `videorc.backgroundAssets`, cached per settings generation.
+    backgrounds: Option<(
+        u64,
+        crate::assets::background_registry::BackgroundAssetRegistry,
+    )>,
     finalization: Option<RecordingFinalizationEvent>,
     last_error: Option<String>,
     /// The destinations the last livestream start went to (the Go live
@@ -745,12 +823,34 @@ struct Inner {
     /// which epoch, and whether it counts a proof read), why each picker
     /// waits, and the returned picks already offered (`kind:id`).
     live_sources: live_sources::LiveSources,
+    #[cfg(debug_assertions)]
+    smoke_live_sources_override: Option<live_sources::LiveSourcesView>,
+    #[cfg(debug_assertions)]
+    smoke_on_air_override: bool,
+    #[cfg(debug_assertions)]
+    smoke_runtime_notice_override: Option<RecordingFailedNotice>,
+    #[cfg(debug_assertions)]
+    smoke_microphone_notice_override: Option<MicrophoneNotice>,
+    #[cfg(debug_assertions)]
+    smoke_empty_takeovers_override: bool,
+    #[cfg(debug_assertions)]
+    smoke_screen_privacy_override: Option<videorc_protocol::ScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    smoke_room_screen_privacy_override: Option<scene_on_stream::RoomScreenPrivacy>,
+    #[cfg(debug_assertions)]
+    smoke_devices_override: Option<(bool, Vec<videorc_protocol::Device>)>,
+    #[cfg(debug_assertions)]
+    smoke_clip_available_override: Option<bool>,
     live_due: Option<(Instant, u64, bool)>,
     source_reasons: [Option<String>; 3],
+    #[cfg(debug_assertions)]
+    smoke_camera_reason_override: Option<String>,
     announced_returns: Vec<String>,
     /// S1.6b part 5b: the caption service's status, and the camera's
     /// low-light compensation with its reads.
     captions_status: Option<Value>,
+    /// [`StudioSnapshot::captions_suppressed_for_session`]'s choice.
+    captions_skip: Option<CaptionsSkip>,
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
@@ -1035,6 +1135,14 @@ pub struct Studio<B: StudioBackend> {
     dashboard: Arc<Mutex<dashboard::DashboardInner>>,
     /// Live chat for the Stream Manager (and Studio's Chat section later).
     live_chat_tx: watch::Sender<crate::chat::LiveChat>,
+    #[cfg(debug_assertions)]
+    smoke_chat_highlight_tx: watch::Sender<Option<live_chat::SmokeChatHighlightSeed>>,
+    #[cfg(debug_assertions)]
+    smoke_library_cloud_tx: watch::Sender<Option<cloud_clips::SmokeLibraryCloudSeed>>,
+    #[cfg(debug_assertions)]
+    smoke_avatar_parity_tx: watch::Sender<Option<SmokeAvatarParitySeed>>,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_parity_tx: watch::Sender<Option<SmokeSceneBannersParitySeed>>,
     /// Chat removals (`liveChat.moderationOperation` ledger).
     moderation_tx: watch::Sender<Vec<crate::stream_manager::removal::ModerationOperation>>,
     /// The remote-control surface's publisher and the intents waiting
@@ -1083,6 +1191,7 @@ impl<B: StudioBackend> Studio<B> {
             settings_retry_due: None,
             capture: CaptureMemory::new(config.clock),
             views: None,
+            backgrounds: None,
             finalization: None,
             last_error: None,
             live_streaming: None,
@@ -1091,10 +1200,31 @@ impl<B: StudioBackend> Studio<B> {
             latency: latency::LatencyTracker::new(),
             scenes: scenes::ScenesCore::default(),
             live_sources: live_sources::LiveSources::default(),
+            #[cfg(debug_assertions)]
+            smoke_live_sources_override: None,
+            #[cfg(debug_assertions)]
+            smoke_on_air_override: false,
+            #[cfg(debug_assertions)]
+            smoke_runtime_notice_override: None,
+            #[cfg(debug_assertions)]
+            smoke_microphone_notice_override: None,
+            #[cfg(debug_assertions)]
+            smoke_empty_takeovers_override: false,
+            #[cfg(debug_assertions)]
+            smoke_screen_privacy_override: None,
+            #[cfg(debug_assertions)]
+            smoke_room_screen_privacy_override: None,
+            #[cfg(debug_assertions)]
+            smoke_devices_override: None,
+            #[cfg(debug_assertions)]
+            smoke_clip_available_override: None,
             live_due: None,
             source_reasons: [None, None, None],
+            #[cfg(debug_assertions)]
+            smoke_camera_reason_override: None,
             announced_returns: Vec::new(),
             captions_status: None,
+            captions_skip: None,
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
             system_audio_issue: None,
@@ -1141,6 +1271,14 @@ impl<B: StudioBackend> Studio<B> {
             watch::channel(crate::stream_manager::dashboard::LiveDashboard::default());
         let dashboard = Arc::new(Mutex::new(dashboard::DashboardInner::new(&now_iso())));
         let (live_chat_tx, _) = watch::channel(crate::chat::LiveChat::default());
+        #[cfg(debug_assertions)]
+        let (smoke_chat_highlight_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_library_cloud_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_avatar_parity_tx, _) = watch::channel(None);
+        #[cfg(debug_assertions)]
+        let (smoke_scene_banners_parity_tx, _) = watch::channel(None);
         let (moderation_tx, _) = watch::channel(Vec::new());
         Self {
             backend,
@@ -1179,6 +1317,14 @@ impl<B: StudioBackend> Studio<B> {
             dashboard_tx,
             dashboard,
             live_chat_tx,
+            #[cfg(debug_assertions)]
+            smoke_chat_highlight_tx,
+            #[cfg(debug_assertions)]
+            smoke_library_cloud_tx,
+            #[cfg(debug_assertions)]
+            smoke_avatar_parity_tx,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_parity_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
             remote_publish_kick: Notify::new(),
@@ -1199,6 +1345,57 @@ impl<B: StudioBackend> Studio<B> {
     /// The state, as it changes.
     pub fn watch(&self) -> watch::Receiver<StudioSnapshot> {
         self.snapshot.subscribe()
+    }
+
+    /// Debug-only watch channel for Avatar onboarding and Alive creator
+    /// parity proofs (`studio-avatar-parity-seed`, `P1077`-`P1093`,
+    /// `P1133`-`P1149`). Never triggers real cloud AI calls.
+    #[cfg(debug_assertions)]
+    pub fn smoke_avatar_parity(&self) -> watch::Receiver<Option<SmokeAvatarParitySeed>> {
+        self.smoke_avatar_parity_tx.subscribe()
+    }
+
+    /// Debug-only current Avatar parity seed snapshot.
+    #[cfg(debug_assertions)]
+    pub fn smoke_avatar_parity_now(&self) -> Option<SmokeAvatarParitySeed> {
+        self.smoke_avatar_parity_tx.borrow().clone()
+    }
+
+    /// Debug-only seam (`studio-avatar-parity-seed`): seeds or clears Avatar
+    /// onboarding and Alive creator states locally with zero AI spend.
+    #[cfg(debug_assertions)]
+    pub fn seed_avatar_parity_for_smoke(&self, seed: SmokeAvatarParitySeed) {
+        if seed.clear {
+            self.smoke_avatar_parity_tx.send_replace(None);
+        } else {
+            self.smoke_avatar_parity_tx.send_replace(Some(seed));
+        }
+    }
+
+    /// Debug-only watch channel for Scene inspector, Camera Background,
+    /// Overlay inspector, and Banners/Images parity proofs (`P543`-`P615`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_scene_banners_parity(
+        &self,
+    ) -> watch::Receiver<Option<SmokeSceneBannersParitySeed>> {
+        self.smoke_scene_banners_parity_tx.subscribe()
+    }
+
+    /// Debug-only current Scene/Banners parity seed snapshot.
+    #[cfg(debug_assertions)]
+    pub fn smoke_scene_banners_parity_now(&self) -> Option<SmokeSceneBannersParitySeed> {
+        self.smoke_scene_banners_parity_tx.borrow().clone()
+    }
+
+    /// Debug-only seam (`studio-scene-banners-parity-seed`): seeds or clears
+    /// Scene/Banners edge states locally for parity proof.
+    #[cfg(debug_assertions)]
+    pub fn seed_scene_banners_parity_for_smoke(&self, seed: SmokeSceneBannersParitySeed) {
+        if seed.clear {
+            self.smoke_scene_banners_parity_tx.send_replace(None);
+        } else {
+            self.smoke_scene_banners_parity_tx.send_replace(Some(seed));
+        }
     }
 
     pub fn snapshot(&self) -> StudioSnapshot {
@@ -2170,6 +2367,69 @@ impl<B: StudioBackend> Studio<B> {
         self.start_via(intent, streaming, StartVia::default()).await
     }
 
+    /// Why a Record can't start now (`startBlockedReasonFor(RECORD_INTENT)`
+    /// over the gates the app holds), for [`Self::start_via`]. A start that
+    /// streams has Go Live's preflight for this (`go_live_preflight`); a
+    /// session that already holds the transport answers busy, as before; a
+    /// talk show's room records in the cloud, which the scene's own sources
+    /// never block.
+    pub(super) fn record_start_blocked_reason(
+        &self,
+        intent: SessionStartIntent,
+        rpc: StartRpc,
+    ) -> Option<String> {
+        if intent.stream || rpc != StartRpc::SessionStart || self.talk_show_room_open() {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        let gates = inspector::StartGates::of_snapshot(&snapshot);
+        inspector::start_blocked_reason_for(&snapshot, &gates, intent)
+            .filter(|reason| reason != start_blocked_copy::SESSION_RUNNING)
+    }
+
+    /// "Go live without captions this time" (`setSuppressCaptionsForSession`):
+    /// on for the next start and the session it begins; off clears it. The
+    /// Go Live dialog's "Continue without captions" and an agent's
+    /// `go_live` with `withoutCaptions` set it; a new Go Live check and a
+    /// cancelled dialog clear it.
+    pub fn set_captions_suppressed_for_session(&self, on: bool) {
+        let changed = {
+            let mut inner = self.lock();
+            let next = on.then_some(CaptionsSkip::NextStart);
+            let changed = inner.captions_skip != next;
+            inner.captions_skip = next;
+            changed
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    /// A start that skipped captions hands the skip to the session it began,
+    /// so it lasts that session and ends with it. A start that didn't begin
+    /// one keeps it for the retry (`retrySessionStart` sends the same start).
+    fn settle_captions_skip(&self, outcome: &StartOutcome) {
+        let settled = {
+            let mut inner = self.lock();
+            let session_id = inner
+                .session
+                .status()
+                .session_id
+                .clone()
+                .filter(|id| !id.is_empty());
+            match (&inner.captions_skip, outcome, session_id) {
+                (Some(CaptionsSkip::NextStart), StartOutcome::Started, Some(id)) => {
+                    inner.captions_skip = Some(CaptionsSkip::Session(id));
+                    true
+                }
+                _ => false,
+            }
+        };
+        if settled {
+            self.publish();
+        }
+    }
+
     /// [`Self::start`] as `via` sends it: `session.start`, with Go Live's
     /// prepared destinations for the session's platform owner, or the
     /// cloud's `cloud.show.resume` (`runStartSession`'s `rpc`).
@@ -2189,6 +2449,7 @@ impl<B: StudioBackend> Studio<B> {
         // asked for meanwhile waits and goes to the session it started.
         let (answer, joined, scene_hold) = loop {
             self.wait_for_layout_proof().await;
+            let blocked = self.record_start_blocked_reason(intent, via.rpc);
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             match in_flight.as_ref() {
                 Some(start)
@@ -2199,6 +2460,16 @@ impl<B: StudioBackend> Studio<B> {
                     break (None, Some(start.answer.clone()), None);
                 }
                 Some(_) => return StartOutcome::Busy,
+                // `startWithIntent`'s `startBlockedReasonFor(intent)`: a
+                // Record from any caller (the Studio, ⌘K, a hotkey, a phone
+                // remote, an agent) is refused with its one fix before
+                // anything starts, never sent to the backend with a scene
+                // source off.
+                None if blocked.is_some() => {
+                    return StartOutcome::Refused {
+                        message: blocked.expect("checked above"),
+                    };
+                }
                 None => {
                     // A switch minted since the wait: wait for it too.
                     let Some(hold) = self.hold_start_scene() else {
@@ -2225,6 +2496,7 @@ impl<B: StudioBackend> Studio<B> {
         // Cleared however this start ends, a dropped future included.
         let clear = ClearInFlight(&self.in_flight);
         let outcome = self.start_once(intent, streaming, via).await;
+        self.settle_captions_skip(&outcome);
         // Every other way out (refused, failed, dropped) answers the hold.
         drop(scene_hold);
         drop(clear);
@@ -2635,6 +2907,7 @@ impl<B: StudioBackend> Studio<B> {
     /// `requestStopSession`: a recording stops now; a livestream asks (the
     /// confirmation lands in the snapshot) or arms the hotkey.
     pub async fn request_stop(&self, origin: StopOrigin) -> StopOutcome {
+        let talk_show_live = cloud::talk_show_live_session_id(self.cloud_now().status.as_ref());
         let request = {
             let mut inner = self.lock();
             // `requestStopSession` names the saved destinations that are on
@@ -2645,9 +2918,12 @@ impl<B: StudioBackend> Studio<B> {
                 .streaming
                 .map(|streaming| stop_destination_labels(&streaming))
                 .unwrap_or_default();
-            inner
-                .session
-                .request_stop(origin, platforms, Instant::now())
+            inner.session.request_stop_with_talk_show(
+                origin,
+                platforms,
+                talk_show_live,
+                Instant::now(),
+            )
         };
         self.publish();
         self.post(SessionNotices::stop_requested(&request));
@@ -2746,6 +3022,18 @@ impl<B: StudioBackend> Studio<B> {
     async fn stop_once(&self) -> bool {
         let _after_start = self.start_lock.lock().await;
         let _one_at_a_time = self.stop_lock.lock().await;
+        if cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some() {
+            {
+                let mut inner = self.lock();
+                inner.end_live_audio();
+                inner.last_error = None;
+            }
+            self.publish();
+            let ok = self.end_talk_show_livestream().await;
+            self.lock().session.end_stop();
+            self.publish();
+            return ok;
+        }
         let requested_at_ms = {
             let mut inner = self.lock();
             if !inner.session.is_active() {
@@ -2835,6 +3123,11 @@ impl<B: StudioBackend> Studio<B> {
     pub fn dismiss_notice(&self) {
         let commands = {
             let mut inner = self.lock();
+            #[cfg(debug_assertions)]
+            {
+                inner.smoke_runtime_notice_override = None;
+                inner.smoke_microphone_notice_override = None;
+            }
             inner.session.dismiss_runtime_notice();
             inner.notices.dismiss_runtime_notice()
         };
@@ -3115,6 +3408,126 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Debug-only smoke/parity seam (`studio-notices-seed`): seeds or clears
+    /// synthetic Session runtime notices, Cloud resume status, and empty
+    /// Takeover state (`P171`, `P172`, `P174`, `P183`-`P187`, `P269`).
+    #[cfg(debug_assertions)]
+    pub fn seed_notices_for_smoke(&self, seed: SmokeNoticesSeed) {
+        let mut cloud_update: Option<Option<crate::livestream::cloud_status::CloudStatus>> = None;
+        {
+            let mut inner = self.lock();
+            if seed.clear {
+                inner.smoke_runtime_notice_override = None;
+                inner.smoke_microphone_notice_override = None;
+                inner.smoke_empty_takeovers_override = false;
+                cloud_update = Some(None);
+            }
+            if let Some(notice) = seed.runtime_notice {
+                inner.smoke_runtime_notice_override = notice;
+            }
+            if let Some(notice) = seed.microphone_notice {
+                inner.smoke_microphone_notice_override = notice;
+            }
+            if let Some(empty) = seed.empty_takeovers {
+                inner.smoke_empty_takeovers_override = empty;
+            }
+            if let Some(status) = seed.cloud_status {
+                cloud_update = Some(status);
+            }
+        }
+        if let Some(status) = cloud_update {
+            self.cloud_tx.send_if_modified(|state| {
+                if state.status == status {
+                    return false;
+                }
+                state.status = status;
+                true
+            });
+        }
+        self.publish();
+    }
+
+    /// Debug-only smoke/parity seam (`studio-screen-privacy-seed`): seeds or
+    /// clears synthetic Hide screen disabled-reason and Room screen-privacy
+    /// chip/tooltip state (`P332`, `P333`).
+    #[cfg(debug_assertions)]
+    pub fn seed_screen_privacy_for_smoke(&self, seed: SmokeScreenPrivacySeed) {
+        {
+            let mut inner = self.lock();
+            if seed.clear {
+                inner.smoke_screen_privacy_override = None;
+                inner.smoke_room_screen_privacy_override = None;
+            }
+            if let Some(privacy) = seed.privacy {
+                inner.smoke_screen_privacy_override = privacy;
+            }
+            if let Some(room) = seed.room {
+                inner.smoke_room_screen_privacy_override = room;
+            }
+        }
+        self.publish();
+    }
+
+    /// Debug-only smoke/parity seam (`os-integration-parity-seed`): applies a
+    /// synthetic live-session status into `inner.session` (without starting a
+    /// real RTMP broadcast) so `StopOrigin::GlobalHotkey` double-press arming
+    /// (`P1528`) can be verified end-to-end.
+    #[cfg(debug_assertions)]
+    pub fn smoke_set_live_session_for_stop_test(&self, live: bool) {
+        {
+            let mut inner = self.lock();
+            if live {
+                inner
+                    .session
+                    .apply_status(videorc_protocol::RecordingStatus {
+                        state: videorc_protocol::RecordingState::Recording,
+                        session_id: Some("smoke-live-session".to_string()),
+                        output_path: None,
+                        stream_url: Some("rtmp://smoke.invalid/live".to_string()),
+                        started_at: Some("2026-11-30T00:00:00Z".to_string()),
+                        audio_tracks: Vec::new(),
+                        pipeline: None,
+                        duration_ms: Some(5_000),
+                        message: None,
+                        replay_only: false,
+                        accepts_live_scene_edits: Some(true),
+                    });
+            } else {
+                inner
+                    .session
+                    .apply_status(videorc_protocol::RecordingStatus {
+                        state: videorc_protocol::RecordingState::Idle,
+                        session_id: None,
+                        output_path: None,
+                        stream_url: None,
+                        started_at: None,
+                        audio_tracks: Vec::new(),
+                        pipeline: None,
+                        duration_ms: None,
+                        message: None,
+                        replay_only: false,
+                        accepts_live_scene_edits: None,
+                    });
+            }
+        }
+        self.publish();
+    }
+
+    /// Debug-only smoke/parity seam (`studio-room-picker-parity-seed`): seeds
+    /// or clears synthetic `sources.devices` and `sources.devices_known` state
+    /// for picker empty/loading/window/Screen Recording alert scenarios.
+    #[cfg(debug_assertions)]
+    pub fn seed_devices_for_smoke(
+        &self,
+        override_devices: Option<(bool, Vec<videorc_protocol::Device>)>,
+    ) {
+        {
+            let mut inner = self.lock();
+            inner.smoke_devices_override = override_devices;
+        }
+        self.publish();
+    }
+
     fn publish(&self) {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
@@ -3244,27 +3657,93 @@ impl<B: StudioBackend> Studio<B> {
         );
         // S1.6a part 6c: as of the last publish (the publish refreshes it).
         let clips = inner.clips_view();
+        #[cfg(debug_assertions)]
+        let live_sources = inner
+            .smoke_live_sources_override
+            .clone()
+            .unwrap_or_else(|| inner.live_sources.view.clone());
+        #[cfg(not(debug_assertions))]
+        let live_sources = inner.live_sources.view.clone();
+        #[cfg(debug_assertions)]
+        let source_reasons = {
+            let mut reasons = inner.source_reasons.clone();
+            if let Some(reason) = inner.smoke_camera_reason_override.clone() {
+                reasons[1] = Some(reason);
+            }
+            reasons
+        };
+        #[cfg(not(debug_assertions))]
+        let source_reasons = inner.source_reasons.clone();
         let session = &inner.session;
+        #[cfg(debug_assertions)]
+        let (phase, status, activity) = if inner.smoke_on_air_override {
+            let mut status = session.status().clone();
+            status.state = videorc_protocol::RecordingState::Streaming;
+            (
+                SessionPhase::Live,
+                status,
+                session::SessionActivity::LiveStream,
+            )
+        } else {
+            (
+                session.phase(),
+                session.status().clone(),
+                session.activity(),
+            )
+        };
+        #[cfg(not(debug_assertions))]
+        let (phase, status, activity) = (
+            session.phase(),
+            session.status().clone(),
+            session.activity(),
+        );
+        #[cfg(debug_assertions)]
+        let (notice, microphone_notice) = (
+            inner
+                .smoke_runtime_notice_override
+                .clone()
+                .or_else(|| session.runtime_notice().cloned()),
+            inner
+                .smoke_microphone_notice_override
+                .clone()
+                .or_else(|| inner.notices.microphone_notice().cloned()),
+        );
+        #[cfg(not(debug_assertions))]
+        let (notice, microphone_notice) = (
+            session.runtime_notice().cloned(),
+            inner.notices.microphone_notice().cloned(),
+        );
+        #[cfg(debug_assertions)]
+        let sources = if let Some((known, devices)) = &inner.smoke_devices_override {
+            let mut overridden = inner.sources.clone();
+            overridden.devices_known = *known;
+            overridden.devices.devices = devices.clone();
+            overridden
+        } else {
+            inner.sources.clone()
+        };
+        #[cfg(not(debug_assertions))]
+        let sources = inner.sources.clone();
         StudioSnapshot {
             connection: inner.connection.clone(),
             connection_generation: inner.bootstrap_generation,
             bootstrapped: inner.bootstrapped,
             session: SessionView {
-                phase: session.phase(),
-                status: session.status().clone(),
-                activity: session.activity(),
+                phase,
+                status,
+                activity,
                 intent: session.active_intent(),
                 start_pending: session.start_pending(),
                 stop_pending: session.stop_pending(),
                 stop_overrun: session.stop_overrun(),
                 stop_confirmation: session.stop_confirmation().cloned(),
                 start_failure: session.start_failure().cloned(),
-                notice: session.runtime_notice().cloned(),
-                microphone_notice: inner.notices.microphone_notice().cloned(),
+                notice,
+                microphone_notice,
                 finalization: inner.finalization.clone(),
                 live_streaming: inner.live_streaming.clone(),
             },
-            sources: inner.sources.clone(),
+            sources,
             health: inner.health.clone(),
             settings,
             last_error: inner.last_error.clone(),
@@ -3274,9 +3753,16 @@ impl<B: StudioBackend> Studio<B> {
             },
             record_latency: inner.latency.last.clone(),
             scenes: inner.scenes_view(),
-            live_sources: inner.live_sources.view.clone(),
-            source_reasons: inner.source_reasons.clone(),
+            live_sources,
+            source_reasons,
             captions_status: inner.captions_status.clone(),
+            captions_suppressed_for_session: match &inner.captions_skip {
+                Some(CaptionsSkip::NextStart) => true,
+                Some(CaptionsSkip::Session(id)) => {
+                    session.is_active() && session.status().session_id.as_deref() == Some(id)
+                }
+                None => false,
+            },
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
             system_audio,
@@ -3286,8 +3772,37 @@ impl<B: StudioBackend> Studio<B> {
             scene_edit_mode: inner.scene_edit_mode,
             banners_revision: inner.banners_revision,
             performance: inner.performance.clone(),
+            background_registry: inner.background_registry(),
+            #[cfg(debug_assertions)]
+            smoke_empty_takeovers: inner.smoke_empty_takeovers_override,
+            #[cfg(debug_assertions)]
+            smoke_screen_privacy: inner.smoke_screen_privacy_override.clone(),
+            #[cfg(debug_assertions)]
+            smoke_room_screen_privacy: inner.smoke_room_screen_privacy_override.clone(),
         }
     }
+}
+
+/// Debug-only smoke seed payload for Studio runtime notices, Cloud resume
+/// notice, and empty Takeover state (`studio-notices-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeNoticesSeed {
+    pub clear: bool,
+    pub runtime_notice: Option<Option<RecordingFailedNotice>>,
+    pub microphone_notice: Option<Option<MicrophoneNotice>>,
+    pub cloud_status: Option<Option<crate::livestream::cloud_status::CloudStatus>>,
+    pub empty_takeovers: Option<bool>,
+}
+
+/// Debug-only smoke seed payload for Studio Hide screen disabled-reason and
+/// Room screen-privacy chip/tooltip state (`studio-screen-privacy-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeScreenPrivacySeed {
+    pub clear: bool,
+    pub privacy: Option<Option<videorc_protocol::ScreenPrivacy>>,
+    pub room: Option<Option<scene_on_stream::RoomScreenPrivacy>>,
 }
 
 /// What the toasts read about the session (S3.0f).
@@ -3598,5 +4113,127 @@ mod tests {
                 "My Twitch".to_string()
             ]
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_notices_for_smoke_sets_dismisses_and_clears_overrides() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::livestream::cloud_status::{CloudShow, CloudStatus};
+        use crate::notices::{AudioIssue, MicrophoneNotice, MicrophonePhase};
+        use crate::studio::session::{RecordingFailedNotice, SessionActivity};
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        studio.seed_notices_for_smoke(SmokeNoticesSeed {
+            clear: false,
+            runtime_notice: Some(Some(RecordingFailedNotice {
+                activity: SessionActivity::Recording,
+                message: "Disk full".to_string(),
+                session_id: Some("rec-1".to_string()),
+                output_path: Some("/tmp/rec.mp4".to_string()),
+                at: Instant::now(),
+            })),
+            microphone_notice: Some(Some(MicrophoneNotice {
+                audio_issues: vec![AudioIssue {
+                    code: "microphone-disconnected".to_string(),
+                    message: "Mic lost".to_string(),
+                }],
+                activity: crate::notices::RuntimeActivity::Recording,
+                phase: MicrophonePhase::Active,
+                message: "Mic lost".to_string(),
+                session_id: Some("rec-1".to_string()),
+            })),
+            cloud_status: Some(Some(CloudStatus {
+                phase: "live".to_string(),
+                entitled: true,
+                show: Some(CloudShow {
+                    id: "show-1".to_string(),
+                    resumable: true,
+                    kind: Some("talk".to_string()),
+                    ..CloudShow::default()
+                }),
+                ..CloudStatus::default()
+            })),
+            empty_takeovers: Some(true),
+        });
+
+        let snap = studio.snapshot();
+        assert_eq!(
+            snap.session.notice.as_ref().map(|n| n.message.as_str()),
+            Some("Disk full")
+        );
+        assert_eq!(
+            snap.session
+                .microphone_notice
+                .as_ref()
+                .map(|n| n.message.as_str()),
+            Some("Mic lost")
+        );
+        assert!(studio.cloud_now().status.is_some());
+        assert!(snap.smoke_empty_takeovers);
+
+        studio.dismiss_notice();
+        let after_dismiss = studio.snapshot();
+        assert!(after_dismiss.session.notice.is_none());
+        assert!(after_dismiss.session.microphone_notice.is_none());
+        assert!(studio.cloud_now().status.is_some());
+        assert!(after_dismiss.smoke_empty_takeovers);
+
+        studio.seed_notices_for_smoke(SmokeNoticesSeed {
+            clear: true,
+            ..SmokeNoticesSeed::default()
+        });
+        assert!(studio.cloud_now().status.is_none());
+        assert!(!studio.snapshot().smoke_empty_takeovers);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn seed_screen_privacy_for_smoke_sets_and_clears_overrides() {
+        use std::sync::Arc;
+
+        use crate::studio::scene_on_stream::RoomScreenPrivacy;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        studio.seed_screen_privacy_for_smoke(SmokeScreenPrivacySeed {
+            clear: false,
+            privacy: Some(Some(videorc_protocol::ScreenPrivacy {
+                hidden: false,
+                unavailable: Some("Hide screen isn't available on this recording.".to_string()),
+                ..videorc_protocol::ScreenPrivacy::default()
+            })),
+            room: Some(Some(RoomScreenPrivacy {
+                hidden: true,
+                status: Some("observed".to_string()),
+                source_blocked_at: Some("2026-11-29T20:00:00Z".to_string()),
+                observations: vec!["Guest Alex".to_string()],
+            })),
+        });
+
+        let snap = studio.snapshot();
+        assert_eq!(
+            snap.smoke_screen_privacy
+                .as_ref()
+                .and_then(|p| p.unavailable.as_deref()),
+            Some("Hide screen isn't available on this recording.")
+        );
+        assert_eq!(
+            snap.smoke_room_screen_privacy
+                .as_ref()
+                .and_then(|r| r.status.as_deref()),
+            Some("observed")
+        );
+
+        studio.seed_screen_privacy_for_smoke(SmokeScreenPrivacySeed {
+            clear: true,
+            ..SmokeScreenPrivacySeed::default()
+        });
+        let cleared = studio.snapshot();
+        assert!(cleared.smoke_screen_privacy.is_none());
+        assert!(cleared.smoke_room_screen_privacy.is_none());
     }
 }

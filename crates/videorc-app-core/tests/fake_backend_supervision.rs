@@ -31,6 +31,8 @@ case "$1" in
   hang) while :; do sleep 0.1; done ;;
   malformed) printf 'READY {not json}\n'; while :; do sleep 0.1; done ;;
 esac
+# The pid its token-free proofs answer for (S4.M1 follow-up).
+echo "$$" > "$FAKE_STATE/backend.pid"
 printf 'READY {"host":"127.0.0.1","port":%s,"token":"11111111-2222-3333-4444-555555555555","adminToken":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","pid":%s,"parentPid":%s}\n' "$FAKE_PORT" "$$" "$PPID"
 case "$1" in
   crash-once)
@@ -43,6 +45,35 @@ case "$1" in
 esac
 while :; do sleep 0.1; done
 "#;
+
+/// The fake backend's answer to `GET /supervisor/prove`: the real HMAC, keyed
+/// by the token the script printed, for the pid it wrote and no start time
+/// (the fake's `READY` names none).
+fn prove_body(request: &str, pid_file: &std::path::Path) -> String {
+    use videorc_protocol::backend_proof::{self, ProofKey};
+    let field = |name: &str| -> String {
+        request
+            .split(&format!("{name}="))
+            .nth(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let key = ProofKey::parse(&field("key")).unwrap_or(ProofKey::Renderer);
+    let token = match key {
+        ProofKey::Renderer => "11111111-2222-3333-4444-555555555555",
+        ProofKey::Admin => "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    };
+    let pid: u32 = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    let proof = backend_proof::prove_answer(token, key, &field("challenge"), pid, None);
+    format!(r#"{{"pid":{pid},"start":null,"proof":"{proof}"}}"#)
+}
 
 /// `cargo run`: the backend is its child; nothing is forwarded.
 const WRAPPER: &str = r#"#!/bin/sh
@@ -81,14 +112,18 @@ impl Fake {
             .prefix("videorc-fake-profile-")
             .tempdir()
             .unwrap();
-        // Answers `POST /process/shutdown/prepare` as the backend does.
+        // Answers `POST /process/shutdown/prepare` as the backend does, and
+        // `GET /supervisor/prove` (the token-free proof a client asks for
+        // before it sends a token) for the pid the fake script wrote.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let prepares = Arc::new(AtomicUsize::new(0));
         let counted = prepares.clone();
+        let pid_file = dir.path().join("backend.pid");
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = counted.clone();
+                let pid_file = pid_file.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 1024];
@@ -98,12 +133,15 @@ impl Fake {
                             Ok(read) => request.extend_from_slice(&buffer[..read]),
                         }
                     }
-                    if String::from_utf8_lossy(&request)
-                        .starts_with("POST /process/shutdown/prepare?")
-                    {
+                    let request = String::from_utf8_lossy(&request).to_string();
+                    if request.starts_with("POST /process/shutdown/prepare?") {
                         counted.fetch_add(1, Ordering::SeqCst);
                     }
-                    let body = r#"{"prepared":true}"#;
+                    let body = if request.starts_with("GET /supervisor/prove?") {
+                        prove_body(&request, &pid_file)
+                    } else {
+                        r#"{"prepared":true}"#.to_string()
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()

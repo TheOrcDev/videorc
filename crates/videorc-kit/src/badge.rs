@@ -166,7 +166,11 @@ impl RenderOnce for Badge {
                 .line_height(px(16.0))
                 .font_weight(FontWeight::MEDIUM)
         };
-        let words = (!icon_only).then(|| div().relative().child(self.label));
+        let words = (!icon_only).then(|| {
+            div()
+                .relative()
+                .child(crate::label::static_text(self.label))
+        });
         let leading = self.icon.map(|mark| {
             div()
                 .relative()

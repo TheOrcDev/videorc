@@ -32,6 +32,7 @@ impl SettingsScreen {
     pub(super) fn about_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::current(window, cx).theme();
         let platform = crate::app::hotkeys::node_platform();
+        let packaged = crate::smoke::shell::packaged();
         let ink = hsla(t.foreground);
         let muted = hsla(t.muted_foreground);
         // P1430, P1431: the update row in the updater's state, or its calm
@@ -106,11 +107,11 @@ impl SettingsScreen {
                                     .child(
                                         div()
                                             .font_family(videorc_kit::theme::FONT_MONO)
-                                            .child(crate::APP_VERSION),
+                                            .child(crate::app::update_feed::running_version()),
                                     ),
                             )
                             .child(
-                                Badge::new(a::release_track_label(platform, false))
+                                Badge::new(a::release_track_label(platform, packaged))
                                     .variant(BadgeVariant::Outline),
                             ),
                     ),
@@ -119,8 +120,7 @@ impl SettingsScreen {
                 Button::new("whats-new")
                     .label(a::copy::WHATS_NEW_BUTTON)
                     .variant(ButtonVariant::Outline)
-                    .disabled(self.changelog.loading)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_changelog(window, cx))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenWhatsNew))),
             );
         let about = PanelSection::new(a::copy::ABOUT_AND_UPDATES)
             .title(a::copy::ABOUT_AND_UPDATES)

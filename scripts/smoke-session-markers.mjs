@@ -1,5 +1,13 @@
 // Named markers through the real detached composer, provider callbacks and finished video.
 // Isolated profile, local caption fake, synthetic video, no production credentials.
+//
+// On the GPUI app (VIDEORC_APP=gpui, C8) the renderer seams become smoke
+// commands: the consent through studio-ai-consent (the Studio reads it live,
+// so no reload) and the Listen settings read back from the backend. The run
+// then stops at a named gap: the GPUI Stream Manager has no record-only
+// composer (marker context), parity P973, so /marker can't be typed. The later
+// renderer steps (the theme captures, the Library markers dialog, P1352/P1360)
+// wait on it.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
@@ -8,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { launchDevApp, stopProcess } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui, stopProcess } from './lib/app-launcher.mjs'
 import { startFakeCaptionService } from './lib/fake-caption-service.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { seedUiSettingsJs, UI_SETTINGS_READY_TIMEOUT_MS } from './lib/renderer-profile-seed.mjs'
@@ -18,7 +26,11 @@ import { connectBackend, loadSessionListItem, request } from './smoke-recording-
 
 const timeoutMs = 120_000
 const root = mkdtempSync(join(tmpdir(), 'videorc-session-markers-'))
-const appDataDir = join(root, 'app-data')
+const gpuiApp = smokeAppIsGpui()
+// The GPUI app's isolated profile keeps the backend's data (the secrets the
+// smoke account signs in with) under the user data dir.
+const userDataDir = join(root, 'user-data')
+const appDataDir = gpuiApp ? userDataDir : join(root, 'app-data')
 const output = join(root, 'recordings')
 mkdirSync(appDataDir, { recursive: true })
 mkdirSync(output)
@@ -56,6 +68,7 @@ try {
     },
     env: {
       VIDEORC_APP_DATA_DIR: appDataDir,
+      VIDEORC_USER_DATA_DIR: userDataDir,
       VIDEORC_SMOKE_STATE_DIR: root,
       VIDEORC_SMOKE_OUTPUT_DIR: root,
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
@@ -96,29 +109,42 @@ try {
     }
   }
   console.log('session markers: detached composer and active recording')
-  // The seed waits for the window's UI settings store (it may still be
-  // hydrating), so it gets longer than a plain command.
-  await requestSmokeCommand(
-    smoke,
-    'eval-js',
-    { code: `return ${seedUiSettingsJs({ 'videorc.aiConsent': '1' })}` },
-    { timeoutMs: UI_SETTINGS_READY_TIMEOUT_MS + 15_000 }
-  )
-  await ask('cohost.settings.set', { enabled: true, listen: true })
-  // Consent is React state read at mount; reload the isolated profile so the
-  // real capture effect owns the same grant as this test's voice configuration.
-  await command('eval-js', { code: 'setTimeout(() => location.reload(), 0); return true' })
-  await waitFor(
-    () =>
-      command('eval-js', { code: 'return window.videorc.getCohostWindowState()' }).catch(
-        () => null
-      ),
-    (view) =>
-      view?.result?.consented === true &&
-      view.result.enabled === true &&
-      view.result.listen === true,
-    'Renderer did not load the voice marker consent and Listen settings'
-  )
+  if (gpuiApp) {
+    const consent = await command('studio-ai-consent', { consent: true })
+    assert.equal(consent?.consent, true, 'Cloud AI consent was not saved')
+    await ask('cohost.settings.set', { enabled: true, listen: true })
+    // No renderer to reload: the GPUI Studio reads the consent live, and the
+    // Listen settings are the backend's own.
+    await waitFor(
+      () => ask('cohost.settings.get', {}),
+      (settings) => settings?.enabled === true && settings?.listen === true,
+      'The backend did not keep the voice marker Listen settings'
+    )
+  } else {
+    // The seed waits for the window's UI settings store (it may still be
+    // hydrating), so it gets longer than a plain command.
+    await requestSmokeCommand(
+      smoke,
+      'eval-js',
+      { code: `return ${seedUiSettingsJs({ 'videorc.aiConsent': '1' })}` },
+      { timeoutMs: UI_SETTINGS_READY_TIMEOUT_MS + 15_000 }
+    )
+    await ask('cohost.settings.set', { enabled: true, listen: true })
+    // Consent is React state read at mount; reload the isolated profile so the
+    // real capture effect owns the same grant as this test's voice configuration.
+    await command('eval-js', { code: 'setTimeout(() => location.reload(), 0); return true' })
+    await waitFor(
+      () =>
+        command('eval-js', { code: 'return window.videorc.getCohostWindowState()' }).catch(
+          () => null
+        ),
+      (view) =>
+        view?.result?.consented === true &&
+        view.result.enabled === true &&
+        view.result.listen === true,
+      'Renderer did not load the voice marker consent and Listen settings'
+    )
+  }
   const capability = (
     await command('authorize-smoke-resource', { kind: 'output-directory', path: output })
   ).capabilityId
@@ -152,11 +178,25 @@ try {
   captureSessionId = sessionId
   assert.ok(sessionId)
   await command('comments-window-open')
-  await waitFor(
-    () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
-    (view) => view?.result?.available && view.result.sessionId === sessionId,
-    'Recording marker context did not become available'
-  )
+  if (gpuiApp) {
+    // A named gap, never a silent pass: GPUI has no marker context, so its
+    // Stream Manager shows no composer for a record-only session.
+    await waitFor(
+      () => command('comments-window-reader-state'),
+      (view) => view?.composerCount === 1,
+      'Record-only composer did not become available'
+    ).catch((error) => {
+      throw new Error(
+        `session markers FAIL: KNOWN GAP P973: the GPUI Stream Manager has no record-only composer (Electron's marker context), so /marker can't be typed. ${error.message}`
+      )
+    })
+  } else {
+    await waitFor(
+      () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
+      (view) => view?.result?.available && view.result.sessionId === sessionId,
+      'Recording marker context did not become available'
+    )
+  }
   await waitFor(
     () => command('comments-window-reader-state'),
     (view) => view.composerCount === 1,
@@ -178,21 +218,46 @@ try {
   const manual = typed.markers[0]
   assert.equal(manual.source, 'manual')
   assert.ok(manual.atSeconds >= 0)
-  const capture = await command('comments-window-capture-page', {
-    name: 'marker-created-320',
-    width: 320,
-    height: 640
-  })
-  assert.equal(capture.size.width, 320)
-  console.log(`session markers: composer capture ${capture.file}`)
-  await command('eval-js', { code: "await window.videorc.setNativeTheme('light'); return true" })
-  const lightCapture = await command('comments-window-capture-page', {
-    name: 'marker-created-light-320',
-    width: 320,
-    height: 640
-  })
-  console.log(`session markers: light composer capture ${lightCapture.file}`)
-  await command('eval-js', { code: "await window.videorc.setNativeTheme('dark'); return true" })
+  if (gpuiApp) {
+    await command('comments-window-set-bounds', { x: 100, y: 80, width: 380, height: 640 })
+    await pause(300)
+    await command('ui-appearance', { theme: 'dark' })
+    await pause(300)
+    const capture = await command('capture-page', {
+      name: 'marker-created-dark',
+      window: 'stream-manager'
+    })
+    assert.ok(capture?.file, `GPUI dark composer capture missing file: ${JSON.stringify(capture)}`)
+    console.log(`session markers: composer capture ${capture.file}`)
+    await command('ui-appearance', { theme: 'light' })
+    await pause(300)
+    const lightCapture = await command('capture-page', {
+      name: 'marker-created-light',
+      window: 'stream-manager'
+    })
+    assert.ok(
+      lightCapture?.file,
+      `GPUI light composer capture missing file: ${JSON.stringify(lightCapture)}`
+    )
+    console.log(`session markers: light composer capture ${lightCapture.file}`)
+    await command('ui-appearance', { theme: 'dark' })
+  } else {
+    const capture = await command('comments-window-capture-page', {
+      name: 'marker-created-320',
+      width: 320,
+      height: 640
+    })
+    assert.equal(capture.size.width, 320)
+    console.log(`session markers: composer capture ${capture.file}`)
+    await command('eval-js', { code: "await window.videorc.setNativeTheme('light'); return true" })
+    const lightCapture = await command('comments-window-capture-page', {
+      name: 'marker-created-light-320',
+      width: 320,
+      height: 640
+    })
+    console.log(`session markers: light composer capture ${lightCapture.file}`)
+    await command('eval-js', { code: "await window.videorc.setNativeTheme('dark'); return true" })
+  }
   await command('comments-window-submit-message', { text: '/unknown' })
   await command('comments-window-submit-message', { text: '/help' })
   assert.equal((await ask('session.markers.list', { sessionId })).markers.length, 1)
@@ -331,8 +396,48 @@ try {
   assert.equal((await ask('session.markers.list', { sessionId })).markers.length, 2)
   const selected = spoken.markers.find((marker) => marker.label === 'Voice Shadcn New Library')
   assert.ok(selected)
-  await command('eval-js', {
-    code: `
+  if (gpuiApp) {
+    await command('open-tab', { tab: 'library' })
+    await pause(500)
+    await command('ui-click', {
+      role: 'button',
+      label: 'Session actions',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(300)
+    await command('ui-click', {
+      role: 'menu-item',
+      label: 'Markers',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(500)
+    await command('ui-click', {
+      role: 'button',
+      label: 'Rename Voice Shadcn New Library',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(300)
+    await command('ui-set-value', {
+      role: 'text-input',
+      label: 'Marker title',
+      value: 'Edited in Library',
+      window: 'main',
+      timeoutMs: 10_000
+    })
+    await pause(200)
+    await command('ui-key', { key: 'Enter', window: 'main' })
+    await waitFor(
+      () => ask('session.marker.get', { sessionId, markerId: selected.id }),
+      (result) => result?.marker?.label === 'Edited in Library',
+      'GPUI Library marker rename did not save'
+    )
+    await command('ui-key', { key: 'Escape', window: 'main' })
+  } else {
+    await command('eval-js', {
+      code: `
       const until = async (read) => { const deadline = Date.now() + 8000; while (Date.now() < deadline) { const value = read(); if (value) return value; await sleep(50); } throw new Error('Marker viewer did not reach the expected state'); };
       await openTab('library');
       const row = await until(() => document.querySelector('[data-videorc-library-row="${sessionId}"]'));
@@ -357,7 +462,8 @@ try {
       dialog.querySelector('[data-slot="dialog-close"]')?.click();
       return { repeatedSeek: video.currentTime };
     `
-  })
+    })
+  }
   const edited = await ask('session.marker.get', { sessionId, markerId: selected.id })
   assert.equal(edited.marker.label, 'Edited in Library')
   assert.equal(edited.marker.atSeconds, selected.atSeconds)
@@ -401,11 +507,22 @@ try {
   captureSessionId = streamId
   assert.ok(streamId)
   assert.equal(streaming.outputPath, undefined)
-  await waitFor(
-    () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
-    (view) => view?.result?.available && view.result.sessionId === streamId,
-    'Stream-only marker context did not become available'
-  )
+  if (gpuiApp) {
+    await waitFor(
+      () => command('studio-state'),
+      (state) =>
+        state?.status?.sessionId === streamId &&
+        ['live', 'streaming', 'recording'].includes(state?.status?.state ?? state?.phase),
+      'GPUI Studio did not reflect stream-only session before /marker'
+    )
+    await pause(350)
+  } else {
+    await waitFor(
+      () => command('eval-js', { code: 'return window.videorc.getMarkerContext()' }),
+      (view) => view?.result?.available && view.result.sessionId === streamId,
+      'Stream-only marker context did not become available'
+    )
+  }
   await waitFor(
     () => command('comments-window-reader-state'),
     (view) => view.composerCount === 1,

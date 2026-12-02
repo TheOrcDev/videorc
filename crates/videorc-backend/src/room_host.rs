@@ -536,6 +536,16 @@ async fn hold(
                             Some(RoomEvent::ParticipantConnected(_)) => {
                                 let _ = subscriptions_changed.send(());
                             }
+                            // ...and again once it can take data: a guest
+                            // still setting up its connection when it joined
+                            // drops the stage sent then, and neither sees nor
+                            // hears the other guests until the stage changes.
+                            Some(RoomEvent::ParticipantActive(participant))
+                                if needs_stage(participant.identity().as_str()) =>
+                            {
+                                let message = stage.borrow().clone();
+                                publish_stage(&room, message).await;
+                            }
                             Some(RoomEvent::DataReceived { payload, topic, participant, .. })
                                 if topic.as_deref() == Some(crate::room_capability::CAPABILITY_TOPIC) =>
                             {

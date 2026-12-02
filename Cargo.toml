@@ -64,9 +64,18 @@ qrcode = { version = "0.14", default-features = false }
 #    `NativeView::set_ignores_mouse` so the wheel over the docked Preview
 #    scrolls the page as in Electron (L1). The diff is
 #    `patches/gpui-pre.patch`. Drop each part when a gpui-pre release has it.
+#
+# Not a GPUI patch (D1's count is GPUI's): webrtc-sys-build 0.3.21, the
+# crate that downloads the prebuilt libwebrtc the backend links on macOS,
+# Linux and (with `windows-room`) Windows. Our copy checks the archive
+# against a pinned SHA-256 before unpacking it and fails the build otherwise
+# (plan 260 review 2026-11-28, I10). The diff is
+# `patches/webrtc-sys-build.patch`; `scripts/lib/libwebrtc-pin.test.mjs` fails if a LiveKit
+# bump moves off 0.3.21 and leaves the download unchecked.
 [patch.crates-io]
 gpui-pre-apple = { path = "patches/gpui-pre-apple" }
 gpui-pre = { path = "patches/gpui-pre" }
+webrtc-sys-build = { path = "patches/webrtc-sys-build" }
 
 # Disable incremental codegen for dev builds. On macOS arm64, stale incremental
 # serde codegen artifacts have produced invalid links for the backend binary.

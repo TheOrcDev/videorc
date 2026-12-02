@@ -37,6 +37,17 @@ fn error_text(copy: &UserError) -> String {
     format!("{}. {}", copy.title, copy.description)
 }
 
+/// `inlineUserError` / `toastUserError`'s words for a failed `verb object`.
+pub fn scheduled_user_error(error: &RpcError, verb: &'static str, object: &'static str) -> String {
+    error_text(&user_error_message(
+        Failure::Rpc(error),
+        Some(UserErrorContext {
+            action: verb,
+            object,
+        }),
+    ))
+}
+
 /// Upcoming's state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScheduledState {
@@ -362,6 +373,30 @@ impl<B: StudioBackend> Studio<B> {
     /// `mutate(action, params)`: one change on one event, its failure in the
     /// streamer's words, the list read again either way.
     pub async fn scheduled_mutate(&self, action: &str, params: Value) -> Result<Value, RpcError> {
+        self.scheduled_mutate_in(action, params, None).await
+    }
+
+    /// `mutate(action, params, { inline: true })`: the caller shows the
+    /// failure itself, so the page's alert stays clear. `Err` carries the
+    /// streamer's words for `object` ("fix" "the time").
+    pub async fn scheduled_mutate_inline(
+        &self,
+        action: &str,
+        params: Value,
+        verb: &'static str,
+        object: &'static str,
+    ) -> Result<Value, String> {
+        self.scheduled_mutate_in(action, params, Some((verb, object)))
+            .await
+            .map_err(|error| scheduled_user_error(&error, verb, object))
+    }
+
+    async fn scheduled_mutate_in(
+        &self,
+        action: &str,
+        params: Value,
+        inline: Option<(&'static str, &'static str)>,
+    ) -> Result<Value, RpcError> {
         if !self.is_connected() {
             let method = scheduled_method(action).unwrap_or(methods::SCHEDULED_OPERATION);
             return Err(Self::reconnecting(method));
@@ -376,7 +411,7 @@ impl<B: StudioBackend> Studio<B> {
             state.error = None;
         });
         let result = self.run_scheduled_operation(action, params).await;
-        if let Err(error) = &result {
+        if let (Err(error), None) = (&result, inline) {
             let copy = user_error_message(
                 Failure::Rpc(error),
                 Some(UserErrorContext {
@@ -389,6 +424,12 @@ impl<B: StudioBackend> Studio<B> {
         let _ = self.reload_scheduled(false).await;
         self.edit_scheduled(|state| state.finish_pending(&event_id));
         result
+    }
+
+    /// Whether Use for Go Live is locked now: a take, a start or stop in
+    /// flight, or a Show's room (never the Clips ring alone).
+    pub fn scheduled_go_live_locked(&self) -> bool {
+        scheduled::use_for_go_live_locked(&self.snapshot().session, self.talk_show_room_open())
     }
 
     /// Use for Go Live: the event on its signed-in destination, saved.

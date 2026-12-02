@@ -111,6 +111,18 @@ impl NotesFrame {
 
     fn write(&self, patch: Map<String, Value>) {
         let inner = self.inner.borrow();
+        // Never overwrite an unreadable notes-window.json (Electron QA F9):
+        // Notes::new needs to observe `load_failed` and preserve the user's file.
+        if let Err(error) = inner.prefs.try_load() {
+            inner.logger.log(
+                Level::Warn,
+                &format!(
+                    "[windows] refusing to overwrite unreadable notes file {}: {error}",
+                    inner.prefs.path().display()
+                ),
+            );
+            return;
+        }
         if let Err(error) = inner.prefs.save(patch) {
             inner.logger.log(
                 Level::Warn,
@@ -137,5 +149,35 @@ mod tests {
         assert!(reopens(&prefs(json!({ "open": true }))));
         assert!(!reopens(&prefs(json!({ "open": false }))));
         assert!(!reopens(&Map::new()));
+    }
+
+    #[test]
+    fn write_preserves_unreadable_notes_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-notes-frame-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let path = dir.join(NOTES_WINDOW_PREFS_FILE);
+        std::fs::write(&path, "{not valid json").expect("write corrupt");
+        let frame = NotesFrame {
+            inner: Rc::new(RefCell::new(Inner {
+                prefs: WindowPrefsFile::new(&dir, NOTES_WINDOW_PREFS_FILE, true),
+                logger: Logger::silent(),
+                last: None,
+            })),
+        };
+        let mut patch = Map::new();
+        patch.insert("open".into(), Value::Bool(true));
+        frame.write(patch);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "{not valid json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,18 +9,25 @@
 // dying generation's stderr tail, and userData/logs/backend.log exists — so a
 // support bundle exported AFTER the restart can still explain the crash.
 //
-// Run: pnpm smoke:backend-resilience
+// Run: pnpm smoke:backend-resilience (VIDEORC_APP=gpui for the GPUI app)
+//
+// On the GPUI app (C8) the same gate runs without `eval-js`: the session's
+// words come from `studio-state.sessionStatus` (the status bar draws the
+// same `session_status`), and the exported crash evidence from the
+// `runtime-info` command, which answers the support bundle's `runtimeInfo`.
+// The crash file and backend.log are the same files at the same paths.
 
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { launchDevApp, stopProcess } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui, stopProcess } from './lib/app-launcher.mjs'
 import { crashRecordShowsHarnessKill } from './lib/backend-crash-record.mjs'
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const gpuiApp = smokeAppIsGpui()
 
 // Pin the Electron userData dir so the crash evidence can be read back here.
 const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-smoke-resilience-user-data-'))
@@ -72,10 +79,7 @@ try {
   }
   console.log(`Backend resilience: backend.log kept ${backendLog.split('\n').length} lines.`)
 
-  const runtimeInfo = await sendSmokeCommand(smoke, 'eval-js', {
-    code: 'return await window.videorc.getRuntimeInfo()'
-  })
-  const exported = runtimeInfo?.result?.backendCrashes
+  const exported = await exportedCrashes(smoke)
   if (!Array.isArray(exported) || exported[0]?.at !== record.at) {
     throw new Error(
       `runtimeInfo.backendCrashes does not lead with the persisted record: ${JSON.stringify(exported)?.slice(0, 500)}`
@@ -131,23 +135,47 @@ async function waitForCrashRecord(killedPid, killedAtMs, budgetMs = 15_000) {
   )
 }
 
+/** `runtimeInfo.backendCrashes`, as the support bundle exports it. */
+async function exportedCrashes(smoke) {
+  if (gpuiApp) {
+    const runtimeInfo = await sendSmokeCommand(smoke, 'runtime-info')
+    if (runtimeInfo?.app !== 'gpui') {
+      throw new Error(`runtime-info did not answer the GPUI app: ${JSON.stringify(runtimeInfo)}`)
+    }
+    return runtimeInfo.backendCrashes
+  }
+  const runtimeInfo = await sendSmokeCommand(smoke, 'eval-js', {
+    code: 'return await window.videorc.getRuntimeInfo()'
+  })
+  return runtimeInfo?.result?.backendCrashes
+}
+
+/** The session's words as the status bar shows them. */
+async function sessionWords(smoke) {
+  if (gpuiApp) {
+    const state = await sendSmokeCommand(smoke, 'studio-state')
+    return state?.sessionStatus ?? null
+  }
+  // The session's state words carry a dedicated data hook, on the
+  // status bar since plan 235 D1 removed the Studio's Ready badge
+  // (status-bar-session.tsx). The old probe grepped main divs for a
+  // "Status" text prefix — that prefix died with the 0.9.7 session-panel
+  // declutter, so the smoke saw null forever.
+  const result = await sendSmokeCommand(smoke, 'eval-js', {
+    code: `
+      const badge = document.querySelector('[data-videorc-session-status]');
+      return badge ? badge.textContent.trim() : null;
+    `
+  })
+  return result?.result ?? null
+}
+
 async function waitForBadge(smoke, expected, label, budgetMs = 30_000) {
   const deadline = Date.now() + budgetMs
   let last = null
   while (Date.now() < deadline) {
     try {
-      // The session's state words carry a dedicated data hook, on the
-      // status bar since plan 235 D1 removed the Studio's Ready badge
-      // (status-bar-session.tsx). The old probe grepped main divs for a
-      // "Status" text prefix — that prefix died with the 0.9.7 session-panel
-      // declutter, so the smoke saw null forever.
-      const result = await sendSmokeCommand(smoke, 'eval-js', {
-        code: `
-          const badge = document.querySelector('[data-videorc-session-status]');
-          return badge ? badge.textContent.trim() : null;
-        `
-      })
-      last = result?.result ?? null
+      last = await sessionWords(smoke)
       if (last === expected) {
         return
       }

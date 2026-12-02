@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   acquirePortLock,
@@ -14,6 +17,13 @@ import {
   waitForHostMemory,
   liveStreamPids,
   waitWhileVideorcLive,
+  readSentinelWaiters,
+  joinSlotQueue,
+  liveSlotTickets,
+  mayTryNow,
+  leaveSlotQueue,
+  sentinelPidAlive,
+  waitForSentinelAdmission,
   installedAppOnAirMarkerPath,
   onAirMarkerPid,
   readOnAirMarkerPids
@@ -386,6 +396,534 @@ test('launch preparation orders prebuild, release, app-run lock, host lock, memo
   }
 })
 
+test('a launch never prebuilds while its process holds the smoke locks: the second launch skips the build', async () => {
+  // A script that launches twice keeps the host lock from the first launch (it lasts for the process). Its second
+  // prebuild would queue for a build slot while holding that lock and the app-run lock, blocking every other smoke.
+  const events = []
+  const held = { run: false, host: false }
+  const builtKeys = new Set()
+  const launch = (extra = {}) =>
+    prepareSmokeLaunch({
+      dev: true,
+      env: {},
+      onLine: (line) => events.push(`line: ${line}`),
+      builtKeys,
+      holdsLocks: () => held.run || held.host,
+      live: () => {},
+      memory: () => {},
+      appRunLock: () => {
+        held.run = true
+      },
+      hostLock: () => {
+        held.host = true
+      },
+      buildSlot: async (fn) => {
+        events.push(`slot (run lock held: ${held.run}, host lock held: ${held.host})`)
+        await fn()
+      },
+      prebuild: () => events.push('build'),
+      ...extra
+    })
+  await launch()
+  assert.deepEqual(events, ['slot (run lock held: false, host lock held: false)', 'build'])
+  assert.deepEqual(held, { run: true, host: true }, 'both locks are held after the first launch')
+  events.length = 0
+  await launch()
+  assert.equal(
+    events.some((event) => event.startsWith('slot') || event === 'build'),
+    false,
+    'the second launch never enters the build-slot queue while it holds the locks'
+  )
+  assert.match(events[0], /^line: \[smoke:prebuild\] skipped: this process already built/)
+})
+
+test('a launch that holds no smoke lock prepares as before, even for a backend this process built', async () => {
+  const builtKeys = new Set()
+  let builds = 0
+  const launch = () =>
+    prepareSmokeLaunch({
+      dev: true,
+      env: {},
+      builtKeys,
+      holdsLocks: () => false,
+      live: () => {},
+      memory: () => {},
+      appRunLock: () => {},
+      hostLock: () => {},
+      buildSlot: async (fn) => fn(),
+      prebuild: () => {
+        builds++
+      }
+    })
+  await launch()
+  await launch()
+  assert.equal(builds, 2)
+})
+
+test('a failed prebuild is not remembered: the next launch builds again, still before any lock', async () => {
+  const builtKeys = new Set()
+  const events = []
+  const base = {
+    dev: true,
+    env: {},
+    builtKeys,
+    live: () => {},
+    memory: () => {},
+    appRunLock: () => events.push('run-lock'),
+    hostLock: () => events.push('host-lock'),
+    buildSlot: async (fn) => fn()
+  }
+  await assert.rejects(
+    prepareSmokeLaunch({
+      ...base,
+      prebuild: () => {
+        events.push('build-fails')
+        throw new Error('backend build failed')
+      }
+    }),
+    /backend build failed/
+  )
+  assert.deepEqual(events, ['build-fails'], 'no lock was taken for a launch whose build failed')
+  assert.equal(builtKeys.size, 0)
+  await prepareSmokeLaunch({ ...base, prebuild: () => events.push('build') })
+  assert.deepEqual(events, ['build-fails', 'build', 'run-lock', 'host-lock'])
+  assert.equal(builtKeys.size, 1)
+})
+
 portTest('port zero cannot accidentally disable mutual exclusion', async () => {
   await assert.rejects(acquirePortLock({ port: 0 }), /Invalid VIDEORC_SMOKE_LOCK_PORT/)
+})
+
+function sentinelDir(requests) {
+  const dir = mkdtempSync(join(tmpdir(), 'sentinel-requests-'))
+  for (const [id, request] of Object.entries(requests)) {
+    writeFileSync(join(dir, `${id}-result.json`), JSON.stringify({ id, ...request }))
+  }
+  return dir
+}
+
+test('a live waiting sentinel request holds the build slot; dead, admitted and missing do not', async () => {
+  const dir = sentinelDir({
+    waiting: { pid: process.pid, status: 'waiting-for-exclusive-admission' },
+    stale: { pid: 2147483646, status: 'waiting-for-exclusive-admission' },
+    admitted: { pid: process.pid, status: 'running' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir }), [{ id: 'waiting', pid: process.pid }])
+    assert.deepEqual(
+      readSentinelWaiters({ dir, isLive: () => false }),
+      [],
+      'a dead pid is a stale file, not a waiter'
+    )
+    assert.deepEqual(readSentinelWaiters({ dir: join(dir, 'missing') }), [])
+    const logs = []
+    let polls = 0
+    await waitForSentinelAdmission({
+      log: (line) => logs.push(line),
+      platform: 'darwin',
+      env: {},
+      pollMs: 1,
+      maxMs: 60000,
+      read: () => (++polls < 4 ? readSentinelWaiters({ dir }) : [])
+    })
+    assert.equal(polls, 4, 'waits while the request waits, returns when it is admitted')
+    assert.equal(logs.length, 1, 'one line says why')
+    assert.match(logs[0], /waiting/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the sentinel wait is capped, skipped by env and CI, and never throws on a failed read', async () => {
+  const waiter = [{ id: 'w', pid: 1 }]
+  const logs = []
+  const started = Date.now()
+  await waitForSentinelAdmission({
+    log: (line) => logs.push(line),
+    platform: 'darwin',
+    env: {},
+    pollMs: 5,
+    maxMs: 40,
+    read: () => waiter
+  })
+  assert.ok(Date.now() - started >= 40)
+  assert.match(logs.at(-1), /starting anyway/)
+  const never = () => assert.fail('read must not run')
+  await waitForSentinelAdmission({ platform: 'darwin', env: { CI: 'true' }, read: never })
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: { VIDEORC_SENTINEL_YIELD: '0' },
+    read: never
+  })
+  await waitForSentinelAdmission({ platform: 'win32', env: {}, read: never })
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: {},
+    read: () => {
+      throw new Error('boom')
+    }
+  })
+})
+
+// `ps -o lstart` prints a process start in the host's LOCAL time ("Sun Nov 29 04:00:03 2026"), and the
+// production check reads it back with Date.parse, which also reads that shape as local time. Build the strings
+// from instants so no test depends on the timezone of the machine that runs it.
+const lstartAt = (ms) => {
+  const d = new Date(ms)
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]
+  const month = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec'
+  ][d.getMonth()]
+  const two = (n) => String(n).padStart(2, '0')
+  return `${day} ${month} ${String(d.getDate()).padStart(2, ' ')} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} ${d.getFullYear()}`
+}
+
+test('a zombie or a recycled pid is not a live sentinel waiter, and EPERM still is', () => {
+  // These cases test the POSIX ps logic with an injected ps, so the platform is pinned: on Windows the real
+  // default (win32) deliberately skips ps (see the next test).
+  const posixAlive = (pid, request, options) =>
+    sentinelPidAlive(pid, request, { platform: 'linux', ...options })
+  const ps = (fields) => (_pid, field) => fields[field] ?? ''
+  const live = () => true
+  const savedAtMs = Date.parse('2026-11-29T03:25:35Z')
+  const request = { time: new Date(savedAtMs).toISOString() }
+  const before = lstartAt(savedAtMs - 25 * 60 * 1000) // started 25 min before the file was saved
+  const after = lstartAt(savedAtMs + 2 * 60 * 60 * 1000) // started 2 h after it
+  // A healthy process that started before the request file was saved.
+  assert.equal(
+    posixAlive(10, request, {
+      isLive: live,
+      run: ps({ stat: 'SN', lstart: before })
+    }),
+    true
+  )
+  // kill(pid, 0) succeeds for a zombie: the process was killed and not reaped.
+  assert.equal(
+    posixAlive(10, request, {
+      isLive: live,
+      run: ps({ stat: 'Z', lstart: before })
+    }),
+    false
+  )
+  assert.equal(posixAlive(10, request, { isLive: live, run: ps({ stat: 'Z+' }) }), false)
+  // ps no longer knows it: gone between the two calls.
+  assert.equal(posixAlive(10, request, { isLive: live, run: ps({}) }), false)
+  // A pid given to a process that started after the request file's last save.
+  assert.equal(
+    posixAlive(10, request, { isLive: live, run: ps({ stat: 'S', lstart: after }) }),
+    false
+  )
+  // No usable time on the request: the start-time check is skipped.
+  assert.equal(posixAlive(10, {}, { isLive: live, run: ps({ stat: 'S', lstart: after }) }), true)
+  // kill(pid, 0) says gone.
+  assert.equal(posixAlive(10, request, { isLive: () => false, run: ps({ stat: 'S' }) }), false)
+  // The folder read passes the request to the check, so a zombie's file does not hold the slot.
+  const dir = sentinelDir({
+    zombie: { pid: 10, status: 'waiting-for-exclusive-admission', time: request.time }
+  })
+  try {
+    assert.deepEqual(
+      readSentinelWaiters({
+        dir,
+        isLive: (pid, req) => posixAlive(pid, req, { isLive: live, run: ps({ stat: 'Z' }) })
+      }),
+      []
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('lane builds do not yield to a waiting nightly request, only to lane requests', () => {
+  const dir = sentinelDir({
+    'nightly-2026-11-29': { pid: process.pid, status: 'waiting-for-exclusive-admission' },
+    'lane-run': { pid: process.pid, status: 'waiting-for-exclusive-admission' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir, isLive: () => true }), [
+      { id: 'lane-run', pid: process.pid }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const only = sentinelDir({
+    'nightly-2026-11-29': { pid: process.pid, status: 'waiting-for-exclusive-admission' }
+  })
+  try {
+    assert.deepEqual(readSentinelWaiters({ dir: only, isLive: () => true }), [])
+  } finally {
+    rmSync(only, { recursive: true, force: true })
+  }
+})
+
+test('without ps (Windows, a stripped PATH) a live pid stays a live sentinel waiter', () => {
+  const live = () => true
+  const request = { time: '2026-11-29T03:25:35+00:00' }
+  // ps unavailable: the runner reports null, which keeps what kill(pid, 0) said.
+  assert.equal(sentinelPidAlive(10, request, { isLive: live, run: () => null }), true)
+  assert.equal(sentinelPidAlive(10, request, { isLive: () => false, run: () => null }), false)
+  // win32 never asks ps at all.
+  assert.equal(
+    sentinelPidAlive(10, request, {
+      isLive: live,
+      platform: 'win32',
+      run: () => assert.fail('ps must not run on Windows')
+    }),
+    true
+  )
+  // The real runner on this very process: with ps (POSIX) or without it (Windows, or an empty PATH here), a live
+  // pid is never called dead.
+  assert.equal(sentinelPidAlive(process.pid, {}, { isLive: live }), true)
+  const path = process.env.PATH
+  process.env.PATH = ''
+  try {
+    assert.equal(sentinelPidAlive(process.pid, {}, { isLive: live, platform: 'linux' }), true)
+  } finally {
+    process.env.PATH = path
+  }
+})
+
+test('the slot queue keeps arrival order and lets only the oldest N live tickets try', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    // Written out of order on purpose: the order is by arrival time, then pid.
+    const third = joinSlotQueue(dir, { pid: 30, now: 3000, nonce: 'c' })
+    const first = joinSlotQueue(dir, { pid: 10, now: 1000, nonce: 'a' })
+    const second = joinSlotQueue(dir, { pid: 20, now: 2000, nonce: 'b' })
+    const tickets = liveSlotTickets(dir, { isAlive: () => true })
+    assert.deepEqual(
+      tickets.map((ticket) => ticket.pid),
+      [10, 20, 30]
+    )
+    // One free slot: only the head may try. Two free: the oldest two. None known free still lets the head try.
+    assert.deepEqual(
+      [first, second, third].map((mine) => mayTryNow(tickets, mine, 1)),
+      [true, false, false]
+    )
+    assert.deepEqual(
+      [first, second, third].map((mine) => mayTryNow(tickets, mine, 2)),
+      [true, true, false]
+    )
+    assert.equal(mayTryNow(tickets, first, 0), true)
+    assert.equal(mayTryNow(tickets, second, 0), false)
+    // A ticket that vanished never starves its waiter; leaving removes it and the next moves up.
+    assert.equal(mayTryNow(tickets, { file: join(dir, 'gone.json') }, 1), true)
+    leaveSlotQueue(first)
+    const after = liveSlotTickets(dir, { isAlive: () => true })
+    assert.deepEqual(
+      after.map((ticket) => ticket.pid),
+      [20, 30]
+    )
+    assert.equal(mayTryNow(after, second, 1), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a dead or recycled ticket does not block the queue and is removed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    const base = Date.parse('2026-11-29T10:00:00Z')
+    const dead = joinSlotQueue(dir, { pid: 111, now: base + 1000, nonce: 'd' })
+    const recycled = joinSlotQueue(dir, { pid: 222, now: base + 2000, nonce: 'r' })
+    const waiter = joinSlotQueue(dir, { pid: 333, now: base + 3000, nonce: 'w' })
+    writeFileSync(join(dir, 'garbage.json'), '{"pid": "nope"}')
+    const posixAlive = (pid, ticket) =>
+      sentinelPidAlive(pid, ticket, {
+        platform: 'linux',
+        isLive: (p) => p !== 111,
+        // pid 222 is alive but started after its ticket was written: another process got the pid.
+        run: (p, field) =>
+          field === 'stat'
+            ? 'S'
+            : p === 222
+              ? 'Sun Nov 29 23:59:00 2099'
+              : 'Sun Nov 29 00:00:00 2026'
+      })
+    const tickets = liveSlotTickets(dir, { isAlive: posixAlive })
+    assert.deepEqual(
+      tickets.map((ticket) => ticket.pid),
+      [333]
+    )
+    assert.equal(mayTryNow(tickets, waiter, 1), true, 'the live waiter is at the head now')
+    // Dropped for good: the dead, recycled and malformed tickets are gone from the folder.
+    assert.deepEqual(readdirSync(dir), [basename(waiter.file)])
+    assert.equal(existsSync(dead.file) || existsSync(recycled.file), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('on Windows the queue falls back to kill(pid, 0) and keeps live tickets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    joinSlotQueue(dir, { pid: 10, now: 1000, nonce: 'a' })
+    joinSlotQueue(dir, { pid: 20, now: 2000, nonce: 'b' })
+    const winAlive = (pid, ticket) =>
+      sentinelPidAlive(pid, ticket, {
+        platform: 'win32',
+        isLive: (p) => p === 10,
+        run: () => assert.fail('ps must not run on Windows')
+      })
+    assert.deepEqual(
+      liveSlotTickets(dir, { isAlive: winAlive }).map((ticket) => ticket.pid),
+      [10]
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+portTest('build slots go to waiters in arrival order, not to whoever polls first', async (t) => {
+  const base = await freePort()
+  const queueDir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  t.after(() => rmSync(queueDir, { recursive: true, force: true }))
+  const env = {
+    VIDEORC_SMOKE_BUILD_SLOTS: '1',
+    VIDEORC_SMOKE_LOCK_PORT: String(base),
+    VIDEORC_SLOT_QUEUE_DIR: queueDir,
+    VIDEORC_SENTINEL_YIELD: '0',
+    VIDEORC_BUILD_WHILE_LIVE: '1'
+  }
+  const code = (name) =>
+    `await withBuildSlot(async () => { process.send({ got: ${JSON.stringify(name)}, at: Date.now() }); await new Promise((r) => setTimeout(r, 400)) }, { pollMs: ${name === 'c' ? 30 : 400}, log: () => {} }); process.exit(0)`
+  // A holds the slot; B, C and D arrive 250 ms apart. C polls far more often than B and D: without a queue it
+  // would win the slot the moment A lets go.
+  const holder = child(
+    `await withBuildSlot(async () => { process.send('held'); await new Promise((r) => setTimeout(r, 1500)) }, { log: () => {} }); process.exit(0)`,
+    env
+  )
+  t.after(() => stop(holder))
+  assert.equal(await message(holder), 'held')
+  const got = []
+  const waiters = []
+  for (const name of ['b', 'c', 'd']) {
+    const proc = child(code(name), env)
+    waiters.push(proc)
+    t.after(() => stop(proc))
+    proc.on('message', (m) => m.got && got.push(m.got))
+    await delay(250)
+  }
+  await Promise.all(waiters.map((proc) => once(proc, 'exit')))
+  assert.deepEqual(got, ['b', 'c', 'd'])
+})
+
+test('the slot queue never leaves a half ticket, drops old unreadable residue and checks a ticket without a time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  try {
+    const ticket = joinSlotQueue(dir, {
+      pid: 10,
+      now: Date.parse('2026-11-29T10:00:00Z'),
+      nonce: 'a'
+    })
+    // joinSlotQueue renames a whole file: no temp file is left in the folder.
+    assert.deepEqual(readdirSync(dir), [basename(ticket.file)])
+    // A fresh unreadable file waits (it may be mid-write elsewhere); an old one is residue and goes.
+    writeFileSync(join(dir, 'torn.json'), '{"pid": 1,')
+    const kept = liveSlotTickets(dir, { isAlive: () => true, statMtime: () => Date.now() })
+    assert.equal(existsSync(join(dir, 'torn.json')), true)
+    assert.deepEqual(
+      kept.map((entry) => entry.pid),
+      [10]
+    )
+    liveSlotTickets(dir, { isAlive: () => true, statMtime: () => Date.now() - 60000 })
+    assert.equal(existsSync(join(dir, 'torn.json')), false)
+    // A ticket file with no time still reaches the liveness check with one (so the recycled-pid rule runs).
+    writeFileSync(join(dir, 'notime.json'), JSON.stringify({ pid: 12, at: 5000, nonce: 'n' }))
+    const seen = []
+    liveSlotTickets(dir, {
+      isAlive: (pid, entry) => {
+        seen.push([pid, entry.time])
+        return true
+      }
+    })
+    assert.deepEqual(
+      seen.find(([pid]) => pid === 12),
+      [12, new Date(5000).toISOString()]
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a caller that holds cargo-serial.lock never yields to a waiting admission', async () => {
+  const never = () => assert.fail('the sentinel must not be read')
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: { VIDEORC_HOLDS_CARGO_SERIAL: '1' },
+    read: never
+  })
+  // Without the marker the same waiter is read (and waits).
+  let reads = 0
+  await waitForSentinelAdmission({
+    platform: 'darwin',
+    env: {},
+    pollMs: 1,
+    read: () => (reads++ === 0 ? [{ id: 'x', pid: 1 }] : [])
+  })
+  assert.equal(reads, 2)
+})
+
+portTest('a runner holding cargo-serial and a waiting admission do not deadlock', async (t) => {
+  // The deadlock: the runner holds cargo-serial.lock and runs cargo through with-build-slot; the slot yields to a
+  // waiting admission; the admission waits for cargo-serial.lock. Simulated with a live waiting request.
+  const requests = mkdtempSync(join(tmpdir(), 'sentinel-requests-'))
+  const queue = mkdtempSync(join(tmpdir(), 'slot-queue-'))
+  t.after(() => {
+    rmSync(requests, { recursive: true, force: true })
+    rmSync(queue, { recursive: true, force: true })
+  })
+  const waiter = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })
+  t.after(() => stop(waiter))
+  writeFileSync(
+    join(requests, 'lane-waiting-result.json'),
+    JSON.stringify({
+      id: 'lane-waiting',
+      pid: waiter.pid,
+      status: 'waiting-for-exclusive-admission',
+      time: new Date(Date.now() + 1000).toISOString()
+    })
+  )
+  const base = await freePort()
+  const script = new URL('../with-build-slot.mjs', import.meta.url).pathname
+  const env = {
+    ...process.env,
+    CI: '',
+    VIDEORC_SENTINEL_YIELD: '',
+    VIDEORC_HOLDS_CARGO_SERIAL: '',
+    VIDEORC_BUILD_WHILE_LIVE: '1',
+    VIDEORC_SENTINEL_REQUESTS_DIR: requests,
+    VIDEORC_SMOKE_BUILD_SLOTS: '1',
+    VIDEORC_SMOKE_LOCK_PORT: String(base),
+    VIDEORC_SLOT_QUEUE_DIR: queue,
+    VIDEORC_SMOKE_BUILD_SLOT_HOLDER: ''
+  }
+  const run = (extra) =>
+    spawn(process.execPath, [script, process.execPath, '-e', '0'], {
+      env: { ...env, ...extra },
+      stdio: 'ignore'
+    })
+  // The runner's call (marker set): it goes straight through although the admission is waiting.
+  const runner = run({ VIDEORC_HOLDS_CARGO_SERIAL: '1' })
+  const [code] = await once(runner, 'exit')
+  assert.equal(code, 0)
+  // A lane's call (no marker) still yields to the waiting admission: it has not finished after 2.5 s.
+  const lane = run({})
+  t.after(() => stop(lane))
+  const finished = await Promise.race([
+    once(lane, 'exit').then(() => true),
+    delay(2500).then(() => false)
+  ])
+  assert.equal(finished, false)
 })

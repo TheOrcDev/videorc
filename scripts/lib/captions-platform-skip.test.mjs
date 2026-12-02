@@ -5,6 +5,7 @@ import {
   CAPTIONS_PLATFORM_PROBE_JS,
   captionsPlatformReasonFromProbe,
   captionsPlatformUnavailableReason,
+  captionsPlatformUnavailableReasonGpui,
   captionsSkipLine
 } from './captions-platform-skip.mjs'
 
@@ -67,4 +68,34 @@ test('the SKIP line names the part and the reason, and never says PASS', () => {
   assert.equal(line, `captions-live smoke SKIP every check: ${LINUX_REASON}`)
   assert.doesNotMatch(line, /PASS/)
   assert.throws(() => captionsSkipLine('x', 'y', null), /product reason/)
+})
+
+test("the GPUI probe asks the app's runtime-info and reads its own reason", async () => {
+  const asked = []
+  const answer = (info) => async (name) => {
+    asked.push(name)
+    return info
+  }
+  assert.equal(
+    await captionsPlatformUnavailableReasonGpui(
+      answer({ platform: 'darwin', captionsPlatformUnavailableReason: null })
+    ),
+    null
+  )
+  assert.equal(
+    await captionsPlatformUnavailableReasonGpui(
+      answer({ platform: 'linux', captionsPlatformUnavailableReason: 'No captions on Linux.' })
+    ),
+    'No captions on Linux.'
+  )
+  assert.deepEqual(asked, ['runtime-info', 'runtime-info'])
+  // An app that doesn't answer the reason fails the probe; never a guess.
+  await assert.rejects(
+    captionsPlatformUnavailableReasonGpui(answer({ platform: 'darwin' })),
+    /unnamed reason/
+  )
+  await assert.rejects(
+    captionsPlatformUnavailableReasonGpui(answer(null)),
+    /could not read the app's platform/
+  )
 })

@@ -334,6 +334,18 @@ impl<B: StudioBackend> Studio<B> {
         saved
     }
 
+    /// Electron's `refreshPreview` at launch (`ensureNativePreviewCamera`,
+    /// then `ensureNativePreviewScreen`) where no preview element starts
+    /// the scene's captures (Windows until plan 260 S2.3b). Without them
+    /// the Clips ring refused to start (`replay-sources-not-ready`: no
+    /// camera frame) and a camera scene's Record waited on a camera nobody
+    /// opened. Each start is the one an idle pick sends, so a capture that
+    /// already runs is reused, and a session's transport is left alone.
+    pub async fn start_scene_captures(&self) {
+        self.sync_picked_camera_capture().await;
+        self.start_picked_screen_capture().await;
+    }
+
     /// Electron's `ensureNativePreviewCamera` after an idle Camera pick.
     /// Reloading the idle scene does not start capture. Off stops it;
     /// screen-only leaves retirement to the layout transaction's grace.
@@ -633,6 +645,15 @@ impl<B: StudioBackend> Studio<B> {
     /// Electron's `refresh()` returns that read's promise.
     pub async fn refresh_live_sources(&self) {
         self.read_live_sources(true).await;
+    }
+
+    /// Debug-only smoke seam (`studio-live-sources-seed`): override or clear
+    /// the Studio's live source switch view with fake data for parity proofs
+    /// and tests.
+    #[cfg(debug_assertions)]
+    pub fn seed_live_sources_for_smoke(&self, view: Option<live_sources::LiveSourcesView>) {
+        self.lock().smoke_live_sources_override = view;
+        self.publish();
     }
 
     /// The driver's `void refresh()` (an event, the proof timer, a resync):
@@ -1343,5 +1364,38 @@ mod tests {
             );
         }
         assert_eq!(resolved_app_state(&json!({"ok": false})), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn smoke_seed_replaces_and_clears_live_sources_view() {
+        use std::sync::Arc;
+
+        use crate::studio::StudioConfig;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        assert_eq!(
+            studio.snapshot().live_sources,
+            live_sources::LiveSourcesView::default()
+        );
+
+        let seeded: live_sources::LiveSourcesView = serde_json::from_value(json!({
+            "checking": true,
+            "pending": "camera",
+            "targetName": "FaceTime HD",
+            "outputPending": true,
+            "error": "The source changed, but Videorc couldn't confirm the output. Check again.",
+            "errorKind": "camera"
+        }))
+        .expect("seeded live sources view");
+        studio.seed_live_sources_for_smoke(Some(seeded.clone()));
+        assert_eq!(studio.snapshot().live_sources, seeded);
+
+        studio.seed_live_sources_for_smoke(None);
+        assert_eq!(
+            studio.snapshot().live_sources,
+            live_sources::LiveSourcesView::default()
+        );
     }
 }

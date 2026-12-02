@@ -11,6 +11,7 @@
 //! the desktop mirrors in `apps/desktop/src/shared/` and the fixtures under
 //! `protocol-fixtures/`.
 
+pub mod backend_proof;
 pub mod buddy_pet;
 pub mod captions;
 pub mod cloud_source_iso;

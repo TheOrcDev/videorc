@@ -365,6 +365,29 @@ pub fn system_audio_idle_line(checked: bool, audio_bus_active: bool, clips_armed
     checked && !audio_bus_active && !clips_armed
 }
 
+/// The global "Turn system audio on or off" key's answer when the device
+/// can't run (`toggleSystemAudio` in Electron's `global-shortcuts.ts`): the
+/// press did nothing, perhaps with Videorc in the background, so it says why
+/// once (one id) and never flips a switch the device can't honour (P1530).
+pub const SYSTEM_AUDIO_KEY_NOTICE_ID: &str = "global-shortcut-system-audio";
+
+pub fn system_audio_key_refusal(status: Option<&DeviceStatus>) -> crate::notices::Notice {
+    use crate::notices::{NoticeAction, ToastRequest};
+    if status == Some(&DeviceStatus::PermissionRequired) {
+        ToastRequest::warning("System audio needs Screen Recording access")
+            .id(SYSTEM_AUDIO_KEY_NOTICE_ID)
+            .action(
+                "Open Permissions",
+                NoticeAction::OpenSettings(crate::settings_page::SettingsTab::Permissions),
+            )
+            .finish()
+    } else {
+        ToastRequest::warning("System audio isn't available on this computer")
+            .id(SYSTEM_AUDIO_KEY_NOTICE_ID)
+            .finish()
+    }
+}
+
 /// `systemAudioTarget`: a key's or a remote's target, `None` when the device
 /// can't run.
 pub fn system_audio_target(mode: &str, status: Option<&DeviceStatus>, shown: bool) -> Option<bool> {

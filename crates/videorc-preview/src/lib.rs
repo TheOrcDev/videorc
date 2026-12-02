@@ -44,8 +44,12 @@
 //!   named for what it is and never a native GPU surface; the texture
 //!   route is the fallback and the editor's.
 //!
-//! Windows compiles the platform-free modules only; its native route is
-//! S4.1c.
+//! - Windows (plan 260 B1, route (d)): [`gpui_image`], the presenter that
+//!   copies the CPU ring's frames into a one-frame mailbox GPUI paints from
+//!   as an image in the docked and the floating Preview. No native surface
+//!   and no GPUI patch: the backing is named `gpui-image`. The module is
+//!   pure std and compiles (and is tested) everywhere; only Windows' element
+//!   feeds it.
 
 pub mod bounds;
 pub mod chrome;
@@ -58,6 +62,7 @@ pub mod cpu_frames;
 pub mod cpu_playback;
 pub mod element;
 pub mod feed;
+pub mod gpui_image;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -69,6 +74,14 @@ pub mod words;
 pub use macos::{
     ClockAnchor, ImportOutcome, LayerPresent, PresentReport, Presenter, PresenterClient, VideoLayer,
 };
+
+/// The presenter the CPU ring's reader hands frames to: Linux's child
+/// surface, or GPUI's image everywhere else (Windows' route; macOS builds it
+/// only for the tests, its feed leases IOSurfaces instead).
+#[cfg(target_os = "linux")]
+pub type CpuPresenterClient = linux::PresenterClient;
+#[cfg(not(target_os = "linux"))]
+pub type CpuPresenterClient = gpui_image::PresenterClient;
 
 /// A layer rect in the window's content coordinates: top-left origin, points
 /// (logical pixels), the way every UI framework reports an element's rect.
@@ -88,6 +101,11 @@ impl LayerRect {
             width,
             height,
         }
+    }
+
+    /// True when both dimensions are finite and strictly positive.
+    pub fn is_non_empty(&self) -> bool {
+        self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
     }
 
     /// Two rects agree within `tolerance` points on every edge.
@@ -140,9 +158,158 @@ impl LayerRect {
     }
 }
 
+/// Mapping transition for a native child surface (Linux Wayland
+/// `wl_subsurface` or X11 child window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceMappingAction {
+    /// No change to mapped/unmapped state.
+    None,
+    /// Unmap the child surface (Wayland: attach `None` + clear viewport
+    /// destination + commit; X11: `unmap_window`).
+    Unmap,
+    /// Map or restore placement on the child surface (Wayland: apply position
+    /// and viewport destination ready for the next buffer; X11: `map_window`
+    /// and composite).
+    Map,
+}
+
+/// Pure hide/unmap -> show/remap state machine shared by the Linux Wayland
+/// subsurface and X11 child-window presenters.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ChildSurfaceMapping {
+    hidden: bool,
+    rect: Option<LayerRect>,
+    mapped: bool,
+}
+
+impl ChildSurfaceMapping {
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// True when the child surface is allowed to present frames.
+    pub fn can_present(&self) -> bool {
+        !self.hidden && self.rect.is_some_and(|rect| rect.is_non_empty())
+    }
+
+    /// Updates host visibility. Transitions to hidden always return `Unmap` so
+    /// the display server is guaranteed to unmap the child surface; transitions
+    /// to shown return `Map` when a non-empty rect is already known.
+    pub fn set_hidden(&mut self, hidden: bool) -> SurfaceMappingAction {
+        if self.hidden == hidden {
+            return SurfaceMappingAction::None;
+        }
+        self.hidden = hidden;
+        if hidden {
+            self.mapped = false;
+            SurfaceMappingAction::Unmap
+        } else if self.rect.is_some_and(|rect| rect.is_non_empty()) {
+            self.mapped = true;
+            SurfaceMappingAction::Map
+        } else {
+            SurfaceMappingAction::None
+        }
+    }
+
+    /// Updates the child rect. A zero-sized or non-finite rect unmaps the
+    /// child; a non-empty rect maps it only when not hidden.
+    pub fn set_rect(&mut self, rect: LayerRect) -> SurfaceMappingAction {
+        self.rect = Some(rect);
+        if !rect.is_non_empty() {
+            let was_mapped = self.mapped;
+            self.mapped = false;
+            return if was_mapped || !self.hidden {
+                SurfaceMappingAction::Unmap
+            } else {
+                SurfaceMappingAction::None
+            };
+        }
+        if self.hidden {
+            self.mapped = false;
+            return SurfaceMappingAction::None;
+        }
+        if !self.mapped {
+            self.mapped = true;
+            SurfaceMappingAction::Map
+        } else {
+            SurfaceMappingAction::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_surface_mapping_unmaps_on_hide_and_zero_rect_and_remaps_on_show() {
+        let mut state = ChildSurfaceMapping::default();
+        assert!(!state.is_mapped());
+        assert!(!state.can_present());
+
+        // First non-empty placement while visible maps the child.
+        assert_eq!(
+            state.set_rect(LayerRect::new(240.0, 56.0, 800.0, 450.0)),
+            SurfaceMappingAction::Map
+        );
+        assert!(state.is_mapped());
+        assert!(state.can_present());
+
+        // Resizing while already mapped needs no remap transition.
+        assert_eq!(
+            state.set_rect(LayerRect::new(240.0, 56.0, 960.0, 540.0)),
+            SurfaceMappingAction::None
+        );
+        assert!(state.is_mapped());
+
+        // Hiding unmaps the child and stops presentation.
+        assert_eq!(state.set_hidden(true), SurfaceMappingAction::Unmap);
+        assert!(state.is_hidden());
+        assert!(!state.is_mapped());
+        assert!(!state.can_present());
+        // Redundant hide is a no-op.
+        assert_eq!(state.set_hidden(true), SurfaceMappingAction::None);
+
+        // Placement updates while hidden never map the child.
+        assert_eq!(
+            state.set_rect(LayerRect::new(100.0, 40.0, 640.0, 360.0)),
+            SurfaceMappingAction::None
+        );
+        assert!(!state.is_mapped());
+        assert!(!state.can_present());
+
+        // Showing again remaps using the stored non-empty placement.
+        assert_eq!(state.set_hidden(false), SurfaceMappingAction::Map);
+        assert!(!state.is_hidden());
+        assert!(state.is_mapped());
+        assert!(state.can_present());
+
+        // Zero-sized rect unmaps and blocks presentation until non-empty again.
+        assert_eq!(
+            state.set_rect(LayerRect::new(0.0, 0.0, 0.0, 0.0)),
+            SurfaceMappingAction::Unmap
+        );
+        assert!(!state.is_mapped());
+        assert!(!state.can_present());
+
+        // Showing when placement is zero-sized stays unmapped.
+        assert_eq!(state.set_hidden(true), SurfaceMappingAction::Unmap);
+        assert_eq!(state.set_hidden(false), SurfaceMappingAction::None);
+        assert!(!state.is_mapped());
+        assert!(!state.can_present());
+
+        // Non-empty placement restores mapping.
+        assert_eq!(
+            state.set_rect(LayerRect::new(240.0, 56.0, 800.0, 450.0)),
+            SurfaceMappingAction::Map
+        );
+        assert!(state.is_mapped());
+        assert!(state.can_present());
+    }
 
     #[test]
     fn contain_fits_the_aspect_and_centres() {

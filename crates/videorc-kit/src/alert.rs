@@ -92,6 +92,7 @@ enum AlertIcon {
 pub struct Alert {
     id: ElementId,
     variant: AlertVariant,
+    role: Option<Role>,
     icon: AlertIcon,
     title: Option<SharedString>,
     description: Option<AnyElement>,
@@ -107,6 +108,7 @@ impl Alert {
         Alert {
             id: id.into(),
             variant: AlertVariant::Default,
+            role: None,
             icon: AlertIcon::Tone,
             title: None,
             description: None,
@@ -118,6 +120,13 @@ impl Alert {
 
     pub fn variant(mut self, variant: AlertVariant) -> Self {
         self.variant = variant;
+        self
+    }
+
+    /// Overrides the variant's default live-region role (for example, an
+    /// assertive `Role::Alert` on a warning runtime notice).
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = Some(role);
         self
     }
 
@@ -261,7 +270,7 @@ impl RenderOnce for Alert {
             .child(body);
         div()
             .id(self.id)
-            .role(variant.role())
+            .role(self.role.unwrap_or_else(|| variant.role()))
             .when_some(accessible_title, |alert, title| alert.aria_label(title))
             .relative()
             .w_full()
@@ -302,6 +311,16 @@ mod tests {
             assert_eq!(variant.role(), Role::Status, "{variant:?}");
         }
         assert_eq!(AlertVariant::Destructive.role(), Role::Alert);
+    }
+
+    #[test]
+    fn explicit_role_overrides_variant_default() {
+        let alert = Alert::new("runtime-warning")
+            .variant(AlertVariant::Warning)
+            .role(Role::Alert);
+        assert_eq!(alert.role, Some(Role::Alert));
+        let default_alert = Alert::new("default-warning").variant(AlertVariant::Warning);
+        assert_eq!(default_alert.role, None);
     }
 
     #[test]

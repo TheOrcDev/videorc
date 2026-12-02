@@ -147,6 +147,13 @@ pub trait Platform: Send + Sync {
         ))
     }
 
+    /// Pins a window's native appearance to dark regardless of the app theme
+    /// (macOS floating Preview, matching Electron's `window-glass.ts:199`
+    /// `DARK_ALWAYS_ROLES` and `index.ts:2657` `finishGlassWindow`).
+    fn pin_window_dark_appearance(&self, _window: &Window) -> OsResult<()> {
+        Ok(())
+    }
+
     /// Keep on top: the window above other apps' windows, or back to normal.
     fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()>;
 
@@ -351,10 +358,19 @@ pub fn install_title_bar_appearance_sync(window: &mut Window, cx: &gpui::App) {
 }
 
 /// Apply the app's appearance override (`None` = System), update every open
-/// window's native title bar on Windows, and refresh all windows.
+/// window's native title bar on Windows, keep macOS dark-always windows
+/// pinned dark, and refresh all windows.
 pub fn apply_window_appearance(appearance: Option<gpui::WindowAppearance>, cx: &mut gpui::App) {
     cx.set_window_appearance(appearance);
     cx.set_global(videorc_kit::theme::AppearanceOverride(appearance));
+    #[cfg(target_os = "macos")]
+    for handle in cx.windows() {
+        if let Some(preview) = handle.downcast::<crate::preview::floating::FloatingPreview>() {
+            let _ = preview.update(cx, |_, window, _| {
+                let _ = current().pin_window_dark_appearance(window);
+            });
+        }
+    }
     #[cfg(target_os = "windows")]
     for handle in cx.windows() {
         let _ = handle.update(cx, |_, window, cx| {

@@ -4,7 +4,9 @@
 
 pub mod camera_extension;
 pub mod front_app;
+pub mod menu_inspect;
 pub mod speech;
+pub mod spelling;
 pub mod terminate;
 
 use std::ffi::c_void;
@@ -13,7 +15,10 @@ use std::sync::Arc;
 use gpui::Window;
 use objc2::ClassType;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindow, NSWindowSharingType};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSView, NSWindow,
+    NSWindowSharingType,
+};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureDevice, AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
 };
@@ -262,6 +267,47 @@ pub fn hide_window(window: &Window) {
     }
 }
 
+/// Brings all Videorc windows in front of other applications' windows
+/// (`-[NSApplication arrangeInFront:]`, Window -> Bring All to Front, P1507).
+pub fn bring_all_to_front() {
+    // SAFETY: AppKit's shared application and a documented selector with a
+    // nil sender, on the main thread (a menu action).
+    unsafe {
+        let app: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: () = objc2::msg_send![
+            app,
+            arrangeInFront: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+        ];
+    }
+}
+
+/// Whether `window` is currently ordered on screen (`-[NSWindow isVisible]`).
+pub fn is_window_visible(window: &Window) -> bool {
+    ns_window(window)
+        .map(|ns| unsafe { objc2::msg_send![&*ns, isVisible] })
+        .unwrap_or(false)
+}
+
+/// Whether `window` is currently minimized in the Dock (`-[NSWindow isMiniaturized]`).
+pub fn is_window_miniaturized(window: &Window) -> bool {
+    ns_window(window)
+        .map(|ns| unsafe { objc2::msg_send![&*ns, isMiniaturized] })
+        .unwrap_or(false)
+}
+
+/// Returns the live macOS `NSWindow.sharingType` (`"none"`, `"read-only"`, or
+/// `"read-write"`) for capture-protection verification (`P1547`, `P1548`).
+#[cfg(debug_assertions)]
+pub fn window_sharing_type(window: &Window) -> Option<&'static str> {
+    let window = ns_window(window).ok()?;
+    Some(match window.sharingType() {
+        NSWindowSharingType::None => "none",
+        NSWindowSharingType::ReadOnly => "read-only",
+        _ => "read-write",
+    })
+}
+
 pub struct MacOs;
 
 impl Platform for MacOs {
@@ -294,6 +340,20 @@ impl Platform for MacOs {
     /// deactivates, so the app keeps normal windows).
     fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()> {
         ns_window(window)?.setLevel(if on_top { FLOATING_LEVEL } else { NORMAL_LEVEL });
+        Ok(())
+    }
+
+    /// Pins the window's `NSAppearance` to `NSAppearanceNameDarkAqua` so its
+    /// titlebar and chrome stay dark even when the app is in light theme
+    /// (Electron's `set_window_appearance(..., "dark")` in
+    /// `crates/videorc-native-preview-addon/src/lib.rs:516-542`).
+    fn pin_window_dark_appearance(&self, window: &Window) -> OsResult<()> {
+        let ns = ns_window(window)?;
+        // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant string.
+        let name = unsafe { NSAppearanceNameDarkAqua };
+        let dark = NSAppearance::appearanceNamed(name)
+            .ok_or_else(|| "AppKit has no NSAppearanceNameDarkAqua".to_string())?;
+        ns.setAppearance(Some(&dark));
         Ok(())
     }
 
@@ -538,5 +598,21 @@ impl Platform for MacOs {
     /// reports a dev build unavailable before anything is submitted.
     fn camera_extension(&self) -> Option<Arc<dyn CameraExtensionBinding>> {
         Some(Arc::new(camera_extension::SystemExtensionBinding))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_aqua_appearance_resolves_for_preview_pin() {
+        // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant string.
+        let name = unsafe { NSAppearanceNameDarkAqua };
+        let dark = NSAppearance::appearanceNamed(name);
+        assert!(
+            dark.is_some(),
+            "NSAppearanceNameDarkAqua should resolve on macOS"
+        );
     }
 }

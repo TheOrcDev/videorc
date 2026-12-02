@@ -586,6 +586,9 @@ impl AudioSection {
         let entity = cx.entity();
         let mut body = source_body("studio-microphone").child(
             fill_select("studio-mic-picker", &mic.picker, disabled)
+                // P204: the picker's own name is the field's (`DevicePicker label="Microphone"`); its words are the
+                // selected device, which is not a name.
+                .accessibility_label("Microphone")
                 // `DevicePicker`'s field trigger is `w-full`.
                 .full_width(true)
                 .on_change(move |value, _, cx| {
@@ -754,12 +757,16 @@ impl Render for AudioSection {
         // split by its hairline; on the screen, by the dotted rule.
         let mic_strip = div()
             .id("studio-channel-strip-microphone")
+            .role(gpui::Role::Group)
+            .aria_label("Microphone")
             .track_focus(&self.mic_focus)
             .tab_index(0)
             .child(mic);
         let sys_strip = system.map(|row| {
             div()
                 .id("studio-channel-strip-system-audio")
+                .role(gpui::Role::Group)
+                .aria_label("System audio")
                 .track_focus(&self.sys_focus)
                 .tab_index(0)
                 .child(row)

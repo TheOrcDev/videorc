@@ -240,8 +240,12 @@ impl CaptionsFeed {
             self.shown = Some(shown);
             cx.notify();
         }
-        let suppressed =
-            !room_open && captions_preflight::platform_unavailable_reason(platform()).is_some();
+        // `suppressCaptionsForSession`: "Go live without captions" for the
+        // session it started (the Go Live dialog's or an agent's), or a
+        // platform that can't caption.
+        let suppressed = !room_open
+            && (snapshot.captions_suppressed_for_session
+                || captions_preflight::platform_unavailable_reason(platform()).is_some());
         if capturing && !self.was_capturing && self.lines.session_started() {
             cx.notify();
         }

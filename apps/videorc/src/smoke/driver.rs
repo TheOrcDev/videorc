@@ -62,7 +62,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
 use videorc_app_core::smoke::security::{
-    UiClickVia, UiDriverRequest, UiKeyName, UiModifier, UiWindow, validate_ui_driver_request,
+    UiClickButton, UiClickVia, UiDriverRequest, UiKeyName, UiModifier, UiWindow,
+    validate_ui_driver_request,
 };
 use videorc_app_core::smoke::ui_tree::{UiNode, UiSelector};
 use videorc_app_core::smoke::{CommandFuture, SmokeCommandHandler};
@@ -174,6 +175,76 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
     }
 }
 
+/// Pure coordinate pointer commands and selector-less key dispatches act
+/// directly on the target window without consulting its accessibility tree.
+fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
+    !matches!(
+        request,
+        UiDriverRequest::Click { point: Some(_), .. }
+            | UiDriverRequest::Drag { .. }
+            | UiDriverRequest::Key { selector: None, .. }
+    )
+}
+
+/// Dispatches requests that act directly on `window` without needing an
+/// accessibility tree (`ui-click` with a point, `ui-drag`, selector-less `ui-key`).
+fn dispatch_without_tree(
+    request: &UiDriverRequest,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Value> {
+    match request {
+        UiDriverRequest::Click {
+            point: Some((x, y)),
+            button,
+            modifiers,
+            ..
+        } => {
+            let held = modifiers_of(modifiers);
+            pointer_click(
+                point(px(*x as f32), px(*y as f32)),
+                mouse_button(*button),
+                held,
+                window,
+                cx,
+            );
+            Some(json!({ "clicked": true, "x": x, "y": y }))
+        }
+        UiDriverRequest::Drag {
+            from,
+            to,
+            steps,
+            modifiers,
+            ..
+        } => {
+            let held = modifiers_of(modifiers);
+            pointer_drag(*from, *to, *steps, held, window, cx);
+            Some(json!({
+                "dragged": true,
+                "fromX": from.0,
+                "fromY": from.1,
+                "toX": to.0,
+                "toY": to.1,
+                "steps": steps,
+            }))
+        }
+        UiDriverRequest::Key {
+            selector: None,
+            key,
+            modifiers,
+            ..
+        } => {
+            let ks = keystroke(*key, modifiers);
+            let handled = window.dispatch_keystroke(ks, cx);
+            Some(json!({
+                "pressed": key_label(*key, modifiers),
+                "handled": handled,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn attempt(request: &UiDriverRequest, cx: &mut App) -> Result<Attempt, String> {
     let shell = shell(cx)?;
     match request {
@@ -195,6 +266,11 @@ fn attempt(request: &UiDriverRequest, cx: &mut App) -> Result<Attempt, String> {
     let mut wake: Option<NativeWindow> = None;
     let outcome = handle
         .update(cx, |_, window, cx| {
+            if !needs_accessibility_tree(request) {
+                let done = dispatch_without_tree(request, window, cx)
+                    .expect("validated: direct window request");
+                return Ok(Attempt::Done(done));
+            }
             if !window.is_a11y_enabled() {
                 return Err(
                     "This app runs without accessibility (Application::new_inaccessible), so \
@@ -250,6 +326,9 @@ fn look(
             tree.visible_text(SHOWN_TEXT_LIMIT)
         ))
     };
+    if let Some(done) = dispatch_without_tree(request, window, cx) {
+        return Ok(Attempt::Done(done));
+    }
     // The window's node alone: the tree is activating but the frame that
     // builds its content has not been drawn yet (seen on X11 right after
     // launch). Wait for it, as the other commands do.
@@ -288,16 +367,12 @@ fn look(
         }
         UiDriverRequest::Click {
             selector,
-            point: at,
             via,
+            button,
             modifiers,
             ..
         } => {
             let held = modifiers_of(modifiers);
-            if let Some((x, y)) = *at {
-                pointer_click(point(px(x as f32), px(y as f32)), held, window, cx);
-                return Ok(Attempt::Done(json!({ "clicked": true, "x": x, "y": y })));
-            }
             let selector = selector.as_ref().expect("validated: selector or point");
             let Some(node) = selector.find(tree) else {
                 return Ok(missing(selector));
@@ -311,7 +386,7 @@ fn look(
             match via {
                 UiClickVia::Action => Err(NO_ACTIONS.into()),
                 UiClickVia::Pointer => {
-                    click_node(node, held, window, cx)?;
+                    click_node_with_button(node, mouse_button(*button), held, window, cx)?;
                     Ok(Attempt::Done(json!({
                         "clicked": true,
                         "element": node.json(false, Some(0)),
@@ -319,23 +394,8 @@ fn look(
                 }
             }
         }
-        UiDriverRequest::Drag {
-            from,
-            to,
-            steps,
-            modifiers,
-            ..
-        } => {
-            let held = modifiers_of(modifiers);
-            pointer_drag(*from, *to, *steps, held, window, cx);
-            Ok(Attempt::Done(json!({
-                "dragged": true,
-                "fromX": from.0,
-                "fromY": from.1,
-                "toX": to.0,
-                "toY": to.1,
-                "steps": steps,
-            })))
+        UiDriverRequest::Drag { .. } => {
+            unreachable!("coordinate drags are dispatched before the tree guard")
         }
         UiDriverRequest::Focus { selector, .. } => {
             let Some(node) = selector.find(tree) else {
@@ -526,9 +586,26 @@ fn centre(node: &UiNode) -> Result<Point<gpui::Pixels>, String> {
     Ok(point(px(x as f32), px(y as f32)))
 }
 
+fn mouse_button(button: UiClickButton) -> MouseButton {
+    match button {
+        UiClickButton::Left => MouseButton::Left,
+        UiClickButton::Right => MouseButton::Right,
+    }
+}
+
 /// A pointer move, press and release at the element's centre.
 fn click_node(
     node: &UiNode,
+    modifiers: Modifiers,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    click_node_with_button(node, MouseButton::Left, modifiers, window, cx)
+}
+
+fn click_node_with_button(
+    node: &UiNode,
+    button: MouseButton,
     modifiers: Modifiers,
     window: &mut Window,
     cx: &mut App,
@@ -552,7 +629,7 @@ fn click_node(
             f32::from(viewport.height),
         ));
     }
-    pointer_click(at, modifiers, window, cx);
+    pointer_click(at, button, modifiers, window, cx);
     Ok(())
 }
 
@@ -560,6 +637,7 @@ fn click_node(
 /// dispatch: what a mouse does.
 fn pointer_click(
     position: Point<gpui::Pixels>,
+    button: MouseButton,
     modifiers: Modifiers,
     window: &mut Window,
     cx: &mut App,
@@ -574,7 +652,7 @@ fn pointer_click(
     );
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,
@@ -591,7 +669,7 @@ fn pointer_click(
     window.draw(cx).clear(cx);
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,
@@ -883,5 +961,66 @@ mod tests {
         );
         assert!(resize_params(&params(json!({"width": 50}))).is_err());
         assert!(resize_params(&params(json!({"depth": 1}))).is_err());
+    }
+
+    #[test]
+    fn coordinate_pointer_requests_do_not_require_an_accessibility_tree() {
+        let click_point = validate_ui_driver_request(
+            "ui-click",
+            json!({ "window": "preview", "x": 480, "y": 270 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&click_point));
+
+        let drag = validate_ui_driver_request(
+            "ui-drag",
+            json!({
+                "window": "preview",
+                "fromX": 100,
+                "fromY": 100,
+                "toX": 200,
+                "toY": 200
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&drag));
+
+        let click_selector = validate_ui_driver_request(
+            "ui-click",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&click_selector));
+
+        let tree = validate_ui_driver_request(
+            "ui-tree",
+            json!({ "window": "preview" }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&tree));
+
+        let find = validate_ui_driver_request(
+            "ui-find",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&find));
+
+        let focus = validate_ui_driver_request(
+            "ui-focus",
+            json!({ "window": "preview", "label": "Preview" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&focus));
     }
 }

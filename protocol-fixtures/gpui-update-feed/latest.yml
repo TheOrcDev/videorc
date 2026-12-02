@@ -1,0 +1,8 @@
+version: 9.9.9
+files:
+  - url: Videorc-9.9.9-win-x64.exe
+    sha512: mvm0IVbyAnTz5rx/EKjBAcCFF8HbMB8XEtICTOyxa1l0Ib3h6NKL7TBeYXX6FtaykHK0c6shfnmh6dpHW4gqEA==
+    size: 21
+path: Videorc-9.9.9-win-x64.exe
+sha512: mvm0IVbyAnTz5rx/EKjBAcCFF8HbMB8XEtICTOyxa1l0Ib3h6NKL7TBeYXX6FtaykHK0c6shfnmh6dpHW4gqEA==
+releaseDate: '2026-11-29T12:00:00.000Z'

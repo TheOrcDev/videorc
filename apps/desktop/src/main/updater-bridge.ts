@@ -25,7 +25,10 @@ export const GPUI_MIRROR_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/
 
 /** A file the bridge release's packaging puts in the app's resources folder. */
 export const BRIDGE_MARKER_FILE = 'bridge-to-gpui'
-/** A rehearsal or a dev run turns the bridge on without the marker file. */
+/**
+ * A rehearsal turns the bridge on without the marker file, but only together
+ * with a loopback `VIDEORC_UPDATE_FEED_URL`: alone it does nothing.
+ */
 export const BRIDGE_ENV = 'VIDEORC_UPDATE_BRIDGE'
 /** A feed on this computer, for a rehearsal (the same variable the GPUI app reads). */
 export const UPDATE_FEED_URL_ENV = 'VIDEORC_UPDATE_FEED_URL'
@@ -89,27 +92,54 @@ export function bridgeFeedSelection(options: {
   const fileExists = options.fileExists ?? existsSync
   const marked = fileExists(join(options.resourcesPath, BRIDGE_MARKER_FILE))
   const requested = options.env[BRIDGE_ENV] === '1'
-  if (!marked && !requested) {
+  const override = options.env[UPDATE_FEED_URL_ENV]?.trim()
+  const local = override ? localUpdateFeedBase(override) : null
+  // The variable alone never makes a bridge (#2596 review, B5): it would turn
+  // any packaged Electron build on a machine that carries it (a machine-wide
+  // launchctl or shell variable) into a reader of the production GPUI feed. A
+  // rehearsal names its feed too, and only a loopback one counts, so the
+  // request can never reach videorc.com.
+  if (!marked && !(requested && local)) {
     return null
   }
-  const override = options.env[UPDATE_FEED_URL_ENV]?.trim()
-  if (override) {
-    const base = localUpdateFeedBase(override)
-    if (base) {
-      return {
-        urls: { primary: base, mirror: base },
-        source: marked ? 'marker' : 'env',
-        local: true,
-        ignoredOverride: false
-      }
+  if (local) {
+    return {
+      urls: { primary: local, mirror: local },
+      source: marked ? 'marker' : 'env',
+      local: true,
+      ignoredOverride: false
     }
   }
+  // Only the release's marker gets here: the GPUI app's own feed.
   return {
     urls: { ...GPUI_UPDATE_FEED_URLS },
-    source: marked ? 'marker' : 'env',
+    source: 'marker',
     local: false,
     ignoredOverride: Boolean(override)
   }
+}
+
+/**
+ * Whether the bridge build may hand this install over (plan 260 D17, the
+ * owner's R3): an install that has an HTML banner stays on Electron's feed until
+ * the GPUI app can draw HTML banners (the page host), so nobody loses a banner
+ * they use with no way back but a manual download.
+ *
+ * - `unknown`: main hasn't read the banner list yet (the backend isn't
+ *   connected). Held, so a launch check never hands over on a guess.
+ * - `held`: at least one HTML banner (`kind: 'html'`; an image banner has no
+ *   `kind`).
+ * - `free`: the list is read and has no HTML banner.
+ */
+export type BridgeBannerHold = 'unknown' | 'held' | 'free'
+
+export function bridgeBannerHold(
+  banners: readonly { kind?: string }[] | null | undefined
+): BridgeBannerHold {
+  if (!banners) {
+    return 'unknown'
+  }
+  return banners.some((banner) => banner.kind === 'html') ? 'held' : 'free'
 }
 
 /**
@@ -122,10 +152,12 @@ export function bridgeFeedSelection(options: {
  */
 export function updaterFeed(
   bridge: BridgeFeedSelection | null,
-  pilotFeedActive: boolean
+  pilotFeedActive: boolean,
+  hold: BridgeBannerHold = 'free'
 ): { urls: Record<UpdateFeedRoute, string>; pinned: boolean } {
   return {
-    urls: bridge?.urls ?? UPDATE_FEED_URLS,
+    // A held bridge build reads Electron's feed, like any other Electron build.
+    urls: bridge && hold === 'free' ? bridge.urls : UPDATE_FEED_URLS,
     pinned: pilotFeedActive || bridge !== null
   }
 }

@@ -73,7 +73,7 @@ impl ScenePage {
             .icon(adjust_icon(t))
             .title(view.title.clone());
         if let Some(line) = overlay.off_line {
-            section = section.description(line);
+            section = section.description_text(line);
         }
         section = section
             .children(overlay.blocked.map(|reason| {
@@ -239,7 +239,7 @@ impl ScenePage {
                         .when(!advice.sharp, |line| {
                             line.child(icon(IconName::Warning, 14., hsla(t.warning)))
                         })
-                        .child(advice.verdict_line.clone()),
+                        .child(videorc_kit::label::static_text(advice.verdict_line.clone())),
                 ),
         );
         // P604 (an HTML banner's page status) is the note above until the
@@ -297,7 +297,11 @@ impl ScenePage {
             .disabled(banner.in_front || blocked)
             .on_click(cx.listener(|this, _, _, cx| this.move_selected_banner(true, cx)));
         if banner.in_front {
-            front = front.tooltip(inspector_copy::BANNER_IN_FRONT_REASON);
+            // The reason is the tooltip's words and the button's description: a
+            // screen reader or a keyboard user reaches it without hovering.
+            front = front
+                .tooltip(inspector_copy::BANNER_IN_FRONT_REASON)
+                .accessibility_description(inspector_copy::BANNER_IN_FRONT_REASON);
         }
         let mut back = Button::new("scene-banner-back")
             .label(copy::SEND_TO_BACK)
@@ -305,7 +309,9 @@ impl ScenePage {
             .disabled(banner.at_back || blocked)
             .on_click(cx.listener(|this, _, _, cx| this.move_selected_banner(false, cx)));
         if banner.at_back {
-            back = back.tooltip(inspector_copy::BANNER_AT_BACK_REASON);
+            back = back
+                .tooltip(inspector_copy::BANNER_AT_BACK_REASON)
+                .accessibility_description(inspector_copy::BANNER_AT_BACK_REASON);
         }
         section = section.child(labelled(
             copy::ORDER,
@@ -430,7 +436,7 @@ impl ScenePage {
                     .child(
                         SettingsRow::new("scene-banner-repeat-row", copy::SHOW_EVERY)
                             .flush(true)
-                            .description(inspector_copy::BANNER_REPEAT_DESCRIPTION)
+                            .description_balanced(inspector_copy::BANNER_REPEAT_DESCRIPTION)
                             .child(repeat.on_change(move |value, _, cx| {
                                 let id = repeat_id.clone();
                                 let _ = repeat_page.update(cx, |page, cx| {
@@ -468,7 +474,7 @@ impl ScenePage {
         let mut section = PanelSection::new("scene-banners")
             .title(copy::BANNERS_TITLE)
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
-            .description(copy::BANNERS_DESCRIPTION);
+            .description_text(copy::BANNERS_DESCRIPTION);
         if view.offline && view.offline_alert {
             section = section.child(
                 Alert::new("scene-banners-offline")

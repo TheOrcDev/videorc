@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FontWeight, RenderImage, SharedString, Task, Window, div,
-    prelude::*, px,
+    AnyElement, Context, EventEmitter, FontWeight, RenderImage, Role, SharedString, Task, Window,
+    div, prelude::*, px,
 };
 use tokio::sync::watch;
 use videorc_app_core::chat::LiveChat;
@@ -25,6 +25,7 @@ use videorc_app_core::studio::camera_background_view::{
     DONE_LABEL, LABEL as BACKGROUND_LABEL, OPEN_IMAGES_LABEL, POPOVER_IMAGES, background_for,
     background_for_choice, bundled_images, choices, images_picked_first,
 };
+use videorc_app_core::studio::live_sources::{SwitchStatusLine, copy as live_copy};
 use videorc_app_core::studio::room_frames::{FrameCursor, FramePoll};
 use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::studio::source_selection::{PICKER_NONE_VALUE, PickerView, SourceKind};
@@ -36,6 +37,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
@@ -207,6 +209,14 @@ impl QuickSettingsSection {
                         section.door_cursor,
                     );
                     if section.view != next {
+                        if next.camera.background.is_none() && section.popover_open {
+                            section.popover_open = false;
+                            if let Some(feed) = section.viewer.take()
+                                && let Some((_, frame)) = feed.frame
+                            {
+                                cx.drop_image(frame, None);
+                            }
+                        }
                         section.view = next;
                         cx.notify();
                     }
@@ -379,7 +389,55 @@ impl QuickSettingsSection {
         cx.notify();
     }
 
-    fn footer_line(&self, mark: Option<(IconName, bool)>, words: String, t: &Theme) -> AnyElement {
+    fn retry_camera_status(&self) {
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            studio.refresh_live_sources().await;
+        });
+    }
+
+    fn camera_status_line(
+        &self,
+        status: &SwitchStatusLine,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = hsla(t.muted_foreground);
+        div()
+            .id("quick-settings-camera-status")
+            .role(Role::Status)
+            .px(px(12.))
+            .pb(px(8.))
+            .pl(px(FOOTER_INDENT_PX))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(4.))
+            .type_scale(text::META)
+            .text_color(muted)
+            .child(div().min_w_0().child(static_text_with_id(
+                "quick-settings-camera-status-text",
+                status.message.clone(),
+            )))
+            .when(status.check_again, |row| {
+                row.child(
+                    Button::new("quick-settings-camera-check-again")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .label(live_copy::CHECK_AGAIN)
+                        .on_click(cx.listener(|section, _, _, _| section.retry_camera_status())),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn footer_line(
+        &self,
+        id: &'static str,
+        mark: Option<(IconName, bool)>,
+        words: String,
+        t: &Theme,
+    ) -> AnyElement {
         let muted = hsla(t.muted_foreground);
         let mut row = div()
             .px(px(12.))
@@ -394,7 +452,8 @@ impl QuickSettingsSection {
             let color = if warning { hsla(t.warning) } else { muted };
             row = row.child(icon(name, 14., color));
         }
-        row.child(div().min_w_0().child(words)).into_any_element()
+        row.child(div().min_w_0().child(static_text_with_id(id, words)))
+            .into_any_element()
     }
 
     fn camera_block(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -449,20 +508,30 @@ impl QuickSettingsSection {
                 ),
         );
         if let Some(status) = &camera.row.status {
-            column = column.child(self.footer_line(None, status.message.clone(), t));
+            column = column.child(self.camera_status_line(status, t, cx));
         }
         if let Some(stand_in) = &camera.row.stand_in {
-            column = column.child(self.footer_line(None, stand_in.clone(), t));
+            column = column.child(self.footer_line(
+                "quick-settings-camera-stand-in",
+                None,
+                stand_in.clone(),
+                t,
+            ));
         }
         if camera.background.is_some() {
             column = column.child(self.background_line(t, cx));
         }
         if let Some(stage) = &camera.background_stage {
-            column =
-                column.child(self.footer_line(Some((IconName::Warning, true)), stage.clone(), t));
+            column = column.child(self.footer_line(
+                "quick-settings-camera-background-stage",
+                Some((IconName::Warning, true)),
+                stage.clone(),
+                t,
+            ));
         }
         if let Some(effect) = camera.system_effect {
             column = column.child(self.footer_line(
+                "quick-settings-camera-system-effect",
                 Some((IconName::Info, false)),
                 effect.to_string(),
                 t,
@@ -546,10 +615,14 @@ impl QuickSettingsSection {
             _ => None,
         };
         let shown = images_picked_first(&images, picked);
+        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            self.studio.cloud_now().status.as_ref(),
+        )
+        .open;
         let tiles = choices(&ChoicesInput {
             images: &shown,
             camera_selected,
-            room_open: false,
+            room_open,
             platform: Some(runtime_platform()),
             image_limit: Some(POPOVER_IMAGES),
         });
@@ -602,10 +675,14 @@ impl QuickSettingsSection {
             .sources
             .camera_id
             .is_some();
+        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            self.studio.cloud_now().status.as_ref(),
+        )
+        .open;
         let image_choices = choices(&ChoicesInput {
             images: &bundled_images(&videorc_app_core::bundled::current().backgrounds),
             camera_selected,
-            room_open: false,
+            room_open,
             platform: Some(runtime_platform()),
             image_limit: None,
         })

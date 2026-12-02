@@ -12,24 +12,24 @@
 //! layer lives in the Preview window.
 //!
 //! Linux has its element since S2.3c (`linux.rs`, S0.3's route: the
-//! presenter's child above GPUI's drawing, docked or in its own window). Windows
-//! gets its own in S2.3b (D12's route); until then its slot says there is no
-//! preview on Windows yet, and Health does not count that as a problem.
+//! presenter's child above GPUI's drawing, docked or in its own window).
+//! Windows has its own since S2.3b (`windows.rs`, route (d)): the CPU ring's
+//! frames painted by GPUI itself as an image, docked or in its own window.
 
 #[cfg(target_os = "macos")]
-mod floating;
-#[cfg(target_os = "macos")]
+pub(crate) mod floating;
 pub(crate) mod frame;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod scene;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 mod scene_follower;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod windows;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use gpui::AppContext;
 use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, prelude::*, px};
 use videorc_kit::theme::hsla;
@@ -41,7 +41,7 @@ use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
 use videorc_preview::words::{self, PreviewWords};
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 use gpui::canvas;
 #[cfg(target_os = "macos")]
 use {
@@ -56,21 +56,6 @@ use {
     videorc_preview::feed::{FeedConfig, FrameSource},
     videorc_protocol::PreviewSurfaceSource,
 };
-
-/// Shown in the Studio Preview slot on Windows until S2.3b lands a Windows
-/// preview presenter (decision D12).
-const WINDOWS_UNAVAILABLE: PreviewWords = PreviewWords {
-    title: "No preview on Windows yet",
-    detail: "Your scenes and recordings still run normally.",
-};
-
-fn unavailable_docked_words(windows_preview_pending: bool) -> PreviewWords {
-    if windows_preview_pending {
-        WINDOWS_UNAVAILABLE
-    } else {
-        words::FAILED
-    }
-}
 
 /// The Studio slot's corner radius in points (`preview-stage.tsx`'s
 /// rounded stage). The floating window is square.
@@ -152,12 +137,13 @@ pub struct Preview {
     mode: WindowMode,
     /// The Studio page is the one showing (the docked slot is on screen).
     docked_shown: bool,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     logger: Logger,
     #[cfg(target_os = "macos")]
     native: Option<Native>,
     #[cfg(target_os = "linux")]
     native: Option<linux::Native>,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    native: Option<windows::Native>,
     #[cfg(target_os = "macos")]
     floating: Option<WindowHandle<floating::FloatingPreview>>,
     /// Pop out was pressed and the window is opening (`Preview::float`).
@@ -165,16 +151,15 @@ pub struct Preview {
     opening: bool,
     /// The Preview window's `preview-window.json` (P1549, P132), once the
     /// shell hands it over ([`Preview::remember_window`]).
-    #[cfg(target_os = "macos")]
     frame: Option<frame::PreviewFrame>,
     /// The output's size (`captureConfig.video`): the floating window keeps
     /// its aspect, so a vertical preset makes it portrait.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     output: (u32, u32),
     /// Close Preview, or its window closed by hand (P131): no window and no
     /// docked video; the Studio says so and offers both places to open it.
-    /// Every platform keeps it (P530, P541: Windows has no preview yet, and
-    /// its Open / Close Preview still agree).
+    /// Every platform keeps it (P530, P541: a Preview that failed to start
+    /// still has its Open / Close Preview agree).
     closed: bool,
     /// Where a closed Preview opens again: where it was when it closed.
     closed_from: WindowMode,
@@ -188,6 +173,72 @@ pub struct Preview {
     /// The slot each host last laid the video out in, in that window's
     /// points (docked, floating): where `preview-surface-sample` reads.
     smoke_slots: [Option<gpui::Bounds<gpui::Pixels>>; 2],
+}
+
+/// Who commits the Studio's scene to the engine (and starts its captures).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneCommitter {
+    /// The preview element's feed.
+    Element,
+    /// The app's scene follower (`follow_scene_without_preview`).
+    Follower,
+}
+
+/// Where the preview element is in its life, for [`scene_committer`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewLife {
+    /// The element started.
+    Started,
+    /// It didn't start, and never will: `Preview::retry` needs an element.
+    Failed,
+    /// It started and was stopped: only the quit does that
+    /// (`Preview::stop`, from `on_app_quit`); the backend stops next.
+    /// Only the tests build it: the quit never asks who commits.
+    #[cfg_attr(not(test), allow(dead_code))]
+    StoppedAtQuit,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl PreviewLife {
+    pub fn at_start(element_started: bool) -> Self {
+        if element_started {
+            Self::Started
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Who commits the scene, never both (a double commit would start the
+/// captures twice) and never neither while the app runs:
+/// - a started element commits for the app's life: its feed keeps committing
+///   while the Preview is closed or hidden (parked), after a surface loss or
+///   a reset, and through the watchdog's fallback;
+/// - a failed start leaves it to the follower for the app's life;
+/// - after the quit's stop nothing commits (the backend is stopping).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn scene_committer(life: PreviewLife) -> Option<SceneCommitter> {
+    match life {
+        PreviewLife::Started => Some(SceneCommitter::Element),
+        PreviewLife::Failed => Some(SceneCommitter::Follower),
+        PreviewLife::StoppedAtQuit => None,
+    }
+}
+
+/// Windows, when the preview element didn't start ([`scene_committer`]):
+/// the Studio's scene is committed and its captures started with no
+/// preview element; `setup_open` holds the captures back while first-run
+/// setup shows.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn follow_scene_without_preview(
+    studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
+    runtime: &tokio::runtime::Handle,
+    logger: Logger,
+    setup_open: watch::Receiver<bool>,
+) {
+    scene_follower::follow(studio, runtime, logger, setup_open);
 }
 
 impl Preview {
@@ -206,24 +257,9 @@ impl Preview {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (setup.backend, window);
-            setup.logger.log(
-                Level::Warn,
-                "[preview] no preview element on this platform yet (S2.3b on Windows)",
-            );
-            // The feed would commit the Studio's scene; without it the
-            // engine held none (no Scene page sources, no Clips ring).
-            scene_follower::follow(&setup.studio, &setup.runtime, setup.logger.clone());
-            cx.new(|_| Self {
-                phase: Phase::Fallback,
-                mode: WindowMode::Docked,
-                docked_shown: true,
-                logger: setup.logger,
-                closed: false,
-                closed_from: WindowMode::Docked,
-                smoke_slots: [None, None],
-                studio: Some(setup.studio),
-            })
+            // The image presenter needs no window handle.
+            let _ = window;
+            windows::new(setup, cx)
         }
     }
 
@@ -289,8 +325,7 @@ impl Preview {
                 "[preview] no video layer in the Studio slot to fit to it",
             );
         }
-        let mut status = element.status_watch();
-        let phase = status.borrow().phase;
+        let phase = element.status().phase;
         let mut settings = studio.watch();
         let output = output_size(&settings.borrow());
         cx.new(|cx: &mut Context<Self>| {
@@ -314,28 +349,12 @@ impl Preview {
                 }
             })
             .detach();
-            // The slot's words follow the element's phase; nothing else of
-            // the status (its frame counter moves every second) redraws.
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                while status.changed().await.is_ok() {
-                    let next = status.borrow_and_update().phase;
-                    let alive = this.update(cx, |preview, cx| {
-                        if preview.phase != next {
-                            preview.phase = next;
-                            cx.notify();
-                        }
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            // The watchdog's requests for the UI thread.
+            // The watchdog's requests for the UI thread (including status phase
+            // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Some(request) = requests_rx.recv().await {
                     if this
-                        .update(cx, |preview, _| preview.on_request(request))
+                        .update(cx, |preview, cx| preview.on_request(request, cx))
                         .is_err()
                     {
                         break;
@@ -411,6 +430,8 @@ impl Preview {
             self.dock(cx);
             #[cfg(target_os = "linux")]
             self.dock_linux(cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.dock_windows(cx);
         }
     }
 
@@ -438,8 +459,9 @@ impl Preview {
     /// beneath its own drawing and paints the stage's chrome over it; and
     /// Linux on Wayland, where the chrome goes in a subsurface above the
     /// video ([`Self::set_stage_chrome`]). X11's child has no transparent
-    /// sibling, so its canvas stays a schematic, by name; Windows has no
-    /// element yet (S2.3b).
+    /// sibling, so its canvas stays a schematic, by name. Windows paints the
+    /// video as a GPUI image in the Studio slot; the Scene canvas doesn't
+    /// host it yet.
     pub fn scene_hosts_docked(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -482,7 +504,7 @@ impl Preview {
     }
 
     /// Retry preview has something to re-arm: the native element started.
-    /// (A refused start, or Windows today, has none: Retry stays off.)
+    /// (A refused start has none: Retry stays off.)
     pub fn can_retry(&self) -> bool {
         self.native_ready()
     }
@@ -498,7 +520,7 @@ impl Preview {
             if self.native.is_none() {
                 return false;
             }
-            self.on_request(UiRequest::ResetNativePath);
+            self.on_request(UiRequest::ResetNativePath, cx);
             if let Some(native) = self.native.as_mut() {
                 native.element.rearm();
             }
@@ -519,8 +541,13 @@ impl Preview {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = cx;
-            false
+            let Some(native) = self.native.as_mut() else {
+                return false;
+            };
+            native.element.rearm();
+            // No window to wait for: the path is rebuilt now.
+            self.reset_windows(cx);
+            true
         }
     }
 
@@ -558,13 +585,13 @@ impl Preview {
 
     /// What the Studio slot says, or nothing while a frame shows there.
     pub fn docked_words(&self) -> Option<PreviewWords> {
-        // Closed first: a closed Preview without the native path (Windows
-        // today) reads as closed, not as failed.
+        // Closed first: a closed Preview without the native path (a refused
+        // start) reads as closed, not as failed.
         if self.is_closed() {
             return Some(words::LIVES_IN_ITS_OWN_WINDOW);
         }
         if !self.native_ready() {
-            return Some(unavailable_docked_words(cfg!(target_os = "windows")));
+            return Some(words::FAILED);
         }
         #[cfg(target_os = "linux")]
         if self.mode == WindowMode::Docked
@@ -585,24 +612,20 @@ impl Preview {
 
     /// What the Preview window says over its video while no frame shows
     /// there (opening, failed or stalled), or nothing.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn floating_words(&self) -> Option<PreviewWords> {
         self.permission_words().or_else(|| words::phase(self.phase))
     }
 
-    #[cfg(target_os = "macos")]
-    fn native_ready(&self) -> bool {
+    /// The preview element started: it commits the Studio's scene and its
+    /// captures itself. Without one (a failed start), the app's scene
+    /// follower does (`follow_scene_without_preview`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn element_started(&self) -> bool {
         self.native.is_some()
     }
 
-    #[cfg(target_os = "linux")]
     fn native_ready(&self) -> bool {
         self.native.is_some()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn native_ready(&self) -> bool {
-        false
     }
 
     /// The smoke driver's view of the preview (`inspect-native-preview-runtime`,
@@ -620,19 +643,14 @@ impl Preview {
     pub fn smoke_state(&self) -> serde_json::Value {
         #[cfg(target_os = "macos")]
         let floating_open = self.floating.is_some();
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         let floating_open = self
             .native
             .as_ref()
             .is_some_and(|native| native.floating.is_some());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let floating_open = false;
         // Electron's `nativeOwnsPlacement`: the native surface is placed by
         // the app itself, in the layout pass, never from a renderer's report.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let native_owns_placement = self.native.is_some();
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let native_owns_placement = false;
         serde_json::json!({
             "mode": self.mode.as_str(),
             "nativeOwnsPlacement": native_owns_placement,
@@ -665,7 +683,6 @@ impl Preview {
     pub fn smoke_canvas(&self) -> Option<(u32, u32)> {
         // The frames' own size when one has drawn; the Studio's video
         // settings before that.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(native) = self.native.as_ref() {
             let telemetry = native.element.telemetry();
             if telemetry.frame_width > 0 && telemetry.frame_height > 0 {
@@ -686,15 +703,10 @@ impl Preview {
         &self,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<serde_json::Value>, String>>, String>
     {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            self.native
-                .as_ref()
-                .map(|native| native.element.drain_host_commands())
-                .ok_or_else(|| "The GPUI native preview is not running.".to_string())
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        Err("This platform has no GPUI native preview host.".to_string())
+        self.native
+            .as_ref()
+            .map(|native| native.element.drain_host_commands())
+            .ok_or_else(|| "The GPUI native preview is not running.".to_string())
     }
 
     /// `native-preview-surface-status` (Electron's `nativePreviewSurfaceStatus`):
@@ -702,7 +714,6 @@ impl Preview {
     /// log reads refreshes only every 750 ms). `presentedFrameId` advances
     /// with every frame the layer shows.
     pub fn smoke_surface_status(&self) -> serde_json::Value {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(native) = self.native.as_ref() {
             let telemetry = native.element.telemetry();
             let status = native.element.status();
@@ -717,9 +728,23 @@ impl Preview {
             let transport = serde_json::json!("native-surface");
             #[cfg(target_os = "linux")]
             let transport = serde_json::json!(telemetry.surface_transport);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let transport = serde_json::json!("cpu-shared-memory");
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let backing = serde_json::json!(telemetry.surface_backing);
+            // What paints the frames: the CPU reader's sink (the GPUI image),
+            // the presenter's own before the reader names it.
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let backing = serde_json::json!(
+                telemetry.cpu_backing.unwrap_or_else(|| native
+                    .element
+                    .image_presenter()
+                    .backing()
+                    .protocol())
+            );
             return serde_json::json!({
                 "transport": transport,
-                "backing": telemetry.surface_backing,
+                "backing": backing,
                 // Electron's surface states: `live` while frames present (the
                 // smokes wait for it), else the element's phase.
                 "state": if status.phase == videorc_preview::element::Phase::Presenting {
@@ -787,14 +812,12 @@ impl Preview {
     pub fn floating_window(&self) -> Option<gpui::AnyWindowHandle> {
         #[cfg(target_os = "macos")]
         return self.floating.map(Into::into);
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         return self
             .native
             .as_ref()
             .and_then(|native| native.floating)
             .map(Into::into);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        None
     }
 
     /// Whether the Preview can open in its own window here.
@@ -817,18 +840,31 @@ impl Preview {
         self.set_closed(cx);
     }
 
-    /// Close Preview off macOS (P541): Linux's child goes home from its own
-    /// window and hides; Windows (no preview yet) keeps the state alone.
+    /// Close Preview off macOS (P541): Linux's child, or Windows's image,
+    /// goes home from its own window and hides, saving `open: false` while
+    /// preserving the remembered mode.
     #[cfg(not(target_os = "macos"))]
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.closed_from = self.mode;
-        #[cfg(target_os = "linux")]
-        if self.mode == WindowMode::Floating {
-            self.dock_linux(cx);
+        if let Some(handle) = self
+            .native
+            .as_mut()
+            .and_then(|native| native.floating.take())
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
+        #[cfg(target_os = "linux")]
+        self.return_to_dock_linux();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        self.return_to_dock_windows();
         self.closed = true;
         #[cfg(target_os = "linux")]
         self.apply_linux_visibility();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        self.apply_windows_visibility();
+        if let Some(frame) = &self.frame {
+            frame.closed();
+        }
         self.logger
             .log(Level::Info, "[preview] the Preview is closed");
         cx.notify();
@@ -851,17 +887,22 @@ impl Preview {
     #[cfg(not(target_os = "macos"))]
     pub fn open_docked(&mut self, cx: &mut Context<Self>) {
         self.closed = false;
-        #[cfg(target_os = "linux")]
         if self.mode == WindowMode::Floating {
+            #[cfg(target_os = "linux")]
             self.dock_linux(cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.dock_windows(cx);
+        } else if let Some(frame) = &self.frame {
+            frame.docked();
         }
         #[cfg(target_os = "linux")]
         self.apply_linux_visibility();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        self.apply_windows_visibility();
         cx.notify();
     }
 
-    /// Open in its own window, from closed, off macOS (Linux; Windows has
-    /// no Preview window, so it opens docked).
+    /// Open in its own window, from closed, off macOS.
     #[cfg(not(target_os = "macos"))]
     pub fn open_floating(&mut self, cx: &mut Context<Self>) {
         self.closed = false;
@@ -872,18 +913,22 @@ impl Preview {
                 self.float_linux(cx);
             }
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            self.apply_windows_visibility();
+            if self.mode == WindowMode::Docked {
+                self.float_windows(cx);
+            }
+        }
         cx.notify();
     }
 
-    /// Bring to front off macOS: Linux's Preview window comes up.
+    /// Bring to front off macOS: the Preview window comes up.
     #[cfg(not(target_os = "macos"))]
     pub fn bring_to_front(&self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "linux")]
         if let Some(handle) = self.native.as_ref().and_then(|native| native.floating) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = cx;
     }
 
     /// Show here, from closed: the Preview docks in the Studio.
@@ -927,14 +972,12 @@ impl Preview {
     }
 
     /// The Preview window's remembered frame, mode and Keep on top.
-    #[cfg(target_os = "macos")]
     pub fn remember_window(&mut self, frame: frame::PreviewFrame) {
         self.frame = Some(frame);
     }
 
     /// `restorePreviewWindowOnLaunch` (P1549): a Preview left floating
     /// floats again, once the workspace shows.
-    #[cfg(target_os = "macos")]
     pub fn restore_at_launch(&mut self, cx: &mut Context<Self>) {
         if self.mode == WindowMode::Docked
             && self
@@ -942,7 +985,12 @@ impl Preview {
                 .as_ref()
                 .is_some_and(frame::PreviewFrame::floats_at_launch)
         {
+            #[cfg(target_os = "macos")]
             self.float(cx);
+            #[cfg(target_os = "linux")]
+            self.float_linux(cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.float_windows(cx);
         } else if self
             .frame
             .as_ref()
@@ -959,7 +1007,12 @@ impl Preview {
             } else {
                 WindowMode::Docked
             };
+            #[cfg(target_os = "macos")]
             self.apply_visibility();
+            #[cfg(target_os = "linux")]
+            self.apply_linux_visibility();
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.apply_windows_visibility();
             cx.notify();
         }
     }
@@ -972,7 +1025,6 @@ impl Preview {
     }
 
     /// Keep on top of other apps (P132), off unless turned on.
-    #[cfg(target_os = "macos")]
     pub fn keep_on_top(&self) -> bool {
         self.frame
             .as_ref()
@@ -980,12 +1032,16 @@ impl Preview {
     }
 
     /// Turns Keep on top on or off: saved, and applied to the open window.
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_keep_on_top(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             frame.set_always_on_top(on);
         }
-        if let Some(handle) = self.floating {
+        #[cfg(target_os = "macos")]
+        let handle = self.floating;
+        #[cfg(not(target_os = "macos"))]
+        let handle = self.native.as_ref().and_then(|native| native.floating);
+        if let Some(handle) = handle {
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::platform::current().set_keep_on_top(window, on) {
                     self.logger.log(
@@ -1009,7 +1065,6 @@ impl Preview {
     /// While a performance check holds the Preview's last picture the
     /// watchdog stands down (Electron's first-frame contract skips judging
     /// under `previewHold`), so the held picture is never "healed".
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn set_check_hold(&mut self, held: bool) {
         if let Some(native) = self.native.as_mut() {
             native.element.set_held_by_check(held);
@@ -1026,14 +1081,29 @@ impl Preview {
         #[cfg(target_os = "macos")]
         self.apply_visibility();
         #[cfg(target_os = "linux")]
-        self.apply_linux_visibility();
+        {
+            if !shown {
+                self.clear_docked_dialog_cover();
+            }
+            self.apply_linux_visibility();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        self.apply_windows_visibility();
     }
 
-    /// The docked slot, for the Studio page: the video where the layer
-    /// shows, and the words while no frame does.
-    pub fn docked_slot(entity: &Entity<Self>, cx: &App) -> AnyElement {
+    /// The docked slot, for the Studio page and Scene canvas: the video where
+    /// the layer shows, and the words while no frame does. `corner_ground` is
+    /// the opaque colour around the slot's rounded corners so macOS's square
+    /// `NativeView` cutout never exposes the black window backing outside
+    /// [`SLOT_RADIUS`].
+    pub fn docked_slot(
+        entity: &Entity<Self>,
+        corner_ground: videorc_kit::tokens::Color,
+        cx: &App,
+    ) -> AnyElement {
+        #[cfg(not(target_os = "macos"))]
+        let _ = corner_ground;
         let preview = entity.read(cx);
-        #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
         let mut slot = div()
             .relative()
             .size_full()
@@ -1045,7 +1115,12 @@ impl Preview {
             && let Some(native) = preview.native.as_ref()
         {
             let weak = entity.downgrade();
-            slot = slot.child(native.docked.native.clone()).child(
+            if docked_native_shown(preview.mode, preview.closed) {
+                slot = slot
+                    .child(native.docked.native.clone())
+                    .child(docked_corner_mask(corner_ground, SLOT_RADIUS as f32));
+            }
+            slot = slot.child(
                 canvas(
                     move |bounds, window, cx| {
                         let geometry = macos::geometry_of(window, bounds, cx);
@@ -1089,10 +1164,41 @@ impl Preview {
                 .size_full(),
             );
         }
-        match preview.docked_words() {
-            Some(words) => slot.child(words_card(words)).into_any_element(),
-            None => slot.into_any_element(),
+        // Windows: the slot's canvas places the element where the image is
+        // painted (no window handle, no reset to wait for).
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if preview.mode == WindowMode::Docked && preview.native.is_some() {
+            let weak = entity.downgrade();
+            slot = slot.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let geometry = windows::geometry_of(window, bounds, cx);
+                        let _ = weak.update(cx, |preview, _| {
+                            preview.place_windows(windows::Host::Docked, bounds, geometry)
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         }
+        if let Some(words) = preview.docked_words() {
+            slot = slot.child(words_card(words));
+        }
+        // Windows: the image over the words, so they show only while no
+        // frame does (as Linux's child above them). GPUI draws dialogs over
+        // it and its scroll view clips it.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if preview.mode == WindowMode::Docked
+            && !preview.closed
+            && let Some(native) = preview.native.as_ref()
+        {
+            slot = slot.child(native.image.clone());
+        }
+        slot.into_any_element()
     }
 
     /// Opens the Preview in its own window, or docks it back.
@@ -1113,7 +1219,10 @@ impl Preview {
             WindowMode::Floating => self.dock_linux(cx),
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = cx;
+        match self.mode {
+            WindowMode::Docked => self.float_windows(cx),
+            WindowMode::Floating => self.dock_windows(cx),
+        }
     }
 
     /// Stops the feed (lease released, surface destroyed), the watchdog and
@@ -1133,10 +1242,10 @@ impl Preview {
                 self.logger.log(Level::Info, "[preview] stopped");
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = cx;
         #[cfg(target_os = "linux")]
         self.stop_linux(cx);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        self.stop_windows(cx);
     }
 
     // --- macOS: placing, moving and healing the layer ---
@@ -1297,13 +1406,10 @@ impl Preview {
                 .log(Level::Info, "[preview] the Preview is in its own window");
             // The window opened hidden and draws nothing until it shows
             // (gpui's display link waits for a visible window), so its canvas
-            // can't place the layer yet: place it from the window's viewport
-            // here, where the canvas will (the whole content).
+            // can't place the layer yet: place it below the 28pt drag strip,
+            // where the canvas will place it on its first draw.
             let placed = handle.update(cx, |_, window, cx| {
-                let slot = Bounds {
-                    origin: gpui::point(px(0.), px(0.)),
-                    size: window.viewport_size(),
-                };
+                let slot = floating::video_slot_bounds(window.viewport_size());
                 (slot, macos::geometry_of(window, slot, cx))
             });
             if let Ok((slot, geometry)) = placed {
@@ -1314,6 +1420,22 @@ impl Preview {
         let _ = handle.update(cx, |_, window, _| window.refresh());
         self.reveal_floating(handle, attached, cx);
         cx.notify();
+    }
+
+    /// Re-places the floating native layer from the window's current viewport
+    /// after a programmatic `set_window_frame` + `window.bounds_changed(cx)`.
+    #[cfg(target_os = "macos")]
+    pub fn sync_floating_bounds(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.floating else {
+            return;
+        };
+        let placed = handle.update(cx, |_, window, cx| {
+            let slot = floating::video_slot_bounds(window.viewport_size());
+            (slot, macos::geometry_of(window, slot, cx))
+        });
+        if let Ok((slot, geometry)) = placed {
+            self.place(Host::Floating, slot, geometry);
+        }
     }
 
     /// The output's size changed (a vertical preset, a new profile): the
@@ -1328,12 +1450,11 @@ impl Preview {
         self.conform_floating(cx);
     }
 
-    /// `applyPreviewWindowAspect`: the floating window's drag-resizes lock
-    /// to the output's aspect, and its content conforms to it now
+    /// `applyPreviewWindowAspect`: conforms the floating window so the video
+    /// region below the 28pt drag bar matches the output's aspect
     /// (`conformPreviewWindowToAspect`): the width kept, the height derived,
-    /// or the display's height taken and the width derived (a vertical
-    /// preset makes a portrait window). GPUI's window has its title bar
-    /// above the content, so no strip is inside the video's region.
+    /// or the display's height taken and the width derived (a vertical preset
+    /// makes a portrait window).
     #[cfg(target_os = "macos")]
     fn conform_floating(&self, cx: &mut Context<Self>) {
         use videorc_app_core::desktop::window_frames::{
@@ -1347,18 +1468,23 @@ impl Preview {
             return;
         }
         let ratio = f64::from(width) / f64::from(height);
+        let bar = f64::from(floating::TITLE_BAR_HEIGHT);
         let platform = crate::platform::current();
         let planned = handle.update(cx, |_, window, _| {
-            let min = preview_min_content_size(ratio, 0.0);
-            let locked =
-                platform.lock_content_aspect(window, (f64::from(width), f64::from(height)), min);
+            let min = preview_min_content_size(ratio, bar);
+            // Under FullSizeContentView (`appears_transparent: true`), the
+            // contentView includes the 28pt bar, so AppKit's bar-unaware
+            // `setContentAspectRatio` would exclude the bar height on drags;
+            // apply only the minimum size (`320x208` for 16:9) here and conform
+            // the video area below.
+            let locked = platform.lock_content_aspect(window, (0.0, 0.0), min);
             let viewport = window.viewport_size();
             let content = (
                 f64::from(f32::from(viewport.width)),
                 f64::from(f32::from(viewport.height)),
             );
             let resize = platform.content_room(window).and_then(|room| {
-                conform_content_to_aspect(content, ratio, 0.0, room)
+                conform_content_to_aspect(content, ratio, bar, room)
                     .map(|size| platform.content_resize(window, size).map(|run| (size, run)))
                     .transpose()
             });
@@ -1487,7 +1613,7 @@ impl Preview {
     /// The watchdog's UI half: place the layer again (`present-kick`), or
     /// rebuild the presenter and the layer (`reset-native-path`).
     #[cfg(target_os = "macos")]
-    fn on_request(&mut self, request: UiRequest) {
+    fn on_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
         let Some(native) = self.native.as_mut() else {
             return;
         };
@@ -1495,6 +1621,10 @@ impl Preview {
             UiRequest::Status(status) => {
                 self.logger
                     .log(Level::Info, &format!("[preview] {}", status.describe()));
+                if self.phase != status.phase {
+                    self.phase = status.phase;
+                    cx.notify();
+                }
             }
             UiRequest::Kick => native.element.kick(),
             UiRequest::ResetNativePath => {
@@ -1550,7 +1680,11 @@ fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Preview".into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(
+                    px(floating::TRAFFIC_LIGHT_X),
+                    px(floating::TRAFFIC_LIGHT_Y),
+                )),
             }),
             // A normal window, as Electron's: a panel hides when Videorc
             // goes to the background. Keep on top raises its level.
@@ -1578,7 +1712,6 @@ fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
 /// A performance check holds the Preview's last picture (plan 212 S2,
 /// Electron's `compositor.status.previewHold`): a check this app started,
 /// or the backend's check still running, as the Studio's hold label reads it.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_holds_preview(snapshot: &videorc_app_core::StudioSnapshot) -> bool {
     let performance = &snapshot.performance;
     performance.hold
@@ -1589,10 +1722,36 @@ fn check_holds_preview(snapshot: &videorc_app_core::StudioSnapshot) -> bool {
 }
 
 /// The output's size (`captureConfig.video`'s width and height).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn output_size(snapshot: &videorc_app_core::StudioSnapshot) -> (u32, u32) {
     let video = videorc_app_core::livestream::plan::recording_video(&snapshot.settings.capture_doc);
     (video.width, video.height)
+}
+
+/// Whether the docked slot mounts the live native view right now: only while
+/// docked and open. Painting GPUI's `NativeView` while closed punches a square
+/// cutout through the window surface down to the black window backing, leaving
+/// black square corners behind the rounded closed card in light theme.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn docked_native_shown(mode: WindowMode, closed: bool) -> bool {
+    mode == WindowMode::Docked && !closed
+}
+
+/// Covers the four square corner triangles outside `radius` that GPUI's
+/// `NativeView` cutout erases on macOS, restoring `ground` cleanly around the
+/// rounded video in both themes. Clipped by the slot's `overflow_hidden`, only
+/// the four spandrels outside the inner `radius` arc remain visible.
+#[cfg(target_os = "macos")]
+fn docked_corner_mask(ground: videorc_kit::tokens::Color, radius: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(-radius))
+        .left(px(-radius))
+        .right(px(-radius))
+        .bottom(px(-radius))
+        .rounded(px(radius * 2.0))
+        .border(px(radius))
+        .border_color(hsla(ground))
 }
 
 /// A slot's words: the title, and the detail when there is one.
@@ -1627,7 +1786,6 @@ fn words_card(words: PreviewWords) -> impl IntoElement {
 }
 
 /// A layer rect for the smoke driver's answers.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rect_json(rect: videorc_preview::LayerRect) -> serde_json::Value {
     serde_json::json!({
         "x": rect.x,
@@ -1637,13 +1795,12 @@ fn rect_json(rect: videorc_preview::LayerRect) -> serde_json::Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
     /// Docked back from the Preview window, the layer goes where the
     /// docked slot last was, never at the window's size.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_host_is_placed_where_it_last_laid_the_video_out() {
         let geometry = |x: f64| WindowGeometry {
@@ -1683,12 +1840,43 @@ mod tests {
             Some(rect(960.0, 540.0))
         );
     }
+}
+
+#[cfg(test)]
+mod scene_committer_tests {
+    use super::{PreviewLife, SceneCommitter, scene_committer};
 
     #[test]
-    fn windows_without_preview_yet_shows_placeholder_while_other_platforms_show_failed() {
-        let windows = unavailable_docked_words(true);
-        assert_eq!(windows, WINDOWS_UNAVAILABLE);
-        assert_ne!(windows.title, words::FAILED.title);
-        assert_eq!(unavailable_docked_words(false), words::FAILED);
+    fn a_started_element_commits_the_scene_and_the_follower_stays_off() {
+        assert_eq!(PreviewLife::at_start(true), PreviewLife::Started);
+        assert_eq!(
+            scene_committer(PreviewLife::Started),
+            Some(SceneCommitter::Element)
+        );
+    }
+
+    /// The fallback Windows CI never exercises: a preview that didn't start.
+    #[test]
+    fn a_failed_start_leaves_the_scene_to_the_follower() {
+        assert_eq!(PreviewLife::at_start(false), PreviewLife::Failed);
+        assert_eq!(
+            scene_committer(PreviewLife::Failed),
+            Some(SceneCommitter::Follower)
+        );
+    }
+
+    #[test]
+    fn an_element_stopped_at_quit_hands_nothing_to_the_follower() {
+        assert_eq!(scene_committer(PreviewLife::StoppedAtQuit), None);
+    }
+
+    #[test]
+    fn docked_native_view_hides_while_closed_or_floating() {
+        use super::{WindowMode, docked_native_shown};
+
+        assert!(docked_native_shown(WindowMode::Docked, false));
+        assert!(!docked_native_shown(WindowMode::Docked, true));
+        assert!(!docked_native_shown(WindowMode::Floating, false));
+        assert!(!docked_native_shown(WindowMode::Floating, true));
     }
 }

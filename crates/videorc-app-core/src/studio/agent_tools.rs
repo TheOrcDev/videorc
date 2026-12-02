@@ -23,9 +23,9 @@ use super::remote_app::{
     buddy_copy, buddy_live_refusal,
 };
 use super::scene_switch::ApplyOptions;
-use super::session::session_is_live;
+use super::session::{SessionStartIntent, session_is_live};
 use super::source_selection::SourceKind;
-use super::{MicrophoneMode, StartOutcome, Studio, StudioBackend};
+use super::{MicrophoneMode, StartOutcome, StartRpc, Studio, StudioBackend};
 use crate::account::entitlements::{live_cohost_gate, read_snapshot};
 use crate::assets::view::{live_background_name, live_background_style};
 use crate::scenes::background::LIVE_BACKGROUND_IDS;
@@ -158,9 +158,15 @@ impl<B: StudioBackend> Studio<B> {
                 AgentIntentOutcome::ok("Recording.", json!({ "started": true }))
             }
             StartOutcome::Busy => AgentIntentOutcome::refused(remote_copy::ALREADY_RUNNING),
-            StartOutcome::Refused { .. } => {
-                AgentIntentOutcome::refused(remote_copy::RECORD_DID_NOT_START)
-            }
+            // `recordStart`: `recordBlockedReason ?? recordDidNotStart`.
+            StartOutcome::Refused { .. } => AgentIntentOutcome::refused(
+                self.record_start_blocked_reason(
+                    SessionStartIntent::RECORD,
+                    StartRpc::SessionStart,
+                )
+                .as_deref()
+                .unwrap_or(remote_copy::RECORD_DID_NOT_START),
+            ),
         }
     }
 

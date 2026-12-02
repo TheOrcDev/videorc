@@ -1,8 +1,9 @@
 //! Toasts (`components/ui/sonner.tsx`, the skill's Toast discipline):
-//! gpui-base's ToastManager and ToastStack for the queue, the timing, the
-//! stacking motion and the AccessKit alert role; every toast is the same
-//! neutral float glass, and its type colours its icon only (owner call
-//! 2026-09-29; a design guard holds it).
+//! gpui-base's ToastManager and ToastStack for the queue, the timing and the
+//! stacking motion, with polite status semantics (`Role::Status`, matching
+//! Sonner's `aria-live="polite"`); every toast is the same neutral float
+//! glass, and its type colours its icon only (owner call 2026-09-29; a design
+//! guard holds it).
 //!
 //! - One id per kind of toast: a newer one replaces the older.
 //! - At most three show, each dismissible, above the status bar.
@@ -22,8 +23,8 @@ use std::{
 };
 
 use gpui::{
-    Anchor, AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, Render, SharedString,
-    Window, div, prelude::*, px,
+    Anchor, AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, Render, Role,
+    SharedString, Window, div, prelude::*, px,
 };
 use gpui_base::{ToastManager, ToastMotion, ToastOptions, ToastStack, ToastStackState};
 
@@ -275,6 +276,8 @@ fn toast_action_chip(
 ) -> AnyElement {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
@@ -307,6 +310,8 @@ fn toast_cancel_chip(
     };
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
@@ -350,6 +355,7 @@ fn toast_close(id: SharedString, on_close: ActionHandler, t: &Theme) -> AnyEleme
     };
     div()
         .id(id)
+        .role(Role::Button)
         .absolute()
         .top(px(-7.0))
         .left(px(-7.0))
@@ -390,14 +396,20 @@ pub fn toast_card(
                 .text_size(px(13.0))
                 .line_height(px(19.5))
                 .font_weight(FontWeight::MEDIUM)
-                .child(toast.title.clone()),
+                .child(crate::label::static_text_with_id(
+                    SharedString::from(format!("{id}-title")),
+                    toast.title.clone(),
+                )),
         )
         .children(toast.description.clone().map(|description| {
             div()
                 .text_size(px(13.0))
                 .line_height(px(18.2))
                 .text_color(hsla(description_color(t)))
-                .child(description)
+                .child(crate::label::static_text_with_id(
+                    SharedString::from(format!("{id}-description")),
+                    description,
+                ))
         }));
 
     let cancel = toast.cancel.clone().map(|(label, handler)| {
@@ -493,8 +505,12 @@ impl Render for Toaster {
                         }),
                     ));
                 }
-                let card = gpui_base::Toast::new(id.clone())
-                    .transition_status(status)
+                // Sonner announces toasts politely (`aria-live="polite"`), not
+                // assertively like gpui-base::Toast's hardcoded `Role::Alert`.
+                let _ = status;
+                let card = div()
+                    .id(id.clone())
+                    .role(toast_live_role())
                     .occlude()
                     .w_full()
                     .child(toast_card(t, id.clone(), &data, Some(on_close), None));
@@ -515,5 +531,21 @@ impl Render for Toaster {
             .absolute()
             .right(px(16.0))
             .bottom(px(size::STATUS_BAR + 12.0))
+    }
+}
+
+/// Live-region role for toasts: polite `Role::Status` matching Sonner's
+/// `aria-live="polite"`, so screen readers announce toasts without interrupting.
+pub fn toast_live_role() -> Role {
+    Role::Status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toasts_use_polite_status_role_like_sonner() {
+        assert_eq!(toast_live_role(), Role::Status);
     }
 }

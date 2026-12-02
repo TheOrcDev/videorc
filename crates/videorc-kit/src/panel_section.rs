@@ -58,6 +58,12 @@ impl PanelSection {
         self
     }
 
+    /// A description that is plain words, readable by a screen reader (a
+    /// description given as an arbitrary element is only as readable as it is).
+    pub fn description_text(self, words: impl Into<SharedString>) -> Self {
+        self.description(crate::label::static_text(words))
+    }
+
     /// An icon before the title, 16 px in secondary text.
     pub fn icon(mut self, icon: impl IntoElement) -> Self {
         self.icon = Some(icon.into_any_element());
@@ -118,6 +124,8 @@ impl RenderOnce for PanelSection {
                 .id("panel-section-title")
                 .role(Role::Heading)
                 .aria_level(self.heading_level)
+                // The heading's words are its name (a heading with no name reads as nothing).
+                .aria_label(title.clone())
                 .flex()
                 .items_center()
                 .gap(px(8.0))

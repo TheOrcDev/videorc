@@ -107,9 +107,16 @@ const pickOption = async (triggerSelector, optionText) => {
   )
   return options
 }
+// videorc-kit's Input marks its outer InputBase presentational while the inner
+// gpui-base InputEditor uses a fixed element id, so the TextInput node is
+// addressed inside its enclosing Field group.
+const gpuiInputSelector = (selector) => ({
+  role: 'text-input',
+  within: { id: `${selector.slice(1)}-field` }
+})
 const setInput = (selector, value) =>
   gpui
-    ? native.ui().type({ id: selector.slice(1) }, value)
+    ? native.ui().type(gpuiInputSelector(selector), value)
     : evaluate(
         `const input=document.querySelector(${JSON.stringify(selector)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)}); input.dispatchEvent(new Event('input',{bubbles:true})); return true`
       )
@@ -378,7 +385,7 @@ try {
   await waitFor(
     () =>
       gpui
-        ? native.exists({ id: 'x-live-title' })
+        ? native.exists(gpuiInputSelector('#x-live-title'))
         : evaluate(`return Boolean(document.querySelector('#x-live-title'))`),
     'Live on X section'
   )

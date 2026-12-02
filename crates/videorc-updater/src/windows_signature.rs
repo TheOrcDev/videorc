@@ -1,89 +1,81 @@
 //! Whether a downloaded installer is signed by Videorc's publisher (Windows).
 //!
 //! The feed's SHA-512 says the bytes are the ones that were published. This
-//! says who published them. Windows itself does the checking, through
-//! PowerShell's `Get-AuthenticodeSignature`; this module writes the command
-//! and reads the answer.
+//! says who published them and which version the installer claims to be.
+//! Windows itself does the checking, through PowerShell's
+//! `Get-AuthenticodeSignature` and `VersionInfo.ProductVersion`; this module
+//! invokes `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
+//! directly (no `cmd.exe` shell) and passes the installer path solely in the
+//! [`SIGNATURE_PATH_ENV`] environment variable so no character in a path
+//! (including ASCII or Unicode smart quotes U+2018..U+201B) can ever be
+//! interpreted as PowerShell syntax.
 //!
-//! A port of `updater-signature.ts` with its tests, which replaced
-//! `electron-updater`'s own check in the shipping repo. That check gave
-//! PowerShell 20 seconds and threw the update away when the time ran out.
-//! Hashing a 210 MB installer while Videorc's preview ran took 18 to 21 s
-//! on an i5-8365U at 92% CPU (field report, 2026-11-10), so every 0.21.0
-//! download was discarded and downloaded again at the next check. The
-//! installer itself was valid.
-//!
-//! The trust rule is the original's: the status is Valid, the file checked
-//! is the file downloaded, and the signer is the publisher. PowerShell gets
-//! minutes, and is asked only for the three fields the rule needs. Any
-//! failure still rejects: an update is never installed on a guess.
-//!
-//! The command goes through `cmd.exe` exactly as the original's does, so
-//! what runs on a streamer's PC is the line that is already proven there.
-//! One thing is added: a path that `cmd.exe` would rewrite is refused
-//! before anything runs (see [`signature_check_command_line`]).
+//! The trust rule is fail-closed:
+//! - Status must be `Valid` (`0` or `"Valid"`).
+//! - `Path` MUST be returned by PowerShell and match the downloaded installer
+//!   path (normalized case-insensitively). A missing `Path` is refused.
+//! - `Subject` must match one of the expected publisher distinguished names.
+//! - When an expected feed version is provided, `ProductVersion` MUST be
+//!   present and match its `major.minor.patch` (blocking rollback attacks).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
+use semver::Version;
 use serde_json::Value;
 
 use crate::log::UpdaterLog;
 
-/// How long PowerShell may take: three minutes.
+/// How long PowerShell may take: three minutes (field report 2026-11-10: a
+/// 210 MB installer took 18-21 s at 92% CPU, exceeding electron-updater's 20 s).
 pub const WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS: u64 = 3 * 60 * 1000;
 
-/// What `cmd.exe` runs before the arguments. An unset `PSModulePath` keeps a
-/// PowerShell 7 module path from breaking Windows PowerShell
-/// (electron-builder issue 7127), and code page 65001 keeps a signer with a
-/// letter outside ASCII (Málaga) intact.
-pub const SIGNATURE_CHECK_SHELL_PREFIX: &str =
-    "set \"PSModulePath=\" & chcp 65001 >NUL & powershell.exe";
+/// Environment variable carrying the installer path into PowerShell so the
+/// path is never interpolated into a PowerShell command string.
+pub const SIGNATURE_PATH_ENV: &str = "VIDEORC_SIG_PATH";
 
-/// The PowerShell command, in the double quotes `cmd.exe` passes it in.
-pub fn signature_check_command(installer_path: &str) -> String {
-    // A single quote is doubled inside a PowerShell single-quoted string.
-    let literal_path = installer_path.replace('\'', "''");
-    format!(
-        "\"Get-AuthenticodeSignature -LiteralPath '{literal_path}' | \
-         Select-Object @{{n='Status';e={{[int]$_.Status}}}},Path,\
-         @{{n='Subject';e={{$_.SignerCertificate.Subject}}}} | ConvertTo-Json -Compress\""
-    )
+/// Constant PowerShell script (zero user/feed interpolation): forces UTF-8
+/// stdout without BOM (preserving non-ASCII signers like Málaga), verifies
+/// Authenticode on `$env:VIDEORC_SIG_PATH`, and reads `ProductVersion` from
+/// the same file in one invocation.
+pub const SIGNATURE_CHECK_SCRIPT: &str = "\
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+$sig = Get-AuthenticodeSignature -LiteralPath $env:VIDEORC_SIG_PATH; \
+$ver = (Get-Item -LiteralPath $env:VIDEORC_SIG_PATH).VersionInfo.ProductVersion; \
+[PSCustomObject]@{Status=[int]$sig.Status;Path=$sig.Path;Subject=$sig.SignerCertificate.Subject;ProductVersion=$ver} | ConvertTo-Json -Compress";
+
+/// Absolute path to Windows PowerShell under `%SystemRoot%`, never resolved
+/// through `PATH` or the current directory.
+pub fn powershell_executable(system_root: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsStr::new("C:\\Windows"));
+    Path::new(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
 }
 
-/// PowerShell's arguments, the command last.
-pub fn signature_check_arguments(installer_path: &str) -> [String; 6] {
+/// Constant PowerShell arguments; the installer path is never interpolated here
+/// and instead travels exclusively in [`SIGNATURE_PATH_ENV`].
+pub fn signature_check_arguments() -> [&'static str; 6] {
     [
-        "-NoProfile".to_string(),
-        "-NonInteractive".to_string(),
-        "-InputFormat".to_string(),
-        "None".to_string(),
-        "-Command".to_string(),
-        signature_check_command(installer_path),
+        "-NoProfile",
+        "-NonInteractive",
+        "-InputFormat",
+        "None",
+        "-Command",
+        SIGNATURE_CHECK_SCRIPT,
     ]
 }
 
-/// The whole line `cmd.exe /d /s /c` is given: the prefix and the
-/// arguments, joined by spaces, as Node joins them for a shell.
-///
-/// `None` for a path that would not reach PowerShell as it is. Inside
-/// double quotes `cmd.exe` still expands `%NAME%`, so a path with a percent
-/// sign could name another file; a double quote would end the quoting; a
-/// control character has no place in a path. The original passes such a
-/// path on. Refusing it is the same answer, given sooner and for a reason
-/// that can be read.
-pub fn signature_check_command_line(installer_path: &str) -> Option<String> {
-    let unsafe_for_cmd = installer_path.is_empty()
-        || installer_path
-            .chars()
-            .any(|character| character == '%' || character == '"' || character.is_control());
-    if unsafe_for_cmd {
-        return None;
-    }
-    Some(format!(
-        "{SIGNATURE_CHECK_SHELL_PREFIX} {}",
-        signature_check_arguments(installer_path).join(" ")
-    ))
+/// Rejects empty paths and control characters (including NUL, CR, LF) before
+/// handing a path to the OS environment.
+pub fn is_safe_signature_path(installer_path: &str) -> bool {
+    !installer_path.is_empty() && !installer_path.chars().any(char::is_control)
 }
 
 /// `CN=Uros Miric, O=Uros Miric, S="A, B"` as keys and values. A key that
@@ -138,6 +130,36 @@ fn signer_matches(publisher_names: &[&str], subject: &str) -> bool {
     })
 }
 
+/// Parses a Windows `ProductVersion` (`0.39.0`, `0.39.0-alpha.1`, or 4-part
+/// `0.39.0.0`) into `(major, minor, patch)`.
+fn parse_windows_version_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    if let Ok(version) = Version::parse(trimmed) {
+        return Some((version.major, version.minor, version.patch));
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 4 {
+        let major = parts[0].parse().ok()?;
+        let minor = parts[1].parse().ok()?;
+        let patch = parts[2].parse().ok()?;
+        let _revision: u64 = parts[3].parse().ok()?;
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+/// Whether the installer's `ProductVersion` agrees with the feed's promised
+/// `major.minor.patch` (blocking rollback to an older signed installer).
+pub fn product_version_matches(product_version: &str, expected_version: &str) -> bool {
+    let (Some(found), Some(expected)) = (
+        parse_windows_version_triple(product_version),
+        parse_windows_version_triple(expected_version),
+    ) else {
+        return false;
+    };
+    found == expected
+}
+
 fn is_separator(character: char) -> bool {
     character == '\\' || character == '/'
 }
@@ -163,8 +185,8 @@ fn normalize_tail(tail: &[char], allow_above_root: bool) -> String {
 }
 
 /// A Windows path in one spelling: backslashes, no doubled separators, no
-/// `.` or `..` segments. It follows Node's `path.win32.normalize`, which
-/// the original compares with, for drive, UNC and rooted paths.
+/// `.` or `..` segments. Follows Node's `path.win32.normalize` for drive,
+/// UNC and rooted paths.
 pub fn normalize_windows_path(path: &str) -> String {
     let characters: Vec<char> = path.chars().collect();
     let length = characters.len();
@@ -204,7 +226,6 @@ pub fn normalize_windows_path(path: &str) -> String {
                     }
                     let share: String = characters[share_start..index].iter().collect();
                     if index == length {
-                        // Only the root: nothing is left to tidy.
                         return format!("\\\\{server}\\{share}\\");
                     }
                     if index != share_start {
@@ -244,8 +265,7 @@ pub fn normalize_windows_path(path: &str) -> String {
     }
 }
 
-/// Trims as JavaScript's `trim` does: white space, and the byte order mark
-/// PowerShell may print first under code page 65001.
+/// Trims white space and any UTF-8 BOM PowerShell may emit.
 fn trim_answer(text: &str) -> &str {
     text.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}')
 }
@@ -266,6 +286,17 @@ pub fn signature_verdict(
     installer_path: &str,
     output: &Value,
 ) -> Option<String> {
+    signature_verdict_with_version(publisher_names, installer_path, None, output)
+}
+
+/// Like [`signature_verdict`], and when `expected_version` is `Some`, also
+/// requires `output.ProductVersion` to match its `major.minor.patch`.
+pub fn signature_verdict_with_version(
+    publisher_names: &[&str],
+    installer_path: &str,
+    expected_version: Option<&str>,
+    output: &Value,
+) -> Option<String> {
     let status = output.get("Status");
     // 0 is SignatureStatus.Valid; the name covers PowerShell builds that
     // print the enum by name.
@@ -280,14 +311,19 @@ pub fn signature_verdict(
             status_text(status)
         ));
     }
-    if let Some(checked_path) = output.get("Path").and_then(Value::as_str) {
-        let checked = normalize_windows_path(checked_path).to_lowercase();
-        let downloaded = normalize_windows_path(installer_path).to_lowercase();
-        if checked != downloaded {
-            return Some(format!(
-                "PowerShell checked {checked_path}, not the downloaded installer"
-            ));
-        }
+    let Some(checked_path) = output
+        .get("Path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+    else {
+        return Some("PowerShell did not return the checked path".to_string());
+    };
+    let checked = normalize_windows_path(checked_path).to_lowercase();
+    let downloaded = normalize_windows_path(installer_path).to_lowercase();
+    if checked != downloaded {
+        return Some(format!(
+            "PowerShell checked {checked_path}, not the downloaded installer"
+        ));
     }
     let subject = output
         .get("Subject")
@@ -299,6 +335,26 @@ pub fn signature_verdict(
             publisher_names.join(" | "),
             if subject.is_empty() { "none" } else { subject }
         ));
+    }
+    if let Some(expected) = expected_version {
+        let found = output
+            .get("ProductVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        match found {
+            Some(found) if product_version_matches(found, expected) => {}
+            Some(found) => {
+                return Some(format!(
+                    "installer ProductVersion {found} does not match expected {expected}"
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "installer ProductVersion is missing (expected {expected})"
+                ));
+            }
+        }
     }
     None
 }
@@ -318,16 +374,16 @@ pub enum SignatureRunOutcome {
     },
 }
 
-/// Runs the check's command line. The app's Windows half does it for real
-/// ([`PowerShellRunner`]); a test answers from a script.
+/// Runs the signature check for `installer_path` (passed to PowerShell via
+/// [`SIGNATURE_PATH_ENV`], never interpolated into a command string).
 pub trait SignatureRunner {
-    fn run(&mut self, command_line: &str, timeout_ms: u64) -> SignatureRunOutcome;
+    fn run(&mut self, installer_path: &str, timeout_ms: u64) -> SignatureRunOutcome;
 }
 
 /// Why the check itself could not be made. The update is rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureCheckError {
-    /// The installer's path would not reach PowerShell as it is.
+    /// The installer's path is empty or contains control characters.
     Path,
     /// PowerShell ran out of time.
     TimedOut { timeout_ms: u64 },
@@ -363,9 +419,6 @@ impl std::error::Error for SignatureCheckError {}
 /// Checks the installer at `installer_path`. `Ok(None)` means it is signed
 /// by one of `publisher_names`; `Ok(Some(reason))` means it is not; an
 /// error means the check could not be made. Only `Ok(None)` may install.
-///
-/// `now_ms` is a clock in milliseconds, read before and after the run for
-/// the log's line.
 pub fn verify_installer_signature(
     runner: &mut dyn SignatureRunner,
     publisher_names: &[&str],
@@ -374,11 +427,34 @@ pub fn verify_installer_signature(
     now_ms: &mut dyn FnMut() -> u64,
     log: &mut UpdaterLog,
 ) -> Result<Option<String>, SignatureCheckError> {
-    let command_line =
-        signature_check_command_line(installer_path).ok_or(SignatureCheckError::Path)?;
+    verify_installer_signature_and_version(
+        runner,
+        publisher_names,
+        installer_path,
+        None,
+        timeout_ms,
+        now_ms,
+        log,
+    )
+}
+
+/// Like [`verify_installer_signature`], and when `expected_version` is `Some`,
+/// also verifies the installer's `ProductVersion` matches the feed's version.
+pub fn verify_installer_signature_and_version(
+    runner: &mut dyn SignatureRunner,
+    publisher_names: &[&str],
+    installer_path: &str,
+    expected_version: Option<&str>,
+    timeout_ms: u64,
+    now_ms: &mut dyn FnMut() -> u64,
+    log: &mut UpdaterLog,
+) -> Result<Option<String>, SignatureCheckError> {
+    if !is_safe_signature_path(installer_path) {
+        return Err(SignatureCheckError::Path);
+    }
     let started_at = now_ms();
     log.info(&format!("Verifying signature of {installer_path}"));
-    let outcome = runner.run(&command_line, timeout_ms);
+    let outcome = runner.run(installer_path, timeout_ms);
     let seconds = now_ms().saturating_sub(started_at) as f64 / 1000.0;
 
     let (success, stdout, stderr) = match outcome {
@@ -403,7 +479,8 @@ pub fn verify_installer_signature(
     let output: Value = serde_json::from_str(answer)
         .map_err(|_| SignatureCheckError::Unreadable(answer.chars().take(200).collect()))?;
 
-    let verdict = signature_verdict(publisher_names, installer_path, &output);
+    let verdict =
+        signature_verdict_with_version(publisher_names, installer_path, expected_version, &output);
     match &verdict {
         Some(reason) => log.warn(&format!(
             "Signature check failed after {seconds:.1} s: {reason}"
@@ -413,13 +490,14 @@ pub fn verify_installer_signature(
     Ok(verdict)
 }
 
-/// Runs the check through `cmd.exe`, hidden, and stops it at the timeout.
+/// Runs Windows PowerShell directly from `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
+/// (no `cmd.exe`), passing `installer_path` solely via [`SIGNATURE_PATH_ENV`].
 #[cfg(windows)]
 pub struct PowerShellRunner;
 
 #[cfg(windows)]
 impl SignatureRunner for PowerShellRunner {
-    fn run(&mut self, command_line: &str, timeout_ms: u64) -> SignatureRunOutcome {
+    fn run(&mut self, installer_path: &str, timeout_ms: u64) -> SignatureRunOutcome {
         use std::io::Read;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -428,20 +506,17 @@ impl SignatureRunner for PowerShellRunner {
         /// No console window flashes over the stream.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        // The system's own cmd.exe, never one found beside the app or on
-        // the search path.
-        let system_root = std::env::var_os("SystemRoot")
-            .filter(|root| !root.is_empty())
-            .unwrap_or_else(|| "C:\\Windows".into());
-        let shell = std::path::Path::new(&system_root)
-            .join("System32")
-            .join("cmd.exe");
+        let system_root = std::env::var_os("SystemRoot");
+        let shell = powershell_executable(system_root.as_deref());
 
         let spawned = Command::new(shell)
-            // Node's `shell: true` runs `cmd.exe /d /s /c "<line>"`, with
-            // the line passed through untouched.
-            .raw_arg("/d /s /c")
-            .raw_arg(format!("\"{command_line}\""))
+            .args(signature_check_arguments())
+            // Empty PSModulePath avoids a PowerShell 7 module path breaking
+            // Windows PowerShell (electron-builder #7127).
+            .env("PSModulePath", "")
+            // Pass the path strictly via env so no quotes or punctuation can
+            // ever alter PowerShell parsing.
+            .env(SIGNATURE_PATH_ENV, installer_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -500,10 +575,15 @@ mod tests {
 
     const INSTALLER: &str = "C:\\Users\\tester\\AppData\\Local\\@videorcdesktop-updater\\pending\\temp-Videorc-0.21.0-win-x64.exe";
     const SUBJECT: &str = "CN=Uros Miric, O=Uros Miric, L=Malaga, S=Málaga, C=ES";
-    const PUBLISHER: &[&str] = &["Uros Miric"];
+    const PUBLISHER: &[&str] = &["CN=Uros Miric, O=Uros Miric, C=ES"];
 
     fn valid() -> Value {
-        json!({ "Status": 0, "Path": INSTALLER, "Subject": SUBJECT })
+        json!({
+            "Status": 0,
+            "Path": INSTALLER,
+            "Subject": SUBJECT,
+            "ProductVersion": "0.21.0"
+        })
     }
 
     fn with(field: &str, value: Value) -> Value {
@@ -540,8 +620,8 @@ mod tests {
     }
 
     impl SignatureRunner for FakeRunner {
-        fn run(&mut self, command_line: &str, timeout_ms: u64) -> SignatureRunOutcome {
-            self.calls.push((command_line.to_string(), timeout_ms));
+        fn run(&mut self, installer_path: &str, timeout_ms: u64) -> SignatureRunOutcome {
+            self.calls.push((installer_path.to_string(), timeout_ms));
             self.outcome.clone()
         }
     }
@@ -573,49 +653,59 @@ mod tests {
 
     #[test]
     fn allows_minutes_not_twenty_seconds_for_a_large_installer_on_a_busy_machine() {
-        // Field report 2026-11-10: the check took 18 to 21 s at 92% CPU.
         const { assert!(WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS >= 120_000) };
     }
 
     #[test]
-    fn passes_the_timeout_and_the_same_powershell_prefix_as_electron_updater() {
+    fn powershell_path_is_absolute_under_system_root_never_from_path() {
+        assert_eq!(
+            powershell_executable(Some(OsStr::new("D:\\Windows"))),
+            PathBuf::from("D:\\Windows")
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        );
+        assert_eq!(
+            powershell_executable(None),
+            PathBuf::from("C:\\Windows")
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        );
+        assert_eq!(
+            powershell_executable(Some(OsStr::new(""))),
+            powershell_executable(None)
+        );
+    }
+
+    #[test]
+    fn command_uses_env_var_and_never_interpolates_smart_quotes_or_payloads() {
+        let args = signature_check_arguments();
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[4], "-Command");
+        let script = args[5];
+        assert!(script.contains("-LiteralPath $env:VIDEORC_SIG_PATH"));
+        assert!(script.contains("VersionInfo.ProductVersion"));
+        assert!(script.contains("OutputEncoding"));
+        // Even a path containing Unicode smart quotes (U+2018..U+201B) and
+        // PowerShell command separators never touches the script string.
+        let crafted = "C:\\Users\\t\\Videorc\u{2018};Start-Process calc;\u{2019}.exe";
+        assert!(!script.contains(crafted));
+        assert!(!script.contains('\u{2018}'));
+        assert!(!script.contains('\u{2019}'));
+    }
+
+    #[test]
+    fn passes_path_and_timeout_to_runner() {
         let mut runner = FakeRunner::printing(&valid().to_string());
         let (result, _) = verify(&mut runner, PUBLISHER, INSTALLER);
         assert_eq!(result, Ok(None));
-        let (command_line, timeout_ms) = &runner.calls[0];
-        assert_eq!(*timeout_ms, WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS);
-        assert_eq!(
-            *command_line,
-            format!(
-                "set \"PSModulePath=\" & chcp 65001 >NUL & powershell.exe -NoProfile -NonInteractive -InputFormat None -Command {}",
-                signature_check_command(INSTALLER)
-            )
-        );
         assert_eq!(runner.calls.len(), 1);
-    }
-
-    #[test]
-    fn asks_powershell_only_for_status_path_and_signer() {
-        let command = signature_check_command(INSTALLER);
-        assert!(command.contains(&format!("-LiteralPath '{INSTALLER}'")));
-        assert!(command.contains("[int]$_.Status"));
-        assert!(command.contains("$_.SignerCertificate.Subject"));
-        assert!(command.starts_with('"') && command.ends_with('"'));
-        // The whole command, as the original builds it.
-        assert_eq!(
-            signature_check_command("C:\\x.exe"),
-            "\"Get-AuthenticodeSignature -LiteralPath 'C:\\x.exe' | Select-Object @{n='Status';e={[int]$_.Status}},Path,@{n='Subject';e={$_.SignerCertificate.Subject}} | ConvertTo-Json -Compress\""
-        );
-    }
-
-    #[test]
-    fn escapes_single_quotes_in_the_path() {
-        assert!(
-            signature_check_command("C:\\a'b\\x.exe").contains("-LiteralPath 'C:\\a''b\\x.exe'")
-        );
-        assert!(
-            signature_check_arguments("C:\\a'b\\x.exe").contains(&"-NonInteractive".to_string())
-        );
+        assert_eq!(runner.calls[0].0, INSTALLER);
+        assert_eq!(runner.calls[0].1, WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS);
     }
 
     #[test]
@@ -643,7 +733,6 @@ mod tests {
         let error = verify(&mut missing, PUBLISHER, INSTALLER).0.unwrap_err();
         assert!(error.to_string().contains("ENOENT"), "{error}");
 
-        // A valid answer does not outweigh a word on the error stream.
         let mut noisy = FakeRunner::finished(true, &valid().to_string(), "boom");
         let error = verify(&mut noisy, PUBLISHER, INSTALLER).0.unwrap_err();
         assert_eq!(
@@ -651,7 +740,6 @@ mod tests {
             "Couldn't check the update's signature: boom"
         );
 
-        // Nor a failed exit that said nothing.
         let mut failed = FakeRunner::finished(false, &valid().to_string(), "  ");
         let error = verify(&mut failed, PUBLISHER, INSTALLER).0.unwrap_err();
         assert!(matches!(error, SignatureCheckError::Tool(_)), "{error}");
@@ -663,7 +751,6 @@ mod tests {
             "Couldn't read the update's signature: not json"
         );
 
-        // An unreadable answer is quoted up to 200 characters.
         let mut long = FakeRunner::printing(&"z".repeat(900));
         let error = verify(&mut long, PUBLISHER, INSTALLER).0.unwrap_err();
         assert_eq!(error, SignatureCheckError::Unreadable("z".repeat(200)));
@@ -676,7 +763,6 @@ mod tests {
         let (result, log) = verify(&mut runner, PUBLISHER, INSTALLER);
         let reason = result.unwrap().expect("a reason");
         assert!(reason.contains("Someone Else"), "{reason}");
-        // The log says how long it took and why it failed.
         assert_eq!(
             log[0].message,
             format!("Verifying signature of {INSTALLER}")
@@ -720,41 +806,88 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_path_cmd_would_rewrite_before_anything_runs() {
-        for path in [
-            "",
-            "C:\\Users\\%USERNAME%\\x.exe",
-            "C:\\Users\\50%\\x.exe",
-            "C:\\a\"b\\x.exe",
-            "C:\\a\nb\\x.exe",
-        ] {
-            assert_eq!(signature_check_command_line(path), None, "{path:?}");
+    fn refuses_empty_or_control_char_paths_before_running_powershell() {
+        for path in ["", "C:\\a\nb\\x.exe", "C:\\a\0b\\x.exe"] {
+            assert!(!is_safe_signature_path(path), "{path:?}");
             let mut runner = FakeRunner::printing(&valid().to_string());
             let (result, log) = verify(&mut runner, PUBLISHER, path);
             assert_eq!(result, Err(SignatureCheckError::Path), "{path:?}");
             assert!(runner.calls.is_empty());
             assert!(log.is_empty());
         }
-        // What stays legal in a quoted argument is passed on.
-        for path in [
-            "C:\\R&D\\x.exe",
-            "C:\\a^b\\x.exe",
-            "C:\\José (1)\\x.exe",
-            "C:\\a!b\\x.exe",
-        ] {
-            assert!(signature_check_command_line(path).is_some(), "{path}");
-        }
+    }
+
+    #[test]
+    fn missing_path_field_is_refused_never_skipped() {
+        let mut no_path = valid();
+        no_path.as_object_mut().unwrap().remove("Path");
+        assert_eq!(
+            signature_verdict(PUBLISHER, INSTALLER, &no_path).as_deref(),
+            Some("PowerShell did not return the checked path")
+        );
+        assert_eq!(
+            signature_verdict(PUBLISHER, INSTALLER, &with("Path", json!(null))).as_deref(),
+            Some("PowerShell did not return the checked path")
+        );
+        assert_eq!(
+            signature_verdict(PUBLISHER, INSTALLER, &with("Path", json!("   "))).as_deref(),
+            Some("PowerShell did not return the checked path")
+        );
+    }
+
+    #[test]
+    fn pins_organization_and_country_not_cn_alone() {
+        let same_cn_wrong_org = with("Subject", json!("CN=Uros Miric, O=Other Org, C=ES"));
+        assert!(signature_verdict(PUBLISHER, INSTALLER, &same_cn_wrong_org).is_some());
+
+        let same_cn_wrong_country = with("Subject", json!("CN=Uros Miric, O=Uros Miric, C=US"));
+        assert!(signature_verdict(PUBLISHER, INSTALLER, &same_cn_wrong_country).is_some());
+    }
+
+    #[test]
+    fn product_version_check_blocks_rollback_and_missing_version() {
+        // Exact match and 4-part Windows numeric match succeed.
+        assert_eq!(
+            signature_verdict_with_version(PUBLISHER, INSTALLER, Some("0.21.0"), &valid()),
+            None
+        );
+        assert_eq!(
+            signature_verdict_with_version(
+                PUBLISHER,
+                INSTALLER,
+                Some("0.21.0-alpha.1"),
+                &with("ProductVersion", json!("0.21.0.0"))
+            ),
+            None
+        );
+        // Rollback to an older signed installer is refused.
+        let rollback = with("ProductVersion", json!("0.20.0"));
+        let reason =
+            signature_verdict_with_version(PUBLISHER, INSTALLER, Some("0.21.0"), &rollback)
+                .expect("rollback must be refused");
+        assert!(
+            reason.contains("0.20.0") && reason.contains("0.21.0"),
+            "{reason}"
+        );
+
+        // Missing ProductVersion is refused.
+        let mut missing = valid();
+        missing.as_object_mut().unwrap().remove("ProductVersion");
+        assert!(
+            signature_verdict_with_version(PUBLISHER, INSTALLER, Some("0.21.0"), &missing)
+                .is_some()
+        );
     }
 
     // signatureVerdict
 
     #[test]
     fn trusts_a_valid_installer_signed_by_the_publisher_cn_or_full_dn() {
-        assert_eq!(signature_verdict(PUBLISHER, INSTALLER, &valid()), None);
         assert_eq!(
-            signature_verdict(&["CN=Uros Miric, C=ES"], INSTALLER, &valid()),
+            signature_verdict(&["Uros Miric"], INSTALLER, &valid()),
             None
         );
+        assert_eq!(signature_verdict(PUBLISHER, INSTALLER, &valid()), None);
         assert_eq!(
             signature_verdict(&["Someone", "Uros Miric"], INSTALLER, &valid()),
             None
@@ -763,7 +896,6 @@ mod tests {
             signature_verdict(PUBLISHER, INSTALLER, &with("Status", json!("Valid"))),
             None
         );
-        // A number is a number, however PowerShell prints it.
         assert_eq!(
             signature_verdict(PUBLISHER, INSTALLER, &with("Status", json!(0.0))),
             None
@@ -774,7 +906,6 @@ mod tests {
     fn treats_the_path_case_insensitively_like_windows() {
         let upper = with("Path", json!(INSTALLER.to_uppercase()));
         assert_eq!(signature_verdict(PUBLISHER, INSTALLER, &upper), None);
-        // And in whatever spelling PowerShell gives it back.
         let forward = with("Path", json!(INSTALLER.replace('\\', "/")));
         assert_eq!(signature_verdict(PUBLISHER, INSTALLER, &forward), None);
         let dotted = with(
@@ -788,7 +919,6 @@ mod tests {
 
     #[test]
     fn refuses_anything_not_valid() {
-        // 1 UnknownError, 2 NotSigned, 3 HashMismatch, 4 NotTrusted.
         for status in [
             json!(1),
             json!(2),
@@ -809,16 +939,6 @@ mod tests {
             signature_verdict(PUBLISHER, INSTALLER, &missing).as_deref(),
             Some("signature status undefined is not Valid")
         );
-        assert_eq!(
-            signature_verdict(PUBLISHER, INSTALLER, &with("Status", json!(3))).as_deref(),
-            Some("signature status 3 is not Valid")
-        );
-        assert_eq!(
-            signature_verdict(PUBLISHER, INSTALLER, &with("Status", json!("HashMismatch")))
-                .as_deref(),
-            Some("signature status HashMismatch is not Valid")
-        );
-        // A status that only looks like zero is not Valid.
         for status in [json!("0"), json!(false), json!([0])] {
             assert!(signature_verdict(PUBLISHER, INSTALLER, &with("Status", status)).is_some());
         }
@@ -837,11 +957,9 @@ mod tests {
         assert!(part_of_a_name.is_some_and(|reason| reason.starts_with("publisherNames")));
         let unsigned = json!({ "Status": 0, "Path": INSTALLER });
         assert_eq!(
-            signature_verdict(PUBLISHER, INSTALLER, &unsigned).as_deref(),
+            signature_verdict(&["Uros Miric"], INSTALLER, &unsigned).as_deref(),
             Some("publisherNames: Uros Miric, signer: none")
         );
-        // Beyond the original's cases: no publisher is no trust, and the
-        // reason lists every name that was asked for.
         assert!(signature_verdict(&[], INSTALLER, &valid()).is_some());
         assert_eq!(
             signature_verdict(&["A", "B"], INSTALLER, &with("Subject", json!("CN=C"))).as_deref(),
@@ -849,15 +967,12 @@ mod tests {
         );
     }
 
-    // parseDistinguishedName
-
     #[test]
     fn splits_on_commas_outside_quotes_and_keeps_non_ascii_values() {
         let name = parse_distinguished_name("CN=\"Miric, Uros\", O=Uros Miric, S=Málaga");
         assert_eq!(name.get("CN").map(String::as_str), Some("Miric, Uros"));
         assert_eq!(name.get("O").map(String::as_str), Some("Uros Miric"));
         assert_eq!(name.get("S").map(String::as_str), Some("Málaga"));
-        // A signer with a comma in its name is matched whole.
         let quoted = with("Subject", json!("CN=\"Miric, Uros\", C=ES"));
         assert_eq!(
             signature_verdict(&["Miric, Uros"], INSTALLER, &quoted),
@@ -870,14 +985,10 @@ mod tests {
         assert!(parse_distinguished_name("Uros Miric").is_empty());
         assert!(parse_distinguished_name("").is_empty());
         assert!(parse_distinguished_name("=value, ,").is_empty());
-        // A key that comes twice keeps its last value, and a value may hold
-        // an equals sign.
         let twice = parse_distinguished_name("OU=first, OU=second, X=a=b");
         assert_eq!(twice.get("OU").map(String::as_str), Some("second"));
         assert_eq!(twice.get("X").map(String::as_str), Some("a=b"));
     }
-
-    // The path's one spelling, against Node's `path.win32.normalize`.
 
     #[test]
     fn normalizes_a_windows_path_as_node_does() {

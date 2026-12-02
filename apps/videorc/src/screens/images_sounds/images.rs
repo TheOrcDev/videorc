@@ -1,23 +1,33 @@
 //! Images ⇧⌘G: Backgrounds, Banners and Takeovers.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, ImageSource, ObjectFit, PathPromptOptions, SharedString, WeakEntity, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Context, DragMoveEvent, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent, ObjectFit,
+    PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px,
 };
+use gpui_base::input::InputEvent;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use videorc_app_core::assets::{self, BannerImportKind, ImportPhase};
+use videorc_app_core::assets::{
+    self, BackgroundAsset, BackgroundAssetRegistry, BackgroundFit, BackgroundImportTarget,
+    BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase, background_import_target,
+    create_imported_asset, default_background_style, remove_slot_needs_confirm, slot_asset,
+    slot_name,
+};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::protocol::{Banner, StreamScreen};
 use videorc_app_core::resources::{
     capability::{IssueOptions, ResourceKind},
     issue_capability,
 };
-use videorc_app_core::scenes::background::{BUNDLED_BACKGROUNDS, bundled_background_name};
+use videorc_app_core::scenes::background::{
+    MANAGED_BACKGROUND_ROOT, bundled_background_name, encode_uri_component,
+};
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::scene_editor::{
     BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
@@ -28,6 +38,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
+use videorc_kit::dropdown_menu::MenuShortcut;
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
@@ -42,9 +53,53 @@ use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
+use super::backgrounds::{
+    BackgroundStyleSliders, PendingBackgroundReplace, StyleTarget, background_slot_tile,
+    background_style_popover, remove_background_confirm_copy, replace_background_dialog,
+};
 use crate::app::shell::Shell;
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
+const BANNER_NAME_MAX_CHARS: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropEdge {
+    Before,
+    After,
+}
+
+#[derive(Clone)]
+struct BannerDrag {
+    id: String,
+    index: usize,
+    name: SharedString,
+}
+
+impl Render for BannerDrag {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::resolve(None, window, cx);
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(radius::CHIP))
+            .border_1()
+            .border_color(hsla(t.glass_float_rim))
+            .bg(hsla(t.glass_float))
+            .text_color(hsla(t.foreground))
+            .type_scale(text::META)
+            .child(self.name.clone())
+    }
+}
+
+struct InlineBannerRename {
+    id: String,
+    original_name: String,
+    input: Entity<InputState>,
+    ready: bool,
+    canceled: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadState {
@@ -53,17 +108,33 @@ enum LoadState {
     Failed,
 }
 
-enum PendingDelete {
-    Banner { id: String },
-    Takeover { id: String, name: String },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameKind {
+    Banner,
+    Takeover,
+    Background,
 }
 
-/// A background the Images page imported this session (`backgrounds.import`).
+#[derive(Clone)]
+enum PendingDelete {
+    Banner {
+        id: String,
+    },
+    Takeover {
+        id: String,
+        name: String,
+    },
+    BackgroundSlot {
+        slot_id: String,
+        name: String,
+        applied: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
-struct ImportedBackground {
-    id: String,
-    name: String,
-    file_name: String,
+enum BackgroundRetry {
+    Slot(Option<String>),
+    Live(Option<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,12 +142,14 @@ struct ImportedBackground {
 struct BackgroundImportAnswer {
     id: String,
     asset_file_name: String,
+    thumbnail_file_name: Option<String>,
 }
 
 pub struct ImagesPanel {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     backend: watch::Receiver<BackendState>,
+    user_data_dir: PathBuf,
     connected: bool,
     session_active: bool,
     banners: Vec<Banner>,
@@ -90,16 +163,27 @@ pub struct ImagesPanel {
     background_pending: Option<String>,
     background_active: Option<Value>,
     background_refusal: Option<SwitchRefusal>,
-    background_retry: Option<Value>,
-    backgrounds: Vec<ImportedBackground>,
+    background_retry: Option<BackgroundRetry>,
+    pub(super) registry: BackgroundAssetRegistry,
     load_epoch: u64,
     rename: DialogHandle,
-    rename_banner: bool,
+    rename_kind: RenameKind,
     rename_id: Option<String>,
     rename_input: Option<Entity<InputState>>,
+    inline_banner_rename: Option<InlineBannerRename>,
+    banner_focus: HashMap<String, FocusHandle>,
+    banner_drag: Option<(usize, usize)>,
     delete: DialogHandle,
     pending_delete: Option<PendingDelete>,
+    deleting_banner: bool,
+    pub(super) replace_dialog: DialogHandle,
+    pub(super) pending_replace: Option<PendingBackgroundReplace>,
+    pub(super) style_sliders: Option<BackgroundStyleSliders>,
     shell: Option<WeakEntity<Shell>>,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+    #[cfg(debug_assertions)]
+    smoke_open_replace_pending: bool,
 }
 
 impl ImagesPanel {
@@ -107,6 +191,7 @@ impl ImagesPanel {
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
         backend: watch::Receiver<BackendState>,
+        user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let studio_watch = studio.clone();
@@ -120,10 +205,32 @@ impl ImagesPanel {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        {
+            let smoke_studio = studio.clone();
+            cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
+                while seeds.changed().await.is_ok() {
+                    let seed = seeds.borrow_and_update().clone();
+                    if this
+                        .update(cx, |panel, cx| {
+                            panel.apply_smoke_scene_banners_seed(seed, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_scene_banners_parity_now();
         let mut panel = Self {
             studio,
             runtime,
             backend,
+            user_data_dir,
             connected: false,
             session_active: false,
             banners: Vec::new(),
@@ -138,19 +245,53 @@ impl ImagesPanel {
             background_active: None,
             background_refusal: None,
             background_retry: None,
-            backgrounds: Vec::new(),
+            registry: BackgroundAssetRegistry::default(),
             load_epoch: 0,
             rename: DialogHandle::new(false),
-            rename_banner: true,
+            rename_kind: RenameKind::Banner,
             rename_id: None,
             rename_input: None,
+            inline_banner_rename: None,
+            banner_focus: HashMap::new(),
+            banner_drag: None,
             delete: DialogHandle::new(false),
             pending_delete: None,
+            deleting_banner: false,
+            replace_dialog: DialogHandle::new(false),
+            pending_replace: None,
+            style_sliders: None,
             shell: None,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_seed: initial_smoke_seed.clone(),
+            #[cfg(debug_assertions)]
+            smoke_open_replace_pending: initial_smoke_seed
+                .as_ref()
+                .and_then(|s| s.open_replace_background)
+                == Some(true),
         };
         panel.rebuild(cx);
         panel.refresh(cx);
         panel
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_smoke_scene_banners_seed(
+        &mut self,
+        seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+        cx: &mut Context<Self>,
+    ) {
+        let open_replace = seed.as_ref().and_then(|s| s.open_replace_background) == Some(true);
+        self.smoke_scene_banners_seed = seed;
+        self.smoke_open_replace_pending = open_replace;
+        if !open_replace
+            && self
+                .pending_replace
+                .as_ref()
+                .is_some_and(|p| p.asset.id == "smoke-bg-new")
+        {
+            self.pending_replace = None;
+        }
+        cx.notify();
     }
 
     fn rename_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -158,6 +299,16 @@ impl ImagesPanel {
             return input.clone();
         }
         let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &input,
+            window,
+            |panel, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    panel.save_rename(window, cx);
+                }
+            },
+        )
+        .detach();
         self.rename_input = Some(input.clone());
         input
     }
@@ -171,7 +322,9 @@ impl ImagesPanel {
         let snapshot = self.studio.snapshot();
         let session_active = snapshot.session.phase.is_active();
         let background_changed = self.background_active != snapshot.scenes.working_background;
+        let registry_changed = self.registry != snapshot.background_registry;
         self.background_active = snapshot.scenes.working_background;
+        self.registry = snapshot.background_registry;
         let was = self.connected;
         if self.connected != connected || self.session_active != session_active {
             self.connected = connected;
@@ -185,20 +338,24 @@ impl ImagesPanel {
             }
             cx.notify();
         }
-        // Scene commits must repaint the selected tile even while idle.
-        if background_changed {
+        // Scene commits and registry updates must repaint tiles even while idle.
+        if background_changed || registry_changed {
             cx.notify();
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.connected {
             return;
         }
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
-        self.banners_state = LoadState::Loading;
-        self.takeovers_state = LoadState::Loading;
+        if self.banners_state != LoadState::Ready {
+            self.banners_state = LoadState::Loading;
+        }
+        if self.takeovers_state != LoadState::Ready {
+            self.takeovers_state = LoadState::Loading;
+        }
         cx.notify();
 
         let studio = self.studio.clone();
@@ -285,21 +442,37 @@ impl ImagesPanel {
         }
     }
 
+    fn banner_focus_handle(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.banner_focus
+            .entry(id.to_string())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn move_banner_to(&mut self, id: String, to: usize, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.banners.iter().map(|b| b.id.clone()).collect();
+        let Some(next_ids) = reorder_banner_ids(&ids, &id, to) else {
+            return;
+        };
+        if let Some(from) = self.banners.iter().position(|b| b.id == id) {
+            let clamped = to.min(self.banners.len().saturating_sub(1));
+            let moved = self.banners.remove(from);
+            self.banners.insert(clamped, moved);
+            cx.notify();
+        }
+        self.banner_request("banners.reorder", json!({ "ids": next_ids }), cx);
+    }
+
     fn move_banner(&mut self, id: String, earlier: bool, cx: &mut Context<Self>) {
-        let mut ids: Vec<String> = self.banners.iter().map(|b| b.id.clone()).collect();
-        let Some(from) = ids.iter().position(|entry| entry == &id) else {
+        let Some(from) = self.banners.iter().position(|entry| entry.id == id) else {
             return;
         };
         let to = if earlier {
             from.saturating_sub(1)
         } else {
-            (from + 1).min(ids.len().saturating_sub(1))
+            (from + 1).min(self.banners.len().saturating_sub(1))
         };
-        if from == to {
-            return;
-        }
-        ids.swap(from, to);
-        self.banner_request("banners.reorder", json!({ "ids": ids }), cx);
+        self.move_banner_to(id, to, cx);
     }
 
     fn move_takeover(&mut self, id: String, earlier: bool, cx: &mut Context<Self>) {
@@ -319,14 +492,113 @@ impl ImagesPanel {
         self.screens_request("screens.reorder", json!({ "screenIds": ids }), cx);
     }
 
-    fn open_rename_banner(&mut self, banner: &Banner, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_banner = true;
-        self.rename_id = Some(banner.id.clone());
-        let input = self.rename_input(window, cx);
-        input.update(cx, |input, cx| {
-            input.set_value(banner.name.clone(), window, cx);
+    /// Inline banner rename (`banners-section.tsx:381-405`, P613): Enter or
+    /// blur commits (trimmed, 1..=40 chars, unchanged ignored); Escape cancels.
+    fn start_inline_banner_rename(
+        &mut self,
+        banner: &Banner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let banner_id = banner.id.clone();
+        let original_name = banner.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(original_name.clone(), window, cx);
         });
-        self.rename.open(window, cx);
+        cx.subscribe_in(
+            &input,
+            window,
+            move |panel, input_entity, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let current = input_entity.read(cx).value().to_string();
+                    if current.chars().count() > BANNER_NAME_MAX_CHARS {
+                        let clamped: String = current.chars().take(BANNER_NAME_MAX_CHARS).collect();
+                        input_entity.update(cx, |state, cx| {
+                            state.set_value(clamped, window, cx);
+                        });
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    panel.commit_inline_banner_rename(true, window, cx);
+                }
+                InputEvent::Blur => {
+                    let should_commit = panel
+                        .inline_banner_rename
+                        .as_ref()
+                        .is_some_and(|r| r.id == banner_id && r.ready && !r.canceled);
+                    if should_commit {
+                        panel.commit_inline_banner_rename(false, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        self.banner_drag = None;
+        self.inline_banner_rename = Some(InlineBannerRename {
+            id: banner.id.clone(),
+            original_name,
+            input: input.clone(),
+            ready: false,
+            canceled: false,
+        });
+        let entity = cx.entity().downgrade();
+        let focus_id = banner.id.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |panel, cx| {
+                if let Some(inline) = panel.inline_banner_rename.as_mut()
+                    && inline.id == focus_id
+                {
+                    inline.ready = true;
+                    inline.input.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn commit_inline_banner_rename(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inline) = self.inline_banner_rename.take() else {
+            return;
+        };
+        if inline.canceled {
+            if restore_focus {
+                self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let draft = inline.input.read(cx).value().to_string();
+        if let Some(next) = normalize_banner_rename(&draft, &inline.original_name) {
+            if let Some(banner) = self.banners.iter_mut().find(|b| b.id == inline.id) {
+                banner.name = next.clone();
+            }
+            self.banner_request(
+                "banners.update",
+                json!({ "id": inline.id, "name": next }),
+                cx,
+            );
+        }
+        if restore_focus {
+            self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_inline_banner_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(inline) = self.inline_banner_rename.as_mut() {
+            inline.canceled = true;
+        }
+        if let Some(inline) = self.inline_banner_rename.take() {
+            self.banner_focus_handle(&inline.id, cx).focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_rename_takeover(
@@ -335,11 +607,27 @@ impl ImagesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rename_banner = false;
+        self.rename_kind = RenameKind::Takeover;
         self.rename_id = Some(screen.id.clone());
         let input = self.rename_input(window, cx);
         input.update(cx, |input, cx| {
             input.set_value(screen.name.clone(), window, cx);
+        });
+        self.rename.open(window, cx);
+    }
+
+    pub(super) fn open_rename_background(
+        &mut self,
+        asset_id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_kind = RenameKind::Background;
+        self.rename_id = Some(asset_id);
+        let input = self.rename_input(window, cx);
+        input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
         });
         self.rename.open(window, cx);
     }
@@ -355,17 +643,32 @@ impl ImagesPanel {
         if name.is_empty() {
             return;
         }
-        let banner = self.rename_banner;
+        let kind = self.rename_kind;
         self.rename.close(window, cx);
         self.rename_id = None;
-        if banner {
-            self.banner_request("banners.update", json!({ "id": id, "name": name }), cx);
-        } else {
-            self.screens_request(
-                "screens.rename",
-                json!({ "screenId": id, "name": name }),
-                cx,
-            );
+        match kind {
+            RenameKind::Banner => {
+                self.banner_request("banners.update", json!({ "id": id, "name": name }), cx);
+            }
+            RenameKind::Takeover => {
+                self.screens_request(
+                    "screens.rename",
+                    json!({ "screenId": id, "name": name }),
+                    cx,
+                );
+            }
+            RenameKind::Background => {
+                let studio = self.studio.clone();
+                let runtime = self.runtime.clone();
+                cx.spawn(async move |_, _| {
+                    let _ = runtime
+                        .spawn(async move {
+                            let _ = studio.rename_background_asset(&id, &name).await;
+                        })
+                        .await;
+                })
+                .detach();
+            }
         }
     }
 
@@ -386,16 +689,45 @@ impl ImagesPanel {
     }
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_delete.take() else {
+        if self.deleting_banner {
+            return;
+        }
+        let Some(pending) = self.pending_delete.clone() else {
             return;
         };
-        self.delete.close(window, cx);
         match pending {
             PendingDelete::Banner { id } => {
-                self.banner_request("banners.delete", json!({ "id": id }), cx);
+                self.deleting_banner = true;
+                cx.notify();
+                let studio = self.studio.clone();
+                let runtime = self.runtime.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ = runtime
+                        .spawn(async move {
+                            let _ = studio
+                                .backend()
+                                .scene_request("banners.delete", json!({ "id": id }))
+                                .await;
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |panel, window, cx| {
+                        panel.deleting_banner = false;
+                        panel.pending_delete = None;
+                        panel.delete.close(window, cx);
+                        panel.refresh(cx);
+                    });
+                })
+                .detach();
             }
             PendingDelete::Takeover { id, .. } => {
+                self.pending_delete = None;
+                self.delete.close(window, cx);
                 self.screens_request("screens.delete", json!({ "screenId": id }), cx);
+            }
+            PendingDelete::BackgroundSlot { slot_id, .. } => {
+                self.pending_delete = None;
+                self.delete.close(window, cx);
+                self.remove_background_slot(slot_id, cx);
             }
         }
     }
@@ -562,26 +894,23 @@ impl ImagesPanel {
         .detach();
     }
 
-    fn apply_background(&mut self, background: Option<Value>, cx: &mut Context<Self>) {
+    pub(super) fn apply_background_slot(
+        &mut self,
+        slot_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.background_pending.is_some() {
             return;
         }
-        self.background_pending = Some(
-            background
-                .as_ref()
-                .and_then(|value| value.get("assetId"))
-                .and_then(Value::as_str)
-                .unwrap_or("none")
-                .to_string(),
-        );
+        self.background_pending = Some(slot_id.clone().unwrap_or_else(|| "none".to_string()));
         self.background_refusal = None;
-        self.background_retry = background.clone();
+        self.background_retry = Some(BackgroundRetry::Slot(slot_id.clone()));
         cx.notify();
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime
-                .spawn(async move { studio.apply_working_background(background.as_ref()).await })
+                .spawn(async move { studio.apply_background_slot(slot_id.as_deref()).await })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.background_pending = None;
@@ -599,67 +928,256 @@ impl ImagesPanel {
         .detach();
     }
 
-    fn background_tile(
+    fn apply_live_background(&mut self, live_id: Option<String>, cx: &mut Context<Self>) {
+        if self.background_pending.is_some() {
+            return;
+        }
+        self.background_pending = Some(
+            live_id
+                .as_ref()
+                .map(|id| format!("live-{id}"))
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        self.background_refusal = None;
+        self.background_retry = Some(BackgroundRetry::Live(live_id.clone()));
+        cx.notify();
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move { studio.apply_live_background(live_id.as_deref()).await })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.background_pending = None;
+                panel.background_refusal = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(refusal)) => Some(refusal),
+                    Err(_) => Some(SwitchRefusal {
+                        code: BACKGROUND_NOT_APPLIED_CODE.to_string(),
+                        reason: BACKGROUND_TRY_AGAIN.to_string(),
+                    }),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_background(&mut self, cx: &mut Context<Self>) {
+        match self.background_retry.clone() {
+            Some(BackgroundRetry::Slot(slot_id)) => self.apply_background_slot(slot_id, cx),
+            Some(BackgroundRetry::Live(live_id)) => self.apply_live_background(live_id, cx),
+            None => {}
+        }
+    }
+
+    pub(super) fn request_remove_background_slot(
+        &mut self,
+        slot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scene_asset_id = self
+            .background_active
+            .as_ref()
+            .and_then(|bg| bg.get("assetId"))
+            .and_then(Value::as_str);
+        if !remove_slot_needs_confirm(&self.registry, &slot_id, scene_asset_id) {
+            self.remove_background_slot(slot_id, cx);
+            return;
+        }
+        let Some(slot) = self.registry.slot(&slot_id) else {
+            return;
+        };
+        let applied = self.registry.active_slot_id.as_deref() == Some(slot_id.as_str())
+            || (slot.asset_id.is_some() && slot.asset_id.as_deref() == scene_asset_id);
+        let name = slot_name(slot, &self.registry).to_string();
+        self.pending_delete = Some(PendingDelete::BackgroundSlot {
+            slot_id,
+            name,
+            applied,
+        });
+        self.delete.open(window, cx);
+    }
+
+    fn remove_background_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.remove_background_slot(&slot_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn restore_background_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.restore_background_slot_default(&slot_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn reset_background_style(&mut self, asset_id: String, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.reset_background_asset_style(&asset_id).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_style_patch(
+        &mut self,
+        target: StyleTarget,
+        patch: BackgroundStylePatch,
+        cx: &mut Context<Self>,
+    ) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    match target {
+                        StyleTarget::Asset(asset_id) => {
+                            let _ = studio.set_background_asset_style(&asset_id, &patch).await;
+                        }
+                        StyleTarget::WorkingScene => {
+                            let _ = studio.apply_working_background_style(&patch).await;
+                        }
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn choose_replace_slot(&mut self, slot_id: String, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_replace.as_mut() {
+            pending.chosen_slot_id = slot_id;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_replace_background(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_replace = None;
+        self.replace_dialog.close(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_replace_background(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_replace.take() else {
+            return;
+        };
+        self.replace_dialog.close(window, cx);
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio
+                        .import_background_into_slot(&pending.chosen_slot_id, pending.asset)
+                        .await;
+                })
+                .await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn live_background_tile(
         &self,
+        live_id: &'static str,
         name: SharedString,
-        live: bool,
         picture: Option<ImageSource>,
-        background: Value,
         t: &Theme,
         cx: &Context<Self>,
     ) -> MediaCard {
-        let id = if live {
-            format!(
-                "live-bg-{}",
-                background["live"]["id"].as_str().unwrap_or_default()
-            )
-        } else {
-            format!(
-                "bg-asset-{}",
-                background["assetId"].as_str().unwrap_or_default()
-            )
-        };
         let selected = self
             .background_active
             .as_ref()
-            .and_then(|v| v.get("assetId"))
-            == background.get("assetId");
-        let pending = self.background_pending.as_deref() == background["assetId"].as_str();
+            .and_then(|v| v.get("live"))
+            .and_then(|live| live.get("id"))
+            .and_then(Value::as_str)
+            == Some(live_id);
+        let pending = self.background_pending.as_deref() == Some(&format!("live-{live_id}"));
         let entity = cx.entity();
-        picture_tile(id.into(), name.clone(), live, picture, t)
-            .selected(selected)
-            .disabled(!self.connected || self.background_pending.is_some())
-            .accessibility_label(name)
-            .when(selected || pending, |tile| {
-                tile.child(
-                    div().absolute().top(px(6.)).right(px(6.)).child(
-                        Badge::new(if pending {
-                            "Applying…"
-                        } else {
-                            assets::STATUS_ACTIVE
-                        })
-                        .variant(BadgeVariant::Outline),
-                    ),
-                )
-            })
-            .on_click(move |_, _, cx| {
-                entity.update(cx, |panel, cx| {
-                    panel.apply_background(
-                        if selected {
-                            None
-                        } else {
-                            Some(background.clone())
-                        },
-                        cx,
-                    );
-                });
-            })
+        picture_tile(
+            SharedString::from(format!("live-bg-{live_id}")),
+            name.clone(),
+            true,
+            picture,
+            t,
+        )
+        .selected(selected)
+        .disabled(!self.connected || self.background_pending.is_some())
+        .accessibility_label(name)
+        .when(selected || pending, |tile| {
+            tile.child(
+                div().absolute().top(px(6.)).left(px(6.)).child(
+                    Badge::new(if pending {
+                        "Applying…"
+                    } else {
+                        assets::STATUS_ACTIVE
+                    })
+                    .variant(if pending {
+                        BadgeVariant::Outline
+                    } else {
+                        BadgeVariant::Default
+                    }),
+                ),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            entity.update(cx, |panel, cx| {
+                panel.apply_live_background(
+                    if selected {
+                        None
+                    } else {
+                        Some(live_id.to_string())
+                    },
+                    cx,
+                );
+            });
+        })
     }
 
-    fn import_background(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn import_background(
+        &mut self,
+        explicit_slot_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.background_importing || !self.connected {
             return;
         }
+        let target = match explicit_slot_id {
+            Some(slot_id) => Some(BackgroundImportTarget::Slot { slot_id }),
+            None => background_import_target(&self.registry),
+        };
+        let Some(target) = target else {
+            return;
+        };
         self.background_importing = true;
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -671,7 +1189,7 @@ impl ImagesPanel {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let path = match picked.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 _ => None,
@@ -684,6 +1202,7 @@ impl ImagesPanel {
                 return;
             };
             let name = background_name_from_path(&path);
+            let studio_import = studio.clone();
             let job = runtime.spawn(async move {
                 let bootstrap = backend
                     .borrow()
@@ -697,7 +1216,7 @@ impl ImagesPanel {
                     IssueOptions::default(),
                 )
                 .await?;
-                let value = studio
+                let value = studio_import
                     .backend()
                     .sources_request(
                         "backgrounds.import",
@@ -707,21 +1226,57 @@ impl ImagesPanel {
                     .map_err(|error| error.message)?;
                 let imported: BackgroundImportAnswer =
                     serde_json::from_value(value).map_err(|error| error.to_string())?;
-                Ok::<ImportedBackground, String>(ImportedBackground {
-                    id: imported.id,
+                let asset_url = format!(
+                    "{MANAGED_BACKGROUND_ROOT}{}",
+                    encode_uri_component(&imported.asset_file_name)
+                );
+                let thumb_file = imported
+                    .thumbnail_file_name
+                    .as_deref()
+                    .unwrap_or(&imported.asset_file_name);
+                let thumb_url = format!(
+                    "{MANAGED_BACKGROUND_ROOT}{}",
+                    encode_uri_component(thumb_file)
+                );
+                let now = chrono::Utc::now().to_rfc3339();
+                Ok::<BackgroundAsset, String>(create_imported_asset(
+                    imported.id,
                     name,
-                    file_name: imported.asset_file_name,
-                })
+                    asset_url,
+                    Some(thumb_url),
+                    now,
+                ))
             });
             let result = job.await;
-            let _ = this.update(cx, |panel, cx| {
+            let _ = this.update_in(cx, |panel, window, cx| {
                 panel.background_importing = false;
-                if let Ok(Ok(imported)) = result
-                    && !panel.backgrounds.iter().any(|row| row.id == imported.id)
-                {
-                    panel.backgrounds.push(imported);
+                if let Ok(Ok(asset)) = result {
+                    match target {
+                        BackgroundImportTarget::Replace {
+                            preselected_slot_id,
+                        } => {
+                            panel.pending_replace = Some(PendingBackgroundReplace {
+                                asset,
+                                chosen_slot_id: preselected_slot_id,
+                            });
+                            panel.replace_dialog.open(window, cx);
+                        }
+                        BackgroundImportTarget::Slot { slot_id } => {
+                            let studio = panel.studio.clone();
+                            let runtime = panel.runtime.clone();
+                            cx.spawn(async move |_, _| {
+                                let _ = runtime
+                                    .spawn(async move {
+                                        let _ = studio
+                                            .import_background_into_slot(&slot_id, asset)
+                                            .await;
+                                    })
+                                    .await;
+                            })
+                            .detach();
+                        }
+                    }
                 }
-
                 cx.notify();
             });
         })
@@ -834,12 +1389,102 @@ fn picture_tile(
         )
 }
 
+fn style_from_scene_background(raw: &Value) -> BackgroundStyle {
+    let base = default_background_style();
+    let num = |key: &str, fallback: f64| raw.get(key).and_then(Value::as_f64).unwrap_or(fallback);
+    let fit = raw
+        .get("fit")
+        .and_then(Value::as_str)
+        .and_then(BackgroundFit::parse)
+        .unwrap_or(base.fit);
+    BackgroundStyle {
+        fit,
+        scale: num("scale", base.scale),
+        offset_x: num("offsetX", base.offset_x),
+        offset_y: num("offsetY", base.offset_y),
+        blur_px: num("blurPx", base.blur_px),
+        dim_percent: num("dimPercent", base.dim_percent),
+        saturation_percent: num("saturationPercent", base.saturation_percent),
+        vignette_percent: num("vignettePercent", base.vignette_percent),
+        visibility_percent: num("visibilityPercent", base.visibility_percent),
+    }
+}
+
 impl Render for ImagesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
+        #[cfg(debug_assertions)]
+        let smoke_seed = self.smoke_scene_banners_seed.clone();
+        #[cfg(debug_assertions)]
+        if self.smoke_open_replace_pending {
+            self.smoke_open_replace_pending = false;
+            let first_slot = self
+                .registry
+                .slots
+                .first()
+                .map(|slot| slot.id.clone())
+                .unwrap_or_else(|| "slot-1".into());
+            self.pending_replace = Some(PendingBackgroundReplace {
+                asset: create_imported_asset(
+                    "smoke-bg-new",
+                    "Neon Studio",
+                    "videorc-asset://backgrounds/smoke-bg-new.png",
+                    None,
+                    "2026-11-30T00:00:00Z",
+                ),
+                chosen_slot_id: first_slot,
+            });
+            self.replace_dialog.open(window, cx);
+        }
+        #[cfg(debug_assertions)]
+        let offline = if smoke_seed.as_ref().and_then(|s| s.offline) == Some(true) {
+            true
+        } else {
+            !self.connected
+        };
+        #[cfg(not(debug_assertions))]
         let offline = !self.connected;
         let entity = cx.entity();
         let session_lock = self.session_active;
+
+        // Sync the Adjust-style sliders to the active picture slot (or the
+        // scene's kept picture background when its slot was removed).
+        let active_slot_asset = self
+            .registry
+            .active_slot_id
+            .as_deref()
+            .and_then(|id| self.registry.slot(id))
+            .and_then(|slot| slot_asset(slot, &self.registry))
+            .cloned();
+        let scene_is_picture = self
+            .background_active
+            .as_ref()
+            .is_some_and(|bg| !bg.get("live").is_some_and(Value::is_object));
+        if let Some(asset) = &active_slot_asset {
+            let mut sliders = self
+                .style_sliders
+                .take()
+                .unwrap_or_else(|| BackgroundStyleSliders::new(cx));
+            sliders.sync(
+                StyleTarget::Asset(asset.id.clone()),
+                asset.style_defaults,
+                window,
+                cx,
+            );
+            self.style_sliders = Some(sliders);
+        } else if scene_is_picture && let Some(background) = self.background_active.clone() {
+            let mut sliders = self
+                .style_sliders
+                .take()
+                .unwrap_or_else(|| BackgroundStyleSliders::new(cx));
+            sliders.sync(
+                StyleTarget::WorkingScene,
+                style_from_scene_background(&background),
+                window,
+                cx,
+            );
+            self.style_sliders = Some(sliders);
+        }
 
         let mut notices = div().flex().flex_col().gap(px(8.));
         if offline {
@@ -859,8 +1504,10 @@ impl Render for ImagesPanel {
         let bg_importing = self.background_importing;
         let bg_import_btn = |id: &'static str| {
             let entity = entity.clone();
+            let label = assets::background_import_label(bg_importing);
             Button::new(id)
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(label)
                 .disabled(offline || bg_importing)
                 .child(if bg_importing {
                     Spinner::new(SharedString::from(format!("{id}-spinner")))
@@ -869,64 +1516,41 @@ impl Render for ImagesPanel {
                 } else {
                     icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                 })
-                .child(assets::background_import_label(bg_importing))
-                .on_click(move |_, _, cx| {
-                    entity.update(cx, |panel, cx| panel.import_background(cx));
+                .child(label)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |panel, cx| panel.import_background(None, window, cx));
                 })
         };
-        // The presets Videorc ships (`BUNDLED_BACKGROUND_MANIFEST`, from
-        // `videorc_app_core::bundled`), then the pictures imported here.
+        // The ten curated slots (`videorc.backgroundAssets`, empty slots
+        // included) rendered in `<Gallery rowsOfFive>`.
         let bundled = &videorc_app_core::bundled::current().backgrounds;
-        let presets: Vec<(&str, &str, std::path::PathBuf)> = BUNDLED_BACKGROUNDS
-            .iter()
-            .filter_map(|(id, file)| {
-                let path = bundled.join(file);
-                let name = bundled_background_name(id)?;
-                path.is_file().then_some((*id, name, path))
-            })
-            .collect();
-        let image_tiles = if presets.is_empty() && self.backgrounds.is_empty() {
-            Empty::new()
-                .title(assets::ADD_IMAGE)
-                .description("Import a PNG, JPEG or WebP for your scenes.")
-                .child(bg_import_btn("images-import-bg-empty"))
-                .into_any_element()
-        } else {
-            // `<Gallery rowsOfFive>`: at most five 16:9 tiles a row, by width.
-            let mut grid = Gallery::new("images-gallery-pictures").rows_of_five(true);
-            for (id, name, path) in presets {
-                grid = grid.child(self.background_tile(
-                    SharedString::from(name),
-                    false,
-                    Some(ImageSource::from(path)),
-                    json!({"assetId": id}),
-                    t,
-                    cx,
-                ));
-            }
-            for row in &self.backgrounds {
-                grid = grid.child(self.background_tile(
-                    SharedString::from(row.name.clone()),
-                    false,
-                    None,
-                    json!({"assetId": row.id, "fileName": row.file_name}),
-                    t,
-                    cx,
-                ));
-            }
-            grid.into_any_element()
-        };
+        let imported_dir = self.user_data_dir.join("background-assets");
+        let mut grid = Gallery::new("images-gallery-pictures").rows_of_five(true);
+        for slot in &self.registry.slots {
+            grid = grid.child(background_slot_tile(
+                slot,
+                &self.registry,
+                bundled,
+                &imported_dir,
+                offline,
+                bg_importing,
+                self.background_pending.as_deref(),
+                t,
+                entity.clone(),
+                self.style_sliders.as_ref(),
+            ));
+        }
+        let image_tiles = grid.into_any_element();
         // Backgrounds: the Live group, then the Images group, each a label
         // over its gallery (`flex flex-col gap-2`).
         let mut live_grid = Gallery::new("images-gallery-live").rows_of_five(true);
         for id in assets::live_backgrounds_offered() {
             // The default look's thumbnail (`liveBackgroundThumbnail`), the
             // same embedded still first-run shows.
-            live_grid = live_grid.child(self.background_tile(
+            live_grid = live_grid.child(self.live_background_tile(
+                id,
                 SharedString::from(assets::live_background_name(id)),
-                true,
                 crate::screens::first_run::pictures::live_thumb(id).map(ImageSource::from),
-                assets::live_background_style(id).expect("offered background has a default look"),
                 t,
                 cx,
             ));
@@ -953,9 +1577,7 @@ impl Render for ImagesPanel {
                     .variant(ButtonVariant::Outline)
                     .disabled(offline)
                     .on_click(move |_, _, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.apply_background(panel.background_retry.clone(), cx)
-                        });
+                        entity.update(cx, |panel, cx| panel.retry_background(cx));
                     }),
             };
             background_feedback = background_feedback.child(
@@ -967,39 +1589,67 @@ impl Render for ImagesPanel {
             );
         }
         if let Some(background) = &self.background_active {
-            let asset = background["assetId"].as_str().unwrap_or_default();
-            let name = background
-                .get("live")
-                .and_then(|live| live["id"].as_str())
-                .map(assets::live_background_name)
-                .or_else(|| bundled_background_name(asset))
-                .or_else(|| {
-                    self.backgrounds
-                        .iter()
-                        .find(|row| row.id == asset)
-                        .map(|row| row.name.as_str())
+            let asset_id = background["assetId"].as_str().unwrap_or_default();
+            let live_label = background.get("live").and_then(|live| {
+                let id = live.get("id")?.as_str()?;
+                let look = live.get("look").and_then(Value::as_str).unwrap_or_default();
+                Some(if look.is_empty() {
+                    assets::live_background_name(id).to_string()
+                } else {
+                    assets::live_background_label(id, look)
                 })
-                .unwrap_or("Background");
-            let entity = entity.clone();
-            background_feedback = background_feedback.child(
+            });
+            let is_live = live_label.is_some();
+            let name = live_label
+                .or_else(|| {
+                    self.registry
+                        .assets
+                        .get(asset_id)
+                        .map(|asset| asset.name.clone())
+                })
+                .or_else(|| bundled_background_name(asset_id).map(str::to_string))
+                .unwrap_or_else(|| "A background this scene kept".to_string());
+            let mut row = div().flex().items_center().gap(px(8.)).child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(hsla(t.muted_foreground))
                     .child(SharedString::from(format!(
                         "{} {name}",
                         assets::IN_THIS_SCENE
-                    )))
-                    .child(
-                        Button::new("images-background-clear")
-                            .label(assets::USE_NO_BACKGROUND)
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(offline || self.background_pending.is_some())
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |panel, cx| panel.apply_background(None, cx));
-                            }),
-                    ),
+                    ))),
             );
+            if !is_live && let Some(sliders) = self.style_sliders.as_ref() {
+                let (style, target) = match &active_slot_asset {
+                    Some(asset) => (asset.style_defaults, StyleTarget::Asset(asset.id.clone())),
+                    None => (
+                        style_from_scene_background(background),
+                        StyleTarget::WorkingScene,
+                    ),
+                };
+                row = row.child(background_style_popover(
+                    SharedString::from("images-scene-bg-style"),
+                    SharedString::from(name),
+                    style,
+                    target,
+                    offline,
+                    t,
+                    entity.clone(),
+                    sliders,
+                ));
+            }
+            let clear_entity = entity.clone();
+            row = row.child(
+                Button::new("images-background-clear")
+                    .label(assets::USE_NO_BACKGROUND)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(offline || self.background_pending.is_some())
+                    .on_click(move |_, _, cx| {
+                        clear_entity.update(cx, |panel, cx| panel.apply_background_slot(None, cx));
+                    }),
+            );
+            background_feedback = background_feedback.child(row);
         }
         let backgrounds = PanelSection::new("images-backgrounds")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
@@ -1050,17 +1700,15 @@ impl Render for ImagesPanel {
             } else {
                 Some(icon(IconName::Code, 16., hsla(t.foreground)).into_any_element())
             };
+            let label = assets::banner_import_label(self.banner_import, kind, self.banner_kind);
             let mut button = Button::new(id)
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(label)
                 .disabled(reason.is_some())
                 .children(glyph)
-                .child(assets::banner_import_label(
-                    self.banner_import,
-                    kind,
-                    self.banner_kind,
-                ));
+                .child(label);
             if let Some(reason) = reason {
-                button = button.tooltip(reason);
+                button = button.tooltip(reason).accessibility_description(reason);
             }
             button.on_click(move |_, _, cx| {
                 if reason.is_none() {
@@ -1083,123 +1731,267 @@ impl Render for ImagesPanel {
         let mut banners_section = PanelSection::new("images-banners")
             .icon(icon(IconName::ImageSquare, 16., hsla(t.muted_foreground)))
             .title(assets::BANNERS)
-            .description(assets::BANNERS_DESCRIPTION)
+            .description_text(assets::BANNERS_DESCRIPTION)
             .action(banner_actions);
+        #[cfg(debug_assertions)]
+        let (banners_for_view, banners_state_for_view): (Vec<Banner>, LoadState) =
+            match smoke_seed.as_ref().and_then(|s| s.banners_mode.as_deref()) {
+                Some("loading") => (Vec::new(), LoadState::Loading),
+                Some("empty") => (Vec::new(), LoadState::Ready),
+                _ => (self.banners.clone(), self.banners_state),
+            };
+        #[cfg(not(debug_assertions))]
+        let (banners_for_view, banners_state_for_view): (Vec<Banner>, LoadState) =
+            (self.banners.clone(), self.banners_state);
         if offline {
             // Alert already shown above.
-        } else if !self.banners.is_empty() {
-            let shown_count = self.banners.iter().filter(|banner| banner.shown).count();
-            // Electron names the list for assistive tech only.
+        } else if !banners_for_view.is_empty() {
+            let shown_count = banners_for_view
+                .iter()
+                .filter(|banner| banner.shown)
+                .count();
+            let total_banners = banners_for_view.len();
+            let ring = hsla(t.ring);
             let mut list = GroupedList::new();
-            for (index, banner) in self.banners.iter().enumerate() {
+            for (index, banner) in banners_for_view.iter().enumerate() {
                 let id = banner.id.clone();
                 let shown = banner.shown;
                 let first = index == 0;
-                let last = index + 1 == self.banners.len();
+                let last = index + 1 == total_banners;
                 let show_blocked = !shown && shown_count >= assets::BANNER_MAX_SHOWN;
+                let focus = self.banner_focus_handle(&id, cx);
+                let inline_input = self
+                    .inline_banner_rename
+                    .as_ref()
+                    .filter(|r| r.id == id)
+                    .map(|r| r.input.clone());
+                let is_renaming = inline_input.is_some();
+                let is_dragging = self.banner_drag.is_some_and(|(from, _)| from == index);
+                let drop_edge = self
+                    .banner_drag
+                    .and_then(|(from, to)| drop_edge_for(from, to, index));
 
-                // `BannerTile`'s menu: Show or Hide and Place on Scene, then
-                // Rename…, then the order, then Delete….
-                let mut show =
-                    KebabMenuItem::new("show", if shown { assets::HIDE } else { assets::SHOW }, {
+                let content: gpui::AnyElement = if let Some(input_state) = inline_input {
+                    let cancel_entity = entity.clone();
+                    let mut inline_row = div()
+                        .id(SharedString::from(format!("banner-inline-rename-{id}")))
+                        .flex()
+                        .w_full()
+                        .min_h(px(44.))
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        cancel_entity.update(cx, |panel, cx| {
+                                            panel.cancel_inline_banner_rename(window, cx);
+                                        });
+                                    }
+                                })
+                                .child(
+                                    Input::new(
+                                        SharedString::from(format!("banner-rename-input-{id}")),
+                                        &input_state,
+                                    )
+                                    .accessibility_label(format!("Rename {}", banner.name)),
+                                ),
+                        );
+                    if banner.kind == videorc_app_core::protocol::BannerKind::Html {
+                        inline_row = inline_row
+                            .child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    }
+                    if shown {
+                        inline_row = inline_row.child(Badge::new(assets::SHOWING));
+                    }
+                    inline_row.into_any_element()
+                } else {
+                    // `BannerTile`'s menu: Show or Hide and Place on Scene, then
+                    // Rename…, then the order, then Delete….
+                    let mut show = KebabMenuItem::new(
+                        "show",
+                        if shown { assets::HIDE } else { assets::SHOW },
+                        {
+                            let entity = entity.clone();
+                            let id = id.clone();
+                            move |_, cx| {
+                                entity.update(cx, |panel, cx| {
+                                    panel.toggle_banner(id.clone(), shown, cx)
+                                })
+                            }
+                        },
+                    )
+                    .group("use");
+                    if show_blocked {
+                        show = show
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_SHOWN_LIMIT_REASON);
+                    }
+                    let place = KebabMenuItem::new("place", assets::PLACE_ON_SCENE, {
                         let entity = entity.clone();
-                        let id = id.clone();
-                        move |_, cx| {
-                            entity
-                                .update(cx, |panel, cx| panel.toggle_banner(id.clone(), shown, cx))
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| panel.place_on_scene(window, cx))
                         }
                     })
                     .group("use");
-                if show_blocked {
-                    show = show
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_SHOWN_LIMIT_REASON);
-                }
-                let place = KebabMenuItem::new("place", assets::PLACE_ON_SCENE, {
-                    let entity = entity.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| panel.place_on_scene(window, cx))
+                    let rename = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
+                        let entity = entity.clone();
+                        let banner = banner.clone();
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| {
+                                panel.start_inline_banner_rename(&banner, window, cx)
+                            })
+                        }
+                    })
+                    .group("edit");
+                    let mut earlier = KebabMenuItem::new("move-earlier", assets::MOVE_EARLIER, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, cx| {
+                            entity.update(cx, |panel, cx| panel.move_banner(id.clone(), true, cx))
+                        }
+                    })
+                    .shortcut(MenuShortcut::Keys("alt-left"))
+                    .group("order");
+                    if first {
+                        earlier = earlier
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_ALREADY_FIRST);
                     }
-                })
-                .group("use");
-                let rename = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
-                    let entity = entity.clone();
-                    let banner = banner.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.open_rename_banner(&banner, window, cx)
-                        })
+                    let mut later = KebabMenuItem::new("move-later", assets::MOVE_LATER, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, cx| {
+                            entity.update(cx, |panel, cx| panel.move_banner(id.clone(), false, cx))
+                        }
+                    })
+                    .shortcut(MenuShortcut::Keys("alt-right"))
+                    .group("order");
+                    if last {
+                        later = later
+                            .disabled(true)
+                            .disabled_reason(assets::BANNER_ALREADY_LAST);
                     }
-                })
-                .group("edit");
-                let mut earlier = KebabMenuItem::new("move-earlier", assets::MOVE_EARLIER, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, cx| {
-                        entity.update(cx, |panel, cx| panel.move_banner(id.clone(), true, cx))
-                    }
-                })
-                .group("order");
-                if first {
-                    earlier = earlier
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_ALREADY_FIRST);
-                }
-                let mut later = KebabMenuItem::new("move-later", assets::MOVE_LATER, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, cx| {
-                        entity.update(cx, |panel, cx| panel.move_banner(id.clone(), false, cx))
-                    }
-                })
-                .group("order");
-                if last {
-                    later = later
-                        .disabled(true)
-                        .disabled_reason(assets::BANNER_ALREADY_LAST);
-                }
-                let delete = KebabMenuItem::new("delete", assets::DELETE_ELLIPSIS, {
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |window, cx| {
-                        entity.update(cx, |panel, cx| {
-                            panel.ask_delete_banner(id.clone(), window, cx)
-                        })
-                    }
-                })
-                .destructive(true)
-                .group("delete");
+                    let delete = KebabMenuItem::new("delete", assets::DELETE_ELLIPSIS, {
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |window, cx| {
+                            entity.update(cx, |panel, cx| {
+                                panel.ask_delete_banner(id.clone(), window, cx)
+                            })
+                        }
+                    })
+                    .destructive(true)
+                    .group("delete");
 
-                let mut row = ListRow::new(format!("banner-{}", banner.id), banner.name.clone())
-                    .grouped()
-                    .context(format!("{} × {}", banner.width, banner.height));
-                if banner.kind == videorc_app_core::protocol::BannerKind::Html {
-                    row = row.child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    let mut row =
+                        ListRow::new(format!("banner-{}", banner.id), banner.name.clone())
+                            .grouped()
+                            .context(format!("{} × {}", banner.width, banner.height));
+                    if banner.kind == videorc_app_core::protocol::BannerKind::Html {
+                        row = row
+                            .child(Badge::new(assets::HTML_BADGE).variant(BadgeVariant::Outline));
+                    }
+                    if shown {
+                        // `InUseChip label="Showing"`: the default Badge.
+                        row = row.child(Badge::new(assets::SHOWING));
+                    }
+                    row = row.child(
+                        KebabMenu::new(
+                            SharedString::from(format!("banner-actions-{id}")),
+                            vec![show, place, rename, earlier, later, delete],
+                        )
+                        .label(format!("Actions for {}", banner.name))
+                        .disabled(offline)
+                        .reveal(KebabReveal::Hover),
+                    );
+                    row.into_any_element()
+                };
+
+                let mut host = div()
+                    .id(SharedString::from(format!("banner-host-{id}")))
+                    .role(Role::ListItem)
+                    .aria_label(banner.name.clone())
+                    .relative()
+                    .group(KEBAB_HOST)
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .when(focus.is_focused(window) && !is_renaming, |el| {
+                        el.rounded(px(radius::ROW)).border_1().border_color(ring)
+                    })
+                    .when(is_dragging, |el| el.opacity(0.45))
+                    .child(content)
+                    .children(drop_edge.map(|edge| {
+                        let bar = div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(ring);
+                        match edge {
+                            DropEdge::Before => bar.top(px(-1.)),
+                            DropEdge::After => bar.bottom(px(-1.)),
+                        }
+                    }));
+
+                if !offline && !is_renaming {
+                    let drop_id = id.clone();
+                    let moved_id = id.clone();
+                    host = host
+                        .cursor_grab()
+                        .on_drag(
+                            BannerDrag {
+                                id: id.clone(),
+                                index,
+                                name: banner.name.clone().into(),
+                            },
+                            |drag: &BannerDrag, _, _, cx| cx.new(|_| drag.clone()),
+                        )
+                        .on_drag_move(cx.listener(
+                            move |panel, event: &DragMoveEvent<BannerDrag>, _, cx| {
+                                if event.bounds.contains(&event.event.position) {
+                                    let from = event.drag(cx).index;
+                                    if panel.banner_drag != Some((from, index)) {
+                                        panel.banner_drag = Some((from, index));
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(move |panel, drag: &BannerDrag, _, cx| {
+                            panel.banner_drag = None;
+                            cx.notify();
+                            if drag.id != drop_id {
+                                panel.move_banner_to(drag.id.clone(), index, cx);
+                            }
+                        }))
+                        .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, _, cx| {
+                            if panel.inline_banner_rename.is_some() {
+                                return;
+                            }
+                            let Some(step) = banner_move_step(event) else {
+                                return;
+                            };
+                            let target = index as isize + step;
+                            if target < 0 || target as usize >= total_banners {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            panel.move_banner_to(moved_id.clone(), target as usize, cx);
+                        }));
                 }
-                if shown {
-                    // `InUseChip label="Showing"`: the default Badge.
-                    row = row.child(Badge::new(assets::SHOWING));
-                }
-                row = row.child(
-                    KebabMenu::new(
-                        SharedString::from(format!("banner-actions-{id}")),
-                        vec![show, place, rename, earlier, later, delete],
-                    )
-                    .label(format!("Actions for {}", banner.name))
-                    .disabled(offline)
-                    .reveal(KebabReveal::Hover),
-                );
-                list = list.item(
-                    div()
-                        .id(SharedString::from(format!("banner-host-{id}")))
-                        .group(KEBAB_HOST)
-                        .child(row),
-                );
+
+                list = list.item(host);
             }
             // An HTML banner has no page host in this app yet: say so, never
             // a banner that shows and draws nothing.
-            if self
-                .banners
+            if banners_for_view
                 .iter()
                 .any(|banner| banner.kind == videorc_app_core::protocol::BannerKind::Html)
             {
@@ -1212,43 +2004,62 @@ impl Render for ImagesPanel {
             }
             banners_section = banners_section.child(list);
         } else {
-            match self.banners_state {
+            match banners_state_for_view {
                 LoadState::Loading => {
-                    banners_section =
-                        banners_section.child(Empty::new().title(assets::LOADING_BANNERS));
+                    banners_section = banners_section.child(
+                        div()
+                            .id("images-banners-loading")
+                            .role(Role::Status)
+                            .aria_label(assets::LOADING_BANNERS)
+                            .child(Empty::new().title(assets::LOADING_BANNERS)),
+                    );
                 }
                 LoadState::Failed => {
                     banners_section = banners_section.child(
-                        Empty::new().title(assets::LOADING_BANNERS).child(
-                            Button::new("banners-retry")
-                                .label(videorc_app_core::soundboard::RETRY)
-                                .variant(ButtonVariant::Outline)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, _, cx| entity.update(cx, |panel, cx| panel.refresh(cx))
-                                }),
-                        ),
+                        div()
+                            .id("images-banners-failed")
+                            .role(Role::Status)
+                            .aria_label(assets::LOADING_BANNERS)
+                            .child(
+                                Empty::new().title(assets::LOADING_BANNERS).child(
+                                    Button::new("banners-retry")
+                                        .label(videorc_app_core::soundboard::RETRY)
+                                        .variant(ButtonVariant::Outline)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |panel, cx| panel.refresh(cx))
+                                            }
+                                        }),
+                                ),
+                            ),
                     );
                 }
                 LoadState::Ready => {
                     // Both imports, as in the section's header.
                     banners_section = banners_section.child(
-                        Empty::new().title(assets::NO_BANNERS).child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .child(banner_import(
-                                    "banner-import-empty",
-                                    BannerImportKind::Image,
-                                ))
-                                .child(banner_import(
-                                    "banner-import-html-empty",
-                                    BannerImportKind::Html,
-                                )),
-                        ),
+                        div()
+                            .id("images-banners-empty")
+                            .role(Role::Group)
+                            .aria_label(assets::NO_BANNERS)
+                            .child(
+                                Empty::new().title(assets::NO_BANNERS).child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.))
+                                        .child(banner_import(
+                                            "banner-import-empty",
+                                            BannerImportKind::Image,
+                                        ))
+                                        .child(banner_import(
+                                            "banner-import-html-empty",
+                                            BannerImportKind::Html,
+                                        )),
+                                ),
+                            ),
                     );
                 }
             }
@@ -1261,8 +2072,10 @@ impl Render for ImagesPanel {
             .last(true)
             .action({
                 let entity = entity.clone();
+                let label = assets::takeover_import_label(false, self.takeover_importing);
                 Button::new("takeover-import")
                     .variant(ButtonVariant::Outline)
+                    .accessibility_label(label)
                     .child(if self.takeover_importing {
                         Spinner::new("takeover-import-spinner")
                             .size(16.)
@@ -1270,10 +2083,7 @@ impl Render for ImagesPanel {
                     } else {
                         icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                     })
-                    .child(assets::takeover_import_label(
-                        false,
-                        self.takeover_importing,
-                    ))
+                    .child(label)
                     .disabled(offline || self.takeover_importing || session_lock)
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |panel, cx| panel.import_takeovers(cx));
@@ -1378,25 +2188,28 @@ impl Render for ImagesPanel {
             }
         }
 
-        let rename_title = if self.rename_banner {
-            assets::RENAME_ELLIPSIS
-        } else {
-            assets::TAKEOVER_NAME
+        let (rename_title, rename_label, rename_save) = match self.rename_kind {
+            RenameKind::Banner => (
+                assets::RENAME_ELLIPSIS,
+                "Banner name",
+                videorc_app_core::soundboard::SAVE,
+            ),
+            RenameKind::Takeover => (
+                assets::TAKEOVER_NAME,
+                assets::TAKEOVER_NAME,
+                assets::SAVE_TAKEOVER_NAME,
+            ),
+            RenameKind::Background => (
+                assets::RENAME_ELLIPSIS,
+                "Background name",
+                videorc_app_core::soundboard::SAVE,
+            ),
         };
-        let rename_input = self
-            .rename_input
-            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
-            .clone();
+        let rename_input = self.rename_input(window, cx);
         let rename_dialog = Dialog::new("images-rename", &self.rename, rename_title)
             .size(DialogSize::Sm)
             .child(
-                Input::new("images-rename-name", &rename_input).accessibility_label(
-                    if self.rename_banner {
-                        "Banner name"
-                    } else {
-                        assets::TAKEOVER_NAME
-                    },
-                ),
+                Input::new("images-rename-name", &rename_input).accessibility_label(rename_label),
             )
             .footer(
                 Button::new("images-rename-cancel")
@@ -1411,11 +2224,7 @@ impl Render for ImagesPanel {
             )
             .footer(
                 Button::new("images-rename-save")
-                    .label(if self.rename_banner {
-                        videorc_app_core::soundboard::SAVE
-                    } else {
-                        assets::SAVE_TAKEOVER_NAME
-                    })
+                    .label(rename_save)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1424,8 +2233,16 @@ impl Render for ImagesPanel {
                     }),
             );
 
-        let (delete_title, delete_description) = match &self.pending_delete {
-            Some(PendingDelete::Banner { .. }) => (assets::DELETE_BANNER_TITLE.to_string(), None),
+        let (delete_title, delete_description, delete_confirm_label) = match &self.pending_delete {
+            Some(PendingDelete::Banner { .. }) => (
+                assets::DELETE_BANNER_TITLE.to_string(),
+                None,
+                if self.deleting_banner {
+                    assets::DELETING
+                } else {
+                    assets::DELETE_BANNER
+                },
+            ),
             Some(PendingDelete::Takeover { name, .. }) => (
                 format!(
                     "{}{name}{}",
@@ -1433,11 +2250,34 @@ impl Render for ImagesPanel {
                     assets::DELETE_TAKEOVER_SUFFIX
                 ),
                 Some(assets::DELETE_TAKEOVER_DESCRIPTION),
+                assets::DELETE_TAKEOVER,
             ),
-            None => (assets::DELETE_BANNER_TITLE.to_string(), None),
+            Some(PendingDelete::BackgroundSlot { name, applied, .. }) => {
+                let (title, desc) = remove_background_confirm_copy(*applied, name);
+                (title, Some(desc), assets::REMOVE_BACKGROUND)
+            }
+            None => (
+                assets::DELETE_BANNER_TITLE.to_string(),
+                None,
+                assets::DELETE_BANNER,
+            ),
         };
-        let mut delete_dialog =
-            Dialog::new("images-delete", &self.delete, delete_title).size(DialogSize::Sm);
+        let weak_delete_close = entity.downgrade();
+        let mut delete_dialog = Dialog::new("images-delete", &self.delete, delete_title)
+            .size(DialogSize::Sm)
+            .on_open_change(move |open, _, _, cx| {
+                if !open {
+                    let weak = weak_delete_close.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |panel, cx| {
+                            if !panel.delete.is_open() {
+                                panel.pending_delete = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            });
         if let Some(description) = delete_description {
             delete_dialog = delete_dialog.child(
                 div()
@@ -1451,6 +2291,7 @@ impl Render for ImagesPanel {
                 Button::new("images-delete-cancel")
                     .label(assets::CANCEL)
                     .variant(ButtonVariant::Ghost)
+                    .disabled(self.deleting_banner)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1463,11 +2304,9 @@ impl Render for ImagesPanel {
             )
             .footer(
                 Button::new("images-delete-confirm")
-                    .label(match &self.pending_delete {
-                        Some(PendingDelete::Takeover { .. }) => assets::DELETE_TAKEOVER,
-                        _ => assets::DELETE_BANNER,
-                    })
+                    .label(delete_confirm_label)
                     .variant(ButtonVariant::Destructive)
+                    .disabled(self.deleting_banner)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1476,8 +2315,17 @@ impl Render for ImagesPanel {
                     }),
             );
 
+        let replace_dialog =
+            replace_background_dialog(self, bundled, &imported_dir, t, entity.clone());
+
         div()
             .id("images-page")
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && panel.inline_banner_rename.is_some() {
+                    cx.stop_propagation();
+                    panel.cancel_inline_banner_rename(window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -1514,5 +2362,100 @@ impl Render for ImagesPanel {
             )
             .child(rename_dialog)
             .child(delete_dialog)
+            .child(replace_dialog)
+    }
+}
+
+/// Computes the reordered banner id list when moving `id` to target index `to`
+/// (matching Electron's `moveTo` splice reorder). Returns `None` if `id` is
+/// missing or already at `to`.
+fn reorder_banner_ids(ids: &[String], id: &str, to: usize) -> Option<Vec<String>> {
+    let from = ids.iter().position(|entry| entry == id)?;
+    let target = to.min(ids.len().saturating_sub(1));
+    if from == target {
+        return None;
+    }
+    let mut next = ids.to_vec();
+    let moved = next.remove(from);
+    next.insert(target, moved);
+    Some(next)
+}
+
+/// Normalizes an inline banner rename draft: trims, clamps to
+/// `BANNER_NAME_MAX_CHARS`, and returns `None` when empty or unchanged.
+fn normalize_banner_rename(draft: &str, original: &str) -> Option<String> {
+    let trimmed: String = draft.trim().chars().take(BANNER_NAME_MAX_CHARS).collect();
+    if trimmed.is_empty() || trimmed == original {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Returns the drop-indicator edge on `index` when dragging from `from` over `to`.
+fn drop_edge_for(from: usize, to: usize, index: usize) -> Option<DropEdge> {
+    if from == to || index != to {
+        return None;
+    }
+    Some(if from < to {
+        DropEdge::After
+    } else {
+        DropEdge::Before
+    })
+}
+
+/// `⌥←` / `⌥→` (`Alt+Left` / `Alt+Right`) keyboard reorder step on banner rows.
+fn banner_move_step(event: &KeyDownEvent) -> Option<isize> {
+    let mods = event.keystroke.modifiers;
+    if !mods.alt || mods.control || mods.platform || mods.shift {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "left" => Some(-1),
+        "right" => Some(1),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_banner_ids_moves_forward_and_backward() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            reorder_banner_ids(&ids, "a", 2),
+            Some(vec!["b".into(), "c".into(), "a".into(), "d".into()])
+        );
+        assert_eq!(
+            reorder_banner_ids(&ids, "d", 1),
+            Some(vec!["a".into(), "d".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(reorder_banner_ids(&ids, "b", 1), None);
+        assert_eq!(reorder_banner_ids(&ids, "missing", 0), None);
+    }
+
+    #[test]
+    fn normalize_banner_rename_trims_rejects_empty_unchanged_and_clamps() {
+        assert_eq!(normalize_banner_rename("   ", "Banner 1"), None);
+        assert_eq!(normalize_banner_rename("  Banner 1  ", "Banner 1"), None);
+        assert_eq!(
+            normalize_banner_rename("  Lower Third  ", "Banner 1"),
+            Some("Lower Third".into())
+        );
+        let long = "x".repeat(60);
+        assert_eq!(
+            normalize_banner_rename(&long, "Banner 1"),
+            Some("x".repeat(BANNER_NAME_MAX_CHARS))
+        );
+    }
+
+    #[test]
+    fn drop_edge_places_bar_before_or_after_target_row() {
+        assert_eq!(drop_edge_for(0, 2, 2), Some(DropEdge::After));
+        assert_eq!(drop_edge_for(2, 0, 0), Some(DropEdge::Before));
+        assert_eq!(drop_edge_for(1, 1, 1), None);
+        assert_eq!(drop_edge_for(0, 2, 1), None);
     }
 }

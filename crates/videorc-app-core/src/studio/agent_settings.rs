@@ -3,7 +3,9 @@
 //! and change, and nothing else.
 
 use serde_json::{Value, json};
-use videorc_protocol::{VideoSettings, VirtualCameraPlatformStep, VirtualCameraStatus};
+use videorc_protocol::{
+    VideoPreset, VideoSettings, VirtualCameraPlatformStep, VirtualCameraStatus,
+};
 
 use super::agent::AgentIntentOutcome;
 use super::capture_config;
@@ -58,20 +60,22 @@ fn current_platform() -> &'static str {
     }
 }
 
-fn resolution_options(vertical: bool) -> [(&'static str, u32, u32, u32); 4] {
+/// `resolutionOptionsForOrientation`: the names an agent may ask for, at the
+/// orientation of the scene on stream. The rate is `pickRecordingResolution`'s.
+fn resolution_options(vertical: bool) -> [(&'static str, u32, u32); 4] {
     if vertical {
         [
-            ("720p", 720, 1280, 6_000),
-            ("1080p", 1080, 1920, 10_000),
-            ("1440p", 1440, 2560, 18_000),
-            ("4K", 2160, 3840, 35_000),
+            ("720p", 720, 1280),
+            ("1080p", 1080, 1920),
+            ("1440p", 1440, 2560),
+            ("4K", 2160, 3840),
         ]
     } else {
         [
-            ("720p", 1280, 720, 6_000),
-            ("1080p", 1920, 1080, 10_000),
-            ("1440p", 2560, 1440, 18_000),
-            ("4K", 3840, 2160, 35_000),
+            ("720p", 1280, 720),
+            ("1080p", 1920, 1080),
+            ("1440p", 2560, 1440),
+            ("4K", 3840, 2160),
         ]
     }
 }
@@ -79,7 +83,7 @@ fn resolution_options(vertical: bool) -> [(&'static str, u32, u32, u32); 4] {
 fn resolution_label(video: &VideoSettings, vertical: bool) -> String {
     resolution_options(vertical)
         .iter()
-        .find(|(_, w, h, _)| *w == video.width && *h == video.height)
+        .find(|(_, w, h)| *w == video.width && *h == video.height)
         .map(|(label, ..)| (*label).to_string())
         .unwrap_or_else(|| format!("{}x{}", video.width, video.height))
 }
@@ -205,7 +209,10 @@ impl<B: StudioBackend> Studio<B> {
         let mut said: Vec<String> = Vec::new();
 
         // Validate everything first so a refusal changes nothing.
-        let mut video_patch: Option<(u32, u32, u32, u32)> = None;
+        // Output's size and rate, as the Output page writes them: always
+        // `preset: custom` (a preset's name no longer describes the file, and
+        // the backend refuses a start whose preset and size disagree).
+        let mut video_patch: Option<Value> = None;
         if map.contains_key("resolution") || map.contains_key("frameRate") {
             if session_active {
                 return AgentIntentOutcome::refused(copy::SESSION_LOCK_REASON);
@@ -220,7 +227,7 @@ impl<B: StudioBackend> Studio<B> {
                         "resolution must be 720p, 1080p, 1440p or 4K.",
                     );
                 };
-                let Some((_, w, h, bitrate)) = resolution_options(vertical)
+                let Some((_, w, h)) = resolution_options(vertical)
                     .into_iter()
                     .find(|(candidate, ..)| *candidate == label)
                 else {
@@ -228,9 +235,13 @@ impl<B: StudioBackend> Studio<B> {
                         "resolution must be 720p, 1080p, 1440p or 4K.",
                     );
                 };
+                let picked = capture_config::pick_recording_resolution(&video, w, h);
                 video.width = w;
                 video.height = h;
-                video.bitrate_kbps = bitrate;
+                video.bitrate_kbps = picked["bitrateKbps"]
+                    .as_u64()
+                    .and_then(|kbps| u32::try_from(kbps).ok())
+                    .unwrap_or(video.bitrate_kbps);
                 said.push(format!("Resolution {label}."));
             }
             if let Some(fps_val) = map.get("frameRate") {
@@ -258,7 +269,14 @@ impl<B: StudioBackend> Studio<B> {
                         .to_string(),
                 );
             }
-            video_patch = Some((video.width, video.height, video.fps, video.bitrate_kbps));
+            video.preset = VideoPreset::Custom;
+            video_patch = Some(json!({
+                "preset": "custom",
+                "width": video.width,
+                "height": video.height,
+                "fps": video.fps,
+                "bitrateKbps": video.bitrate_kbps,
+            }));
         }
 
         let mut separate_patch: Option<bool> = None;
@@ -398,11 +416,8 @@ impl<B: StudioBackend> Studio<B> {
         if video_patch.is_some() || separate_patch.is_some() || captions_lang_patch.is_some() {
             let _ = self
                 .update_capture_config(move |config| {
-                    if let Some((w, h, fps, bitrate)) = video_patch {
-                        config["video"]["width"] = json!(w);
-                        config["video"]["height"] = json!(h);
-                        config["video"]["fps"] = json!(fps);
-                        config["video"]["bitrateKbps"] = json!(bitrate);
+                    if let Some(video) = video_patch {
+                        capture_config::set_path(config, &["video"], Some(video));
                     }
                     if let Some(on) = separate_patch {
                         if !config["separateSourceRecordings"].is_object() {

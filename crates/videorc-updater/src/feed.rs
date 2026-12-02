@@ -369,6 +369,48 @@ releaseDate: '2026-11-13T22:09:54.560Z'
         assert_eq!(info.files[1].size, 214_151_632);
     }
 
+    /// What `scripts/make-gpui-update-feed.mjs` writes for a macOS and a Windows
+    /// release (`scripts/lib/gpui-update-feed.mjs`), as checked-in goldens. The
+    /// generator's own test holds its output against these same files, and this
+    /// parses them with the updater's reader: the feed the release script makes
+    /// is a feed the app reads, and its digest and size check the bytes.
+    #[test]
+    fn reads_what_the_release_generator_writes() {
+        const MACOS: &str =
+            include_str!("../../../protocol-fixtures/gpui-update-feed/latest-mac.yml");
+        const WINDOWS: &str =
+            include_str!("../../../protocol-fixtures/gpui-update-feed/latest.yml");
+        for (feed, name, bytes) in [
+            (
+                MACOS,
+                "Videorc-9.9.9-mac-arm64.zip",
+                &b"gpui golden zip"[..],
+            ),
+            (
+                WINDOWS,
+                "Videorc-9.9.9-win-x64.exe",
+                &b"gpui golden installer"[..],
+            ),
+        ] {
+            let info = parse_update_info(feed).expect("the generator's feed parses");
+            assert_eq!(info.version, version("9.9.9"));
+            assert_eq!(info.path, name);
+            assert_eq!(info.files.len(), 1);
+            let package = info.package();
+            assert_eq!(package.url, name);
+            assert_eq!(package.size, bytes.len() as u64);
+            assert_eq!(package.sha512, sha512_base64(bytes));
+            assert_eq!(verify_download(bytes, package).unwrap(), Ok(()));
+            // One changed byte (the same length) is refused by the digest alone.
+            let mut changed = bytes.to_vec();
+            changed[0] ^= 0xff;
+            assert_eq!(
+                verify_download(&changed[..], package).unwrap(),
+                Err(IntegrityFailure::Sha512)
+            );
+        }
+    }
+
     #[test]
     fn reads_the_windows_feed() {
         let info = parse_update_info(WINDOWS_FEED).unwrap();
@@ -544,6 +586,32 @@ releaseDate: '2026-11-13T22:09:54.560Z'
             sha512: sha512.to_string(),
             size,
         }
+    }
+
+    /// What `scripts/lib/fake-update-feed.mjs` writes for a one-file release
+    /// (RELEASE_NOTES_FREE_GOLDEN_FROM_FAKE_FEED). The rehearsals' feed must be
+    /// a feed this parser accepts, with a digest and size that check the bytes;
+    /// the script's test holds every line of it against this file.
+    #[test]
+    fn reads_what_the_rehearsal_feed_writes() {
+        const REHEARSAL_FEED: &str = "version: 9.9.9
+files:
+  - url: Videorc-9.9.9-mac-arm64.zip
+    sha512: YRehnJJMxUYu1VDkJdT/6AiwWFS2+N5JGHmPrgH3Sj5woKSd2zZDFWUE4WaUx5+GHL2mLX3joJhuS1GJwITivQ==
+    size: 12
+path: Videorc-9.9.9-mac-arm64.zip
+sha512: YRehnJJMxUYu1VDkJdT/6AiwWFS2+N5JGHmPrgH3Sj5woKSd2zZDFWUE4WaUx5+GHL2mLX3joJhuS1GJwITivQ==
+releaseDate: '2026-11-28T12:00:00.000Z'
+";
+        let info = parse_update_info(REHEARSAL_FEED).expect("the rehearsal feed parses");
+        assert_eq!(info.version, Version::new(9, 9, 9));
+        assert_eq!(info.path, "Videorc-9.9.9-mac-arm64.zip");
+        assert_eq!(info.files.len(), 1);
+        let file = &info.files[0];
+        assert_eq!(file.size, 12);
+        // The digest and size are those of the bytes the script serves.
+        assert_eq!(sha512_base64(b"golden bytes"), file.sha512);
+        assert_eq!(verify_download(&b"golden bytes"[..], file).unwrap(), Ok(()));
     }
 
     #[test]

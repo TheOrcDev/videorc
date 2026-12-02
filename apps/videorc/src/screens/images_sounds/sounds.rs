@@ -568,11 +568,13 @@ impl Render for SoundsPanel {
                     .size(16.)
                     .into_any_element()
             };
+            let label = soundboard::import_label(phase);
             let mut button = Button::new(id)
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(label)
                 .disabled(reason.is_some())
                 .child(glyph)
-                .child(soundboard::import_label(phase));
+                .child(label);
             // `DisabledReason`: why it is off, on hover.
             if let Some(reason) = reason {
                 button = button.tooltip(reason);
@@ -840,15 +842,17 @@ impl Render for SoundsPanel {
             } else {
                 icon(IconName::ArrowCounterClockwise, 16., hsla(t.foreground)).into_any_element()
             };
+            let restore_label = if self.restoring {
+                soundboard::RESTORING
+            } else {
+                soundboard::RESTORE_STARTERS
+            };
             let mut restore = Button::new("sound-restore-starters")
                 .variant(ButtonVariant::Outline)
+                .accessibility_label(restore_label)
                 .disabled(offline || self.restoring)
                 .child(glyph)
-                .child(if self.restoring {
-                    soundboard::RESTORING
-                } else {
-                    soundboard::RESTORE_STARTERS
-                })
+                .child(restore_label)
                 .on_click({
                     let entity = entity.clone();
                     move |_, _, cx| entity.update(cx, |panel, cx| panel.restore_starters(cx))

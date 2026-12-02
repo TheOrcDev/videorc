@@ -138,20 +138,22 @@ impl ExitGuard {
         }
     }
 
-    /// The main window goes (P1513, P1514). On macOS the app stays in the
-    /// Dock, as Electron's does (`window-all-closed` quits only elsewhere):
-    /// the other windows close with it, as Electron's Studio `closed`
-    /// handler closes the detached ones, and the main window hides until
-    /// the Dock brings it back ([`Self::show_main_window`]). Elsewhere it
-    /// closes, and the last window closing quits (`main.rs`).
+    /// The main window goes (P1513, P1514): Close Window (⌘W), "End
+    /// livestream, then close" ([`Self::exit_after_livestream_ended`]), and
+    /// on macOS the close button. On every platform the other windows close
+    /// with it, as Electron's Studio `closed` handler closes the detached
+    /// ones (#978). On macOS the app stays in the Dock, as Electron's does
+    /// (`window-all-closed` quits only elsewhere): the main window hides
+    /// until the Dock brings it back ([`Self::show_main_window`]). Elsewhere
+    /// it closes too, and the last window closing quits (`main.rs`); without
+    /// the others going first, an open Stream Manager or Notes kept the app
+    /// running with no Studio (review I19).
     fn close_main(main: AnyWindowHandle, cx: &mut App) {
+        Self::close_others(main, cx);
         #[cfg(target_os = "macos")]
-        {
-            Self::close_others(main, cx);
-            let _ = main.update(cx, |_, window, _| {
-                crate::platform::macos::hide_window(window)
-            });
-        }
+        let _ = main.update(cx, |_, window, _| {
+            crate::platform::macos::hide_window(window)
+        });
         #[cfg(not(target_os = "macos"))]
         let _ = main.update(cx, |_, window, _| window.remove_window());
     }
@@ -169,15 +171,45 @@ impl ExitGuard {
     }
 
     /// The Dock's click with no window showing (Electron's `activate`,
-    /// P1513): the main window comes back where it was.
+    /// P1513): the main window comes back where it was, deminiaturized if
+    /// minimized in the Dock.
     pub fn show_main_window(cx: &mut App) {
         let main = cx
             .has_global::<Self>()
             .then(|| cx.global::<Self>().main_window)
             .flatten();
         if let Some(main) = main {
-            let _ = main.update(cx, |_, window, _| window.activate_window());
+            let _ = main.update(cx, |_, window, _| {
+                let _ = crate::platform::current().show_window(window, true);
+            });
             cx.activate(true);
+        }
+    }
+
+    /// Debug-only smoke seam: overrides livestream on-air status in
+    /// `LiveExitGuard` so Close/Quit-while-live (`P1496`, `P1515`) can be
+    /// exercised without going live on any real platform.
+    #[cfg(debug_assertions)]
+    pub fn smoke_set_livestream_on_air(on_air: bool, cx: &mut App) {
+        if let Some(this) = cx.try_global::<Self>() {
+            let mut guard = this.lock();
+            if on_air {
+                guard.observe_recording_status(&videorc_protocol::RecordingStatus {
+                    state: videorc_protocol::RecordingState::Recording,
+                    session_id: Some("smoke-live-session".to_string()),
+                    output_path: None,
+                    stream_url: Some("rtmp://smoke.invalid/live".to_string()),
+                    started_at: Some("2026-11-30T00:00:00Z".to_string()),
+                    audio_tracks: Vec::new(),
+                    pipeline: None,
+                    duration_ms: Some(5_000),
+                    message: None,
+                    replay_only: false,
+                    accepts_live_scene_edits: Some(true),
+                });
+            } else {
+                guard.transport_lost();
+            }
         }
     }
 
@@ -193,7 +225,12 @@ impl ExitGuard {
     pub fn exit_after_livestream_ended(kind: AppExitKind, cx: &mut App) {
         let main = cx.has_global::<Self>().then(|| {
             let this = cx.global_mut::<Self>();
-            this.lock().allow(kind);
+            // On macOS, Close hides the main window directly via `orderOut:`
+            // without firing `on_window_should_close`, so setting `allow(Close)`
+            // would leak and skip the live guard on the next close attempt.
+            if kind == AppExitKind::Quit || !cfg!(target_os = "macos") {
+                this.lock().allow(kind);
+            }
             this.main_window
         });
         match kind {
@@ -221,15 +258,17 @@ impl ExitGuard {
             let this = cx.global::<Self>();
             (this.answerer.clone(), this.main_window)
         };
-        let main_open = main.is_some_and(|main| main.update(cx, |_, _, _| ()).is_ok());
+        // `cx.windows()` still contains `main` while `main` is temporarily
+        // taken out during `on_window_should_close` or action dispatch, where
+        // `main.update(...)` would return Err and wrongly skip the live guard.
+        let main_open = main.is_some_and(|main| cx.windows().contains(&main));
         let can_answer = answerer.is_some() && main_open;
         if !cx.global::<Self>().lock().should_ask(kind, can_answer) {
             return true;
         }
-        if let Some(main) = main {
-            let _ = main.update(cx, |_, window, _| window.activate_window());
-        }
-        cx.activate(true);
+        cx.defer(|cx| {
+            Self::show_main_window(cx);
+        });
         if let Some(answerer) = answerer {
             answerer(kind, cx);
         }

@@ -331,6 +331,7 @@ mod tests {
             token: "11111111-1111-4111-8111-111111111111".to_string(),
             admin_token: "22222222-2222-4222-8222-222222222222".to_string(),
             pid: 10,
+            start: Some(7),
             parent_pid: Some(9),
             managed_asset_roots: None,
         };

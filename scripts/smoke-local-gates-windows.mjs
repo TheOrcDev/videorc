@@ -18,6 +18,12 @@ import {
   windowsLocalGateStepCandidateExecutable,
   windowsLocalGateOutputDir
 } from './lib/windows-local-gates.mjs'
+import { gpuiAppBinaryPath, smokeAppIsGpui } from './lib/app-launcher.mjs'
+import {
+  gpuiRunVerdict,
+  gpuiStepDecision,
+  gpuiWindowsGateSteps
+} from './lib/gpui-windows-launch.mjs'
 import { packagedAppPayloadIdentity } from './lib/performance-contract.mjs'
 import { readWindowsPowerSource } from './lib/windows-power-source.mjs'
 import { sha256File } from './lib/windows-alpha-release.mjs'
@@ -27,6 +33,10 @@ const dryRun = process.argv.includes('--dry-run') || process.argv.includes('--pr
 const startedAt = new Date()
 const installedCandidateExecutable = process.env.VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE?.trim()
 const requireInstalledCandidate = process.env.VIDEORC_WINDOWS_ACCEPTANCE_REQUIRE_INSTALLED === '1'
+// VIDEORC_APP=gpui (plan 260 WC-4.1): the same gates against the GPUI app. It is
+// a rehearsal lane, never an acceptance run: the installed-candidate variables
+// belong to the Electron release acceptance and are refused beside it.
+const gpuiMode = smokeAppIsGpui(process.env)
 const host = evaluateWindowsLocalGateHost({
   release: release(),
   // Same dev/lab escape hatch as the app's startup floor: lets Windows 10
@@ -38,6 +48,12 @@ const host = evaluateWindowsLocalGateHost({
 })
 let candidateIdentity = null
 let candidateBinding = null
+if (gpuiMode && (requireInstalledCandidate || installedCandidateExecutable)) {
+  host.ok = false
+  host.failures.push(
+    'VIDEORC_APP=gpui runs the GPUI rehearsal gates; the installed-candidate acceptance variables (VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE, VIDEORC_WINDOWS_ACCEPTANCE_REQUIRE_INSTALLED) are Electron release acceptance and cannot be combined with it'
+  )
+}
 if (requireInstalledCandidate && !installedCandidateExecutable) {
   host.ok = false
   host.failures.push(
@@ -69,12 +85,30 @@ if (requireInstalledCandidate && installedCandidateExecutable) {
     )
   }
 }
-const steps = buildWindowsLocalGateSteps({
-  repoRoot,
-  packagedAppExecutable: installedCandidateExecutable,
-  useExistingCandidate: requireInstalledCandidate,
-  acceptanceDir: process.env.VIDEORC_WINDOWS_ACCEPTANCE_DIR
-})
+const gpuiProfile = process.env.VIDEORC_DEV_BACKEND_PROFILE === 'release' ? 'release' : 'debug'
+const gpuiBinary = gpuiAppBinaryPath({ env: process.env })
+const steps = gpuiMode
+  ? gpuiWindowsGateSteps({
+      steps: buildWindowsLocalGateSteps({
+        repoRoot,
+        packagedAppExecutable: gpuiBinary,
+        useExistingCandidate: true,
+        // Evidence stays in the untracked output/ folder, never under docs/acceptance.
+        acceptanceDir:
+          process.env.VIDEORC_WINDOWS_ACCEPTANCE_DIR ?? 'output/windows-gpui-local-gates'
+      }),
+      binary: gpuiBinary,
+      profile: gpuiProfile,
+      platform: process.platform,
+      ffmpegDir:
+        process.env.VIDEORC_GPUI_FFMPEG_DIR ?? resolve(repoRoot, 'vendor/ffmpeg/windows-x64')
+    })
+  : buildWindowsLocalGateSteps({
+      repoRoot,
+      packagedAppExecutable: installedCandidateExecutable,
+      useExistingCandidate: requireInstalledCandidate,
+      acceptanceDir: process.env.VIDEORC_WINDOWS_ACCEPTANCE_DIR
+    })
 const outputDir = windowsLocalGateOutputDir(steps)
 const manifest = createWindowsLocalGateManifest({
   host,
@@ -87,9 +121,21 @@ const manifest = createWindowsLocalGateManifest({
   release: release(),
   startedAt
 })
+if (gpuiMode) {
+  // Not an acceptance record: a different kind, so nothing that reads
+  // acceptance manifests can take it for one.
+  manifest.kind = 'windows-local-gates-gpui'
+  manifest.app = 'gpui'
+  for (const [index, step] of steps.entries()) {
+    if (step.skip) manifest.steps[index].skipReason = step.skip
+  }
+}
 const childEnvironment = sanitizeWindowsLocalGateChildEnvironment(process.env)
 
 console.log(formatWindowsLocalGatePlan({ host, steps }))
+for (const [index, step] of steps.entries()) {
+  if (step.skip) console.log(`[skip] ${index + 1}. ${step.label}: ${step.skip}`)
+}
 
 if (dryRun) {
   process.exit(0)
@@ -107,15 +153,24 @@ if (!host.ok) {
 }
 
 let blockedStep = null
+let stoppedAt = null
 for (const [index, step] of steps.entries()) {
   const manifestStep = manifest.steps[index]
   const stepStartedAt = Date.now()
+  const decision = gpuiMode ? gpuiStepDecision(step, stoppedAt) : { action: 'run' }
+  if (decision.action === 'skip') {
+    manifestStep.status = 'skipped'
+    manifestStep.skipReason = decision.reason
+    console.log(`\n[windows-local-gates] ${step.label}: skipped (${decision.reason})`)
+    await writeManifest()
+    continue
+  }
   manifestStep.status = 'running'
   manifestStep.startedAt = new Date(stepStartedAt).toISOString()
   await writeManifest()
 
   try {
-    await bindCandidateStep(step, manifestStep)
+    if (!gpuiMode) await bindCandidateStep(step, manifestStep)
     manifestStep.status = await runStep(step)
     if (manifestStep.status === 'blocked') {
       blockedStep = step
@@ -129,7 +184,11 @@ for (const [index, step] of steps.entries()) {
     }
     manifest.status = 'failed'
     manifest.finishedAt = new Date().toISOString()
-    throw error
+    // The GPUI lane reports every smoke: a failed smoke is recorded and the run
+    // goes on, except a failed build or launch check, which makes the rest moot.
+    if (!gpuiMode) throw error
+    console.error(`[windows-local-gates] ${step.label}: FAILED (${error?.message ?? error})`)
+    if (step.stopOnFail) stoppedAt = step
   } finally {
     manifestStep.finishedAt = new Date().toISOString()
     manifestStep.durationMs = Date.now() - stepStartedAt
@@ -138,6 +197,21 @@ for (const [index, step] of steps.entries()) {
   if (blockedStep) break
 }
 
+if (gpuiMode) {
+  const verdict = gpuiRunVerdict(manifest.steps)
+  console.log('\n[windows-local-gates] GPUI app, per smoke:')
+  for (const line of verdict.lines) console.log(`  ${line}`)
+  console.log(
+    `[windows-local-gates] GPUI: ${verdict.passed} passed, ${verdict.failed} failed, ${verdict.blocked} blocked, ${verdict.skipped} skipped`
+  )
+  if (verdict.status === 'failed') {
+    manifest.status = 'failed'
+    manifest.finishedAt = new Date().toISOString()
+    await writeManifest()
+    console.error('windows-local-gates (gpui): FAIL')
+    process.exit(1)
+  }
+}
 if (blockedStep) {
   manifest.finishedAt = new Date().toISOString()
   await writeManifest()
@@ -164,7 +238,7 @@ if (blockedStep) {
     }
   }
   await writeManifest()
-  console.log('windows-local-gates: PASS')
+  console.log(gpuiMode ? 'windows-local-gates (gpui): PASS' : 'windows-local-gates: PASS')
 }
 
 function runStep(step) {

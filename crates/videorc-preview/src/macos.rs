@@ -37,7 +37,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use videorc_gpu_import::{ImportedMetalTexture, import_iosurface_metal};
 
 use crate::LayerRect;
-use crate::stats::{ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp};
+use crate::stats::{
+    ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp,
+};
 
 /// The addon keeps three imported textures: one per slot of the backend's
 /// ring.
@@ -377,6 +379,8 @@ pub struct PresentReport {
     pub started_at: Instant,
     pub import: ImportOutcome,
     pub import_time: Duration,
+    /// The import cache's counters after this frame.
+    pub counters: ImportCounters,
     pub layers: Vec<LayerPresent>,
     /// Every layer's command buffer completed (`waitUntilCompleted`).
     pub gpu_done_at: Instant,
@@ -591,6 +595,7 @@ struct Worker {
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     layers: Vec<AttachedLayer>,
     cache: Vec<ImportedMetalTexture>,
+    counters: ImportCounters,
     stamps: Arc<Mutex<Vec<PresentedStamp>>>,
     anchor: ClockAnchor,
 }
@@ -634,6 +639,7 @@ impl Worker {
             sampler,
             layers: Vec::new(),
             cache: Vec::new(),
+            counters: ImportCounters::new(IMPORT_CACHE_SIZE),
             stamps,
             anchor,
         })
@@ -687,22 +693,31 @@ impl Worker {
                 && texture.width == width
                 && texture.height == height
         }) {
+            self.counters.record_hit();
             return Ok((index, ImportOutcome::Cached));
         }
-        let imported = import_iosurface_metal(
+        let imported = match import_iosurface_metal(
             &self.device,
             iosurface_id,
             width,
             height,
             wgpu::TextureFormat::Bgra8Unorm,
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            Ok(imported) => imported,
+            Err(error) => {
+                self.counters.record_failure();
+                return Err(error.to_string());
+            }
+        };
+        let before = self.cache.len();
         self.cache
             .retain(|texture| texture.width == width && texture.height == height);
         if self.cache.len() >= IMPORT_CACHE_SIZE {
             self.cache.remove(0);
         }
+        let dropped = before - self.cache.len();
         self.cache.push(imported);
+        self.counters.record_import(dropped, self.cache.len());
         Ok((self.cache.len() - 1, ImportOutcome::Imported))
     }
 
@@ -717,6 +732,7 @@ impl Worker {
                         started_at,
                         import: ImportOutcome::Failed(error),
                         import_time: started_at.elapsed(),
+                        counters: self.counters,
                         layers: Vec::new(),
                         gpu_done_at: Instant::now(),
                     };
@@ -792,6 +808,7 @@ impl Worker {
             started_at,
             import,
             import_time,
+            counters: self.counters,
             layers,
             gpu_done_at: Instant::now(),
         }

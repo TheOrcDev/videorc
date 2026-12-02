@@ -239,6 +239,25 @@ pub struct IconSource {
     pub size: u32,
 }
 
+/// The file name of the logo a package ships under `resources/`
+/// (`videorc-logo.png`, electron-builder's `extraResources` name).
+pub const ICON_RESOURCE_NAME: &str = "videorc-logo.png";
+
+/// A PNG's side in pixels, when it is a square one: the IHDR chunk's width and
+/// height, from the file's first 24 bytes. `None` for anything that is not a
+/// PNG, a truncated header, or a picture that is not square (the icon theme
+/// names its folder by one number, so a non-square file would sit in the wrong
+/// one).
+pub fn png_square_size(header: &[u8]) -> Option<u32> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if header.len() < 24 || header[..8] != SIGNATURE || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    (width > 0 && width == height).then_some(width)
+}
+
 /// Registers the AppImage for `videorc://` links: writes the entry when it is
 /// missing or stale (never one Videorc did not write), installs the icon when
 /// none is there, re-asserts the handler with `xdg-mime` every launch (so a
@@ -501,6 +520,22 @@ mod tests {
             decide_desktop_entry(Some(&action), &desired),
             EntryDecision::Keep(KeepReason::Unmanaged)
         );
+    }
+
+    #[test]
+    fn a_png_header_names_its_square_size() {
+        let mut header = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        header.extend_from_slice(b"IHDR");
+        header.extend_from_slice(&256_u32.to_be_bytes());
+        header.extend_from_slice(&256_u32.to_be_bytes());
+        assert_eq!(png_square_size(&header), Some(256));
+        // Not square, truncated, not a PNG, empty.
+        let mut wide = header.clone();
+        wide[20..24].copy_from_slice(&128_u32.to_be_bytes());
+        assert_eq!(png_square_size(&wide), None);
+        assert_eq!(png_square_size(&header[..20]), None);
+        assert_eq!(png_square_size(b"GIF89a not a png at all.."), None);
+        assert_eq!(png_square_size(&[]), None);
     }
 
     #[test]

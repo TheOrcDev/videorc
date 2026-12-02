@@ -118,6 +118,9 @@ pub enum NoticeAction {
     /// S3.1g: a page of the main window (`openWorkspaceTab`), offered only
     /// while the page is in this build.
     OpenPage(crate::nav::PageId),
+    /// A Settings tab (`openSettingsTab`): Open Permissions on "System audio
+    /// needs Screen Recording access" (P1530).
+    OpenSettings(crate::settings_page::SettingsTab),
     /// S3.1g: Undo on "Chat hidden in Studio": Chat in Studio back on.
     ShowStudioChat,
     /// S3.1c: Use it on "{device} is back": the source a stand-in held for,

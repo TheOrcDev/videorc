@@ -313,10 +313,10 @@ pub enum FeedCommand {
     /// S2.3c: the texture route's sink (`None` turns the route off and drops
     /// its imports).
     TextureSink(Option<TextureSink>),
-    /// Plan 220 S4.2c: the Linux presenter the CPU ring's frames go to
-    /// (`None` while the surface route is off or its child is detached).
-    #[cfg(target_os = "linux")]
-    CpuPresenter(Option<crate::linux::PresenterClient>),
+    /// Plan 220 S4.2c: the presenter the CPU ring's frames go to (Linux's
+    /// child surface; plan 260 B1: Windows' GPUI image); `None` while the
+    /// surface route is off or its child is detached.
+    CpuPresenter(Option<crate::CpuPresenterClient>),
     /// Plan 220 S4.2c: why the surface route is not the one showing (the
     /// status names the texture route as the fallback with this reason);
     /// `None` clears it.
@@ -358,6 +358,9 @@ pub enum FeedCommand {
 /// What the contracts' watchdog and the UI read each tick.
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
+    /// The presenter's IOSurface import cache, as of its latest report (None
+    /// until the presenter has answered, and always on the CPU route).
+    pub import_counters: Option<crate::stats::ImportCounters>,
     /// Both sockets are open.
     pub connected: bool,
     /// A sink is attached: the layer's presenter, the texture route's sink,
@@ -784,9 +787,15 @@ impl Telemetry {
             native_preview_main_scene_mismatch_age_ms: None,
             native_preview_main_last_skipped_scene_revision: None,
             native_preview_main_last_skipped_frame_scene_revision: None,
-            native_preview_iosurface_import_live_count: None,
-            native_preview_iosurface_import_peak_count: None,
-            native_preview_iosurface_import_ceiling: Some(3),
+            native_preview_iosurface_import_live_count: self
+                .import_counters
+                .map(|counters| counters.live_count),
+            native_preview_iosurface_import_peak_count: self
+                .import_counters
+                .map(|counters| counters.peak_count),
+            native_preview_iosurface_import_ceiling: Some(
+                self.import_counters.map_or(3, |counters| counters.ceiling),
+            ),
             message,
             frame_polling_suppressed: false,
             source_pixels_present: self.presented > 0,
@@ -890,9 +899,8 @@ struct Carried {
     parked: bool,
     #[cfg(target_os = "macos")]
     presenter: Option<PresenterClient>,
-    /// S4.2c: the Linux presenter the CPU frames go to.
-    #[cfg(target_os = "linux")]
-    cpu_presenter: Option<crate::linux::PresenterClient>,
+    /// S4.2c, B1: the presenter the CPU frames go to (Linux, Windows).
+    cpu_presenter: Option<crate::CpuPresenterClient>,
     /// S2.3c: the texture route's sink and its per-ring-slot imports.
     texture: Option<TextureSink>,
     #[cfg(target_os = "macos")]
@@ -922,7 +930,6 @@ async fn run(
         parked: false,
         #[cfg(target_os = "macos")]
         presenter,
-        #[cfg(target_os = "linux")]
         cpu_presenter: None,
         texture: None,
         #[cfg(target_os = "macos")]
@@ -1010,16 +1017,16 @@ impl Carried {
         self.cpu_presenter.is_some()
     }
 
+    /// B1: Windows' presenter is the GPUI image's mailbox.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn has_presenter(&self) -> bool {
-        false
+        self.cpu_presenter.is_some()
     }
 
     /// S4.1d, S4.2c: the sinks the CPU ring's reader feeds.
     fn cpu_sinks(&self) -> CpuSinks {
         CpuSinks {
             texture: self.texture.clone(),
-            #[cfg(target_os = "linux")]
             presenter: self.cpu_presenter.clone(),
         }
     }
@@ -1121,7 +1128,6 @@ impl Carried {
                 self.texture = sink;
                 self.note_sinks(telemetry);
             }
-            #[cfg(target_os = "linux")]
             FeedCommand::CpuPresenter(presenter) => {
                 self.cpu_presenter = presenter;
                 self.note_sinks(telemetry);
@@ -2108,7 +2114,6 @@ async fn session_body(
                     carried.idle_command(FeedCommand::TextureSink(sink), telemetry);
                     sync_cpu_sinks(cpu, carried, config, telemetry, lease, surface_up).await;
                 }
-                #[cfg(target_os = "linux")]
                 Some(FeedCommand::CpuPresenter(presenter)) => {
                     carried.idle_command(FeedCommand::CpuPresenter(presenter), telemetry);
                     sync_cpu_sinks(cpu, carried, config, telemetry, lease, surface_up).await;
@@ -2577,6 +2582,9 @@ fn layer_outcome(
             }
         }
         Some(Ok(report)) => {
+            if let Ok(mut t) = telemetry.lock() {
+                t.import_counters = Some(report.counters);
+            }
             if let ImportOutcome::Failed(reason) = &report.import {
                 if let Ok(mut t) = telemetry.lock() {
                     t.dropped += 1;
@@ -2724,6 +2732,24 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    #[test]
+    fn present_params_carry_the_presenters_import_counters() {
+        let mut t = Telemetry::default();
+        let none = t.present_params();
+        assert_eq!(none.native_preview_iosurface_import_live_count, None);
+        assert_eq!(none.native_preview_iosurface_import_ceiling, Some(3));
+        let mut counters = crate::stats::ImportCounters::new(3);
+        counters.record_import(0, 1);
+        counters.record_import(0, 2);
+        counters.record_import(0, 3);
+        counters.record_import(1, 3);
+        t.import_counters = Some(counters);
+        let params = t.present_params();
+        assert_eq!(params.native_preview_iosurface_import_live_count, Some(3));
+        assert_eq!(params.native_preview_iosurface_import_peak_count, Some(3));
+        assert_eq!(params.native_preview_iosurface_import_ceiling, Some(3));
     }
 
     #[test]

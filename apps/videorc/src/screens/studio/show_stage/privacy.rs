@@ -139,8 +139,14 @@ impl ShowStage {
     /// `ScreenHiddenChip`: a warn badge with EyeSlash while the hide holds.
     pub(super) fn privacy_chip(view: &ScreenPrivacyView, t: &Theme) -> Option<AnyElement> {
         view.chip.clone().map(|chip| {
+            let accessible = match &view.chip_detail {
+                Some(detail) => format!("{chip}. {detail}"),
+                None => chip.clone(),
+            };
             div()
                 .id("show-stage-screen-hidden")
+                .role(gpui::Role::Status)
+                .aria_label(accessible)
                 .child(Badge::new(chip).variant(BadgeVariant::Warning).icon(icon(
                     IconName::EyeSlash,
                     14.,

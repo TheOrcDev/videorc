@@ -115,6 +115,18 @@ fn main() -> Result<()> {
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
     platform::linux::x11_scale::apply();
+    // Windows: set Electron's AppUserModelID and strip any operator pilot
+    // bearer from the process env before spawning the backend or any helper.
+    #[cfg(target_os = "windows")]
+    {
+        // P1522: below Windows 11, Electron's error dialog, then quit, before
+        // any thread, window or backend.
+        if platform::windows::enforce_windows_floor() {
+            return Ok(());
+        }
+        platform::windows::set_app_user_model_id(APP_ID);
+        app::update_feed::capture_startup_env();
+    }
     // A launch as the update helper (plan 260 S5.2) installs the update the
     // app left ready once the app is gone, and does nothing else.
     #[cfg(target_os = "macos")]
@@ -181,7 +193,7 @@ fn main() -> Result<()> {
             None
         }
     };
-    let (handoff_tx, handoff_rx) = mpsc::channel::<Vec<String>>();
+    let (handoff_tx, mut handoff_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     if let Some(primary) = instance.as_mut()
         && let Err(error) = primary.serve(move |links| {
             let _ = handoff_tx.send(links);
@@ -198,6 +210,33 @@ fn main() -> Result<()> {
         )),
         !args.quiet,
     );
+    // Plan 260 S4.M2: record unexpected app panics to `userData/app-crashes.json`
+    // and surface the newest unnotified crash behind the bell on the next launch.
+    // Installed after single-instance primary acquisition so secondary handoffs
+    // never consume the primary instance's crash notice.
+    videorc_app_core::app_crash_log::install_panic_hook(
+        paths.app_crash_log_file(),
+        APP_VERSION.to_string(),
+    );
+    #[cfg(debug_assertions)]
+    if !smoke::shell::packaged()
+        && std::env::var_os("VIDEORC_TEST_FORCE_PANIC").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        panic!("forced app crash via VIDEORC_TEST_FORCE_PANIC");
+    }
+    let previous_app_crash =
+        videorc_app_core::app_crash_log::take_unnotified_app_crash(&paths.app_crash_log_file());
+    if let Some(crash) = &previous_app_crash {
+        logger.log(
+            Level::Warn,
+            &format!(
+                "[videorc-app] previous app crash recorded at {}: {}",
+                crash.at,
+                videorc_app_core::app_crash_log::describe_app_crash_record(crash)
+            ),
+        );
+    }
     eprintln!(
         "[videorc-app] pid {} · data {} ({}) · log {}",
         std::process::id(),
@@ -245,7 +284,7 @@ fn main() -> Result<()> {
         BackendLaunch::binary(backend, &root, paths.user_data_dir.clone())
     };
     launch.isolation = paths.isolation;
-    launch.app_version = Some(APP_VERSION.to_string());
+    launch.app_version = Some(app::update_feed::running_version());
     // Electron's `extraResources` (preset pictures and live posters, pet
     // packs, starter sounds): this checkout's in a dev build, the package's
     // resources once there is one. The backend gets the managed roots
@@ -358,7 +397,7 @@ fn main() -> Result<()> {
         StudioConfig {
             logger: logger.clone(),
             settings_journal: Some(paths.ui_settings_journal_file()),
-            app_version: Some(APP_VERSION.to_string()),
+            app_version: Some(app::update_feed::running_version()),
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.
             withhold_device_defaults: smoke_run,
@@ -420,6 +459,27 @@ fn main() -> Result<()> {
     // ("Waiting for the screen preview to start."), as in Electron with
     // VIDEORC_DISABLE_AUTO_PREVIEW=1.
     studio.set_clips_auto_preview(false);
+    // Keep the Clips ring's start gates in step with `StartGates::of_snapshot`
+    // (entitlements + destination readiness) whenever Studio snapshots change.
+    {
+        let initial_gates =
+            videorc_app_core::studio::inspector::StartGates::of_snapshot(&studio.snapshot());
+        studio.set_clips_start_gates(initial_gates.clone());
+        let clips_studio = studio.clone();
+        let mut snapshots = studio.watch();
+        runtime.handle().spawn(async move {
+            let mut last = initial_gates;
+            while snapshots.changed().await.is_ok() {
+                let next = videorc_app_core::studio::inspector::StartGates::of_snapshot(
+                    &snapshots.borrow_and_update(),
+                );
+                if next != last {
+                    last = next.clone();
+                    clips_studio.set_clips_start_gates(next);
+                }
+            }
+        });
+    }
     // The bundled pictures, registered with the backend at every READY.
     app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
     // Videorc Camera's extension: activated when the backend's switch is on.
@@ -429,7 +489,13 @@ fn main() -> Result<()> {
         client.subscribe(),
         logger.clone(),
     );
+    let smoke_camera = camera_controller.clone();
     let deep_links: links::Links = Arc::new(DeepLinks::new(client.clone(), logger.clone()));
+    // An AppImage installs no desktop entry: this launch writes the user's
+    // (`videorc.desktop`, `x-scheme-handler/videorc`) so a browser's
+    // `videorc://` links reach the app. Only a packaged AppImage run does.
+    #[cfg(target_os = "linux")]
+    platform::linux::desktop::register_in_background(logger.clone());
     // S1.6f (L4): the Videorc account. `videorc://account/callback` goes to
     // the sign-in this app started; any other is refused by name.
     let accounts = app::accounts::start(
@@ -439,12 +505,13 @@ fn main() -> Result<()> {
         studio.clone(),
     );
     deep_links.set_account_sink(accounts.clone());
-    // The updater (plan 260 S5.2): the GPUI app's own feed on macOS, the
-    // changelog notice on Linux; a dev run doesn't update itself.
+    // The updater (plan 260 S5.2, WC-4.2): the GPUI app's own feed on macOS
+    // and Windows, the changelog notice on Linux; a dev run doesn't update itself.
     let updater = app::updater::start(
         runtime.handle(),
         &paths.user_data_dir,
         supervisor.restarter(),
+        supervisor.state(),
         smoke::shell::packaged(),
         &logger,
     );
@@ -463,10 +530,31 @@ fn main() -> Result<()> {
     drop(runtime.spawn_blocking(move || {
         videorc_app_core::desktop::agent_bridge::refresh_copy(&refresh_bridge)
     }));
+    // P1519, P1520: subscribe to link effects before receiving CLI links so
+    // a cold-launch link never drops its effect with zero subscribers.
+    let mut link_effects = deep_links.effects();
     links::receive(&deep_links, &args.links, LinkSource::CommandLine);
 
     let backend_state = supervisor.state();
     let connection_state = client.state();
+    // P1517: resume any waiting OAuth/deep-link completions once the backend connects.
+    {
+        let mut resume_conn = client.state();
+        let resume_links = deep_links.clone();
+        runtime.spawn(async move {
+            loop {
+                if resume_conn.changed().await.is_err() {
+                    break;
+                }
+                if matches!(
+                    *resume_conn.borrow_and_update(),
+                    videorc_app_core::ConnectionState::Connected { .. }
+                ) {
+                    resume_links.resume_waiting();
+                }
+            }
+        });
+    }
     // The preview (plan 260 S2.3a, L1): started in the main window, stopped
     // before the backend at quit.
     let preview_runtime = runtime.handle().clone();
@@ -486,7 +574,6 @@ fn main() -> Result<()> {
     // The main window's frame, saved in the data directory.
     let stream_manager_frame = StreamManagerFrame::new(&paths.user_data_dir, logger.clone());
     let notes_frame = NotesFrame::new(&paths.user_data_dir, logger.clone());
-    #[cfg(target_os = "macos")]
     let preview_frame = preview::frame::PreviewFrame::new(&paths.user_data_dir, logger.clone());
     let captions_frame =
         screens::captions::reader::CaptionsFrame::new(&paths.user_data_dir, logger.clone());
@@ -509,6 +596,7 @@ fn main() -> Result<()> {
     let application = gpui_platform::application();
     // Registered before `run`, so a link that starts the app is not lost.
     let apple_links = deep_links.clone();
+    let smoke_links = deep_links.clone();
     application.on_open_urls(move |urls| {
         links::receive(&apple_links, &urls, LinkSource::AppleEvent);
     });
@@ -517,9 +605,22 @@ fn main() -> Result<()> {
     // (macOS keeps the app running when it closes, `app::exit`).
     application.on_reopen(ExitGuard::show_main_window);
     application.run(move |cx: &mut App| {
+        // GPUI needs the identity as well as the process AUMID to create its
+        // WinRT toast notifier and deliver clicks to the notices hub.
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity(APP_ID, "Videorc");
+        cx.set_global(app::links::LinksGlobal(smoke_links.clone()));
+        cx.set_global(app::camera::CameraGlobal(smoke_camera.clone()));
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);
+        // Tab and Shift-Tab move the focus in every window (#2649).
+        app::tab_focus::init(cx);
+        // Tab accepts the selected Stream Manager chat completion when open (#2725).
+        screens::stream_manager::chat::init_composer_keys(cx);
+        // P1510: macOS's spelling for every text field's right-click menu.
+        #[cfg(target_os = "macos")]
+        videorc_kit::input::text_menu::set_spelling(Rc::new(platform::macos::spelling::MacSpelling), cx);
         // Classic scroll bars take a gutter, as the native ones do in
         // Electron; overlay ones (the default) don't.
         #[cfg(target_os = "macos")]
@@ -569,6 +670,7 @@ fn main() -> Result<()> {
                 studio.clone(),
                 core_handle.clone(),
                 backend_state.clone(),
+                previous_app_crash.clone(),
                 cx,
             )
         });
@@ -602,6 +704,11 @@ fn main() -> Result<()> {
             hotkey_logger,
         );
         global_keys.apply(&GlobalShortcutsConfig::default(), hotkeys::node_platform());
+        // P1536: the registration's problems go behind the bell.
+        if let Some(registration) = global_keys.take_notices() {
+            notices.update(cx, |hub, cx| hub.attach_shortcuts(registration, cx));
+        }
+        cx.set_global(hotkeys::HotkeysGlobal(global_keys.clone()));
         let quit_keys = global_keys.clone();
 
         // The backend stops with the shutdown handshake before the app goes.
@@ -616,12 +723,15 @@ fn main() -> Result<()> {
             });
             quit_keys.release_all();
             sleep::release(&quit_guard);
-            stop_backend(&quit_supervisor, &runtime_handle);
+            let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
             quit_instance.borrow_mut().take();
             quit_permissions.relaunch_if_requested();
-            // A ready update installs once the app is gone.
-            #[cfg(target_os = "macos")]
-            app::update_feed::apply_at_quit();
+            // A ready update installs once the app is gone, and never over a
+            // backend that didn't confirm its stop.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            app::update_feed::apply_at_quit(backend_stopped);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let _ = backend_stopped;
             async {}
         })
         .detach();
@@ -655,8 +765,14 @@ fn main() -> Result<()> {
                 cx,
             )
         });
-        let destinations =
-            cx.new(|cx| DestinationsPanel::new(studio.clone(), core_handle.clone(), cx));
+        let destinations = cx.new(|cx| {
+            DestinationsPanel::new(
+                studio.clone(),
+                core_handle.clone(),
+                paths.user_data_dir.clone(),
+                cx,
+            )
+        });
         let guests = cx.new(|cx| GuestsPanel::new(studio.clone(), core_handle.clone(), cx));
         // One poster cache for the Library and Clean cut (plan 260 L3),
         // before Sidekick, which observes it.
@@ -683,6 +799,7 @@ fn main() -> Result<()> {
                 studio.clone(),
                 core_handle.clone(),
                 backend_state.clone(),
+                paths.user_data_dir.clone(),
                 cx,
             )
         });
@@ -741,7 +858,6 @@ fn main() -> Result<()> {
                     window,
                     cx,
                 );
-                #[cfg(target_os = "macos")]
                 preview.update(cx, |preview, _| {
                     preview.remember_window(preview_frame.clone())
                 });
@@ -753,11 +869,35 @@ fn main() -> Result<()> {
                 {
                     let first_run = first_run.clone();
                     let go_live = go_live.clone();
-                    preview.update(cx, |preview, _| {
+                    preview.update(cx, |preview, cx| {
                         preview.set_cover_probe(move |cx| {
                             first_run.read(cx).is_open() || go_live.read(cx).is_showing()
-                        })
+                        });
+                        preview.sync_cover_probe(cx);
                     });
+                }
+                // Windows: when the preview element didn't start, nothing
+                // commits the scene or starts its captures; the follower
+                // does, and holds the captures while first-run setup shows
+                // (Electron's `refreshPreview` skips them then). A started
+                // element (B1, route (d)) does it itself.
+                #[cfg(target_os = "windows")]
+                if preview::scene_committer(preview::PreviewLife::at_start(
+                    preview.read(cx).element_started(),
+                )) == Some(preview::SceneCommitter::Follower)
+                {
+                    let (setup_tx, setup_rx) =
+                        tokio::sync::watch::channel(first_run.read(cx).is_open());
+                    cx.observe(&first_run, move |first_run, cx| {
+                        setup_tx.send_replace(first_run.read(cx).is_open());
+                    })
+                    .detach();
+                    preview::follow_scene_without_preview(
+                        &studio,
+                        &preview_runtime,
+                        preview_logger.clone(),
+                        setup_rx,
+                    );
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
                 let session = cx.new(|cx| {
@@ -1076,7 +1216,6 @@ fn main() -> Result<()> {
         // P1549: a Preview left floating floats again once the workspace
         // shows (Electron's `restorePreviewWindowOnLaunch`, held while
         // first-run setup fills the window).
-        #[cfg(target_os = "macos")]
         if let Some(preview) = preview_slot.borrow().clone() {
             if first_run.read(cx).is_open() {
                 let pending = std::cell::Cell::new(true);
@@ -1113,7 +1252,12 @@ fn main() -> Result<()> {
                 studio: Some(Arc::new(videorc_app_core::smoke::StudioSmoke::new(
                     studio.clone(),
                 ))),
-                windows: Vec::new(),
+                // `runtime-info`: the support bundle's `runtimeInfo`, crash
+                // records included.
+                windows: vec![Arc::new(smoke::runtime_info::RuntimeInfoCommand::new(
+                    paths.backend_crash_log_file(),
+                    paths.app_crash_log_file(),
+                ))],
                 shell: Rc::new(smoke::shell::ShellWindows::new(
                     main_window,
                     notices.clone(),
@@ -1127,18 +1271,28 @@ fn main() -> Result<()> {
             }
         })
         .detach();
+        // Global `cx.on_action` listeners run inside GPUI's
+        // `active_window.update(...)` during `dispatch_action_on_node`, while
+        // `main_window` is already borrowed. Deferring lets `main_window.update`
+        // run immediately after the action dispatch releases the window borrow.
         cx.on_action(move |_: &menus::ShowSettings, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(None, window, cx)
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(None, window, cx)
+                });
             });
         });
         cx.on_action(move |_: &menus::ShowShortcuts, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
-                    window,
-                    cx,
-                )
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(
+                        Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
+                        window,
+                        cx,
+                    )
+                });
             });
         });
         // About Videorc (P1494): macOS's own About panel, as Electron's
@@ -1150,12 +1304,15 @@ fn main() -> Result<()> {
                 platform::macos::show_about_panel();
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::About),
-                    window,
-                    cx,
-                )
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_settings(
+                        Some(videorc_app_core::settings_page::SettingsTab::About),
+                        window,
+                        cx,
+                    )
+                });
             });
         });
         // Window → Preview and ⌘P (P1506, P052): an open Preview closes, a
@@ -1167,30 +1324,41 @@ fn main() -> Result<()> {
             let Some(preview) = toggle_preview.borrow().clone() else {
                 return;
             };
-            let _ = main_window.update(cx, |_, window, _| window.activate_window());
-            preview.update(cx, |preview, cx| preview.toggle_open(cx));
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                preview.update(cx, |preview, cx| preview.toggle_open(cx));
+            });
         });
         cx.on_action(move |_: &menus::ShowImages, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_page(PageId::Assets, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_page(PageId::Assets, window, cx);
+                    window.activate_window();
+                });
             });
         });
         cx.on_action(move |_: &menus::ShowSounds, cx| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                shell.open_page(PageId::Sounds, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    shell.open_page(PageId::Sounds, window, cx);
+                    window.activate_window();
+                });
             });
         });
         // View → the pages and ⌘1–⌘0 (P1499–P1503, P1559): the page as its
         // sidebar row opens it, from any window; the main window comes up.
         let show_page = move |key: videorc_app_core::desktop::menu::PageKey, cx: &mut App| {
-            let _ = main_window.update(cx, |shell, window, cx| {
-                let Some(page) = PageId::from_menu_key(key, shell.guests_shown(cx)) else {
-                    return;
-                };
-                shell.open_page(page, window, cx);
-                window.activate_window();
+            cx.defer(move |cx| {
+                ExitGuard::show_main_window(cx);
+                let _ = main_window.update(cx, |shell, window, cx| {
+                    let Some(page) = PageId::from_menu_key(key, shell.guests_shown(cx)) else {
+                        return;
+                    };
+                    shell.open_page(page, window, cx);
+                    window.activate_window();
+                });
             });
         };
         {
@@ -1238,27 +1406,48 @@ fn main() -> Result<()> {
         })
         .detach();
 
+        // Electron's `showMainWindow` and `sendBuddyNavigation`: a link
+        // brings the window up, and a Sidekick link opens the Avatar page.
+        cx.spawn(async move |cx| {
+            use videorc_app_core::desktop::deep_link::LinkEffect;
+            loop {
+                let effect = match link_effects.recv().await {
+                    Ok(effect) => effect,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                cx.update(|cx| {
+                    ExitGuard::show_main_window(cx);
+                    let _ = main_window.update(cx, |shell, window, cx| match effect {
+                        LinkEffect::ShowMainWindow => window.activate_window(),
+                        LinkEffect::ShowBuddy { open_creator } => {
+                            shell.show_buddy_link(open_creator, window, cx)
+                        }
+                    });
+                    cx.activate(true);
+                });
+            }
+        })
+        .detach();
+
         // A second launch brings the window up.
         cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let mut handed = false;
-                while let Ok(handed_links) = handoff_rx.try_recv() {
+            while let Some(handed_links) = handoff_rx.recv().await {
+                eprintln!(
+                    "[videorc-app] a second launch handed over {} link(s)",
+                    handed_links.len()
+                );
+                links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
+                while let Ok(more_links) = handoff_rx.try_recv() {
                     eprintln!(
                         "[videorc-app] a second launch handed over {} link(s)",
-                        handed_links.len()
+                        more_links.len()
                     );
-                    links::receive(&handoff_links, &handed_links, LinkSource::SecondInstance);
-                    handed = true;
+                    links::receive(&handoff_links, &more_links, LinkSource::SecondInstance);
                 }
-                if handed {
-                    cx.update(|cx| {
-                        let _ = main_window.update(cx, |_, window, _| window.activate_window());
-                        cx.activate(true);
-                    });
-                }
+                cx.update(|cx| {
+                    ExitGuard::show_main_window(cx);
+                });
             }
         })
         .detach();
@@ -1277,19 +1466,27 @@ fn main() -> Result<()> {
     // Where the platform's run loop returns (not on macOS, which exits from
     // `terminate:`), stop the backend if the quit hook didn't.
     sleep::release(&sleep_guard);
-    stop_backend(&supervisor, runtime.handle());
+    let backend_stopped = stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
-    #[cfg(target_os = "macos")]
-    app::update_feed::apply_at_quit();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    app::update_feed::apply_at_quit(backend_stopped);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = backend_stopped;
     Ok(())
 }
 
 /// The shutdown handshake, once: waits up to the stop grace (and a margin)
 /// for the backend to confirm, and says if an owned process outlived it.
-fn stop_backend(supervisor: &Rc<RefCell<Option<Supervisor>>>, runtime: &tokio::runtime::Handle) {
+/// `true` when nothing of the backend is left running: it confirmed its stop
+/// with no stray process, or there was nothing to stop (a ready update may
+/// install then).
+fn stop_backend(
+    supervisor: &Rc<RefCell<Option<Supervisor>>>,
+    runtime: &tokio::runtime::Handle,
+) -> bool {
     let Some(supervisor) = supervisor.borrow_mut().take() else {
-        return;
+        return true;
     };
     let (done_tx, done_rx) = mpsc::channel();
     runtime.spawn(async move {
@@ -1298,14 +1495,19 @@ fn stop_backend(supervisor: &Rc<RefCell<Option<Supervisor>>>, runtime: &tokio::r
     match done_rx.recv_timeout(STOP_GRACE + Duration::from_secs(5)) {
         Ok(outcome) if outcome.stray_pids.is_empty() => {
             eprintln!("[videorc-app] backend stopped");
+            true
         }
         Ok(outcome) => {
             eprintln!(
                 "[videorc-app] backend stopped, but owned pid(s) {:?} are still running",
                 outcome.stray_pids
             );
+            false
         }
-        Err(_) => eprintln!("[videorc-app] the backend did not confirm its stop in time"),
+        Err(_) => {
+            eprintln!("[videorc-app] the backend did not confirm its stop in time");
+            false
+        }
     }
 }
 
@@ -1349,6 +1551,7 @@ mod backend_event_filter_tests {
             "agents.status",
             "cloud.state",
             "session.log",
+            "cohost.act.result",
         ] {
             assert!(
                 events.contains(&wanted),

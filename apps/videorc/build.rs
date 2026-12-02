@@ -9,6 +9,8 @@ use std::path::Path;
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    // Rebuild when the Windows signing publisher changes (`option_env!` in update_feed.rs).
+    println!("cargo:rerun-if-env-changed=VIDEORC_WINDOWS_PUBLISHER_NAME");
     let package = Path::new(&manifest).join("../desktop/package.json");
     println!("cargo:rerun-if-changed={}", package.display());
     let text = std::fs::read_to_string(&package).unwrap_or_else(|error| {

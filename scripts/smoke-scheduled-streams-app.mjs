@@ -189,10 +189,14 @@ try {
           `const button=[...document.querySelectorAll('button')].find(item=>item.textContent==='Schedule on YouTube'); button.click(); return true`
         ))
     assert.equal(fixture.events.size, 0)
+    // videorc-kit's Input marks its outer InputBase presentational while the
+    // inner gpui-base InputEditor uses a fixed element id, so address the
+    // TextInput node inside its enclosing schedule-title field group.
+    const gpuiTitleInput = { role: 'text-input', within: { id: 'schedule-title' } }
     await waitFor(
       () =>
         gpui
-          ? native.exists({ id: 'schedule-title-input' })
+          ? native.exists(gpuiTitleInput)
           : evaluate(`return Boolean(document.querySelector('#schedule-title'))`),
       'schedule form'
     )
@@ -200,7 +204,7 @@ try {
       ? native
           .ui()
           .type(
-            { id: 'schedule-title-input' },
+            gpuiTitleInput,
             'A detailed upcoming livestream title with a long channel name and international guests'
           )
       : evaluate(
@@ -320,7 +324,7 @@ try {
     await waitFor(
       () =>
         gpui
-          ? native.exists({ id: 'schedule-title-input' }).then((found) => !found)
+          ? native.exists(gpuiTitleInput).then((found) => !found)
           : evaluate(`return !document.querySelector('#schedule-title')`),
       'form dismissal'
     )

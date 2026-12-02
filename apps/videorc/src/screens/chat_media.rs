@@ -16,21 +16,93 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 #[derive(Clone)]
 pub enum Picture {
     Loading,
-    Ready(Arc<Image>),
+    /// Undecoded bytes handed to GPUI's `img` element so animated GIFs and
+    /// animated WebPs decode lazily only when painted on screen.
+    Ready {
+        image: Arc<Image>,
+        /// Authenticated local backend route when retained for Stream Manager
+        /// paint evidence, never the remote CDN URL.
+        route: Option<String>,
+    },
+    /// Decoded static route data (avatars, affiliation badges, static emotes)
+    /// used by Stream Manager and its paint evidence. Evicted or dropped
+    /// entries must call [`Self::release`] (`cx.drop_image`) so their textures
+    /// leave the GPU atlas.
+    Decoded {
+        image: Arc<gpui::RenderImage>,
+        route: String,
+    },
     Failed,
 }
 
 impl Picture {
-    pub fn ready(&self) -> Option<Arc<Image>> {
+    pub fn ready(&self) -> Option<ImageSource> {
         match self {
-            Self::Ready(image) => Some(image.clone()),
+            Self::Ready { image, .. } => Some(image.clone().into()),
+            Self::Decoded { image, .. } => Some(image.clone().into()),
             Self::Loading | Self::Failed => None,
+        }
+    }
+
+    /// Release GPU atlas textures (`Decoded`) or GPUI asset-cache entries
+    /// (`Ready`) held by an evicted or dropped cache entry.
+    pub fn release(self, cx: &mut gpui::App) {
+        match self {
+            Self::Decoded { image, .. } => cx.drop_image(image, None),
+            Self::Ready { image, .. } => image.remove_asset(cx),
+            Self::Loading | Self::Failed => {}
         }
     }
 }
 
-/// Decode route bytes into a [`Picture`].
+/// Whether a WebP container carries animation chunks (`VP8X` animation bit
+/// `0x02` or an `ANIM` chunk, RFC 9649).
+pub fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut offset = 12usize;
+    while let Some(header) = bytes.get(offset..offset + 8) {
+        let fourcc = &header[0..4];
+        let chunk_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let payload = offset + 8;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        if fourcc == b"VP8X"
+            && chunk_size >= 1
+            && bytes.get(payload).is_some_and(|flags| (flags & 0x02) != 0)
+        {
+            return true;
+        }
+        let padded = match chunk_size.checked_add(chunk_size & 1) {
+            Some(size) => size,
+            None => break,
+        };
+        offset = match payload.checked_add(padded) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    false
+}
+
+/// GIFs and animated WebPs stay as [`Picture::Ready`] so multi-frame images
+/// are never decoded up front for off-screen history rows.
+pub fn is_animated_image(kind: ImageKind, bytes: &[u8]) -> bool {
+    match kind {
+        ImageKind::Gif => true,
+        ImageKind::Webp => is_animated_webp(bytes),
+        ImageKind::Png | ImageKind::Jpeg => false,
+    }
+}
+
+/// Wrap validated route bytes into a lazy [`Picture::Ready`].
 pub fn picture_from_bytes(bytes: Vec<u8>) -> Picture {
+    picture_from_bytes_with_route(bytes, None)
+}
+
+fn picture_from_bytes_with_route(bytes: Vec<u8>, route: Option<String>) -> Picture {
     match images::image_kind(&bytes) {
         Some(kind) => {
             let format = match kind {
@@ -39,9 +111,34 @@ pub fn picture_from_bytes(bytes: Vec<u8>) -> Picture {
                 ImageKind::Gif => ImageFormat::Gif,
                 ImageKind::Webp => ImageFormat::Webp,
             };
-            Picture::Ready(Arc::new(Image::from_bytes(format, bytes)))
+            Picture::Ready {
+                image: Arc::new(Image::from_bytes(format, bytes)),
+                route,
+            }
         }
         None => Picture::Failed,
+    }
+}
+
+/// Prepare a Stream Manager picture off the UI thread, retaining the
+/// authenticated local route that supplied these exact bytes (never the remote
+/// CDN URL). Static images (avatars, badges, static emotes) decode up front;
+/// GIFs and animated WebPs stay [`Picture::Ready`] so GPUI decodes them lazily
+/// on paint instead of holding every decoded frame in memory for history rows.
+pub fn decoded_picture(bytes: Vec<u8>, route: String, renderer: gpui::SvgRenderer) -> Picture {
+    let Some(kind) = images::image_kind(&bytes) else {
+        return Picture::Failed;
+    };
+    if is_animated_image(kind, &bytes) {
+        return picture_from_bytes_with_route(bytes, Some(route));
+    }
+    let Picture::Ready { image, .. } = picture_from_bytes_with_route(bytes, Some(route.clone()))
+    else {
+        return Picture::Failed;
+    };
+    match image.to_image_data(renderer) {
+        Ok(image) if image.frame_count() > 0 => Picture::Decoded { image, route },
+        _ => Picture::Failed,
     }
 }
 
@@ -63,6 +160,19 @@ pub fn message_body(
     text_px: f32,
     // Studio compact = 64 px GIF slot; Stream Manager comfortable = 96 px.
     gif_height_px: f32,
+) -> AnyElement {
+    message_body_observed(pieces, gifs, pictures, text_px, gif_height_px, None)
+}
+
+pub type ImageObserver<'a> = dyn Fn(&str, &'static str, AnyElement) -> AnyElement + 'a;
+
+pub fn message_body_observed(
+    pieces: &[Piece],
+    gifs: &[Gif],
+    pictures: &HashMap<String, Picture>,
+    text_px: f32,
+    gif_height_px: f32,
+    observer: Option<&ImageObserver<'_>>,
 ) -> AnyElement {
     let mut line = div()
         .flex()
@@ -93,7 +203,9 @@ pub fn message_body(
                 url,
                 overlays,
             } => {
-                line = line.child(emote_stack(text, url, overlays, pictures, text_px));
+                line = line.child(emote_stack(
+                    text, url, overlays, pictures, text_px, observer,
+                ));
             }
         }
     }
@@ -104,7 +216,8 @@ pub fn message_body(
         .min_w(px(0.))
         .child(line);
     for gif in gifs {
-        col = col.child(gif_block(gif, pictures, gif_height_px));
+        let element = gif_block(gif, pictures, gif_height_px);
+        col = col.child(observe(observer, &gif.url, "comment-gif-image", element));
     }
     col.into_any_element()
 }
@@ -115,8 +228,14 @@ fn emote_stack(
     overlays: &[(String, String)],
     pictures: &HashMap<String, Picture>,
     height_px: f32,
+    observer: Option<&ImageObserver<'_>>,
 ) -> AnyElement {
-    let base = emote_img(text, url, pictures, height_px);
+    let base = observe(
+        observer,
+        url,
+        "comment-emote",
+        emote_img(text, url, pictures, height_px),
+    );
     if overlays.is_empty() {
         return base;
     }
@@ -124,13 +243,17 @@ fn emote_stack(
     for (_name, overlay_url) in overlays {
         if let Some(image) = pictures.get(overlay_url).and_then(Picture::ready) {
             stack = stack.child(
-                div().absolute().inset_0().child(
-                    img(ImageSource::from(image))
+                div().absolute().inset_0().child(observe(
+                    observer,
+                    overlay_url,
+                    "comment-emote",
+                    img(image)
                         .h(px(height_px))
                         .w_auto()
                         .max_w(px(96.))
-                        .object_fit(ObjectFit::Contain),
-                ),
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                )),
             );
         }
     }
@@ -144,7 +267,7 @@ fn emote_img(
     height_px: f32,
 ) -> AnyElement {
     match pictures.get(url).and_then(Picture::ready) {
-        Some(image) => img(ImageSource::from(image))
+        Some(image) => img(image)
             .h(px(height_px))
             .w_auto()
             .max_w(px(96.))
@@ -167,7 +290,7 @@ fn gif_block(gif: &Gif, pictures: &HashMap<String, Picture>, height_px: f32) -> 
             .items_center()
             .h(px(height_px))
             .child(
-                img(ImageSource::from(image))
+                img(image)
                     .h_full()
                     .w_auto()
                     .max_w_full()
@@ -201,4 +324,101 @@ pub fn media_urls(pieces: &[Piece], gifs: &[Gif]) -> Vec<(String, bool)> {
         urls.push((gif.url.clone(), true));
     }
     urls
+}
+
+fn observe(
+    observer: Option<&ImageObserver<'_>>,
+    url: &str,
+    slot: &'static str,
+    element: AnyElement,
+) -> AnyElement {
+    match observer {
+        Some(observe) => observe(url, slot, element),
+        None => element,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TINY_GIF: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+    ];
+
+    fn webp_with_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        let riff_size = (4 + 8 + payload.len() + (payload.len() & 1)) as u32;
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc,
+        0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn static_png_decodes_up_front_with_local_route() {
+        let route = "http://127.0.0.1:1234/chat-images/avatar.png?key=fixture".to_string();
+        assert!(!is_animated_image(ImageKind::Png, TINY_PNG));
+        let picture = decoded_picture(
+            TINY_PNG.to_vec(),
+            route.clone(),
+            gpui::SvgRenderer::new(Arc::new(())),
+        );
+        match picture {
+            Picture::Decoded { image, route: got } => {
+                assert_eq!(got, route);
+                assert_eq!(image.frame_count(), 1);
+            }
+            _ => panic!("expected static PNG to decode into Picture::Decoded"),
+        }
+    }
+
+    #[test]
+    fn gif_stays_ready_without_eager_decode() {
+        let route = "http://127.0.0.1:1234/chat-images/sample.gif?key=fixture".to_string();
+        assert!(is_animated_image(ImageKind::Gif, TINY_GIF));
+        let picture = decoded_picture(
+            TINY_GIF.to_vec(),
+            route.clone(),
+            gpui::SvgRenderer::new(Arc::new(())),
+        );
+        match picture {
+            Picture::Ready {
+                route: Some(got), ..
+            } => assert_eq!(got, route),
+            Picture::Decoded { .. } => panic!("GIF must stay Picture::Ready, not eagerly decoded"),
+            _ => panic!("expected Picture::Ready for valid GIF"),
+        }
+    }
+
+    #[test]
+    fn animated_webp_is_detected_while_static_webp_is_not() {
+        let static_vp8 = webp_with_chunk(b"VP8 ", &[0u8; 10]);
+        assert!(!is_animated_webp(&static_vp8));
+
+        let static_vp8x = webp_with_chunk(b"VP8X", &[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!is_animated_webp(&static_vp8x));
+
+        let animated_vp8x = webp_with_chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(is_animated_webp(&animated_vp8x));
+
+        let animated_chunk = webp_with_chunk(b"ANIM", &[0u8; 6]);
+        assert!(is_animated_webp(&animated_chunk));
+    }
 }

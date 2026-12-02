@@ -46,6 +46,58 @@ pub trait BackgroundLibrary {
 /// `OBS_IMPORT_TIMEOUT_MS`: each of the three admin reads.
 pub const OBS_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(15_000);
 
+/// The three admin reads, as the dialog makes them and as Electron main's
+/// IPC answers `obsDiscover`, `obsRead` and `obsReadStreamKey`: the backend
+/// reads OBS's files; the setup it answers never carries the stream key,
+/// which comes only through [`reads::stream_key`] when the streamer applies.
+/// The smoke command `obs-import-read` runs these same functions.
+pub mod reads {
+    use serde_json::{Value, json};
+
+    use super::OBS_IMPORT_TIMEOUT;
+    use crate::desktop::camera_extension::admin_request;
+    use crate::process::BackendBootstrap;
+
+    /// `obs.discover`: the collections and profiles found, and the current
+    /// ones (the dialog reads it as [`super::ObsDiscovery`]).
+    pub async fn discover(bootstrap: &BackendBootstrap) -> Result<Value, String> {
+        admin_request(bootstrap, "obs.discover", json!({}), OBS_IMPORT_TIMEOUT).await
+    }
+
+    /// `obs.read`: one collection's setup under one profile, key stripped
+    /// (the dialog reads it as `Option<`[`super::ObsSetup`]`>`).
+    pub async fn read(
+        bootstrap: &BackendBootstrap,
+        collection: &str,
+        profile: &str,
+    ) -> Result<Value, String> {
+        admin_request(
+            bootstrap,
+            "obs.read",
+            json!({ "collection": collection, "profile": profile }),
+            OBS_IMPORT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `obs.readStreamKey`: the profile's stream key, read only at apply
+    /// time. An empty or missing key is an error.
+    pub async fn stream_key(bootstrap: &BackendBootstrap, profile: &str) -> Result<String, String> {
+        let value = admin_request(
+            bootstrap,
+            "obs.readStreamKey",
+            json!({ "profile": profile }),
+            OBS_IMPORT_TIMEOUT,
+        )
+        .await?;
+        value
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "obs.readStreamKey answered no key.".to_string())
+    }
+}
+
 /// The dialog's words (`obs-import-dialog.tsx`).
 pub mod copy {
     pub const TITLE: &str = "Import from OBS";

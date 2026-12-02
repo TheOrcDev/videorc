@@ -423,6 +423,16 @@ impl ScenesSection {
         {
             self.wake_at(at, now, cx);
         }
+        #[cfg(debug_assertions)]
+        let on_stream = SceneOnStreamView::from_snapshot(
+            snapshot,
+            snapshot
+                .smoke_screen_privacy
+                .as_ref()
+                .unwrap_or(&self.privacy),
+            snapshot.smoke_room_screen_privacy.as_ref(),
+        );
+        #[cfg(not(debug_assertions))]
         let on_stream = SceneOnStreamView::from_snapshot(snapshot, &self.privacy, None);
         // Only under the fields: no scene on stream, no OS read.
         let screen_alert = on_stream.as_ref().and_then(|_| {

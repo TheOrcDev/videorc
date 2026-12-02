@@ -480,12 +480,15 @@ pub fn redact_managed_screen_paths(value: &mut serde_json::Value) {
     }
 }
 
-/// Standard Win32 `MAX_PATH` length; longer verbatim paths keep their `\\?\`
-/// prefix so Windows APIs and child processes do not fail on >260-char paths.
+/// Standard Win32 `MAX_PATH` length in UTF-16 code units (what Windows
+/// counts, not UTF-8 bytes); longer verbatim paths keep their `\\?\` prefix
+/// so Windows APIs and child processes do not fail on >260-unit paths. The
+/// cases are shared with Electron main and the other Rust port:
+/// `protocol-fixtures/windows-verbatim-drive-paths.json`.
 const MAX_STANDARD_WINDOWS_PATH_LEN: usize = 260;
 
 /// Strip Windows' verbatim prefix (`\\?\`) only when what follows is a plain
-/// drive path (`X:\...`) that fits within `MAX_PATH` (260 chars) and whose
+/// drive path (`X:\...`) that fits within `MAX_PATH` (260 UTF-16 units) and whose
 /// segments will not change meaning under Win32 normalization (no `.`, `..`,
 /// forward slash, or segment ending in `.` or space). Never strips `\\?\UNC\`,
 /// `\\?\Volume{...}\`, `\\?\GLOBALROOT\`, `\\?\PhysicalDrive0`, or
@@ -498,7 +501,7 @@ pub fn strip_verbatim_drive_prefix(raw_path: &str) -> &str {
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return raw_path;
     }
-    if rest.len() > MAX_STANDARD_WINDOWS_PATH_LEN || rest.contains('/') {
+    if rest.encode_utf16().count() > MAX_STANDARD_WINDOWS_PATH_LEN || rest.contains('/') {
         return raw_path;
     }
     if rest[3..].split('\\').any(|segment| {
@@ -566,14 +569,17 @@ pub fn validate_path_syntax(raw_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` resolves inside one of `roots`. Both sides are compared as
+/// `std::fs::canonicalize` returns them, never with the verbatim prefix
+/// stripped: on Windows both are `\\?\X:\...`, and stripping would turn a
+/// long file (which keeps its prefix) and a short root (which loses it) into
+/// two forms that never match.
 pub fn canonical_path_is_within(path: &Path, roots: &[PathBuf]) -> bool {
-    let Ok(canonical_path) = std::fs::canonicalize(path).map(strip_verbatim_drive_prefix_path)
-    else {
+    let Ok(canonical_path) = std::fs::canonicalize(path) else {
         return false;
     };
     roots.iter().any(|root| {
         std::fs::canonicalize(root)
-            .map(strip_verbatim_drive_prefix_path)
             .ok()
             .is_some_and(|canonical_root| canonical_path.starts_with(canonical_root))
     })
@@ -1015,6 +1021,74 @@ mod tests {
             strip_verbatim_drive_prefix_path(PathBuf::from(r"\\?\UNC\server\share\file.mp4")),
             PathBuf::from(r"\\?\UNC\server\share\file.mp4")
         );
+    }
+
+    /// The cases Electron main and app-core read too (review 2026-11-28, I9).
+    fn shared_verbatim_cases() -> Vec<(String, String, bool)> {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol-fixtures/windows-verbatim-drive-paths.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture["maxStandardPathUnits"].as_u64(),
+            Some(MAX_STANDARD_WINDOWS_PATH_LEN as u64)
+        );
+        fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| {
+                let input: String = case["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| match part.as_str() {
+                        Some(text) => text.to_string(),
+                        None => part["repeat"]
+                            .as_str()
+                            .unwrap()
+                            .repeat(part["times"].as_u64().unwrap() as usize),
+                    })
+                    .collect();
+                let name = case["name"].as_str().unwrap().to_string();
+                (name, input, case["strip"].as_bool().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verbatim_prefix_follows_the_shared_cases_counted_in_utf16_units() {
+        let cases = shared_verbatim_cases();
+        assert!(cases.len() >= 20);
+        for (name, input, strip) in cases {
+            let expected = if strip { &input[4..] } else { input.as_str() };
+            assert_eq!(strip_verbatim_drive_prefix(&input), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_long_file_inside_a_short_root_is_within_it() {
+        // Past MAX_PATH, so on Windows canonicalize answers `\\?\X:\...` for
+        // the file and the prefix cannot be stripped from it, while the root's
+        // could: containment compares both as canonicalize returns them.
+        let root = TestTempDir::new("long-within");
+        let mut dir = root.to_path_buf();
+        for segment in ["文".repeat(60), "a".repeat(100), "b".repeat(100)] {
+            dir = dir.join(segment);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"fixture").unwrap();
+        assert!(file.as_os_str().to_string_lossy().encode_utf16().count() > 260);
+        assert!(canonical_path_is_within(
+            &file,
+            std::slice::from_ref(&root.to_path_buf())
+        ));
+        let other = TestTempDir::new("long-outside");
+        assert!(!canonical_path_is_within(
+            &file,
+            std::slice::from_ref(&other.to_path_buf())
+        ));
     }
 
     #[cfg(windows)]

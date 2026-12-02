@@ -1,0 +1,813 @@
+//! Background-slot gallery tiles, Adjust-style popover, and "Replace which
+//! background?" dialog (issue #2681; parity P588, P1293, P1294).
+
+use std::path::Path;
+
+use gpui::{
+    Anchor, AnyElement, Context, Entity, ImageSource, KeyDownEvent, ObjectFit, SharedString,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+};
+use videorc_app_core::assets::{
+    self, BACKGROUND_STYLE_FIELDS, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry,
+    BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
+    BackgroundStylePatch, NumericStyleField, default_background_style, resolve_asset_disk_path,
+    slot_asset, slot_display_status, slot_name,
+};
+use videorc_kit::badge::{Badge, BadgeVariant};
+use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::dialog::{Dialog, DialogSize};
+use videorc_kit::icon::{IconName, icon};
+use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
+use videorc_kit::label::Label;
+use videorc_kit::media_card::MediaCard;
+use videorc_kit::page::Gallery;
+use videorc_kit::popover::Popover;
+use videorc_kit::power_slider::PowerSlider;
+use videorc_kit::segmented_control::{Segment, SegmentedControl};
+use videorc_kit::slider::{SliderEvent, SliderState};
+use videorc_kit::theme::{hsla, with_alpha};
+use videorc_kit::tokens::{Theme, radius};
+
+use super::images::ImagesPanel;
+
+/// An imported image waiting for the streamer to choose which full slot it
+/// replaces (`PendingBackgroundReplace` in `background-replace-dialog.tsx`).
+#[derive(Debug, Clone)]
+pub(super) struct PendingBackgroundReplace {
+    pub asset: BackgroundAsset,
+    pub chosen_slot_id: String,
+}
+
+/// Which background the Adjust-style popover is currently editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StyleTarget {
+    Asset(String),
+    WorkingScene,
+}
+
+/// Radio-group arrow keys (`radioStep` in `background-replace-dialog.tsx:28`).
+pub(super) fn radio_step(index: usize, count: usize, key: &str) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "right" | "down" => Some((index + 1) % count),
+        "left" | "up" => Some((index + count - 1) % count),
+        "home" => Some(0),
+        "end" => Some(count - 1),
+        _ => None,
+    }
+}
+
+/// Exact Electron copy for the P1293 remove confirmation dialog
+/// (`tabs/assets-tab.tsx:310-323`).
+pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (String, &'static str) {
+    if applied {
+        (
+            assets::REMOVE_APPLIED_TITLE.to_string(),
+            assets::REMOVE_APPLIED_DESCRIPTION,
+        )
+    } else {
+        let label = if name.trim().is_empty() {
+            "this background"
+        } else {
+            name
+        };
+        (
+            format!("{}{label}?", assets::REMOVE_TITLE_PREFIX),
+            assets::REMOVE_SLOT_DESCRIPTION,
+        )
+    }
+}
+
+/// Exact Electron description for the P588 / P1294 Replace dialog
+/// (`background-replace-dialog.tsx:108-111`).
+pub(super) fn replace_dialog_description(asset_name: &str) -> String {
+    format!("All ten slots are in use, so \"{asset_name}\" takes the place of the one you pick.")
+}
+
+/// Exact Electron confirm button label (`background-replace-dialog.tsx:163`).
+pub(super) fn replace_confirm_label(slot_name: Option<&str>) -> String {
+    format!(
+        "{}{}",
+        assets::REPLACE_PREFIX,
+        slot_name.unwrap_or("background")
+    )
+}
+
+/// Owned `SliderState` entities for the 8 numeric background-style fields.
+pub(super) struct BackgroundStyleSliders {
+    entries: Vec<(NumericStyleField, Entity<SliderState>, bool)>,
+    pub target: StyleTarget,
+}
+
+impl BackgroundStyleSliders {
+    pub fn new(cx: &mut Context<ImagesPanel>) -> Self {
+        let defaults = default_background_style();
+        let mut entries = Vec::with_capacity(BACKGROUND_STYLE_FIELDS.len());
+        for (idx, spec) in BACKGROUND_STYLE_FIELDS.iter().enumerate() {
+            let default_value = defaults.get(spec.field) as f32;
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(spec.min as f32)
+                    .max(spec.max as f32)
+                    .step(1.0)
+                    .default_value(default_value)
+            });
+            let field = spec.field;
+            cx.subscribe(&slider, move |panel, _, event: &SliderEvent, cx| {
+                let value = match event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => f64::from(v.end()),
+                };
+                let dragging = matches!(event, SliderEvent::Change(_));
+                if let Some(sliders) = panel.style_sliders.as_mut()
+                    && let Some(entry) = sliders.entries.get_mut(idx)
+                {
+                    entry.2 = dragging;
+                }
+                if matches!(event, SliderEvent::Release(_)) {
+                    let target = panel
+                        .style_sliders
+                        .as_ref()
+                        .map(|sliders| sliders.target.clone());
+                    if let Some(target) = target {
+                        panel.apply_style_patch(
+                            target,
+                            BackgroundStylePatch::field(field, value),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+            entries.push((field, slider, false));
+        }
+        Self {
+            entries,
+            target: StyleTarget::WorkingScene,
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        target: StyleTarget,
+        style: BackgroundStyle,
+        window: &mut Window,
+        cx: &mut Context<ImagesPanel>,
+    ) {
+        let switched = self.target != target;
+        self.target = target;
+        for (field, slider, dragging) in &mut self.entries {
+            if switched {
+                *dragging = false;
+            }
+            if !*dragging {
+                let wanted = style.get(*field) as f32;
+                slider.update(cx, |state, cx| {
+                    if (state.value().end() - wanted).abs() >= 0.5 {
+                        state.set_value(wanted, window, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn state_for(&self, field: NumericStyleField) -> Option<&Entity<SliderState>> {
+        self.entries
+            .iter()
+            .find(|(entry_field, _, _)| *entry_field == field)
+            .map(|(_, state, _)| state)
+    }
+}
+
+pub(super) fn status_badge(status: BackgroundAssetSlotStatus) -> (&'static str, BadgeVariant) {
+    match status {
+        BackgroundAssetSlotStatus::Empty => (assets::STATUS_EMPTY, BadgeVariant::Outline),
+        BackgroundAssetSlotStatus::Ready => (assets::STATUS_READY, BadgeVariant::Default),
+        BackgroundAssetSlotStatus::Active => (assets::STATUS_ACTIVE, BadgeVariant::Default),
+        BackgroundAssetSlotStatus::MissingFile => (assets::STATUS_MISSING, BadgeVariant::Warning),
+        BackgroundAssetSlotStatus::Unsupported => {
+            (assets::STATUS_UNSUPPORTED, BadgeVariant::Destructive)
+        }
+    }
+}
+
+/// "Adjust style" popover for the active slot or the "In this scene" row
+/// (`BackgroundStylePopover` in `tabs/assets-tab.tsx:532-588`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn background_style_popover(
+    popover_id: SharedString,
+    name: SharedString,
+    style: BackgroundStyle,
+    target: StyleTarget,
+    disabled: bool,
+    t: &Theme,
+    panel: Entity<ImagesPanel>,
+    sliders: &BackgroundStyleSliders,
+) -> Popover {
+    let trigger = Button::new(SharedString::from(format!("{popover_id}-trigger")))
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::Icon)
+        .disabled(disabled)
+        .accessibility_label(format!("Adjust style for {name}"))
+        .tooltip(assets::ADJUST_STYLE)
+        .child(icon(IconName::SlidersHorizontal, 16., hsla(t.foreground)));
+
+    let slider_states: Vec<(NumericStyleField, Entity<SliderState>)> = BACKGROUND_STYLE_FIELDS
+        .iter()
+        .filter_map(|spec| {
+            sliders
+                .state_for(spec.field)
+                .map(|state| (spec.field, state.clone()))
+        })
+        .collect();
+    let defaults = default_background_style();
+    let fit_value = style.fit;
+    let id_prefix = popover_id.clone();
+
+    Popover::new(popover_id)
+        .trigger(trigger)
+        .anchor(Anchor::TopRight)
+        .width(320.)
+        .content(move |_, _| {
+            let fit_panel = panel.clone();
+            let fit_target = target.clone();
+            let fit_control = SegmentedControl::new(SharedString::from(format!("{id_prefix}-fit")))
+                .accessibility_label(assets::FIT)
+                .full(true)
+                .disabled(disabled)
+                .value(Some(fit_value.as_str()))
+                .option(Segment::new("fill", assets::FIT_FILL))
+                .option(Segment::new("fit", assets::FIT_FIT))
+                .option(Segment::new("stretch", assets::FIT_STRETCH))
+                .on_change(move |value, _, cx| {
+                    if let Some(fit) = BackgroundFit::parse(value.as_ref()) {
+                        let target = fit_target.clone();
+                        fit_panel.update(cx, |panel, cx| {
+                            panel.apply_style_patch(target, BackgroundStylePatch::fit(fit), cx);
+                        });
+                    }
+                });
+
+            let mut body = div().flex().flex_col().gap(px(12.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Label::new(assets::FIT))
+                    .child(fit_control),
+            );
+
+            for (spec, (_, state)) in BACKGROUND_STYLE_FIELDS.iter().zip(slider_states.iter()) {
+                let panel = panel.clone();
+                let target = target.clone();
+                let field = spec.field;
+                let default_value = defaults.get(field) as f32;
+                let mut slider = PowerSlider::new(
+                    SharedString::from(format!("{id_prefix}-slider-{}", spec.label)),
+                    spec.label,
+                    state,
+                )
+                .step(1.0)
+                .bipolar(spec.bipolar)
+                .default_value(default_value)
+                .disabled(disabled)
+                .on_reset(move |reset_value, _, cx| {
+                    let target = target.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_style_patch(
+                            target,
+                            BackgroundStylePatch::field(field, f64::from(reset_value)),
+                            cx,
+                        );
+                    });
+                });
+                if let Some(suffix) = spec.suffix {
+                    slider = slider.suffix(suffix);
+                }
+                body = body.child(slider);
+            }
+            body
+        })
+}
+
+/// Renders one slot tile in the 10-slot Images gallery (`PresetTile` in
+/// `tabs/assets-tab.tsx:350-528`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn background_slot_tile(
+    slot: &BackgroundAssetSlot,
+    registry: &BackgroundAssetRegistry,
+    bundled_dir: &Path,
+    imported_dir: &Path,
+    offline: bool,
+    importing: bool,
+    pending_slot_or_asset: Option<&str>,
+    t: &Theme,
+    panel: Entity<ImagesPanel>,
+    sliders: Option<&BackgroundStyleSliders>,
+) -> AnyElement {
+    let asset = slot_asset(slot, registry);
+    let status = slot_display_status(slot, registry);
+    let name = slot_name(slot, registry).to_string();
+    let active = status == BackgroundAssetSlotStatus::Active;
+    let slot_id = slot.id.clone();
+    let pending = pending_slot_or_asset.is_some_and(|pending| {
+        pending == slot.id || asset.is_some_and(|asset| asset.id == pending)
+    });
+
+    let disk_path =
+        asset.and_then(|asset| resolve_asset_disk_path(asset, bundled_dir, imported_dir));
+    let picture = disk_path
+        .as_ref()
+        .filter(|path| path.is_file() && status != BackgroundAssetSlotStatus::MissingFile)
+        .cloned()
+        .map(ImageSource::from);
+    let pictured = picture.is_some();
+
+    let fade = linear_gradient(
+        0.,
+        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
+        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
+    );
+
+    let tile_label = match status {
+        BackgroundAssetSlotStatus::Empty => format!("Import into {name}"),
+        BackgroundAssetSlotStatus::Active => format!("Remove {name} from the scene"),
+        _ => format!("Apply {name} to the scene"),
+    };
+
+    let click_panel = panel.clone();
+    let click_slot_id = slot_id.clone();
+    let click_empty = status == BackgroundAssetSlotStatus::Empty;
+    let card_disabled = offline || pending_slot_or_asset.is_some() || (click_empty && importing);
+
+    let mut card = MediaCard::new(SharedString::from(format!("bg-slot-{slot_id}")))
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .rounded(px(radius::ROW))
+        .bg(hsla(t.muted))
+        .selected(active)
+        .disabled(card_disabled)
+        .accessibility_label(tile_label)
+        .on_click(move |_, window, cx| {
+            let slot_id = click_slot_id.clone();
+            click_panel.update(cx, |panel, cx| {
+                if click_empty {
+                    panel.import_background(Some(slot_id), window, cx);
+                } else if active {
+                    panel.apply_background_slot(None, cx);
+                } else {
+                    panel.apply_background_slot(Some(slot_id), cx);
+                }
+            });
+        });
+
+    if let Some(picture) = picture {
+        card = card.child(
+            img(picture)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        );
+    } else if status == BackgroundAssetSlotStatus::Empty {
+        card = card.child(div().absolute().top(px(8.)).left(px(8.)).child(icon(
+            IconName::UploadSimple,
+            18.,
+            hsla(with_alpha(t.muted_foreground, 0.45)),
+        )));
+    } else {
+        let fallback_icon = match status {
+            BackgroundAssetSlotStatus::MissingFile => icon(IconName::Warning, 24., hsla(t.warning)),
+            _ => icon(
+                IconName::ImageSquare,
+                24.,
+                hsla(with_alpha(t.muted_foreground, 0.45)),
+            ),
+        };
+        card = card.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(fallback_icon),
+        );
+    }
+
+    let mut strip = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(8.))
+        .pt(px(20.))
+        .pb(px(4.))
+        .when(pictured, |strip| strip.bg(fade))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(hsla(t.foreground))
+                .child(name.clone()),
+        );
+
+    if !matches!(
+        status,
+        BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
+    ) {
+        let (badge_label, badge_variant) = status_badge(status);
+        strip = strip.child(
+            div()
+                .flex_none()
+                .child(Badge::new(badge_label).variant(badge_variant)),
+        );
+    }
+
+    if let Some(asset) = asset {
+        let mut actions = div().flex_none().flex().items_center().gap(px(2.));
+        if active && let Some(sliders) = sliders {
+            actions = actions.child(background_style_popover(
+                SharedString::from(format!("bg-style-{slot_id}")),
+                SharedString::from(name.clone()),
+                asset.style_defaults,
+                StyleTarget::Asset(asset.id.clone()),
+                offline,
+                t,
+                panel.clone(),
+                sliders,
+            ));
+        }
+
+        let asset_id = asset.id.clone();
+        let asset_name = asset.name.clone();
+        let reveal_path = (asset.kind == BackgroundAssetKind::Imported)
+            .then(|| disk_path.filter(|path| path.is_file()))
+            .flatten();
+
+        let rename_item = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
+            let panel = panel.clone();
+            let asset_id = asset_id.clone();
+            let asset_name = asset_name.clone();
+            move |window, cx| {
+                let asset_id = asset_id.clone();
+                let asset_name = asset_name.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.open_rename_background(asset_id, asset_name, window, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::PencilSimple, 14., color))
+        .disabled(offline);
+        let replace_item = KebabMenuItem::new("replace", "Replace image…", {
+            let panel = panel.clone();
+            let slot_id = slot_id.clone();
+            move |window, cx| {
+                let slot_id = slot_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.import_background(Some(slot_id), window, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::ArrowsClockwise, 14., color))
+        .disabled(offline || importing);
+        let reveal_disabled = reveal_path.is_none();
+        let reveal_item = KebabMenuItem::new(
+            "reveal",
+            videorc_app_core::notices::reveal_in_file_manager_label(),
+            move |_, cx| {
+                if let Some(path) = &reveal_path {
+                    cx.reveal_path(path);
+                }
+            },
+        )
+        .icon(|color| icon(IconName::FolderOpen, 14., color))
+        .disabled(reveal_disabled);
+        let reset_item = KebabMenuItem::new("reset-style", "Reset style to defaults", {
+            let panel = panel.clone();
+            let asset_id = asset_id.clone();
+            move |_, cx| {
+                let asset_id = asset_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.reset_background_style(asset_id, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::ArrowCounterClockwise, 14., color))
+        .disabled(offline);
+        let remove_item = KebabMenuItem::new("remove", "Remove", {
+            let panel = panel.clone();
+            let slot_id = slot_id.clone();
+            move |window, cx| {
+                let slot_id = slot_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.request_remove_background_slot(slot_id, window, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::Trash, 14., color))
+        .destructive(true)
+        .disabled(offline);
+
+        actions = actions.child(
+            KebabMenu::new(
+                SharedString::from(format!("bg-actions-{slot_id}")),
+                vec![
+                    rename_item,
+                    replace_item,
+                    reveal_item,
+                    reset_item,
+                    remove_item,
+                ],
+            )
+            .label(format!("Actions for {name}"))
+            .disabled(offline)
+            .reveal(if active {
+                KebabReveal::Always
+            } else {
+                KebabReveal::Hover
+            }),
+        );
+        strip = strip.child(actions);
+    }
+
+    let mut wrapper = div()
+        .group(KEBAB_HOST)
+        .relative()
+        .w_full()
+        .min_w(px(0.))
+        .aspect_ratio(16. / 9.)
+        .overflow_hidden()
+        .rounded(px(radius::ROW))
+        .child(card);
+
+    if active || pending {
+        wrapper = wrapper.child(
+            div().absolute().top(px(6.)).left(px(6.)).child(
+                Badge::new(if pending {
+                    "Applying…"
+                } else {
+                    assets::STATUS_ACTIVE
+                })
+                .variant(if pending {
+                    BadgeVariant::Outline
+                } else {
+                    BadgeVariant::Default
+                }),
+            ),
+        );
+    }
+
+    if asset.is_none() {
+        let add_panel = panel.clone();
+        let add_slot = slot_id.clone();
+        let restore_panel = panel.clone();
+        let restore_slot = slot_id.clone();
+        wrapper = wrapper.child(
+            div()
+                .absolute()
+                .top(px(4.))
+                .left(px(4.))
+                .right(px(4.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(4.))
+                .child(
+                    Button::new(SharedString::from(format!("bg-add-{slot_id}")))
+                        .label(assets::ADD_IMAGE)
+                        .size(ButtonSize::Xs)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(offline || importing)
+                        .on_click(move |_, window, cx| {
+                            let slot_id = add_slot.clone();
+                            add_panel.update(cx, |panel, cx| {
+                                panel.import_background(Some(slot_id), window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("bg-restore-{slot_id}")))
+                        .label(assets::RESTORE_DEFAULT)
+                        .size(ButtonSize::Xs)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(offline)
+                        .on_click(move |_, _, cx| {
+                            let slot_id = restore_slot.clone();
+                            restore_panel.update(cx, |panel, cx| {
+                                panel.restore_background_slot(slot_id, cx);
+                            });
+                        }),
+                ),
+        );
+    }
+
+    wrapper.child(strip).into_any_element()
+}
+
+/// "Replace which background?" dialog (parity P588 / P1294,
+/// `components/background-replace-dialog.tsx:104-167`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replace_background_dialog(
+    panel: &ImagesPanel,
+    bundled_dir: &Path,
+    imported_dir: &Path,
+    t: &Theme,
+    entity: Entity<ImagesPanel>,
+) -> Dialog {
+    let pending = panel.pending_replace.as_ref();
+    let chosen_slot = pending.and_then(|pending| panel.registry.slot(&pending.chosen_slot_id));
+    let chosen_name = chosen_slot.map(|slot| slot_name(slot, &panel.registry));
+    let description = pending
+        .map(|pending| replace_dialog_description(&pending.asset.name))
+        .unwrap_or_default();
+
+    let fade = linear_gradient(
+        0.,
+        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
+        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
+    );
+
+    let mut grid = Gallery::new("images-replace-grid").rows_of_five(true);
+    let slot_ids: Vec<String> = panel.registry.slots.iter().map(|s| s.id.clone()).collect();
+    for slot in &panel.registry.slots {
+        let asset = slot_asset(slot, &panel.registry);
+        let status = slot_display_status(slot, &panel.registry);
+        let name = slot_name(slot, &panel.registry).to_string();
+        let checked = pending.is_some_and(|pending| pending.chosen_slot_id == slot.id);
+        let picture = asset
+            .filter(|_| status != BackgroundAssetSlotStatus::MissingFile)
+            .and_then(|asset| resolve_asset_disk_path(asset, bundled_dir, imported_dir))
+            .filter(|path| path.is_file())
+            .map(ImageSource::from);
+        let pictured = picture.is_some();
+        let pick_entity = entity.clone();
+        let pick_slot_id = slot.id.clone();
+
+        let mut tile = MediaCard::new(SharedString::from(format!("bg-replace-tile-{}", slot.id)))
+            .relative()
+            .w_full()
+            .min_w(px(0.))
+            .aspect_ratio(16. / 9.)
+            .flex()
+            .justify_end()
+            .items_end()
+            .overflow_hidden()
+            .rounded(px(radius::ROW))
+            .bg(hsla(t.muted))
+            .selected(checked)
+            .accessibility_label(name.clone())
+            .on_click(move |_, _, cx| {
+                let slot_id = pick_slot_id.clone();
+                pick_entity.update(cx, |panel, cx| {
+                    panel.choose_replace_slot(slot_id, cx);
+                });
+            });
+        if let Some(picture) = picture {
+            tile = tile.child(
+                img(picture)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        }
+        tile = tile.child(
+            div()
+                .relative()
+                .w_full()
+                .min_w(px(0.))
+                .px(px(6.))
+                .pt(px(12.))
+                .pb(px(4.))
+                .when(pictured, |strip| strip.bg(fade))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(hsla(t.foreground))
+                        .child(name),
+                ),
+        );
+        grid = grid.child(tile);
+    }
+
+    let key_entity = entity.clone();
+    let grid_wrap = div()
+        .w_full()
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            let key = event.keystroke.key.as_str();
+            key_entity.update(cx, |panel, cx| {
+                let Some(pending) = panel.pending_replace.as_ref() else {
+                    return;
+                };
+                let Some(index) = slot_ids.iter().position(|id| id == &pending.chosen_slot_id)
+                else {
+                    return;
+                };
+                if let Some(next_index) = radio_step(index, slot_ids.len(), key)
+                    && let Some(next_id) = slot_ids.get(next_index)
+                {
+                    panel.choose_replace_slot(next_id.clone(), cx);
+                    cx.stop_propagation();
+                }
+            });
+        })
+        .child(grid);
+
+    let weak_close = entity.downgrade();
+    let cancel_entity = entity.clone();
+    let confirm_entity = entity.clone();
+
+    Dialog::new(
+        "images-bg-replace",
+        &panel.replace_dialog,
+        assets::REPLACE_WHICH,
+    )
+    .size(DialogSize::Xl)
+    .description(description)
+    .on_open_change(move |open, _, _, cx| {
+        if !open {
+            let weak = weak_close.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |panel, cx| {
+                    if !panel.replace_dialog.is_open() {
+                        panel.pending_replace = None;
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    })
+    .child(grid_wrap)
+    .footer(
+        Button::new("images-bg-replace-cancel")
+            .label(assets::CANCEL)
+            .variant(ButtonVariant::Ghost)
+            .on_click(move |_, window, cx| {
+                cancel_entity.update(cx, |panel, cx| {
+                    panel.cancel_replace_background(window, cx);
+                });
+            }),
+    )
+    .footer(
+        Button::new("images-bg-replace-confirm")
+            .label(replace_confirm_label(chosen_name))
+            .disabled(chosen_slot.is_none())
+            .on_click(move |_, window, cx| {
+                confirm_entity.update(cx, |panel, cx| {
+                    panel.confirm_replace_background(window, cx);
+                });
+            }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radio_step_matches_electron_arrow_home_end_navigation() {
+        assert_eq!(radio_step(0, 0, "right"), None);
+        assert_eq!(radio_step(0, 10, "right"), Some(1));
+        assert_eq!(radio_step(9, 10, "right"), Some(0));
+        assert_eq!(radio_step(9, 10, "down"), Some(0));
+        assert_eq!(radio_step(0, 10, "left"), Some(9));
+        assert_eq!(radio_step(0, 10, "up"), Some(9));
+        assert_eq!(radio_step(5, 10, "home"), Some(0));
+        assert_eq!(radio_step(5, 10, "end"), Some(9));
+        assert_eq!(radio_step(5, 10, "enter"), None);
+    }
+
+    #[test]
+    fn confirm_and_replace_dialog_copy_matches_electron_parity_lines() {
+        let (applied_title, applied_desc) = remove_background_confirm_copy(true, "Code Demo");
+        assert_eq!(applied_title, "Remove applied background?");
+        assert_eq!(applied_desc, assets::REMOVE_APPLIED_DESCRIPTION);
+
+        let (imported_title, imported_desc) = remove_background_confirm_copy(false, "Brick Wall");
+        assert_eq!(imported_title, "Remove Brick Wall?");
+        assert_eq!(imported_desc, assets::REMOVE_SLOT_DESCRIPTION);
+
+        assert_eq!(
+            replace_dialog_description("Studio Wall"),
+            "All ten slots are in use, so \"Studio Wall\" takes the place of the one you pick."
+        );
+        assert_eq!(replace_confirm_label(Some("Focus")), "Replace Focus");
+        assert_eq!(replace_confirm_label(None), "Replace background");
+    }
+}

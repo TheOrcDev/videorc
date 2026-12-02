@@ -1,0 +1,440 @@
+// The pure parts of the parity proof sweep (`pnpm proof:parity`, scripts/parity-proof.mjs): the quiet-Mac guard,
+// the accessibility-tree helpers, the verdict per parity line and the summary a PR can cite. Nothing here launches
+// an app or touches the disk beyond path checks, so it is all unit-tested (parity-proof.test.mjs).
+
+import { relative, resolve, isAbsolute } from 'node:path'
+
+/** The looks every state is shot in: the gallery's two plus dark with Increase Contrast forced in the app. */
+export const PROOF_LOOKS = Object.freeze(['dark', 'light', 'contrast'])
+
+/** `ui-appearance` params for a look. 'contrast' is dark with Increase Contrast forced, never the OS setting. */
+// Runs `body`, then ALWAYS `cleanup` (a scenario's `finally` steps). A throwing body is returned as
+// `error`; a throwing cleanup is returned as `cleanupError` and never hides the body's error.
+export async function runWithCleanup(body, cleanup) {
+  const outcome = {}
+  try {
+    await body()
+  } catch (error) {
+    outcome.error = error
+  }
+  try {
+    await cleanup()
+  } catch (error) {
+    outcome.cleanupError = error
+  }
+  return outcome
+}
+
+// One `cmd` step. `optional` (a restore step in a scenario's `finally`) skips a failure: finding
+// nothing to restore, such as a window already closed, is not a failure. Any other step still throws.
+export async function runCommandStep(step, run) {
+  try {
+    await run(step.cmd[0], step.cmd[1] ?? {})
+  } catch (error) {
+    if (!step.optional) throw error
+  }
+}
+
+// Saves the system clipboard before a scenario that presses Copy (`c`), and restores it in `finally`
+// even if the scenario throws. When `read` returns null (unavailable or unsupported OS), leaves the
+// clipboard untouched.
+export async function withPreservedClipboard({ enabled, read, write, body }) {
+  const saved = enabled ? read() : null
+  try {
+    return await body()
+  } finally {
+    if (enabled && saved !== null) {
+      write(saved)
+    }
+  }
+}
+
+export function lookParams(look) {
+  if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
+  if (look === 'dark' || look === 'light') {
+    return { theme: look, increaseContrast: false, reduceMotion: null }
+  }
+  throw new Error(`Unknown look: ${look}`)
+}
+
+/** Records belong outside the repo: they hold shots of a real window and may hold personal window titles. */
+export function isInside(child, parent) {
+  const path = relative(resolve(parent), resolve(child))
+  return path === '' || (!path.startsWith('..') && !isAbsolute(path))
+}
+
+const SWAY_WINDOW_TITLE = Object.freeze({
+  notes: /\bnotes\b/i,
+  comments: /stream manager|comments/i,
+  'stream-manager': /stream manager|comments/i,
+  captions: /\bcaptions\b/i,
+  preview: /\bpreview\b/i
+})
+
+export const SWAY_BOUNDS_COMMAND_ROLES = Object.freeze({
+  'comments-window-set-bounds': 'comments',
+  'notes-window-set-bounds': 'notes',
+  'captions-window-set-bounds': 'captions',
+  'preview-window-set-bounds': 'preview'
+})
+
+/**
+ * Picks the Sway window belonging to `pid` for `role` (`null`/`'main'` for the main window, or a secondary window
+ * role like `'notes'`, `'comments'`, `'captions'`, `'preview'`). Returns `{ id, name, focused, rect }` or `null`.
+ */
+export function selectSwayWindow(tree, { pid, role = null } = {}) {
+  if (!tree || typeof tree !== 'object' || !Number.isFinite(pid)) return null
+  const windows = []
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (node.pid === pid && node.rect && node.rect.width > 0 && node.rect.height > 0) {
+      windows.push({
+        id: node.id ?? null,
+        name: String(node.name ?? ''),
+        focused: node.focused === true,
+        rect: {
+          x: node.rect.x,
+          y: node.rect.y,
+          width: node.rect.width,
+          height: node.rect.height
+        }
+      })
+    }
+    for (const child of node.nodes ?? []) walk(child)
+    for (const child of node.floating_nodes ?? []) walk(child)
+  }
+  walk(tree)
+  if (windows.length === 0) return null
+  const byAreaDesc = (a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height
+  if (role && role !== 'main') {
+    const pattern = SWAY_WINDOW_TITLE[role]
+    if (pattern) {
+      const titled = windows.filter((win) => pattern.test(win.name))
+      if (titled.length > 0) return titled.sort(byAreaDesc)[0]
+    }
+    const nonMain = windows.filter((win) => !/^videorc\b/i.test(win.name))
+    if (nonMain.length > 0) return nonMain.sort(byAreaDesc)[0]
+  }
+  const mainNamed = windows.filter((win) => /\bvideorc\b/i.test(win.name))
+  if (mainNamed.length > 0) return mainNamed.sort(byAreaDesc)[0]
+  return windows.sort(byAreaDesc)[0]
+}
+
+/**
+ * Formats a Sway command that floats, resizes, and positions `conId` to match `bounds` inside `output`
+ * (used on Wayland where clients cannot place their own windows via GPUI smoke `*-window-set-bounds`).
+ */
+export function buildSwayBoundsCommand(conId, bounds, output = { width: 1920, height: 1080 }) {
+  if (!Number.isFinite(conId) || !bounds || typeof bounds !== 'object') return null
+  if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return null
+  const maxW = Math.max(200, Math.round(output?.width ?? 1920))
+  const maxH = Math.max(200, Math.round(output?.height ?? 1080))
+  const w = Math.max(200, Math.min(maxW, Math.round(bounds.width)))
+  const h = Math.max(200, Math.min(maxH, Math.round(bounds.height)))
+  const rawX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : 80
+  const rawY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : 60
+  const x = Math.max(0, Math.min(maxW - w, rawX))
+  const y = Math.max(0, Math.min(maxH - h, rawY))
+  return `[con_id=${Math.trunc(conId)}] floating enable, resize set width ${w} px height ${h} px, move position ${x} px ${y} px`
+}
+
+/** Formats a Sway focus command for `conId` (Wayland fallback for smoke `raise-window`). */
+export function buildSwayFocusCommand(conId) {
+  if (!Number.isFinite(conId)) return null
+  return `[con_id=${Math.trunc(conId)}] focus`
+}
+
+// -- The quiet-Mac guard ---------------------------------------------------------------------------------------
+
+/** Seconds since the last keyboard or mouse event from `ioreg -c IOHIDSystem` output, or null when unreadable. */
+export function parseHidIdleTime(text) {
+  const match = /"HIDIdleTime"\s*=\s*(\d+)/.exec(String(text ?? ''))
+  return match ? Number(match[1]) / 1e9 : null
+}
+
+/** An unreadable idle time counts as a person being there. */
+export function personIsPresent(idleSeconds, minIdleSeconds = 120) {
+  return !(Number.isFinite(idleSeconds) && idleSeconds >= minIdleSeconds)
+}
+
+/**
+ * Waits until nobody is at the machine (idle at least `minIdleSeconds`), polling `read`. Resolves true when it is
+ * quiet, false when `maxMs` of waiting ran out. It never takes focus itself: the caller acts only on true.
+ */
+export async function waitForQuiet({
+  read,
+  sleep,
+  log = () => {},
+  label = 'walk',
+  minIdleSeconds = 120,
+  maxMs = 30 * 60 * 1000,
+  pollMs = 15_000
+}) {
+  for (let waited = 0; waited <= maxMs; waited += pollMs) {
+    const idle = read()
+    if (!personIsPresent(idle, minIdleSeconds)) return true
+    if (waited % 60_000 === 0) {
+      const shown = Number.isFinite(idle) ? `${idle.toFixed(0)} s` : 'unknown'
+      log(
+        `${label}: a person may be at the machine (idle ${shown} < ${minIdleSeconds} s); not taking focus, waiting`
+      )
+    }
+    await sleep(pollMs)
+  }
+  return false
+}
+
+// -- Accessibility tree helpers ----------------------------------------------------------------------------------
+
+/** A node's accessible name: its label, or for static text (role `label`) its words in `value`. */
+export function nodeName(node) {
+  return String(
+    node?.label || (node?.role === 'label' ? node.value : '') || node?.name || node?.text || ''
+  )
+}
+
+/** Every node of a `ui-tree` answer, depth first, as { role, label, focus, focused, depth }. */
+export function collectNodes(tree) {
+  const out = []
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object') return
+    out.push({
+      id: typeof node.id === 'string' ? node.id : '',
+      role: node.role ?? '?',
+      label: nodeName(node),
+      focus: (node.actions ?? []).includes('focus'),
+      focused: node.focused === true,
+      // The tree reports `enabled: false` for a disabled control (a dump from before 2026-11-29 said enabled for all).
+      enabled: node.enabled !== false,
+      // What a screen reader reads after the name (a disabled button's reason, for one).
+      description: node.description ?? '',
+      depth
+    })
+    for (const child of node.children ?? []) walk(child, depth + 1)
+  }
+  walk(tree?.tree ?? tree, 0)
+  return out
+}
+
+/** The tree as indented text lines (the `<state>-tree.txt` record). */
+export function flatTree(tree) {
+  return collectNodes(tree).map(
+    (node) =>
+      `${'  '.repeat(node.depth)}${node.role}${node.label ? ` "${node.label}"` : ''}` +
+      `${node.focused ? ' [FOCUSED]' : ''}${node.focus ? ' [focus]' : ''}${node.enabled === false ? ' [disabled]' : ''}`
+  )
+}
+
+/**
+ * The labels of the radio buttons in the same group as `nodes[index]` (a run of sibling radio-buttons). A radio group is one
+ * Tab stop (the selected radio; arrow keys move inside it), so a walk that reached any of them reached the group.
+ */
+export function radioGroupLabels(nodes, index) {
+  const me = nodes[index]
+  if (me?.role !== 'radio-button') return [me?.label]
+  let start = index
+  while (
+    start > 0 &&
+    nodes[start - 1].role === 'radio-button' &&
+    nodes[start - 1].depth === me.depth
+  )
+    start--
+  let end = index
+  while (
+    end + 1 < nodes.length &&
+    nodes[end + 1].role === 'radio-button' &&
+    nodes[end + 1].depth === me.depth
+  )
+    end++
+  return nodes.slice(start, end + 1).map((node) => node.label)
+}
+
+/** What a Tab walk calls a stop: `role label`. */
+export function stopName(node) {
+  return `${node.role} ${node.label}`.trim()
+}
+
+/** The focused non-window control of a tree, as a stop name, or '(none)'. */
+export function focusedStop(tree) {
+  const focused = collectNodes(tree).filter((node) => node.focused && node.role !== 'window')
+  return focused.map(stopName).join(' / ') || '(none)'
+}
+
+/**
+ * What Shift-Tab from the last stop must visit if it retraces the walk. A walk that cycled (shorter than the cap)
+ * ends back on its first stop, so the first step back is its last stop; one that did not cycle ends on its last.
+ */
+export function shiftTabExpectation(walk, steps, maxTabs) {
+  const cycled = walk.length < maxTabs
+  return cycled ? walk.toReversed().slice(0, steps) : walk.slice(-1 - steps, -1).toReversed()
+}
+
+// -- Verdicts ------------------------------------------------------------------------------------------------------
+
+const RECORD_SHOTS = Object.freeze(['dark', 'light', 'contrast'])
+
+/**
+ * A menu item follows the WAI-ARIA menu pattern: Tab reaches the menu's trigger, then arrows move between the items and
+ * Enter or Space activate one, so the item needs no focus action of its own. A menu-item line passes with the item's name,
+ * a Tab stop on its trigger (spec.trigger: { state, label }) and an arrow walk (the state's `menuWalk`, the highlighted
+ * item after each ArrowDown) that visited the item.
+ */
+export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
+  if (!Array.isArray(walk)) return 'not run'
+  // No item was ever the focused node (nothing focused, or only the menu container): the tree carries no per-item
+  // highlight, so the walk proves nothing about the items. Left to a proof that can see the highlight.
+  if (!walk.some((stop) => stop.startsWith('menu-item'))) return 'UNPROVEN'
+  if (!walk.some((stop) => stop.includes(label))) return 'not reached'
+  if (Array.isArray(triggerWalk) && !triggerWalk.some((stop) => stop.includes(triggerLabel))) {
+    return 'trigger not reached'
+  }
+  return 'reached'
+}
+
+/**
+ * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
+ * source, role: string|null }. `readState(id)` returns { nodes, result, shots, private } for a swept state (nodes
+ * from collectNodes, result the state's `-result.json`, shots { dark, light, contrast } booleans, private whether
+ * the state shows personal window titles). A control line passes with its name, the `focus` action and the three
+ * shots; a text line with a node carrying its words. The Tab column is separate: 'reached', 'not reached', 'skipped',
+ * 'UNPROVEN' (a walk ran and focus never moved) or 'not run'; only 'not reached' fails a line.
+ */
+export function buildVerdicts({ rows, readState }) {
+  return rows.map((spec) => {
+    const rx = new RegExp(spec.label)
+    let found = null
+    for (const id of spec.states) {
+      const state = readState(id)
+      const at = state?.nodes?.findIndex(
+        (candidate) =>
+          rx.test(candidate.label) &&
+          (!spec.role || candidate.role === spec.role) &&
+          (!spec.id || candidate.id === spec.id)
+      )
+      if (at >= 0) {
+        found = { id, node: state.nodes[at], index: at, state }
+        break
+      }
+    }
+    const id = found?.id ?? spec.states[0]
+    const state = found?.state ?? readState(id) ?? {}
+    const result = state.result ?? {}
+    const reasons = []
+    const missingShots = RECORD_SHOTS.filter((look) => !state.shots?.[look])
+    if (missingShots.length > 0) {
+      reasons.push(
+        `missing shot: ${missingShots.join(', ')}${result.shotsUnavailable ? ' (the window could not be captured)' : ''}`
+      )
+    }
+    if (result.error) {
+      reasons.push(
+        `state not reached${state.private ? '' : `: ${String(result.error).slice(0, 80)}`}`
+      )
+    }
+    if (!found) reasons.push('no node with this name in the tree')
+    else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
+    // A row may also name the description the node must carry and whether it must be disabled (P607: a disabled
+    // button says why, to a screen reader, not only on hover).
+    if (
+      found &&
+      spec.description &&
+      !new RegExp(spec.description).test(found.node.description ?? '')
+    ) {
+      reasons.push('node has no matching description')
+    }
+    if (found && spec.disabled === true && found.node.enabled !== false) {
+      reasons.push('node is not disabled')
+    }
+
+    let tab = 'n/a'
+    if (spec.kind === 'menu-item') {
+      const trigger = spec.trigger ? readState(spec.trigger.state) : null
+      tab = menuItemTab({
+        walk: result.menuWalk,
+        label: found?.node.label ?? '',
+        triggerWalk: trigger?.result?.tabWalk,
+        triggerLabel: spec.trigger?.label ?? ''
+      })
+      if (found && (tab === 'not reached' || tab === 'trigger not reached')) {
+        reasons.push(
+          tab === 'not reached'
+            ? 'the arrow walk never highlighted it'
+            : 'its menu trigger was not reached by Tab'
+        )
+      }
+    } else if (spec.kind === 'control') {
+      const walk = result.tabWalk
+      if (result.tabWalkSkipped) tab = 'skipped'
+      else if (!Array.isArray(walk)) tab = 'not run'
+      else if (walk.length < 2 || (walk.length === 1 && walk[0] === '(none)')) tab = 'UNPROVEN'
+      else if (
+        found &&
+        radioGroupLabels(found.state.nodes, found.index).some((label) =>
+          walk.some((stop) => stop.includes(label))
+        )
+      )
+        tab = 'reached'
+      else tab = 'not reached'
+      if (tab === 'not reached' && found) reasons.push('Tab walk never reached it')
+    }
+    // A control that is disabled in the swept state proves nothing about the enabled control (it is not a Tab stop and may
+    // have no focus action), and it is not a regression either: its own verdict, 'DISABLED', so a person looks. Sweep a
+    // state where it is enabled before ticking the line.
+    const disabled = Boolean(found && found.node.enabled === false && spec.kind !== 'text')
+    if (disabled) {
+      const keep = reasons.filter(
+        (reason) => !/focus action|never reached it|never highlighted/.test(reason)
+      )
+      reasons.length = 0
+      reasons.push(...keep, 'disabled in this state: sweep a state where it is enabled')
+      tab = 'disabled'
+    }
+    const pass = reasons.length === 0
+    const tabNote =
+      tab === 'reached' || tab === 'n/a'
+        ? ''
+        : ` (${spec.kind === 'menu-item' ? 'arrows' : 'Tab'} ${tab})`
+    return {
+      row: spec.row,
+      title: spec.title,
+      kind: spec.kind,
+      state: id,
+      tab,
+      node: found
+        ? state.private
+          ? `${found.node.role} (name checked, not quoted: private state)`
+          : `${found.node.role} "${found.node.label}"`
+        : '(none)',
+      shots: missingShots.length === 0,
+      verdict: pass ? `PASS${tabNote}` : disabled && reasons.length === 1 ? 'DISABLED' : 'FAIL',
+      pass,
+      why: reasons.join('; ') || 'ok'
+    }
+  })
+}
+
+/** The summary a PR can cite: the header says what a pass means, then one table row per line. */
+export function renderSummary({ title, verdicts, runName, build }) {
+  const pass = verdicts.filter((verdict) => verdict.pass)
+  const lines = [
+    `# ${title}`,
+    '',
+    `Run \`${runName}\`${build ? ` on build \`${build}\`` : ''}. Per line: dark, light and Increase Contrast window shots of the`,
+    'state, the accessible name, the `focus` action and, where a walk ran, the Tab column.',
+    '**"Accessible name" is the label the app puts in its accessibility tree (`ui-tree`), the data a screen reader reads;',
+    'it is not a listening test.** A control line passes with name, `focus` action and the three shots; a text line with a',
+    'node carrying its words. The Tab column is only claimed when a real walk reached the control; "UNPROVEN" means a walk',
+    'ran and focus never moved, "not run" means no walk was asked for. States that show personal window titles are cited by',
+    'name only: their records live in a private folder and are deleted once this summary is written.',
+    '',
+    `PASS ${pass.length} / FAIL ${verdicts.length - pass.length} of ${verdicts.length}.`,
+    '',
+    '| Row | Control | Kind | State | Tab | Tree node | 3 shots | Verdict | Why |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    ...verdicts.map(
+      (v) =>
+        `| ${v.row} | ${v.title} | ${v.kind} | ${v.state} | ${v.tab} | ${v.node} | ${v.shots ? 'yes' : 'no'} | ${v.verdict} | ${v.why} |`
+    )
+  ]
+  return `${lines.join('\n')}\n`
+}

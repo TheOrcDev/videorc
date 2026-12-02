@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  describeGuestCameraRepublishes,
   evaluateCloudTalkShowReport,
+  GUEST_CAMERA_REPUBLISH_LIMIT,
+  guestCameraRepublishProblems,
   evaluateTilePlan,
   evaluateTones,
   goertzelPower,
@@ -159,7 +162,8 @@ describe('cloud talk-show gates: the report', () => {
       invite: { oldSlugInvalid: true },
       close: { showEnded: true },
       leaks: [],
-      receivers: [{ name: 'receiver-1', maxGapSeconds: 0.2 }]
+      receivers: [{ name: 'receiver-1', maxGapSeconds: 0.2 }],
+      guestCameraRepublishes: { ada: 0, bo: 1 }
     }
   }
 
@@ -177,6 +181,32 @@ describe('cloud talk-show gates: the report', () => {
     assert.equal(verdict.problems.length, 6)
     assert.ok(verdict.problems.some((problem) => problem.includes('host token')))
     assert.ok(verdict.problems.some((problem) => problem.includes('2.5 s packet gap')))
+  })
+
+  it("bounds and names the guests' camera republishes, and never passes an unread count (review I17d)", () => {
+    assert.equal(GUEST_CAMERA_REPUBLISH_LIMIT, 2)
+    assert.deepEqual(guestCameraRepublishProblems({ ada: 0, bo: 2 }), [])
+    // #2550's ten republishes no longer pass like none.
+    const many = goodReport()
+    many.guestCameraRepublishes = { ada: 10, bo: 0 }
+    const verdict = evaluateCloudTalkShowReport(many)
+    assert.equal(verdict.ok, false)
+    assert.deepEqual(verdict.problems, [
+      "ada's stalled fake camera was published again 10 times (limit 2): its picture kept stopping"
+    ])
+    // A report without the counts, or with one guest's missing, fails by name.
+    const unread = goodReport()
+    delete unread.guestCameraRepublishes
+    assert.deepEqual(evaluateCloudTalkShowReport(unread).problems, [
+      "ada's camera republish count was not read",
+      "bo's camera republish count was not read"
+    ])
+    assert.deepEqual(guestCameraRepublishProblems({ ada: 1, bo: null }), [
+      "bo's camera republish count was not read"
+    ])
+    assert.deepEqual(guestCameraRepublishProblems({ ada: -1, bo: 1.5 }).length, 2)
+    assert.equal(describeGuestCameraRepublishes({ ada: 0, bo: 3 }), 'ada 0, bo 3 (limit 2 each)')
+    assert.equal(describeGuestCameraRepublishes({ ada: 1 }), 'ada 1, bo not read (limit 2 each)')
   })
 
   it("wants the away plate on the host's tile unless the death was skipped", () => {

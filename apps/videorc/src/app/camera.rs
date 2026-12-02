@@ -36,6 +36,12 @@ pub const VIRTUAL_CAMERA_CHANGED: &str = "virtualCamera.changed";
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The extension controller as a GPUI global so smoke commands can inspect
+/// state and (in debug builds) drive synthetic extension phase reports.
+pub struct CameraGlobal(pub Arc<Camera>);
+
+impl gpui::Global for CameraGlobal {}
+
 /// The controller, the switch as last seen, and the backend to report to.
 pub struct Camera {
     controller: CameraExtensionController,
@@ -219,9 +225,44 @@ impl Camera {
 
     /// Health's Remove Videorc Camera (`runVirtualCameraAction('remove')`),
     /// which a build without the extension answers as unavailable.
-    #[allow(dead_code)]
     pub async fn deactivate(&self) -> CameraExtensionState {
         self.controller.deactivate().await
+    }
+
+    /// Debug-only smoke seam: pushes a synthetic extension phase through
+    /// `platform_report_for_camera_extension` and `virtualCamera.platform.report`
+    /// so `P1544` & `P1545` can verify Output UI states and backend reporting
+    /// without submitting a real `OSSystemExtensionRequest`.
+    #[cfg(debug_assertions)]
+    pub async fn smoke_report_phase(
+        &self,
+        phase: videorc_app_core::desktop::camera_extension::CameraExtensionPhase,
+        detail: Option<String>,
+    ) -> Result<Value, String> {
+        let state = CameraExtensionState {
+            phase,
+            action: None,
+            reason: None,
+            code: None,
+            code_name: None,
+            detail,
+            existing_version: None,
+            new_version: None,
+            updated_at: unix_ms(),
+        };
+        let report = platform_report_for_camera_extension(&state, ExtensionHost::MacOs, true)
+            .ok_or("No macOS platform report for that camera extension phase.")?;
+        let bootstrap = ready_bootstrap(&self.backend)
+            .ok_or("Backend is not ready for virtualCamera.platform.report.")?;
+        admin_request(
+            &bootstrap,
+            "virtualCamera.platform.report",
+            report.clone(),
+            ADMIN_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(report)
     }
 }
 

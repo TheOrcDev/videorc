@@ -37,6 +37,8 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use videorc_protocol::backend_proof::ProofKey;
+
 use crate::ledger::{
     ProbeResult, ProcessIdentity, probe_process_retrying, recorded_is_alive, signal_recorded,
 };
@@ -49,6 +51,13 @@ pub const ROOM_HOST_ENV: &str = "VIDEORC_ROOM_HOST";
 /// This app holds no room itself: the backend does.
 pub const ROOM_HOST_BACKEND: &str = "backend";
 const STDERR_TAIL_LINES: usize = 60;
+/// S4.M1: where the backend writes its rendezvous (`crate::adoption`).
+pub const RENDEZVOUS_PATH_ENV: &str = "VIDEORC_BACKEND_RENDEZVOUS_PATH";
+/// The shutdown preparation's budget, its proof included: finalizing a long
+/// take can take a while.
+const SHUTDOWN_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
+/// How often an adopted backend's exact identity is probed for its exit.
+const ADOPTED_EXIT_POLL: Duration = Duration::from_millis(500);
 
 /// Variables T3 Code and release tooling leak into every child; Electron main
 /// strips the same set (`scripts/lib/smoke-env.mjs`, `release-authority-env.ts`).
@@ -72,6 +81,10 @@ pub struct Credential {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// S4.M1 follow-up: the backend the port must prove it is before the
+    /// token goes there (`crate::peer_proof`). Every credential from a
+    /// bootstrap has one; `None` only for a test's own fake socket server.
+    pub verify: Option<crate::peer_proof::PeerCheck>,
 }
 
 impl Credential {
@@ -92,6 +105,9 @@ pub struct BackendBootstrap {
     /// Never print it.
     pub admin_token: String,
     pub pid: u32,
+    /// The backend's kernel start time, as it reports it (S4.M1 follow-up):
+    /// part of the identity its token-free proofs bind to.
+    pub start: Option<u64>,
     pub parent_pid: Option<u32>,
     /// S3.0i: the backend's Screens, Banners and Sounds folders, where the
     /// pictures and sounds it hands over by name live. Main-only, like the
@@ -166,15 +182,26 @@ impl BackendBootstrap {
             .get("parentPid")
             .and_then(Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok());
+        let start = object.get("start").and_then(Value::as_u64);
         Ok(Self {
             host: host.to_string(),
             port: port as u16,
             token: token.to_string(),
             admin_token: admin_token.to_string(),
             pid,
+            start,
             parent_pid,
             managed_asset_roots: ManagedAssetRoots::parse(object.get("managedAssetRoots")),
         })
+    }
+
+    /// What a token keyed by `key` must be proved to before it is sent.
+    pub fn peer_check(&self, key: ProofKey) -> crate::peer_proof::PeerCheck {
+        crate::peer_proof::PeerCheck {
+            key,
+            pid: self.pid,
+            start: self.start,
+        }
     }
 
     pub fn renderer(&self) -> Credential {
@@ -182,6 +209,7 @@ impl BackendBootstrap {
             host: self.host.clone(),
             port: self.port,
             token: self.token.clone(),
+            verify: Some(self.peer_check(ProofKey::Renderer)),
         }
     }
 
@@ -190,6 +218,7 @@ impl BackendBootstrap {
             host: self.host.clone(),
             port: self.port,
             token: self.admin_token.clone(),
+            verify: Some(self.peer_check(ProofKey::Admin)),
         }
     }
 }
@@ -514,8 +543,19 @@ impl OwnedPids {
         }
     }
 
+    /// S4.M1: a backend this app adopted. It is not our child: no wrapper,
+    /// and the backend is signalled only while it carries `identity`.
+    fn adopted(pid: u32, identity: ProcessIdentity) -> Self {
+        Self {
+            wrapper_pid: 0,
+            wrapper_exited: true,
+            others: BTreeMap::from([(pid, Some(identity))]),
+        }
+    }
+
     fn all(&self) -> Vec<u32> {
         std::iter::once(self.wrapper_pid)
+            .filter(|pid| *pid > 1)
             .chain(self.others.keys().copied())
             .collect()
     }
@@ -786,7 +826,8 @@ async fn cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
 
 /// One running backend generation and every PID it owns.
 pub struct BackendProcess {
-    child: Child,
+    /// `None` for a backend this app adopted (S4.M1): another app spawned it.
+    child: Option<Child>,
     owned: OwnedPids,
     ownership: BackendOwnership,
     bootstrap: BackendBootstrap,
@@ -865,6 +906,12 @@ fn backend_command(launch: &BackendLaunch, ownership_token: &str) -> Result<Comm
         // in dev and smokes) when System audio came on mid-take.
         .env("VIDEORC_SYSTEM_AUDIO_EXCLUDE_HOST_APP", "0")
         .env(OWNERSHIP_TOKEN_ENV, ownership_token)
+        // S4.M1: a backend that outlives this app with a session running is
+        // found here by the next app of this profile.
+        .env(
+            RENDEZVOUS_PATH_ENV,
+            crate::adoption::rendezvous_path(&launch.data_dir),
+        )
         // Plan 260 S1.8 (L1): this app has no renderer room, so the backend
         // holds the talk show's room (macOS today: the SDK's other builds
         // are owed; elsewhere the backend has no room and ignores it).
@@ -986,7 +1033,7 @@ impl BackendProcess {
         let child = startup.child.take().expect("a startup holds its child");
         let owned = std::mem::take(&mut startup.owned);
         Ok(Self {
-            child,
+            child: Some(child),
             owned,
             ownership,
             bootstrap,
@@ -1000,6 +1047,40 @@ impl BackendProcess {
         })
     }
 
+    /// S4.M1: a backend an earlier app of this profile spawned, which held
+    /// its session after that app died and answered `backend.supervisor.adopt`
+    /// (`crate::adoption`). `identity` is the one the ledger recorded and the
+    /// process still carries: every signal re-reads it.
+    pub fn adopted(
+        bootstrap: BackendBootstrap,
+        identity: ProcessIdentity,
+        data_dir: PathBuf,
+    ) -> Self {
+        let pid = bootstrap.pid;
+        Self {
+            child: None,
+            owned: OwnedPids::adopted(pid, identity),
+            ownership: BackendOwnership {
+                pid,
+                parent_pid: bootstrap.parent_pid,
+            },
+            bootstrap,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            // Its pipes went to the app that died; this app reads its log.
+            stderr_task: tokio::spawn(async {}),
+            stdout_task: None,
+            data_dir,
+            started_at: Instant::now(),
+            settled: false,
+            exit_status: None,
+        }
+    }
+
+    /// Whether another app spawned this backend and this one adopted it.
+    pub fn is_adopted(&self) -> bool {
+        self.child.is_none()
+    }
+
     pub fn bootstrap(&self) -> &BackendBootstrap {
         &self.bootstrap
     }
@@ -1010,7 +1091,11 @@ impl BackendProcess {
 
     /// The PID this process spawned (the backend, or the cargo wrapper).
     pub fn wrapper_pid(&self) -> u32 {
-        self.owned.wrapper_pid
+        if self.is_adopted() {
+            self.ownership.pid
+        } else {
+            self.owned.wrapper_pid
+        }
     }
 
     /// The real backend's PID from the `OWNERSHIP` line.
@@ -1066,7 +1151,17 @@ impl BackendProcess {
         if let Some(status) = self.exit_status {
             return Ok(status);
         }
-        let status = self.child.wait().await?;
+        let Some(child) = self.child.as_mut() else {
+            // Adopted: not our child, so no exit status; its exact identity
+            // going away is the exit.
+            while !self.owned.alive().is_empty() {
+                tokio::time::sleep(ADOPTED_EXIT_POLL).await;
+            }
+            return Err(std::io::Error::other(
+                "an adopted backend's exit status is not known to this app",
+            ));
+        };
+        let status = child.wait().await?;
         self.exit_status = Some(status);
         self.owned.wrapper_exited = true;
         Ok(status)
@@ -1104,14 +1199,36 @@ impl BackendProcess {
             stray_pids: Vec::new(),
             stderr_tail: Vec::new(),
         };
-        if self.exit_status.is_none() {
+        // S4.M1 follow-up: the admin token goes to the port only once the
+        // port proves it is this backend; otherwise the signals below stop it.
+        // The proof gets the preparation's own budget: a busy but live
+        // backend (a 4K take finalizing) must not lose its graceful stop to a
+        // short proof timeout.
+        let proved = if self.exit_status.is_none() {
+            crate::peer_proof::prove_within(
+                &self.bootstrap.host,
+                self.bootstrap.port,
+                &self.bootstrap.admin_token,
+                &self.bootstrap.peer_check(ProofKey::Admin),
+                SHUTDOWN_PREPARATION_BUDGET,
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        if let Err(failure) = &proved {
+            report.preparation_error = Some(format!(
+                "shutdown preparation skipped, the admin token was not sent ({failure})"
+            ));
+        }
+        if self.exit_status.is_none() && proved.is_ok() {
             let request_id = uuid::Uuid::new_v4().to_string();
             let path = format!(
                 "/process/shutdown/prepare?token={}&requestId={}",
                 self.bootstrap.admin_token, request_id
             );
             match tokio::time::timeout(
-                Duration::from_secs(20),
+                SHUTDOWN_PREPARATION_BUDGET,
                 http_post(&self.bootstrap.host, self.bootstrap.port, &path),
             )
             .await
@@ -1145,19 +1262,27 @@ impl BackendProcess {
         // SIGTERM reaches the backend's shutdown_signal; the cargo wrapper
         // forwards nothing, so signal every owned PID exactly.
         self.owned.signal(&self.owned.all(), Signal::Terminate);
-        let status = match self.exit_status {
-            Some(status) => Some(status),
-            None => match tokio::time::timeout(grace, self.child.wait()).await {
+        let status = match (self.exit_status, self.child.as_mut()) {
+            (Some(status), _) => Some(status),
+            (None, Some(child)) => match tokio::time::timeout(grace, child.wait()).await {
                 Ok(result) => result.ok(),
                 Err(_) => {
                     report.forced = true;
                     self.owned.signal(&self.owned.all(), Signal::Kill);
-                    tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+                    tokio::time::timeout(Duration::from_secs(10), child.wait())
                         .await
                         .ok()
                         .and_then(Result::ok)
                 }
             },
+            // Adopted: no child to wait on; the exact liveness check below
+            // confirms (and forces) its exit.
+            (None, None) => {
+                if !self.wait_until_gone(grace).await.is_empty() {
+                    report.forced = true;
+                }
+                None
+            }
         };
         if status.is_some() {
             self.exit_status = status;
@@ -1201,9 +1326,30 @@ impl BackendProcess {
     }
 }
 
+/// Whether dropping an unsettled generation kills its backend. Pure. An
+/// early return, or a panic the app survives (a tokio task's), must not
+/// leave a backend behind; but when the app itself is going down from a
+/// fatal panic on its UI thread (`app_crash_log::app_crashing`, set by
+/// S4.M2's hook) the backend's own supervisor watch decides, exactly as after
+/// a SIGKILL of the app: it holds a running session for the next app to adopt
+/// (S4.M1), and with none it exits within about 6 s, releasing the devices.
+/// (`std::thread::panicking()` is the wrong signal: true for a task's panic,
+/// false on the runtime's workers when `main` unwinds.)
+pub(crate) fn drop_kills_backend(app_crashing: bool) -> bool {
+    !app_crashing
+}
+
 impl Drop for BackendProcess {
     fn drop(&mut self) {
         if self.settled {
+            return;
+        }
+        if !drop_kills_backend(crate::app_crash_log::app_crashing()) {
+            // `kill_on_drop` would end the child: forget it instead (this
+            // process is going away; its handle goes with it).
+            if let Some(child) = self.child.take() {
+                std::mem::forget(child);
+            }
             return;
         }
         // A panic or an early return must not leave a backend behind. The
@@ -1330,6 +1476,54 @@ async fn http_post(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_crashing_app_leaves_its_backend_to_its_own_watch() {
+        // An early return, or a panic the app survives, never leaves a
+        // backend behind.
+        assert!(drop_kills_backend(false));
+        // The app going down (a UI-thread panic) leaves it to hold its
+        // session or exit on its own.
+        assert!(!drop_kills_backend(true));
+        // Only the main (UI) thread's panic is fatal.
+        assert!(crate::app_crash_log::panic_is_fatal(Some("main")));
+        assert!(!crate::app_crash_log::panic_is_fatal(Some(
+            "videorc-core-worker"
+        )));
+        assert!(!crate::app_crash_log::panic_is_fatal(Some(
+            "tokio-runtime-worker"
+        )));
+        assert!(!crate::app_crash_log::panic_is_fatal(None));
+    }
+
+    #[test]
+    fn a_task_panic_still_kills_its_backend() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Drops the way a BackendProcess held by a panicking task does.
+        struct Probe(Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let kills = drop_kills_backend(crate::app_crash_log::app_crashing());
+                self.0.store(kills, Ordering::SeqCst);
+            }
+        }
+        let killed = Arc::new(AtomicBool::new(false));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let probe = Probe(killed.clone());
+        let task = runtime.spawn(async move {
+            let _probe = probe;
+            panic!("a supervisor task panic the app survives");
+        });
+        let joined = runtime.block_on(task);
+        assert!(joined.unwrap_err().is_panic());
+        assert!(
+            killed.load(Ordering::SeqCst),
+            "a task panic left its backend alive with no supervisor"
+        );
+    }
 
     #[test]
     fn bootstrap_parse_mirrors_electron_main() {

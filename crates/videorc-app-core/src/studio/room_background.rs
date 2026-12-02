@@ -89,14 +89,12 @@ pub fn resolve_managed_background_file(file_name: &str, roots: &[PathBuf]) -> Op
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let Ok(canonical_root) = crate::resources::capability::canonicalize_plain_path(root) else {
+        if !crate::resources::capability::canonical_path_is_within(&candidate, root) {
             continue;
-        };
-        let Ok(canonical_file) = crate::resources::capability::canonicalize_plain_path(&candidate)
-        else {
-            continue;
-        };
-        if canonical_file.starts_with(&canonical_root) {
+        }
+        if let Ok(canonical_file) =
+            crate::resources::capability::canonicalize_plain_path(&candidate)
+        {
             return Some(canonical_file);
         }
     }

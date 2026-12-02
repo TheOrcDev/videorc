@@ -394,6 +394,7 @@ impl RenderOnce for Button {
         } else {
             FontWeight::MEDIUM
         };
+        let focus_id = ElementId::from((self.id.clone(), "focus"));
         let mut button = gpui_base::Button::new(self.id)
             .group(GROUP)
             .disabled(disabled)
@@ -423,9 +424,21 @@ impl RenderOnce for Button {
         if let Some(description) = self.accessibility_description {
             button = button.aria_description(description);
         }
-        if let Some(handle) = self.track_focus.as_ref() {
-            button = button.track_focus(handle);
+        // Keyboard focus shows the kit's ring, drawn outside the border as an
+        // outline of its own so every variant keeps its shadows (gpui-base
+        // only fades a focused button, which no one can see). The handle is a
+        // tab stop; a caller's own (first run's autofocus) is used as given.
+        let focus = match self.track_focus.clone() {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+                .read(cx)
+                .clone(),
+        };
+        if focus.is_focused(window) && window.last_input_was_keyboard() {
+            button = button.child(chrome::ring_outline(t.ring, r));
         }
+        button = button.track_focus(&focus);
         if let Some(text) = self.tooltip {
             button = match self.tooltip_action {
                 Some(action) => {

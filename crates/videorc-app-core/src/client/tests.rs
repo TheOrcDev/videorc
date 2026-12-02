@@ -45,6 +45,12 @@ impl FakeBackend {
         tokio::spawn(async move {
             let mut index = 0;
             while let Ok((stream, _)) = listener.accept().await {
+                // The token-free proof the client asks for before any token
+                // (S4.M1 follow-up), answered as the real backend does.
+                if asks_for_proof(&stream).await {
+                    tokio::spawn(answer_proof(stream));
+                    continue;
+                }
                 let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
                     continue;
                 };
@@ -68,6 +74,7 @@ impl FakeBackend {
             token: TOKEN.to_string(),
             admin_token: ADMIN.to_string(),
             pid: 4242,
+            start: Some(7),
             parent_pid: None,
             managed_asset_roots: None,
         }
@@ -94,6 +101,54 @@ impl FakeBackend {
             .expect("a command within the wait")
             .expect("the server is alive")
     }
+}
+
+/// Whether the connection is a `/supervisor/prove` request.
+async fn asks_for_proof(stream: &tokio::net::TcpStream) -> bool {
+    let wanted = b"GET /supervisor/prove";
+    let mut head = [0u8; 32];
+    for _ in 0..50 {
+        match stream.peek(&mut head).await {
+            Ok(read) if read >= wanted.len() => return head.starts_with(wanted),
+            Ok(0) | Err(_) => return false,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+        }
+    }
+    false
+}
+
+/// The real backend's answer to a prove challenge, for this fake's tokens
+/// and identity (pid 4242, start 7).
+async fn answer_proof(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use videorc_protocol::backend_proof::{self, ProofKey};
+    let mut buffer = vec![0u8; 4096];
+    let read = stream.read(&mut buffer).await.unwrap_or(0);
+    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+    let field = |name: &str| -> String {
+        request
+            .split(&format!("{name}="))
+            .nth(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let challenge = field("challenge");
+    let key = ProofKey::parse(&field("key")).unwrap_or(ProofKey::Renderer);
+    let token = match key {
+        ProofKey::Renderer => TOKEN,
+        ProofKey::Admin => ADMIN,
+    };
+    let proof = backend_proof::prove_answer(token, key, &challenge, 4242, Some(7));
+    let body = json!({ "pid": 4242, "start": 7, "proof": proof }).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
 }
 
 async fn serve(
@@ -394,6 +449,7 @@ async fn a_sent_request_that_never_answers_has_an_unknown_outcome() {
         host: "127.0.0.1".to_string(),
         port: fake.port,
         token: TOKEN.to_string(),
+        verify: None,
     };
     let socket = BackendSocket::connect_with(&credential, SocketOptions::default())
         .await
@@ -456,6 +512,7 @@ async fn close_says_closed_even_when_the_reader_never_saw_it() {
         host: "127.0.0.1".to_string(),
         port,
         token: TOKEN.to_string(),
+        verify: None,
     };
     let socket = BackendSocket::connect_with(&credential, SocketOptions::default())
         .await

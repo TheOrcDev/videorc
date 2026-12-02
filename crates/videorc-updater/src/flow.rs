@@ -48,6 +48,11 @@ pub trait Transport {
         file: &FeedFile,
         progress: &mut dyn FnMut(f64),
     ) -> Result<Self::Download, UpdateFailure>;
+
+    /// Drops what [`Transport::download`] kept of `file`, once its bytes were
+    /// found not to be the published ones (or could not be read back): a refused
+    /// download is not left on disk. The default keeps nothing to drop.
+    fn discard(&mut self, _file: &FeedFile) {}
 }
 
 /// The platforms that update themselves. Linux only learns that a newer
@@ -342,8 +347,14 @@ impl<T: Transport> UpdateFlow<T> {
                 self.set(UpdaterEvent::Downloaded { version }, on_status);
                 Ok(())
             }
-            Ok(Err(_)) => Err(UpdateFailure::Integrity),
-            Err(_) => Err(UpdateFailure::Disk),
+            Ok(Err(_)) => {
+                self.transport.discard(&package);
+                Err(UpdateFailure::Integrity)
+            }
+            Err(_) => {
+                self.transport.discard(&package);
+                Err(UpdateFailure::Disk)
+            }
         }
     }
 
@@ -424,6 +435,8 @@ mod tests {
         pilot_download: Option<Result<Vec<u8>, UpdateFailure>>,
         progress: Vec<f64>,
         asked: Vec<String>,
+        /// The files the flow told the transport to drop.
+        discarded: Vec<String>,
         /// The `Authorization` of each pilot request, in order.
         bearers: Vec<String>,
     }
@@ -476,6 +489,10 @@ mod tests {
                 FeedSource::Pilot(_) => self.pilot_download.clone(),
             };
             answer.unwrap_or(Err(UpdateFailure::Other)).map(Cursor::new)
+        }
+
+        fn discard(&mut self, file: &FeedFile) {
+            self.discarded.push(file.url.clone());
         }
     }
 
@@ -780,6 +797,24 @@ mod tests {
         check(&mut flow);
         assert_eq!(download(&mut flow), vec![error(UpdateFailure::Integrity)]);
         assert_eq!(flow.transport().asked.len(), 2);
+        // The refused bytes are not left on disk.
+        assert_eq!(
+            flow.transport().discarded,
+            vec!["Videorc-0.26.0-mac-arm64.zip".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_download_that_checks_out_is_not_discarded_by_the_flow() {
+        // The platform's admit step owns what it unpacks (and removes the zip).
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Ok(feed("0.26.0"))),
+            primary_download: Some(Ok(PACKAGE.to_vec())),
+            ..Scripted::default()
+        });
+        check(&mut flow);
+        download(&mut flow);
+        assert!(flow.transport().discarded.is_empty());
     }
 
     #[test]

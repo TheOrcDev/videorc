@@ -56,8 +56,8 @@ impl SessionControls {
     pub fn of(snapshot: &StudioSnapshot) -> Self {
         Self {
             // The destination and entitlement gates come from the saved
-            // settings and the plan the Studio holds (they fail open on a plan
-            // it doesn't know); the topology verdict is Go Live's to settle.
+            // settings and the plan the Studio holds (Basic until one is
+            // read); the topology verdict is Go Live's to settle.
             transport: TransportView::from_snapshot(
                 snapshot,
                 &StartGates::of_snapshot(snapshot),

@@ -102,6 +102,10 @@ pub struct ScenesView {
     pub transaction_pending: bool,
     /// The working background as the last commit drew it (`workingBackground`).
     pub working_background: Option<Value>,
+    /// The look on stream now as a saved scene would keep it (`workingVisual`),
+    /// captured under the same lock as `scenes` and `saved_scene_modified` so
+    /// smoke readers never observe a torn read between snapshot fields.
+    pub working_visual: Option<Value>,
     /// Part 3c (#1275): the switch running, what was clicked and the phase
     /// it waits on (`sceneSwitchProgress`). Its status line is
     /// [`ScenesView::progress_line`].
@@ -452,8 +456,10 @@ impl Inner {
 
     /// The scenes for the snapshot.
     pub(super) fn scenes_view(&self) -> ScenesView {
+        let working_visual = self.working_visual();
         let Some(state) = &self.scenes.state else {
             return ScenesView {
+                working_visual,
                 reload_mark: self.reload_mark(),
                 ..ScenesView::default()
             };
@@ -474,7 +480,7 @@ impl Inner {
                 .map(|app| (listed.id.clone(), app))
             })
             .collect();
-        let saved_scene_modified = self.saved_scene_modified(&scenes);
+        let saved_scene_modified = self.saved_scene_modified(&scenes, working_visual.as_ref());
         ScenesView {
             loaded: true,
             library: Some(state.library.clone()),
@@ -488,6 +494,7 @@ impl Inner {
             pending_scene_id: self.scenes.switch.pending_id.clone(),
             transaction_pending: self.scenes.switch.transaction_pending,
             working_background: self.scenes.switch.working_background.clone(),
+            working_visual,
             switch_progress: self.scenes.switch.progress.clone(),
             saved_scene_modified,
             reload_mark: self.reload_mark(),
@@ -497,11 +504,11 @@ impl Inner {
     /// `savedSceneModified` (use-studio.tsx ~12328): the scene on stream, as
     /// listed, against the working look with the scene's sources set to the
     /// working ones, and its audio against the working audio.
-    fn saved_scene_modified(&self, listed: &[SavedScene]) -> bool {
+    fn saved_scene_modified(&self, listed: &[SavedScene], working: Option<&Value>) -> bool {
         let Some(id) = self.scenes.on_stream.as_deref() else {
             return false;
         };
-        let Some(working) = self.working_visual() else {
+        let Some(working) = working else {
             return false;
         };
         let config = &self.capture.config;
@@ -515,7 +522,7 @@ impl Inner {
             }
             let mut visual = entry.visual.clone();
             visual["sources"] = working["sources"].clone();
-            !same_scene_visual(&visual, &working)
+            !same_scene_visual(&visual, working)
                 || !same_scene_audio(entry.audio.as_ref(), &working_audio)
         })
     }

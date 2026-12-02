@@ -13,3 +13,7 @@ anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# S4.M1 follow-up: `backend_proof`, the token-free proofs the backend and the
+# app exchange before a token goes anywhere (both already in the lock).
+hmac = "0.12"
+sha2 = "0.10"

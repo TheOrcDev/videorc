@@ -205,8 +205,11 @@ pub(crate) async fn sample(state: &AppState, params: Value) -> Result<Value, Str
     sample_frame_store_with_crop(&store, &params.rects, params.crop)
 }
 
-/// The compositor's own tests read one leg's store each (plan 205 S6).
-#[cfg(test)]
+/// The compositor's own tests read one leg's store each (plan 205 S6). Those
+/// tests are macOS-only (`compositor.rs`'s `program_leg_tests`), so off macOS
+/// the helper would be dead code in the test build (Windows clippy
+/// --all-targets).
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn sample_frame_store(
     store: &CompositorFrameStore,
     rects: &[Rect],

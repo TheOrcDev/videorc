@@ -9,6 +9,8 @@
 
 pub mod account;
 pub mod accounts;
+pub mod adoption;
+pub mod app_crash_log;
 pub mod assets;
 pub mod buddy;
 pub mod bundled;
@@ -34,6 +36,7 @@ pub mod nav;
 pub mod notes;
 pub mod notices;
 pub mod paths;
+pub mod peer_proof;
 pub mod process;
 pub mod resources;
 pub mod restart;

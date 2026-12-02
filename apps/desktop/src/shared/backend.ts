@@ -5801,6 +5801,7 @@ export type UpdateStatus =
   | { phase: 'available'; version: string }
   | { phase: 'downloading'; percent: number; version?: string }
   | { phase: 'downloaded'; version: string }
+  | { phase: 'bridge-held'; reason: 'html-banner' | 'banners-unknown' }
   | { phase: 'not-available'; currentVersion: string }
   | { phase: 'error'; message: string }
   // Linux only: a newer Linux release is published on videorc.com. Linux never

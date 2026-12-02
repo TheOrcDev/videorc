@@ -30,6 +30,13 @@
 //      says this platform can't caption at all (Linux today, see
 //      scripts/lib/captions-platform-skip.mjs), it SKIPs with the product's
 //      reason, and the typed start and a clean stop still run.
+//
+// On the GPUI app (VIDEORC_APP=gpui, C8) the steps and their checks are the
+// same; the three `eval-js` seams become smoke commands: the capture config
+// through `studio-capture-configure` and the consent through
+// `studio-ai-consent` (the Studio reads both live, so no reload), the scene
+// edit through `studio-scenes-state` + `studio-scene-edit`, and the captions
+// question through `runtime-info` (the app's own reason).
 
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -38,10 +45,11 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-import { launchDevApp, repoRoot } from './lib/app-launcher.mjs'
+import { launchDevApp, repoRoot, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { startFakeApiRouter } from './lib/fake-api-router.mjs'
 import {
   captionsPlatformUnavailableReason,
+  captionsPlatformUnavailableReasonGpui,
   captionsSkipLine
 } from './lib/captions-platform-skip.mjs'
 import { startFakeCaptionService } from './lib/fake-caption-service.mjs'
@@ -56,6 +64,7 @@ import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { reloadKeepingSeedJs, UI_SETTINGS_READY_JS } from './lib/renderer-profile-seed.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
+const gpuiApp = smokeAppIsGpui()
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120_000)
 const debug = process.env.VIDEORC_BUDDY_ACT_SMOKE_DEBUG === '1'
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
@@ -63,7 +72,10 @@ const outputDirectory = resolve(
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? mkdtempSync(join(tmpdir(), 'videorc-buddy-act-'))
 )
 const userDataDir = mkdtempSync(join(tmpdir(), 'videorc-buddy-act-user-data-'))
-const appDataDir = join(outputDirectory, 'app-data')
+// The GPUI app's isolated profile keeps the backend's data (the secrets the
+// smoke account signs in with) under the user data dir, as smoke:agent-mcp's
+// port has it.
+const appDataDir = gpuiApp ? userDataDir : join(outputDirectory, 'app-data')
 const fixturesDir = join(outputDirectory, 'fixtures')
 const catalog = JSON.parse(
   readFileSync(join(repoRoot, 'protocol-fixtures', 'agent-tools.json'), 'utf8')
@@ -210,19 +222,36 @@ try {
   if (!health?.ffmpeg?.available) fail(health?.ffmpeg?.message ?? 'FFmpeg is unavailable')
 
   // Record-only, the synthetic source, Cloud AI consent: one reload.
-  await command('eval-js', {
-    code: `
-      const settings = await ${UI_SETTINGS_READY_JS};
-      const key = 'videorc.captureConfig';
-      let current = {};
-      try { current = JSON.parse(settings.getItem(key) ?? '{}') ?? {}; } catch {}
-      settings.setItem(key, JSON.stringify({ ...current, video: params.video, recordEnabled: true, streamEnabled: false }));
-      settings.setItem('videorc.aiConsent', '1');
-      ${reloadKeepingSeedJs({ forgetWorkingScene: false })}
-      return true;
-    `,
-    video: { preset: 'tutorial-1080p30', width: 1920, height: 1080, fps: 30, bitrateKbps: 6000 }
-  })
+  const seedVideo = {
+    preset: 'tutorial-1080p30',
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    bitrateKbps: 6000
+  }
+  if (gpuiApp) {
+    // The GPUI Studio reads the capture config and the consent live: no reload.
+    await command('studio-capture-configure', {
+      config: { video: seedVideo, recordEnabled: true, streamEnabled: false }
+    })
+    const consent = await command('studio-ai-consent', { consent: true })
+    if (consent?.consent !== true)
+      fail(`Cloud AI consent was not saved: ${JSON.stringify(consent)}`)
+  } else {
+    await command('eval-js', {
+      code: `
+        const settings = await ${UI_SETTINGS_READY_JS};
+        const key = 'videorc.captureConfig';
+        let current = {};
+        try { current = JSON.parse(settings.getItem(key) ?? '{}') ?? {}; } catch {}
+        settings.setItem(key, JSON.stringify({ ...current, video: params.video, recordEnabled: true, streamEnabled: false }));
+        settings.setItem('videorc.aiConsent', '1');
+        ${reloadKeepingSeedJs({ forgetWorkingScene: false })}
+        return true;
+      `,
+      video: seedVideo
+    })
+  }
   await sleep(2500)
   const compositorBefore = await request(renderer, timeoutMs, 'compositor.status')
   await command('enable-synthetic-source', { settleMs: 500 })
@@ -237,6 +266,17 @@ try {
   // test pattern instead, as smoke:agent-mcp's does, so the switch keeps the
   // synthetic source and the recording in step 4 never depends on the host.
   await waitUntil('the Screen only scene to own the test pattern', async () => {
+    if (gpuiApp) {
+      const state = await command('studio-scenes-state')
+      const scene = (state?.library ?? []).find(
+        (entry) => entry.layouts?.horizontal?.layoutPreset === 'screen-only'
+      )
+      if (!scene) return { done: false, value: state?.library?.map((entry) => entry.name) }
+      const answer = await command('studio-scene-edit', {
+        scene: { ...scene, shows: { kind: 'test-pattern' } }
+      })
+      return { done: answer?.edited === true, value: scene.name }
+    }
     const edited = await command('eval-js', {
       code: `
         const library = JSON.parse(window.__videorcUiSettings?.getItem('videorc.scenes.v2') ?? 'null');
@@ -263,6 +303,14 @@ try {
   await waitUntil('the Stream Manager composer', async () => {
     const view = await command('comments-window-reader-state')
     return { done: view?.composerCount === 1, value: view }
+  }).catch((error) => {
+    // A named gap, never a silent pass: the GPUI Stream Manager shows its
+    // composer only while live, so /sidekick can't be typed before a session.
+    if (gpuiApp)
+      fail(
+        `KNOWN GAP P973: the GPUI Stream Manager has no composer while idle (Electron shows it with a marker context for local commands such as /sidekick), so steps 1-4 can't be typed. ${error.message}`
+      )
+    throw error
   })
   log(`dev app up: synthetic source, "${SOUND_NAME}" imported, Stream Manager open`)
 
@@ -438,9 +486,11 @@ try {
 
     // Can this platform caption at all? The product's own answer, asked only
     // here so it can't touch steps 1-3 on any platform.
-    const captionsUnavailable = await captionsPlatformUnavailableReason(
-      async (code) => (await command('eval-js', { code }))?.result
-    )
+    const captionsUnavailable = gpuiApp
+      ? await captionsPlatformUnavailableReasonGpui(command)
+      : await captionsPlatformUnavailableReason(
+          async (code) => (await command('eval-js', { code }))?.result
+        )
     if (captionsUnavailable) log(`live captions are unavailable here: ${captionsUnavailable}`)
 
     if (captionsUnavailable) {

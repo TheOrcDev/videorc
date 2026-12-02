@@ -67,6 +67,11 @@ impl AppPaths {
         self.user_data_dir.join("backend-crashes.json")
     }
 
+    /// `userData/app-crashes.json`: GPUI app panic records (plan 260 S4.M2).
+    pub fn app_crash_log_file(&self) -> PathBuf {
+        self.user_data_dir.join("app-crashes.json")
+    }
+
     /// The owned-process ledger for one workspace
     /// (`backend-owned-processes.ts`: `userData/owned-processes/<key>.json`).
     /// The Rust app keeps its own file beside Electron's: the two apps may
@@ -145,6 +150,10 @@ mod tests {
         assert_eq!(
             paths.backend_crash_log_file(),
             PathBuf::from("/tmp/videorc-profile/backend-crashes.json")
+        );
+        assert_eq!(
+            paths.app_crash_log_file(),
+            PathBuf::from("/tmp/videorc-profile/app-crashes.json")
         );
         let ledger = paths.owned_process_ledger(Path::new("/w"));
         assert!(ledger.starts_with("/tmp/videorc-profile/owned-processes"));

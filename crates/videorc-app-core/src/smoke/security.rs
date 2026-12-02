@@ -171,6 +171,77 @@ pub const ELECTRON_SMOKE_COMMAND_NAMES: &[&str] = &[
 /// surface) instead.
 pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notifications-state",
+    // S4.M1/S4.M2: a panic on the app's UI thread, for
+    // `smoke:gpui-app-crash-survival`'s panic mode. The app handles it in
+    // debug builds only (a release build answers no handler), and never in
+    // a packaged app's harness (not in PACKAGED_SMOKE_COMMAND_NAMES).
+    "force-app-panic",
+    // The Notes window turns its OS capture protection off for a debug smoke run only, so the parity sweep can take a
+    // picture of it (it is hidden from capture by design, and the app's own capture-page goes through the same
+    // screencapture). Compiled out of release builds: no handler, no name; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "notes-window-set-capture-protection",
+    // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
+    // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "notes-window-parity-seed",
+    // Debug-only parity seed for Global Dialogs (What's New, End livestream, ConfirmDialog, Root/Page error panels,
+    // Sidekick/YouTube consent, OBS import, AgentsWatcher notice). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "shell-dialogs-parity-seed",
+    // Debug-only parity seed for Scene Canvas / Freeform Stage & Resolve scene sources (layout-only mode and
+    // Resolve dialog states with background and failed apply). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "scene-stage-parity-seed",
+    // Debug-only parity seed for Studio Room sounds/audio routing and Scene/Studio Picker device states
+    // (Screen Recording alerts, Apps loading, empty states, window list). Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-room-picker-parity-seed",
+    // Debug-only parity seed for Studio Soundboard (P341-P346) and Stream Manager
+    // Sounds popover (P1023-P1025): inspects live board/voices or seeds loading,
+    // empty, disconnected, or playing-voice states. Compiled out of release builds;
+    // never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "studio-soundboard-parity-seed",
+    // Debug-only parity seed for macOS OS integration (menu URL capture, live exit guard, dynamic Guests
+    // menu toggle, Dock reopen/close, global shortcut registration notices). Compiled out of release
+    // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-parity-seed",
+    // Debug-only parity seed for macOS OS integration part 2 (permissions/relaunch
+    // override, capture/cloud-room sleep guard override, synthetic camera extension
+    // phase report, window protection inspection, updater & watchdog notification
+    // capture/status override). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "os-integration-2-parity-seed",
+    // Debug-only parity seed for Destinations -> Upcoming view (`P842`, `P844`,
+    // `P846`-`P859`: loading, error, refreshing, capabilities, event states,
+    // local recovery candidates, and Go Live destination target matching).
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "destinations-upcoming-parity-seed",
+    // Debug-only parity seed for Stream Manager cards, composer, tabs, Person
+    // card, and Co-host triage accessibility (`P952`-`P954`, `P971`-`P982`,
+    // `P990`-`P1006`, `P1259`, `P1261`, `P1262`, `P1268`). Compiled out of
+    // release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "stream-manager-cards-composer-seed",
+    // C8: Cloud AI consent through the Studio's own write (`setAiConsent`),
+    // what Electron's smokes seed with `eval-js` before a reload
+    // (`smoke:buddy-act`).
+    "studio-ai-consent",
+    // C8: the support bundle's `runtimeInfo` (platform, app, the backend
+    // crash records on disk), what Electron's smokes read with `eval-js
+    // window.videorc.getRuntimeInfo()` (`smoke:backend-resilience`).
+    "runtime-info",
+    // C8: Settings → Import from OBS…'s three admin reads as the dialog makes
+    // them (`obs_import::reads`), what Electron's `smoke:obs-import` reads
+    // with `eval-js window.videorc.obsDiscover/obsRead/obsReadStreamKey`.
+    "obs-import-read",
     // The cloud-parity seams Electron reaches through the renderer
     // (`__videorcSmokeScenePresets`): the microphone's mute and live pick,
     // and the open room's switches (sounds, scenes, graphics, avatar, the
@@ -278,10 +349,82 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "studio-room-fixture-devices",
     "studio-state",
     "studio-stop",
+    // Debug-only parity/smoke seam: seeds fake watchdog alert cards in Studio
+    // (`P176`-`P182`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-watchdog-seed",
+    // Debug-only parity/smoke seam: seeds fake live source switch status
+    // (`P264`-`P267`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-live-sources-seed",
+    // Debug-only parity/smoke seam: seeds fake camera switch reason and
+    // preview-camera effects telemetry (`P250`, `P253`, `P254`). Compiled out
+    // of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-camera-state-seed",
+    // Debug-only parity/smoke seam: seeds fake on-air Studio Chat state,
+    // providers, messages, and highlight state (`P188`-`P199`). Compiled out
+    // of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-chat-seed",
+    // Debug-only parity/smoke seam: seeds fake Studio runtime notices, Cloud
+    // resume status, and empty Takeover state (`P171`, `P172`, `P174`,
+    // `P183`-`P187`, `P269`). Compiled out of release builds and never in
+    // packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-notices-seed",
+    // Debug-only parity/smoke seam: seeds fake Hide screen disabled-reason
+    // and Room screen-privacy chip/tooltip state (`P332`, `P333`). Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-screen-privacy-seed",
+    // Debug-only parity/smoke seam: seeds fake Destinations platform
+    // accounts/credentials, category search results/pending state, and
+    // thumbnail preview/error state (`P730`-`P733`, `P753`-`P763`,
+    // `P808`-`P813`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-destinations-parity-seed",
+    // Debug-only parity/smoke seam: seeds fake Destinations Discord
+    // announcements snapshot/preview/load-error/live states and intercepts
+    // webhook actions locally so proofs never hit real Discord URLs
+    // (`P877`-`P895`). Compiled out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-discord-parity-seed",
+    // Debug-only parity/smoke seam: seeds fake Stream Manager live dashboard,
+    // live chat providers/activity rows, and clip availability for parity
+    // proofs (`P945`-`P951`, `P983`-`P989`, `P1007`-`P1022`). Compiled out of
+    // release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-stream-manager-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Co-host pane states and
+    // intercepts Co-host/overlay/highlight/entitlements RPCs with zero cloud AI
+    // spend (`P1256`-`P1280`). Compiled out of release builds and never in
+    // packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-seed",
+    #[cfg(debug_assertions)]
+    "studio-cohost-parity-calls",
+    // Debug-only parity/smoke seam: seeds fake Library player/markers, Library
+    // Cloud recordings/markers/ISO/archive, and Output Cloud Clips states
+    // (`P1352`-`P1377`) locally without hitting cloud servers. Compiled out of
+    // release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-library-cloud-parity-seed",
+    // Debug-only parity/smoke seam: seeds local Avatar onboarding (`P1077`-`P1093`)
+    // and Alive creator (`P1133`-`P1149`) states with zero cloud AI spend. Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-avatar-parity-seed",
+    // Debug-only parity/smoke seam: seeds Scene inspector, Camera Background,
+    // Overlay inspector, and Banners/Images edge states (`P543`-`P615`). Compiled
+    // out of release builds and never in packaged apps.
+    #[cfg(debug_assertions)]
+    "studio-scene-banners-parity-seed",
     // S3.1e: the saved scenes through the Studio's actions, what the
     // renderer's smokes reach through `window.__videorcSmokeScenePresets`
     // (`state`, `save`, `apply`, `remove`, `layout`, `background`,
     // `configure`).
+    "studio-background-remove",
     "studio-capture-configure",
     "studio-go-live",
     "studio-scene-apply",
@@ -654,7 +797,9 @@ pub fn validate_smoke_resource_authorization(
     if !root_stats.is_dir() {
         return Err("Smoke state path must be a directory.".to_string());
     }
-    if !canonical_path.starts_with(&canonical_root) {
+    // Compared as canonicalize returns both (never the plain forms: a long
+    // Windows path keeps its `\\?\` prefix while a short root loses it).
+    if !crate::resources::capability::canonical_path_is_within(&canonical_path, &canonical_root) {
         return Err("Smoke resource must be inside the smoke state directory.".to_string());
     }
     match kind {
@@ -728,6 +873,14 @@ impl UiWindow {
             Self::Notes => "notes",
         }
     }
+}
+
+/// Which mouse button `ui-click` presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiClickButton {
+    #[default]
+    Left,
+    Right,
 }
 
 /// How `ui-click` clicks.
@@ -883,6 +1036,7 @@ pub enum UiDriverRequest {
         point: Option<(f64, f64)>,
         timeout_ms: u64,
         via: UiClickVia,
+        button: UiClickButton,
         modifiers: Vec<UiModifier>,
     },
     /// Pointer press at `from`, moves to `to`, release (`ui-drag`).
@@ -1103,12 +1257,18 @@ pub fn validate_ui_driver_request(
             })
         }
         "ui-click" => {
-            allow(&["timeoutMs", "via", "x", "y", "modifiers"], true)?;
+            allow(&["timeoutMs", "via", "button", "x", "y", "modifiers"], true)?;
             let via = match params.get("via") {
                 None | Some(Value::Null) => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "pointer" => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "action" => UiClickVia::Action,
                 Some(_) => return Err("ui-click's via is \"pointer\" or \"action\".".into()),
+            };
+            let button = match params.get("button") {
+                None | Some(Value::Null) => UiClickButton::Left,
+                Some(Value::String(btn)) if btn == "left" => UiClickButton::Left,
+                Some(Value::String(btn)) if btn == "right" => UiClickButton::Right,
+                Some(_) => return Err("ui-click's button is \"left\" or \"right\".".into()),
             };
             let selector = UiSelector::parse(params)?;
             let point = ui_point_pair(params, "x", "y")?;
@@ -1127,12 +1287,16 @@ pub fn validate_ui_driver_request(
                 }
                 _ => {}
             }
+            if button == UiClickButton::Right && via == UiClickVia::Action {
+                return Err("ui-click button: \"right\" is pointer-only.".into());
+            }
             Ok(UiDriverRequest::Click {
                 window,
                 selector,
                 point,
                 timeout_ms: timeout()?,
                 via,
+                button,
                 modifiers: ui_modifiers(params)?,
             })
         }

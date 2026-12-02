@@ -103,6 +103,11 @@ pub struct ScenePage {
     /// first), and a reveal waiting for the section's next paint.
     background_focus: FocusHandle,
     background_reveal: Rc<Cell<bool>>,
+    background_focus_pending: bool,
+    #[cfg(debug_assertions)]
+    smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
+    #[cfg(debug_assertions)]
+    smoke_force_layout_only: bool,
     model: SceneModel,
     /// The scene dialogs, shared with the Studio's Scenes section.
     dialogs: Entity<SceneDialogs>,
@@ -172,6 +177,9 @@ impl ScenePage {
         let add_app_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(model::copy::SEARCH_OPEN_APPS));
         cx.observe(&add_app_search, |_, _, cx| cx.notify()).detach();
+        #[cfg(debug_assertions)]
+        let mut editor_state = EditorState::default();
+        #[cfg(not(debug_assertions))]
         let editor_state = EditorState::default();
         let editor = EditorModel::of(
             &studio.watch().borrow(),
@@ -205,6 +213,36 @@ impl ScenePage {
         })
         .detach();
 
+        #[cfg(debug_assertions)]
+        {
+            let smoke_studio = studio.clone();
+            cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
+                while seeds.changed().await.is_ok() {
+                    let seed = seeds.borrow_and_update().clone();
+                    if this
+                        .update(cx, |page, cx| {
+                            page.smoke_scene_banners_seed = seed.clone();
+                            page.editor_state.smoke_seed = seed;
+                            if page.editor_state.smoke_seed.is_none() {
+                                page.editor_state.smoke_screen_transform = None;
+                            }
+                            page.refresh_editor(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_seed = studio.smoke_scene_banners_parity_now();
+        #[cfg(debug_assertions)]
+        {
+            editor_state.smoke_seed = initial_smoke_seed.clone();
+        }
         let mut page = Self {
             studio,
             runtime,
@@ -215,8 +253,13 @@ impl ScenePage {
             user_data_dir,
             avatar_picture: None,
             scroll: ScrollHandle::new(),
-            background_focus: cx.focus_handle(),
+            background_focus: cx.focus_handle().tab_stop(true),
             background_reveal: Rc::new(Cell::new(false)),
+            background_focus_pending: false,
+            #[cfg(debug_assertions)]
+            smoke_scene_banners_seed: initial_smoke_seed,
+            #[cfg(debug_assertions)]
+            smoke_force_layout_only: false,
             model,
             dialogs,
             hotkeys,
@@ -356,6 +399,12 @@ impl ScenePage {
         self.focus.clone()
     }
 
+    /// The page closes (another page opened): the stage lets go of what it
+    /// holds on the live picture.
+    pub fn left(&mut self, cx: &mut Context<Self>) {
+        self.stage_left(cx);
+    }
+
     /// The page opens: the banners, the overlay layout and the avatar's
     /// picture are read again (another page may have changed them).
     pub fn entered(&mut self, cx: &mut Context<Self>) {
@@ -369,6 +418,13 @@ impl ScenePage {
 
 impl Render for ScenePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.background_focus_pending {
+            self.background_focus_pending = false;
+            let focus = self.background_focus.clone();
+            window.defer(cx, move |window, cx| {
+                window.focus(&focus, cx);
+            });
+        }
         // The inspector waits while a stage gesture runs.
         let dragging = self.stage.phase() == stage::StagePhase::Dragging;
         if dragging != self.editor_state.stage_dragging {
@@ -472,5 +528,90 @@ impl ScenePage {
         self.dialogs.update(cx, |dialogs, cx| {
             dialogs.open_resolve(id, apply_failed, None, window, cx)
         });
+    }
+
+    /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
+    /// sources (`P481`-`P485`) and layout-only stage states (`P530`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_stage_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::Value;
+
+        if let Some(key) = params
+            .keys()
+            .find(|key| !matches!(key.as_str(), "reset" | "resolve" | "layoutOnly"))
+        {
+            return Err(format!(
+                "scene-stage-parity-seed: unknown parameter {key:?}."
+            ));
+        }
+
+        if params.get("reset") == Some(&Value::Bool(true)) {
+            self.smoke_force_layout_only = false;
+            self.preview
+                .update(cx, |preview, _| preview.set_docked_shown(true));
+            self.dialogs.update(cx, |dialogs, cx| {
+                dialogs.smoke_seed_resolve(false, false, false, false, window, cx);
+            });
+            cx.notify();
+            return Ok(serde_json::json!({ "ok": true, "reset": true }));
+        }
+
+        if let Some(layout_only) = params.get("layoutOnly") {
+            let Some(force) = layout_only.as_bool() else {
+                return Err("scene-stage-parity-seed: layoutOnly must be a bool.".into());
+            };
+            self.smoke_force_layout_only = force;
+            self.preview
+                .update(cx, |preview, _| preview.set_docked_shown(!force));
+        }
+
+        if let Some(resolve_val) = params.get("resolve") {
+            match resolve_val {
+                Value::Null | Value::Bool(false) => {
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_resolve(false, false, false, false, window, cx);
+                    });
+                }
+                Value::Object(map) => {
+                    let open = map.get("open").and_then(Value::as_bool).unwrap_or(true);
+                    let with_background = map
+                        .get("withBackground")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let apply_failed = map
+                        .get("applyFailed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let without_background = map
+                        .get("withoutBackground")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.smoke_seed_resolve(
+                            open,
+                            with_background,
+                            apply_failed,
+                            without_background,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                _ => {
+                    return Err(
+                        "scene-stage-parity-seed: resolve must be an object, false, or null."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        cx.notify();
+        Ok(serde_json::json!({ "ok": true }))
     }
 }

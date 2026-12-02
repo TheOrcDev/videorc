@@ -47,6 +47,10 @@ pub enum Navigate {
     /// Open Audio (P172 / P180): the Studio with its Microphone strip
     /// focused and in view (`StudioPage::reveal_audio`), not only the page.
     StudioAudio,
+    /// Open Destinations from a Videorc Cloud notification (`cloud-section-focus`,
+    /// plan 260 S1.6c C5): Destinations on Setup with Videorc Cloud scrolled
+    /// into view and focused.
+    DestinationsCloud,
 }
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
@@ -72,6 +76,7 @@ impl Hub {
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,
         mut backend: tokio::sync::watch::Receiver<BackendState>,
+        previous_app_crash: Option<videorc_app_core::app_crash_log::AppCrashRecord>,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_backend = backend.borrow().clone();
@@ -138,6 +143,10 @@ impl Hub {
             this.store
                 .publish(sources::health::recording_failure(&failure), now());
         }
+        if let Some(crash) = previous_app_crash {
+            this.store
+                .publish(sources::app::app_crashed_previously(&crash), now());
+        }
         this.store.take_effects(); // Launch state is bell-only.
         this.shown = this.store.snapshot().to_vec();
         this
@@ -186,6 +195,84 @@ impl Hub {
             self.shown = self.store.snapshot().to_vec();
             cx.notify();
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_emit_agent_activity(
+        &mut self,
+        id: String,
+        notice: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.event(
+            BackendEvent::Untyped {
+                event: sources::app::AGENTS_ACTIVITY_EVENT.to_string(),
+                payload: serde_json::json!({
+                    "id": id,
+                    "notice": notice,
+                }),
+            },
+            cx,
+        );
+        self.flush(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_clear_agent_notices(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .store
+            .snapshot()
+            .iter()
+            .filter(|entry| entry.key.starts_with("agent:"))
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in keys {
+            self.store.clear(&key, now());
+        }
+        self.flush(cx);
+    }
+    /// P1536: the global shortcuts' registration, behind the bell
+    /// (Electron's `publishGlobalShortcutsProblem` / `resolveGlobalShortcuts`
+    /// / `withdrawGlobalShortcuts`): a key another app holds, or no keys at
+    /// all, is said with Open Shortcuts until a later apply takes every key.
+    pub fn attach_shortcuts(
+        &mut self,
+        mut notices: tokio::sync::mpsc::UnboundedReceiver<
+            videorc_app_core::desktop::global_shortcuts::RegistrationNotice,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |entity, cx| {
+            while let Some(notice) = notices.recv().await {
+                let gone = entity
+                    .update(cx, |this, cx| {
+                        use videorc_app_core::desktop::global_shortcuts::RegistrationNotice;
+                        match notice {
+                            RegistrationNotice::Problem { title, description } => {
+                                this.store.publish(
+                                    sources::app::global_shortcuts_problem(&title, &description),
+                                    now(),
+                                )
+                            }
+                            RegistrationNotice::Resolve => this.store.resolve(
+                                sources::app::GLOBAL_SHORTCUTS_KEY,
+                                sources::app::global_shortcuts_registered(),
+                                now(),
+                            ),
+                            RegistrationNotice::Withdraw => {
+                                this.store
+                                    .withdraw(sources::app::GLOBAL_SHORTCUTS_KEY, None, now())
+                            }
+                        }
+                        this.flush(cx);
+                    })
+                    .is_err();
+                if gone {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     pub fn attach_library(
         &mut self,
@@ -312,6 +399,8 @@ impl Hub {
         matches!(
             action,
             NoticeAction::RetryStart
+                | NoticeAction::SignIn
+                | NoticeAction::OpenSettings(_)
                 | NoticeAction::OpenLibrary { .. }
                 | NoticeAction::Copy { .. }
                 | NoticeAction::OpenHealth
@@ -353,6 +442,13 @@ impl Hub {
             ) =>
             {
                 cx.emit(Navigate::EnableRoomDevices)
+            }
+            _ if matches!(
+                videorc_app_core::notices::sources::cloud::cloud_press(key, id),
+                Some(videorc_app_core::notices::sources::cloud::CloudPress::OpenCloud)
+            ) =>
+            {
+                cx.emit(Navigate::DestinationsCloud)
             }
             _ => {
                 if let Some(job) = self.watchdog_job(key, id) {
@@ -492,6 +588,9 @@ impl Centre {
     }
     pub fn toasts(&self) -> Entity<Toaster> {
         self.toaster.clone()
+    }
+    pub fn unread_count(&self, cx: &gpui::App) -> u32 {
+        self.hub.read(cx).store.count().unread
     }
     fn act(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
         if self.hub.update(cx, |hub, cx| hub.run(key, id, cx)) == Some(ActionKind::Door) {
@@ -714,5 +813,19 @@ mod tests {
             "open-audio",
             &NoticeAction::OpenPage(PageId::Sources)
         ));
+    }
+
+    #[test]
+    fn open_destinations_on_cloud_notice_targets_cloud_section() {
+        use videorc_app_core::notices::sources::cloud::{CloudPress, cloud_press};
+        assert_eq!(
+            cloud_press("cloud-status", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(
+            cloud_press("cloud-announce", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(cloud_press("stream-target:tw", "open-destinations"), None);
     }
 }

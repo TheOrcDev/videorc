@@ -2,6 +2,8 @@
 //! pagination and finalization; this entity owns only the window's choices.
 mod actions;
 mod cloud;
+mod cloud_archive;
+mod cloud_iso;
 mod cloud_markers;
 pub mod files;
 mod render;
@@ -51,6 +53,16 @@ pub struct LibraryScreen {
     cloud_signed_in: Option<bool>,
     cloud_busy: BTreeSet<String>,
     cloud_epoch: u64,
+    cloud_focus: FocusHandle,
+    cloud_archive_vertical: bool,
+    cloud_archive_availability: videorc_app_core::library::cloud_archive::ArchiveAvailability,
+    cloud_archive_jobs: Vec<videorc_app_core::library::cloud_archive::CloudArchiveView>,
+    cloud_archive_busy: bool,
+    cloud_archive_error: Option<String>,
+    #[cfg(debug_assertions)]
+    smoke_cloud_seed: Option<videorc_app_core::studio::cloud_clips::SmokeCloudLibrarySeed>,
+    #[cfg(debug_assertions)]
+    smoke_cloud_downloads: videorc_app_core::library::cloud::CloudDownloads,
     /// The app-wide poster cache (`app::posters`), shared with Clean cut.
     posters: Entity<crate::app::posters::Posters>,
     /// Cloud → a row's Show markers (P1363).
@@ -184,6 +196,10 @@ impl LibraryScreen {
                 );
                 if refresh
                     && entity.update(cx, |this, cx| {
+                        #[cfg(debug_assertions)]
+                        if this.smoke_cloud_seed.is_some() {
+                            return;
+                        }
                         this.cloud_epoch += 1;
                         this.cloud = Default::default();
                         this.cloud_signed_in = None;
@@ -222,7 +238,31 @@ impl LibraryScreen {
             }
         })
         .detach();
-        Self {
+        #[cfg(debug_assertions)]
+        {
+            let mut seed_rx = studio.smoke_library_cloud();
+            cx.spawn(async move |entity, cx| {
+                while seed_rx.changed().await.is_ok() {
+                    let seed = seed_rx
+                        .borrow_and_update()
+                        .as_ref()
+                        .and_then(|s| s.cloud.clone());
+                    if entity
+                        .update(cx, |this, cx| {
+                            this.apply_smoke_cloud_seed(seed, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(debug_assertions)]
+        let initial_smoke_cloud = studio.smoke_library_cloud_now().and_then(|s| s.cloud);
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+        let mut screen = Self {
             core,
             files,
             studio,
@@ -246,10 +286,26 @@ impl LibraryScreen {
             cloud_signed_in: None,
             cloud_busy: BTreeSet::new(),
             cloud_epoch: 0,
+            cloud_focus: cx.focus_handle(),
+            cloud_archive_vertical: false,
+            cloud_archive_availability:
+                videorc_app_core::library::cloud_archive::ArchiveAvailability::no_room(),
+            cloud_archive_jobs: Vec::new(),
+            cloud_archive_busy: false,
+            cloud_archive_error: None,
+            #[cfg(debug_assertions)]
+            smoke_cloud_seed: None,
+            #[cfg(debug_assertions)]
+            smoke_cloud_downloads: Default::default(),
             posters,
             markers_dialog: DialogHandle::new(false),
             markers: None,
+        };
+        #[cfg(debug_assertions)]
+        if initial_smoke_cloud.is_some() {
+            screen.apply_smoke_cloud_seed(initial_smoke_cloud, cx);
         }
+        screen
     }
     fn view(&self) -> LibraryView {
         let data = self.core.data();

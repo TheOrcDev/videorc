@@ -106,6 +106,15 @@ a fixture feed (a download that is admitted and installed, a tampered
 download, a refused signature, an unpublished feed, the mirror fallback, an
 up-to-date build, the Linux notice and the silent checks' timing).
 
+Run on this computer (`pnpm smoke:gpui-updater`, `scripts/smoke-gpui-updater.mjs`):
+a copy of a real GPUI .app bundle against a fake feed served on 127.0.0.1
+(`scripts/lib/fake-update-feed.mjs`, whose output `feed.rs` parses in a golden
+test). A newer ad-hoc build is checked, downloaded, verified against the feed's
+size and SHA-512, unpacked and refused at the team-signature check, with the
+app's own files unchanged; a tampered download is refused before unpacking; an
+unpublished feed (404) downloads nothing; an up-to-date build downloads
+nothing.
+
 Not run anywhere yet:
 
 - A request to a real feed (there is none for the GPUI app).
