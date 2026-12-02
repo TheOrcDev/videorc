@@ -1229,7 +1229,9 @@ impl FoldPlan {
 const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
 
 /// CoreAudio input HAL latency components queried from the hardware device.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+/// Only the macOS query builds it (tests use the duration helper), so test
+/// builds on other hosts need the allow too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct CoreAudioInputHalLatency {
     device_latency_frames: u32,
