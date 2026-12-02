@@ -5,6 +5,7 @@
 //! [`front_app`]. Smoke place/raise use `SetWindowPos` without activation.
 
 pub mod front_app;
+mod power;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -15,8 +16,9 @@ use windows_sys::Win32::Globalization::{
     GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_STIMEFORMAT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    GetWindowDisplayAffinity, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE,
 };
 
 use super::{OsResult, Platform, ScreenFrame, SmokeWindowLevel};
@@ -34,6 +36,21 @@ pub fn set_app_user_model_id(app_id: &str) {
             "[videorc-app] SetCurrentProcessExplicitAppUserModelID({app_id}) failed: 0x{:08x}",
             hr as u32
         );
+    }
+}
+
+/// The second launch grants foreground access to the primary before sending
+/// the handoff so the primary can focus its main window on receipt.
+pub fn allow_handoff_focus(pid: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+    if pid == 0 || pid == ASFW_ANY {
+        return;
+    }
+    // SAFETY: this is a specific process ID from the instance descriptor.
+    if unsafe { AllowSetForegroundWindow(pid) } == 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("[videorc-app] could not grant foreground access to pid {pid}: {error}");
     }
 }
 
@@ -299,11 +316,23 @@ impl Platform for WindowsOs {
 
     fn show_window(&self, window: &Window, focus: bool) -> OsResult<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+            IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+            ShowWindow,
         };
         let hwnd = hwnd(window)?;
+        // SAFETY: hwnd is a live window on this process's UI thread.
         unsafe {
-            ShowWindow(hwnd, if focus { SW_RESTORE } else { SW_SHOWNOACTIVATE });
+            if focus {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else if IsWindowVisible(hwnd) == 0 {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                // A visible window can already be snapped or maximized.
+                SetForegroundWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         Ok(())
     }
@@ -360,16 +389,37 @@ impl Platform for WindowsOs {
         Ok(())
     }
 
-    fn set_keep_on_top(&self, _: &Window, _: bool) -> OsResult<()> {
-        Err("Keep on top isn't written for windows yet (plan 260 S2.6)".into())
+    fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()> {
+        let hwnd = hwnd(window)?;
+        let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // SAFETY: a live window on this process's UI thread. The flags
+        // change its Z-order without moving, resizing or activating it.
+        let changed = unsafe {
+            SetWindowPos(
+                hwnd,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if changed == 0 {
+            return Err(format!(
+                "SetWindowPos(Keep on top): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
-    fn keep_display_awake(&self, _: &str) -> OsResult<u32> {
-        Err("The display sleep guard isn't written for windows yet (plan 260 S2.6)".into())
+    fn keep_display_awake(&self, reason: &str) -> OsResult<u32> {
+        power::hold(reason)
     }
 
-    fn release_display(&self, _: u32) -> OsResult<()> {
-        Err("The display sleep guard isn't written for windows yet (plan 260 S2.6)".into())
+    fn release_display(&self, blocker: u32) -> OsResult<()> {
+        power::release(blocker)
     }
 
     fn bundle_id(&self) -> Option<String> {
