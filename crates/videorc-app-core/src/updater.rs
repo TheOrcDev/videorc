@@ -22,6 +22,7 @@
 use std::sync::{Arc, Weak};
 
 pub mod feed;
+pub mod windows;
 
 /// The update rules crate, for the app's platform halves (the transport,
 /// the macOS install and its helper).
@@ -93,11 +94,16 @@ pub trait UpdaterDriver: Send + Sync + 'static {
 
 /// A build with no feed yet: no request, no download, and every check says
 /// this build doesn't update itself.
-pub struct NoFeed;
+#[derive(Default)]
+pub struct NoFeed {
+    pub reason: Option<UnsupportedReason>,
+}
 
 impl UpdaterDriver for NoFeed {
     fn check(&self, reporter: Reporter) {
-        reporter.event(UpdaterEvent::Unsupported { reason: None });
+        reporter.event(UpdaterEvent::Unsupported {
+            reason: self.reason,
+        });
         reporter.check_ended();
     }
 
@@ -226,7 +232,7 @@ mod tests {
 
     #[test]
     fn no_feed_says_this_build_does_not_update_itself() {
-        let updater = Updater::new(NoFeed, UpdateStatus::Idle);
+        let updater = Updater::new(NoFeed::default(), UpdateStatus::Idle);
         updater.check();
         assert_eq!(updater.status(), UpdateStatus::Unsupported { reason: None });
         assert!(matches!(

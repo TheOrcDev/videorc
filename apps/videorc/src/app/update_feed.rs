@@ -15,8 +15,9 @@
 //!   old app where it was. The helper's outcome is read at the next launch.
 //! - **Windows:** an installed build (or a debug rehearsal pointed at a
 //!   loopback feed, `VIDEORC_UPDATE_FEED_URL`) reads `latest.yml` from the
-//!   GPUI feed (with mirror fallback and Windows pilot feed support), saves
-//!   the installer under our own fixed ASCII filename, checks its byte size
+//!   GPUI feed with mirror fallback. An explicit Electron pilot pin prevents
+//!   automatic and manual checks. Downloads use the full installer, saved
+//!   under our own fixed ASCII filename. The updater checks its byte size
 //!   and SHA-512, locks the file open deny-write (`FILE_SHARE_READ`), and
 //!   verifies its Windows Authenticode signature against the build-time
 //!   `VIDEORC_WINDOWS_PUBLISHER_NAME` (failing closed when unset in a release
@@ -69,7 +70,10 @@ fn updater_log(logger: &Logger) -> SharedLog {
 
 /// A build that doesn't update itself, and says so at once.
 fn no_feed() -> Arc<Updater> {
-    Updater::new(NoFeed, UpdateStatus::Unsupported { reason: None })
+    Updater::new(
+        NoFeed::default(),
+        UpdateStatus::Unsupported { reason: None },
+    )
 }
 
 /// The app's updater: this build's driver, and its silent checks.
@@ -1240,9 +1244,7 @@ mod win {
         FeedFile, UpdateInfo, Version, WINDOWS_FEED_FILE, verify_download,
     };
     use videorc_app_core::updater::rules::flow::UpdatePlatform;
-    use videorc_app_core::updater::rules::launch::{
-        LaunchFacts, LaunchPlan, UpdaterHost, launch_plan,
-    };
+    use videorc_app_core::updater::rules::launch::LaunchPlan;
     use videorc_app_core::updater::rules::mirror::UpdateFailure;
     use videorc_app_core::updater::rules::second_feed::FeedBases;
     use videorc_app_core::updater::rules::windows_install::{
@@ -1250,13 +1252,13 @@ mod win {
         effective_publisher_names, launch_windows_installer,
     };
     use videorc_app_core::updater::rules::windows_pilot::{
-        PilotConfigError, UpdaterEnvironment, WindowsUpdaterStartupConfig,
-        consume_windows_updater_startup_config,
+        PilotConfigError, UpdaterEnvironment, consume_windows_updater_startup_config,
     };
     use videorc_app_core::updater::rules::windows_signature::{
         PowerShellRunner, WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
     };
-    use videorc_app_core::updater::{UpdateStatus, Updater};
+    use videorc_app_core::updater::windows::FeedConfig;
+    use videorc_app_core::updater::{NoFeed, UpdateStatus, Updater};
 
     use super::http::HttpTransport;
 
@@ -1284,14 +1286,14 @@ mod win {
         }
     }
 
-    static STARTUP_CONFIG: OnceLock<Result<WindowsUpdaterStartupConfig, PilotConfigError>> =
-        OnceLock::new();
+    static STARTUP_CONFIG: OnceLock<Result<FeedConfig, PilotConfigError>> = OnceLock::new();
 
     /// Consumes and strips `VIDEORC_WINDOWS_PILOT_UPDATE_TOKEN` from the
     /// process environment at startup, before the backend or helpers spawn.
     pub fn capture_startup_env() {
-        let _ = STARTUP_CONFIG
-            .get_or_init(|| consume_windows_updater_startup_config(&mut ProcessEnv, true));
+        let _ = STARTUP_CONFIG.get_or_init(|| {
+            consume_windows_updater_startup_config(&mut ProcessEnv, true).map(FeedConfig::from)
+        });
     }
 
     /// Opens `path` read-only with `FILE_SHARE_READ` (deny write & delete) so no
@@ -1515,7 +1517,6 @@ mod win {
         packaged: bool,
         log: SharedLog,
     ) -> Arc<Updater> {
-        capture_startup_env();
         let say = |line: &str| {
             log.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1535,27 +1536,24 @@ mod win {
             return super::no_feed();
         }
 
-        let startup = STARTUP_CONFIG.get();
-        let (background_disabled, pilot_config_refused, operator_pilot) = match startup {
-            Some(Ok(cfg)) => (cfg.background_updates_disabled, false, cfg.pilot.clone()),
+        let config = match STARTUP_CONFIG.get() {
+            Some(Ok(config)) => *config,
             Some(Err(error)) => {
                 warn(&format!("pilot configuration blocked: {error}"));
-                (false, true, None)
+                return super::no_feed();
             }
-            None => (false, false, None),
+            None => return super::no_feed(),
         };
-
-        let effective_packaged = packaged || bases.is_local();
-        let facts = LaunchFacts {
-            host: UpdaterHost::Windows,
-            packaged: effective_packaged,
-            background_disabled,
-            pilot_config_refused,
-            linux_notice_source: false,
-        };
-        let plan = launch_plan(&facts);
-        if matches!(plan, LaunchPlan::Off | LaunchPlan::Unsupported { .. }) {
-            return super::no_feed();
+        let plan = config.launch_plan(packaged || bases.is_local());
+        match plan {
+            LaunchPlan::Off => return super::no_feed(),
+            LaunchPlan::Unsupported { reason } => {
+                warn(
+                    "Windows updates blocked: VIDEORC_WINDOWS_PILOT_UPDATE pins Electron's pilot feed",
+                );
+                return Updater::new(NoFeed { reason }, UpdateStatus::Unsupported { reason });
+            }
+            LaunchPlan::OnRequest | LaunchPlan::Background => {}
         }
 
         let current = match Version::parse(&super::running_version()) {
@@ -1596,20 +1594,6 @@ mod win {
             }),
             log: log.clone(),
         };
-
-        // The GPUI app never reads Electron's feeds (plan 220 P5-D6,
-        // `second_feed.rs`). The Windows pilot feed (`/api/updates/windows-pilot/`)
-        // serves Electron's installer under the same file name and publisher, so
-        // neither the operator's pin nor the signed-in account's probe is wired:
-        // either would install Electron over this app once Electron's pilot runs
-        // a higher version. The operator's token is still stripped from the
-        // environment at start-up (`capture_startup_env`). A GPUI pilot channel
-        // needs its own route on the web first (an owner decision).
-        if operator_pilot.is_some() {
-            warn(
-                "VIDEORC_WINDOWS_PILOT_UPDATE pins Electron's pilot feed; this app reads only its own feed",
-            );
-        }
 
         let driver = FeedDriver::new(
             transport,

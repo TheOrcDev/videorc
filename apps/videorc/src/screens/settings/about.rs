@@ -32,6 +32,7 @@ impl SettingsScreen {
     pub(super) fn about_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::current(window, cx).theme();
         let platform = crate::app::hotkeys::node_platform();
+        let packaged = crate::smoke::shell::packaged();
         let ink = hsla(t.foreground);
         let muted = hsla(t.muted_foreground);
         // P1430, P1431: the update row in the updater's state, or its calm
@@ -110,7 +111,7 @@ impl SettingsScreen {
                                     ),
                             )
                             .child(
-                                Badge::new(a::release_track_label(platform, false))
+                                Badge::new(a::release_track_label(platform, packaged))
                                     .variant(BadgeVariant::Outline),
                             ),
                     ),
