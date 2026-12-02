@@ -1,5 +1,5 @@
-import { app, net, Notification } from 'electron'
-import type { BrowserWindow } from 'electron'
+import { app, autoUpdater as nativeMacUpdater, net, Notification } from 'electron'
+import type { BrowserWindow, Event } from 'electron'
 import electronUpdater from 'electron-updater'
 import type { NsisUpdater, ProgressInfo, UpdateInfo } from 'electron-updater'
 
@@ -86,6 +86,13 @@ let bridgeFeedApplied = false
 let checkingGpuiFeed = false
 // Keep the staged GPUI version so it can become installable again when the hold lifts.
 let downloadedGpuiVersion: string | null = null
+let macBridgeQuit: 'idle' | 'staging' | 'continuing' = 'idle'
+let restartAfterMacBridgeQuit = false
+let macBridgeCheckPending = false
+let macBridgeDownloadPending = false
+// electron-updater retains its last available update across unsuccessful checks.
+let macBridgeAvailableFromGpuiFeed = false
+const MAC_BRIDGE_STAGE_TIMEOUT_MS = 60_000
 // The background check, so the hand-over can start as soon as the hold lifts,
 // and whether that recheck waits for a check still running (the launch check,
 // held, may still be asking Electron's feed when the banner list arrives).
@@ -146,8 +153,81 @@ function gpuiInstallHeld(): boolean {
   return downloadedGpuiVersion !== null && bridgeHold !== 'free'
 }
 
+function isMacBridge(): boolean {
+  return process.platform === 'darwin' && bridgeFeed !== null
+}
+
+function hasDownloadedMacBridgeUpdate(): boolean {
+  return isMacBridge() && downloadedGpuiVersion !== null
+}
+
 function syncInstallOnQuit(): void {
-  autoUpdater.autoInstallOnAppQuit = !gpuiInstallHeld()
+  // MacUpdater reads this after dispatching update-downloaded. Once Squirrel
+  // stages an update, changing the flag cannot stop an install on termination.
+  const deferToMacQuit =
+    isMacBridge() && (macBridgeAvailableFromGpuiFeed || downloadedGpuiVersion !== null)
+  autoUpdater.autoInstallOnAppQuit = !deferToMacQuit && !gpuiInstallHeld()
+}
+
+async function stageMacBridgeUpdate(): Promise<void> {
+  let cleanup = (): void => {}
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const staged = (): void => resolve()
+      const noUpdate = (): void => reject(new Error('Squirrel did not find the downloaded update.'))
+      const timeout = setTimeout(
+        () => reject(new Error('Squirrel staging timed out.')),
+        MAC_BRIDGE_STAGE_TIMEOUT_MS
+      )
+      cleanup = () => {
+        clearTimeout(timeout)
+        nativeMacUpdater.removeListener('update-downloaded', staged)
+        nativeMacUpdater.removeListener('update-not-available', noUpdate)
+        nativeMacUpdater.removeListener('error', reject)
+      }
+      nativeMacUpdater.once('update-downloaded', staged)
+      nativeMacUpdater.once('update-not-available', noUpdate)
+      nativeMacUpdater.once('error', reject)
+      // MacUpdater has already configured Squirrel's loopback feed for the ZIP.
+      nativeMacUpdater.checkForUpdates()
+    })
+  } finally {
+    cleanup()
+  }
+}
+
+async function finishMacBridgeQuit(): Promise<void> {
+  try {
+    await stageMacBridgeUpdate()
+    macBridgeQuit = 'continuing'
+    if (restartAfterMacBridgeQuit) {
+      autoUpdater.quitAndInstall()
+      return
+    }
+  } catch (error) {
+    updaterLog.warn(`Could not stage the GPUI update at quit: ${errorMessage(error)}`)
+  }
+  macBridgeQuit = 'continuing'
+  app.quit()
+}
+
+function stageMacBridgeUpdateOnQuit(event: Event): void {
+  if (macBridgeQuit === 'staging') {
+    event.preventDefault()
+    return
+  }
+  if (
+    event.defaultPrevented ||
+    macBridgeQuit !== 'idle' ||
+    !hasDownloadedMacBridgeUpdate() ||
+    gpuiInstallHeld()
+  ) {
+    return
+  }
+  // will-quit runs after the app's before-quit guards and after its windows close.
+  event.preventDefault()
+  macBridgeQuit = 'staging'
+  void finishMacBridgeQuit()
 }
 
 function setDownloadedStatus(version: string): void {
@@ -224,7 +304,7 @@ export function setBridgeBanners(banners: readonly { kind?: string }[] | null): 
   // The launch check ran held (the backend connects after it): check again now,
   // or as soon as the check still running settles.
   if (next === 'free' && was !== 'free' && runBackgroundCheck) {
-    if (shouldBackgroundRecheck(currentStatus)) {
+    if (!macBridgeCheckBlocked() && shouldBackgroundRecheck(currentStatus)) {
       runBackgroundCheck()
     } else {
       bridgeRecheckPending = true
@@ -367,10 +447,24 @@ function publicFeedOutcome(error: unknown): PublicFeedOutcome {
   return currentStatus.phase === 'available' ? 'available' : 'not-available'
 }
 
+function macBridgeCheckBlocked(): boolean {
+  return macBridgeCheckPending || macBridgeDownloadPending || macBridgeQuit !== 'idle'
+}
+
+async function checkForUpdatesOnAllFeeds(): Promise<void> {
+  if (macBridgeCheckBlocked()) return
+  macBridgeCheckPending = isMacBridge()
+  try {
+    await checkForUpdatesOnSelectedFeed()
+  } finally {
+    macBridgeCheckPending = false
+  }
+}
+
 // Public feed first (with its mirror fallback). A signed-in Windows install
 // then consults the pilot feed when public has nothing for it; a pilot failure
 // restores the public outcome instead of surfacing a pilot-only error.
-async function checkForUpdatesOnAllFeeds(): Promise<void> {
+async function checkForUpdatesOnSelectedFeed(): Promise<void> {
   if (!applyBridgeHold()) {
     setStatus(updateStatusFromEvent({ type: 'not-available', currentVersion: app.getVersion() }))
     return
@@ -411,6 +505,18 @@ async function checkForUpdatesOnAllFeeds(): Promise<void> {
 // A download is bound to the update info of the route that was checked, so a
 // fallback re-checks on the mirror before downloading from it.
 async function downloadUpdateWithMirrorFallback(): Promise<void> {
+  if (macBridgeDownloadPending || macBridgeQuit !== 'idle') return
+  // Keep the Mac bridge feed choice stable until update-downloaded identifies
+  // the archive Squirrel would install. Mirror retries stay on that feed.
+  macBridgeDownloadPending = isMacBridge()
+  try {
+    await downloadUpdateFromSelectedFeed()
+  } finally {
+    macBridgeDownloadPending = false
+  }
+}
+
+async function downloadUpdateFromSelectedFeed(): Promise<void> {
   if (accountPilotActive) {
     // The pilot bearer is short-lived; a manual download can come long after
     // the check that found the update.
@@ -506,17 +612,17 @@ function attachUpdaterListeners(): void {
 
   // Manual + background both drive download explicitly.
   autoUpdater.autoDownload = false
-  // A downloaded update still applies on the next natural quit even if the user
-  // never clicks "Restart & install".
-  autoUpdater.autoInstallOnAppQuit = true
-  // ...except a GPUI app downloaded by the bridge build while the install is now
-  // held by an HTML banner.
   syncInstallOnQuit()
+  if (isMacBridge()) app.on('will-quit', stageMacBridgeUpdateOnQuit)
 
   autoUpdater.on('checking-for-update', () =>
     setStatus(updateStatusFromEvent({ type: 'checking' }))
   )
   autoUpdater.on('update-available', (info: UpdateInfo) => {
+    if (isMacBridge()) {
+      macBridgeAvailableFromGpuiFeed = checkingGpuiFeed
+      syncInstallOnQuit()
+    }
     setStatus(updateStatusFromEvent({ type: 'available', version: info.version }))
   })
   autoUpdater.on('update-not-available', () => {
@@ -526,7 +632,8 @@ function attachUpdaterListeners(): void {
     setStatus(updateStatusFromEvent({ type: 'progress', percent: progress.percent }))
   })
   autoUpdater.on('update-downloaded', (info: UpdateInfo) => {
-    downloadedGpuiVersion = checkingGpuiFeed ? info.version : null
+    const fromGpuiFeed = isMacBridge() ? macBridgeAvailableFromGpuiFeed : checkingGpuiFeed
+    downloadedGpuiVersion = fromGpuiFeed ? info.version : null
     syncInstallOnQuit()
     setDownloadedStatus(info.version)
     if (gpuiInstallHeld()) {
@@ -713,6 +820,7 @@ export function registerUpdaterIpc(
   secureIpcHandle('updates:get-status', () => currentStatus)
 
   secureIpcHandle('updates:check', async (): Promise<UpdateStatus> => {
+    if (macBridgeCheckBlocked()) return currentStatus
     if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(feedPinned())) {
       setStatus(updateStatusFromEvent({ type: 'unsupported' }))
       return currentStatus
@@ -739,6 +847,7 @@ export function registerUpdaterIpc(
   })
 
   secureIpcHandle('updates:download', async (): Promise<UpdateStatus> => {
+    if (isMacBridge() && macBridgeCheckBlocked()) return currentStatus
     if (!app.isPackaged || updaterConfigurationBlocked || !allowsUpdateCheck(feedPinned())) {
       setStatus(updateStatusFromEvent({ type: 'unsupported' }))
       return currentStatus
@@ -769,7 +878,19 @@ export function registerUpdaterIpc(
       const admission = await installUpdateWithInterruptionLease(
         captureInstallBlocked,
         () => acquireInterruption('Installing a downloaded Videorc update.', 'update-install'),
-        () => autoUpdater.quitAndInstall()
+        () => {
+          if (hasDownloadedMacBridgeUpdate() || macBridgeAvailableFromGpuiFeed) {
+            if (!hasDownloadedMacBridgeUpdate())
+              throw new Error('GPUI update is still downloading.')
+            // The banner list can change while waiting for backend admission.
+            if (gpuiInstallHeld())
+              throw new Error('GPUI bridge hold started during install admission.')
+            restartAfterMacBridgeQuit = true
+            app.quit()
+          } else {
+            autoUpdater.quitAndInstall()
+          }
+        }
       )
       if (admission !== 'installing') {
         updaterLog.warn('install deferred because capture is active, starting, or unconfirmed.')

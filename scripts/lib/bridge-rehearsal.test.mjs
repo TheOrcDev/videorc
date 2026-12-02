@@ -12,6 +12,8 @@ const bridgeRun = {
   zipName: ZIP,
   download: { matchesFeed: true, bundleId: GPUI_ID },
   gpuiBundleId: GPUI_ID,
+  nativeChecksBeforeQuit: 0,
+  nativeChecks: 1,
   isPackaged: true
 }
 const plainRun = {
@@ -20,6 +22,8 @@ const plainRun = {
   zipName: ZIP,
   download: null,
   gpuiBundleId: GPUI_ID,
+  nativeChecksBeforeQuit: 0,
+  nativeChecks: 0,
   isPackaged: true
 }
 
@@ -86,6 +90,14 @@ test('every other run passes only when it never touched the GPUI feed', () => {
   )
 })
 
+test('Squirrel checks only at quit and only when the bridge is free', () => {
+  const lateHold = { ...bridgeRun, nativeChecks: 0 }
+  assert.deepEqual(judge('late-html-banner', lateHold), [])
+  assert.match(judge('late-html-banner', bridgeRun).join(), /expected 0 Squirrel check/)
+  assert.match(judge('marker', { ...bridgeRun, nativeChecksBeforeQuit: 1 }).join(), /before quit/)
+  assert.match(judge('marker', lateHold).join(), /expected 1 Squirrel check/)
+})
+
 test('a rehearsal app that was not a packaged build proves nothing', () => {
   assert.match(judge('plain', { ...plainRun, isPackaged: false }).join(), /not a packaged build/)
 })
@@ -98,7 +110,8 @@ test('the scenarios cover the bridge and the three ways a build is not one', () 
       ['rehearsal', true],
       ['plain', false],
       ['variable-alone', false],
-      ['html-banner', false]
+      ['html-banner', false],
+      ['late-html-banner', true]
     ]
   )
   // Every scenario's app reports a banner list (the hold waits for one); only
