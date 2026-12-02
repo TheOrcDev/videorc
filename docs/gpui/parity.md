@@ -328,7 +328,7 @@ until the runtime, visual and accessibility checks above can run.
 | P159 | "Livestream" row | Destinations summary; opens Destinations | `renderer/components/studio/session-panel.tsx:296` | [x] | [ ] | [x] |
 | P160 | "Output" row | Recording/encode summary; opens Recording settings panel | `renderer/components/studio/session-panel.tsx:302` | [x] | [ ] | [x] |
 | P161 | "Destinations" row (live) | "n of n on air" status dot; opens Destinations | `renderer/components/studio/session-panel.tsx:532` | [x] | [ ] | [x] |
-| P162 | Per-destination problem rows | One row per problem: the destination's name, then its word ("Ended", "Failed", "Reconnecting…", "Not receiving"); opens Destinations | `renderer/components/studio/session-panel.tsx:547` | [x] | [ ] | [ ] |
+| P162 | Per-destination problem rows | One row per problem: the destination's name, then its word ("Ended", "Failed", "Reconnecting…", "Not receiving"); opens Destinations | `renderer/components/studio/session-panel.tsx:547` | [x] | [ ] | [x] |
 | P163 | "Stream" health row (live) | Healthy or failing stage; opens Health | `renderer/components/studio/session-panel.tsx:597` | [x] | [ ] | [x] |
 | P164 | "Sidekick" (co-host) row (live) | Buddy presence/alerts; hint lines; opens Stream Manager | `renderer/components/studio/session-panel.tsx:639` | [x] | [ ] | [ ] |
 | P165 | "Guests" row (room open) | "Room open · n backstage"; opens Guests page | `renderer/components/studio/guests-session-row.tsx:22` | [x] | [ ] | [x] |
@@ -1072,7 +1072,7 @@ until the runtime, visual and accessibility checks above can run.
 | P702 | "Connect with" ("Sign in"/"Stream key"; X: "Sign in · Chat works"/"Stream key · No chat") | Picks OAuth or manual key | `renderer/components/streaming/destination-card.tsx:494` | [x] | [ ] | [x] |
 | P703 | Key-only note (Facebook / "{platform} uses a stream key.") | Explains sign-in unavailable | `renderer/components/streaming/destination-card.tsx:505` | [x] | [ ] | [x] |
 | P704 | Key guidance + external link (YouTube Studio, Twitch dashboard, Kick dashboard, Media Studio, TikTok LIVE Center, Live Producer) | Where to find the stream key | `renderer/components/streaming/destination-card.tsx:515,786` | [x] | [ ] | [x] |
-| P705 | YouTube quota paused alert + "Use stream key" + Studio link | Switch to key while API quota paused | `renderer/components/streaming/destination-card.tsx:529` | [x] | [ ] | [ ] |
+| P705 | YouTube quota paused alert + "Use stream key" + Studio link | Switch to key while API quota paused | `renderer/components/streaming/destination-card.tsx:529` | [x] | [ ] | [x] |
 | P706 | "Server URL" / "Full RTMP URL" field | Edits server URL; validated on blur; Enter saves full URL | `renderer/components/streaming/destination-card.tsx:570` | [x] | [ ] | [x] |
 | P707 | "Save URL" | Saves full RTMP URL securely | `renderer/components/streaming/destination-card.tsx:606` | [x] | [ ] | [x] |
 | P708 | "Clear" (URL/key) | Asks to remove saved credential | `renderer/components/streaming/destination-card.tsx:614,666` | [x] | [ ] | [x] |
@@ -1083,7 +1083,7 @@ until the runtime, visual and accessibility checks above can run.
 | P713 | Dialog "Remove the {label} {credential}?" | Confirms clearing credential (kept as previous) | `renderer/components/streaming/destination-card.tsx:729` | [x] | [ ] | [x] |
 | P714 | "Connect {platform}" | Starts OAuth (YouTube opens consent first) | `renderer/components/streaming/destination-card.tsx:1130` | [x] | [ ] | [x] |
 | P715 | "Environment override" badge | OAuth client from env var *(dev builds only)* | `renderer/components/streaming/destination-card.tsx:1146` | dev | dev | dev |
-| P716 | Sign-in pending: "Waiting for your browser…", "Copy link", "Cancel" | Shows browser wait; copy auth link; stop waiting | `renderer/components/streaming/destination-card.tsx:939` | [x] | [ ] | [ ] |
+| P716 | Sign-in pending: "Waiting for your browser…", "Copy link", "Cancel" | Shows browser wait; copy auth link; stop waiting | `renderer/components/streaming/destination-card.tsx:939` | [x] | [ ] | [x] |
 | P717 | Account row (avatar, name, handle, green "Connected" dot tooltip) | Signed-in account and last check on hover | `renderer/components/streaming/destination-card.tsx:1186` | [x] | [ ] | [x] |
 | P718 | "Needs reconnect" badge + "Reconnect" | Re-runs sign-in for lost access | `renderer/components/streaming/destination-card.tsx:1209,1214,1244` | [x] | [ ] | [x] |
 | P719 | "Disconnect" | Asks then signs account out | `renderer/components/streaming/destination-card.tsx:1219` | [x] | [ ] | [x] |
@@ -1249,10 +1249,10 @@ until the runtime, visual and accessibility checks above can run.
 | P814 | Dialog "Go live" | Pre-flight check before starting | `renderer/components/go-live-dialog.tsx:285` | [x] | [ ] | [x] |
 | P815 | "Stream details" (Title/Description/Privacy) | Edit instant broadcast details; first focus | `renderer/components/go-live-dialog.tsx:299` | [x] | [ ] | [x] |
 | P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [ ] | [x] |
-| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [ ] |
+| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [x] |
 | P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [ ] | [x] |
 | P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [x] |
-| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [ ] |
+| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [x] |
 | P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [ ] | [ ] |
 | P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
 | P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [ ] | [x] |
@@ -1261,7 +1261,7 @@ until the runtime, visual and accessibility checks above can run.
 | P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [ ] | [x] |
 | P827 | "Go live without captions" | Skips captions for this livestream | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | [ ] |
 | P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [ ] | [ ] |
-| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [ ] |
+| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [x] |
 | P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [ ] | [x] |
 | P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [x] | [ ] | [ ] |
 | P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [ ] | [ ] |
@@ -2084,7 +2084,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1412 | Blocked warning alert | Why the phone remote can't run | `renderer/components/phone-remote-section.tsx:311` | [x] | [ ] | [ ] |
 | P1413 | "Phones" → "Pair a phone…" | Opens the QR pairing dialog | `renderer/components/phone-remote-section.tsx:323` | [x] | [ ] | [x] |
 | P1414 | Dialog "Pair a phone": hidden QR (click to reveal), countdown, "New code" | QR pairing | `renderer/components/phone-remote-section.tsx:106` | [x] | [ ] | [x] |
-| P1415 | "Network" segmented (multi-NIC) | Picks the LAN address | `renderer/components/phone-remote-section.tsx:149` | [x] | [ ] | [ ] |
+| P1415 | "Network" segmented (multi-NIC) | Picks the LAN address | `renderer/components/phone-remote-section.tsx:149` | [x] | [ ] | [x] |
 | P1416 | "Copy link instead" / troubleshooting text | Alternative to the QR code | `renderer/components/phone-remote-section.tsx:164` | [x] | [ ] | [x] |
 | P1417 | "Paired phones" list + menu "Rename…" / "Remove…" | Manages phones | `renderer/components/phone-remote-section.tsx:335` | [x] | [ ] | [x] |
 | P1418 | Dialog "Rename phone" / confirm "Remove {phone}?" | Phone edits | `renderer/components/phone-remote-section.tsx:216` | [x] | [ ] | [x] |
