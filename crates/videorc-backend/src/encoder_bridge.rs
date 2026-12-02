@@ -6024,16 +6024,22 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                             }
                             (None, Some(frame)) => {
                                 let encode_started_at = Instant::now();
-                                match media_foundation_encoder
+                                let encoder = media_foundation_encoder
                                     .as_mut()
-                                    .expect("Media Foundation encoder must be prepared")
+                                    .expect("Media Foundation encoder must be prepared");
+                                let skipped_before = encoder.input_credit_timeouts();
+                                match encoder
                                     .encode_frame(&frame.frame.bytes, sequence.saturating_sub(1))
                                 {
                                     Ok(frames) => {
                                         // #1631: the ISO Stop drain counts
                                         // ticks the encoder accepted, as
                                         // VideoToolbox's `Submitted` does.
-                                        last_submitted_video_end = sequence;
+                                        // `Ok` with no input credit is a
+                                        // skipped frame, not a submitted one.
+                                        if encoder.input_credit_timeouts() == skipped_before {
+                                            last_submitted_video_end = sequence;
+                                        }
                                         let encode_elapsed = encode_started_at.elapsed();
                                         video_toolbox_submit_times_ms
                                             .push(encode_elapsed.as_secs_f64() * 1000.0);

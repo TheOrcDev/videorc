@@ -1048,6 +1048,13 @@ impl MediaFoundationH264Encoder {
         self.submitted_pts.len()
     }
 
+    /// Frames `encode_frame` returned `Ok` for without submitting, because
+    /// the MFT granted no input credit in time. A caller that must know its
+    /// frame went in (the ISO Stop drain, #1631) compares this across the call.
+    pub const fn input_credit_timeouts(&self) -> u64 {
+        self.input_credit_timeouts
+    }
+
     pub fn encode_frame(
         &mut self,
         i420: &[u8],
