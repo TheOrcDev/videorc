@@ -218,7 +218,7 @@ until the runtime, visual and accessibility checks above can run.
 | P076 | Group "Preview" | Preview path, FPS and latency metrics *("Metal p95" macOS only (diagnostics-tab.tsx:310); some rows hidden on Linux)* | `renderer/components/tabs/diagnostics-tab.tsx:307` | [x] | [ ] | [x] |
 | P077 | Group "Recording and encoder" | Encoder, bitrates, writer timings *(VT/Metal rows macOS only (diagnostics-tab.tsx:318))* | `renderer/components/tabs/diagnostics-tab.tsx:316` | [x] | [ ] | [x] |
 | P078 | Group "System and sources" + device warnings | Memory, processes, sources, device warnings | `renderer/components/tabs/diagnostics-tab.tsx:322` | [x] | [ ] | [x] |
-| P079 | Group "Videorc Camera" | Virtual-camera state, apps using it, frames *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/diagnostics-tab.tsx:348` | [x] | n/a | [ ] |
+| P079 | Group "Videorc Camera" | Virtual-camera state, apps using it, frames *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/diagnostics-tab.tsx:348` | [x] | n/a | [x] |
 | P080 | "Remove Videorc Camera" + confirm "Remove Videorc Camera?" | Turns the camera off and deactivates the system extension *(macOS only (diagnostics-tab.tsx:743))* | `renderer/components/tabs/diagnostics-tab.tsx:746` | [x] | n/a | n/a |
 | P081 | Group "Pipeline" | Each recording stage's state, or "Nothing is recording." | `renderer/components/tabs/diagnostics-tab.tsx:354` | [x] | [ ] | [x] |
 | P082 | Group "Alerts" | Watchdog alert history for the session | `renderer/components/tabs/diagnostics-tab.tsx:382` | [x] | [ ] | [ ] |
@@ -960,7 +960,7 @@ until the runtime, visual and accessibility checks above can run.
 | P628 | "Preview background" "Dark" / "Light" / "Mixed" | Preview backdrop only | `renderer/components/captions/caption-preview.tsx:92-108` | [x] | [ ] | [x] |
 | P629 | Upload lock alert (entitlement) + unlock action | Captions locked by plan | `renderer/components/captions/captions-controls.tsx:213-215` | [x] | [ ] | [x] |
 | P630 | "Live captions" switch + status dot / off hint | Turns captions on or off *(disabled on Linux (lib/captions-preflight.ts:141-143))* | `renderer/components/captions/captions-controls.tsx:219-254` | [x] | [ ] | [x] |
-| P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [ ] | [ ] |
+| P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [ ] | [x] |
 | P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [ ] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
 | P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | [ ] |
@@ -995,7 +995,7 @@ until the runtime, visual and accessibility checks above can run.
 | P653 | "Separate source recordings" switch + warnings | Also saves Screen and Camera files *(macOS only (lib/capture.ts:255-257))* | `renderer/components/tabs/recording-tab.tsx:290-343` | [x] | n/a | n/a |
 | P654 | "Recording preset" select | Quality preset ("Editing a value below switches the preset to Custom.") | `renderer/components/tabs/recording-tab.tsx:346-368` | [x] | [ ] | [x] |
 | P655 | Performance check line + "Use {preset}" + "Check this computer" / "Check again" | Verifies that the quality holds on this machine | `renderer/components/tabs/recording-tab.tsx:369-415; renderer/lib/performance-check-line.ts` | [x] | [ ] | [x] |
-| P656 | Entitlement lock alert | The quality needs a plan | `renderer/components/tabs/recording-tab.tsx:416-421` | [x] | [ ] | [ ] |
+| P656 | Entitlement lock alert | The quality needs a plan | `renderer/components/tabs/recording-tab.tsx:416-421` | [x] | [ ] | [x] |
 | P657 | Compatibility alert (destructive or warning) | The profile can't run or is risky *(per platform (lib/capture.ts:1075))* | `renderer/components/tabs/recording-tab.tsx:422-426` | [x] | [ ] | [x] |
 | P658 | "Resolution" "4K" / "1440p" / "1080p" / "720p" | One-click canvas size per orientation | `renderer/components/tabs/recording-tab.tsx:429-448; renderer/lib/capture.ts:542-554` | [x] | [ ] | [x] |
 | P659 | "Width" / "Height" / "FPS" / "Bitrate kbps" inputs | Exact values; Enter commits, Escape reverts, shows a refusal error | `renderer/components/tabs/recording-tab.tsx:601-681` | [x] | [ ] | [x] |
@@ -1018,8 +1018,8 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P669 | "Camera for other apps" section | Hidden when the platform reports unsupported *(supported platforms only)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/videorc-camera-section.tsx:37-68; renderer/lib/virtual-camera-view.ts:131` | [x] | n/a | [ ] |
-| P670 | "Videorc Camera" switch | Turns the program-as-a-camera on or off *(all supported)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/videorc-camera-section.tsx:70-104` | [x] | n/a | [ ] |
+| P669 | "Camera for other apps" section | Hidden when the platform reports unsupported *(supported platforms only)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/videorc-camera-section.tsx:37-68; renderer/lib/virtual-camera-view.ts:131` | [x] | n/a | [x] |
+| P670 | "Videorc Camera" switch | Turns the program-as-a-camera on or off *(all supported)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/videorc-camera-section.tsx:70-104` | [x] | n/a | [x] |
 | P671 | Status line (installing, ready, in use, needs restart…) | Camera state with icon tone *(all supported)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/videorc-camera-section.tsx:112-134; renderer/lib/virtual-camera-view.ts:58-75` | [x] | n/a | [ ] |
 | P672 | Action button "Open System Settings" ("Opening…") | Opens the camera-extension approval *(macOS only)* | `renderer/lib/virtual-camera-view.ts:192-197` | [x] | n/a | n/a |
 | P673 | Action "Set up" ("Setting up…") | One-time driver setup *(Windows only)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/lib/virtual-camera-view.ts:205-207` | n/a | n/a | n/a |
@@ -1078,12 +1078,12 @@ until the runtime, visual and accessibility checks above can run.
 | P708 | "Clear" (URL/key) | Asks to remove saved credential | `renderer/components/streaming/destination-card.tsx:614,666` | [x] | [ ] | [x] |
 | P709 | "Stream key" password field (Enter saves) | Paste key; "Saved securely · ends ••••" hint | `renderer/components/streaming/destination-card.tsx:635` | [x] | [ ] | [x] |
 | P710 | "Save key" | Saves key (confirms replace or platform mismatch) | `renderer/components/streaming/destination-card.tsx:658` | [x] | [ ] | [x] |
-| P711 | "Restore previous {stream key/RTMP URL}" | Restores last replaced credential | `renderer/components/streaming/destination-card.tsx:684` | [x] | [ ] | [ ] |
+| P711 | "Restore previous {stream key/RTMP URL}" | Restores last replaced credential | `renderer/components/streaming/destination-card.tsx:684` | [x] | [ ] | [x] |
 | P712 | Dialog "Replace the … ?" / "Save this … to …?" | Confirms key save; warns on mismatched platform | `renderer/components/streaming/destination-card.tsx:698` | [x] | [ ] | [ ] |
 | P713 | Dialog "Remove the {label} {credential}?" | Confirms clearing credential (kept as previous) | `renderer/components/streaming/destination-card.tsx:729` | [x] | [ ] | [x] |
 | P714 | "Connect {platform}" | Starts OAuth (YouTube opens consent first) | `renderer/components/streaming/destination-card.tsx:1130` | [x] | [ ] | [x] |
 | P715 | "Environment override" badge | OAuth client from env var *(dev builds only)* | `renderer/components/streaming/destination-card.tsx:1146` | dev | dev | dev |
-| P716 | Sign-in pending: "Waiting for your browser…", "Copy link", "Cancel" | Shows browser wait; copy auth link; stop waiting | `renderer/components/streaming/destination-card.tsx:939` | [x] | [ ] | [ ] |
+| P716 | Sign-in pending: "Waiting for your browser…", "Copy link", "Cancel" | Shows browser wait; copy auth link; stop waiting | `renderer/components/streaming/destination-card.tsx:939` | [x] | [ ] | [x] |
 | P717 | Account row (avatar, name, handle, green "Connected" dot tooltip) | Signed-in account and last check on hover | `renderer/components/streaming/destination-card.tsx:1186` | [x] | [ ] | [x] |
 | P718 | "Needs reconnect" badge + "Reconnect" | Re-runs sign-in for lost access | `renderer/components/streaming/destination-card.tsx:1209,1214,1244` | [x] | [ ] | [x] |
 | P719 | "Disconnect" | Asks then signs account out | `renderer/components/streaming/destination-card.tsx:1219` | [x] | [ ] | [x] |
@@ -1095,7 +1095,7 @@ until the runtime, visual and accessibility checks above can run.
 | P725 | X Live badge ("X Live ready", "Authorization needed", etc.) | X native broadcast capability state | `renderer/components/streaming/destination-card.tsx:1327` | [x] | [ ] | [x] |
 | P726 | "Check again" | Re-checks X native capability | `renderer/components/streaming/destination-card.tsx:1341` | [x] | [ ] | [x] |
 | P727 | "Authorize X Live" | Opens x.com to approve live broadcasting | `renderer/components/streaming/destination-card.tsx:1361` | [x] | [ ] | [x] |
-| P728 | "Use a stream key instead" | Switches X destination to manual RTMP | `renderer/components/streaming/destination-card.tsx:1366` | [x] | [ ] | [ ] |
+| P728 | "Use a stream key instead" | Switches X destination to manual RTMP | `renderer/components/streaming/destination-card.tsx:1366` | [x] | [ ] | [x] |
 | P729 | "X Producer docs" / "X API overview" links | Opens X docs externally | `renderer/components/streaming/destination-card.tsx:1373` | [x] | [ ] | [x] |
 
 ### YouTube consent dialog (destination-card.tsx)
@@ -1249,10 +1249,10 @@ until the runtime, visual and accessibility checks above can run.
 | P814 | Dialog "Go live" | Pre-flight check before starting | `renderer/components/go-live-dialog.tsx:285` | [x] | [ ] | [x] |
 | P815 | "Stream details" (Title/Description/Privacy) | Edit instant broadcast details; first focus | `renderer/components/go-live-dialog.tsx:299` | [x] | [ ] | [x] |
 | P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [ ] | [x] |
-| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [ ] |
+| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [x] |
 | P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [ ] | [x] |
 | P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [x] |
-| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [ ] |
+| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [x] |
 | P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [ ] | [ ] |
 | P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
 | P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [ ] | [x] |
@@ -1684,7 +1684,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1111 | Test reaction buttons | Plays each of the pack's reactions | `renderer/components/buddy-test-dialog.tsx:252` | [x] | [ ] | [x] |
 | P1112 | "Show the bubble while Talking" switch | Toggles the bubble in the test | `renderer/components/buddy-test-dialog.tsx:273` | [x] | [ ] | [x] |
 | P1113 | Still: "Current look" pose tiles (Default / Uses idle badges) | Shows the four pose pictures | `renderer/components/buddy-look-section.tsx:109` | [x] | [ ] | [x] |
-| P1114 | Still: "Making the new look…" + elapsed time + "Cancel" | Progress of drawing a new look, with cancel | `renderer/components/buddy-look-tiles.tsx:201` | [x] | [ ] | [ ] |
+| P1114 | Still: "Making the new look…" + elapsed time + "Cancel" | Progress of drawing a new look, with cancel | `renderer/components/buddy-look-tiles.tsx:201` | [x] | [ ] | [x] |
 | P1115 | Draft pose tile "Redo" (key R) | Redraws one pose from the idle picture | `renderer/components/buddy-look-tiles.tsx:288` | [x] | [ ] | [x] |
 | P1116 | Draft "Use as my avatar" (⌘/Ctrl+Enter) | Wears the drafted look | `renderer/components/buddy-look-section.tsx:183` | [x] | [ ] | [x] |
 | P1117 | Draft "Delete…" + confirm "Delete the new look?" ("Keep it" / "Delete look") | Throws the draft away | `renderer/components/buddy-look-section.tsx:196` | [x] | [ ] | [x] |
@@ -2325,7 +2325,7 @@ are in `briefs/gpui-remaining-gaps.md`.
 | P1542 | Deferred permission restart | Waits for the recording to stop before restarting | `main/deferred-permission-restart.ts:15` | [x] | [ ] | [ ] |
 | P1543 | OS settings deep links | Opens Privacy panes (x-apple.systempreferences / ms-settings) *(macOS / Windows)* | `main/runtime-info.ts:12` | [x] | [ ] | n/a |
 | P1544 | Videorc Camera system extension activate/deactivate | OSSystemExtensionRequest; states include needs-approval and reboot *(macOS only (camera-extension.ts:181))* | `main/camera-extension.ts:181; main/index.ts:18431` | [x] | n/a | n/a |
-| P1545 | Virtual camera setup action | macOS extension; Windows setUp; Linux v4l2loopback module *(per-OS branches (virtual-camera-action.ts:107))* *(Windows: hidden until proven, plan 260 "What parity means")* | `main/virtual-camera-action.ts:91` | [x] | n/a | [ ] |
+| P1545 | Virtual camera setup action | macOS extension; Windows setUp; Linux v4l2loopback module *(per-OS branches (virtual-camera-action.ts:107))* *(Windows: hidden until proven, plan 260 "What parity means")* | `main/virtual-camera-action.ts:91` | [x] | n/a | [x] |
 | P1546 | Sleep guard | Blocks display sleep while recording, live, or in a cloud room | `main/index.ts:1211; main/display-sleep-guard.ts:22` | [x] | [ ] | [x] |
 | P1547 | Stream Manager "Hide from stream" | Capture filter on mac; content protection on Windows *(macOS / Windows; unsupported on Linux)* | `main/window-capture-protection.ts:57; main/index.ts:4111` | [x] | [ ] | n/a |
 | P1548 | Main, Preview, Captions windows | Never hidden from capture (stay visible) | `main/window-capture-protection.ts:92` | [x] | [ ] | [x] |
