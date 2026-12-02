@@ -886,28 +886,42 @@ fn main() -> Result<()> {
                         preview.sync_cover_probe(cx);
                     });
                 }
-                // Windows: when the preview element didn't start, nothing
-                // commits the scene or starts its captures; the follower
-                // does, and holds the captures while first-run setup shows
-                // (Electron's `refreshPreview` skips them then). A started
-                // element (B1, route (d)) does it itself.
+                // On Windows a started element commits the scene and the
+                // launch task starts its captures. If the element failed,
+                // the follower does both. Captures wait for the workspace.
                 #[cfg(target_os = "windows")]
-                if preview::scene_committer(preview::PreviewLife::at_start(
-                    preview.read(cx).element_started(),
-                )) == Some(preview::SceneCommitter::Follower)
                 {
-                    let (setup_tx, setup_rx) =
-                        tokio::sync::watch::channel(first_run.read(cx).is_open());
+                    let (first_run_tx, first_run_rx) =
+                        tokio::sync::watch::channel(first_run.read(cx).shell_surface());
                     cx.observe(&first_run, move |first_run, cx| {
-                        setup_tx.send_replace(first_run.read(cx).is_open());
+                        first_run_tx.send_if_modified(|surface| {
+                            let next = first_run.read(cx).shell_surface();
+                            let changed = *surface != next;
+                            *surface = next;
+                            changed
+                        });
                     })
                     .detach();
-                    preview::follow_scene_without_preview(
-                        &studio,
-                        &preview_runtime,
-                        preview_logger.clone(),
-                        setup_rx,
-                    );
+                    match preview::scene_committer(preview::PreviewLife::at_start(
+                        preview.read(cx).element_started(),
+                    )) {
+                        Some(preview::SceneCommitter::Follower) => {
+                            preview::follow_scene_without_preview(
+                                &studio,
+                                &preview_runtime,
+                                preview_logger.clone(),
+                                first_run_rx,
+                            );
+                        }
+                        Some(preview::SceneCommitter::Element) => {
+                            preview::start_scene_captures_at_launch(
+                                &studio,
+                                &preview_runtime,
+                                first_run_rx,
+                            );
+                        }
+                        None => {}
+                    }
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
                 let session = cx.new(|cx| {

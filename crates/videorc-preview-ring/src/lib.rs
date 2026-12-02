@@ -217,6 +217,9 @@ const SLOT_CAPTURED_AT: usize = 24;
 /// The scene revision the frame was drawn from, 0 when unknown (revisions
 /// are millisecond stamps, never 0). Written before the frame is published.
 const SLOT_SCENE_REVISION: usize = 32;
+/// Optional D3D11 source evidence in reserved slot bytes. Older writers
+/// leave it zero (unknown); older readers ignore it.
+const SLOT_SOURCE_LIVE: usize = 40;
 const SLOT_STATE_FREE: u32 = 0;
 const SLOT_STATE_WRITING: u32 = 1;
 const SLOT_STATE_READY: u32 = 2;
@@ -291,6 +294,8 @@ impl<R: Region> Layout<R> {
             self.slot_u64(slot, SLOT_SOURCE_SEQUENCE)
                 .store(0, Ordering::Relaxed);
             self.slot_u64(slot, SLOT_CAPTURED_AT)
+                .store(0, Ordering::Relaxed);
+            self.slot_u32(slot, SLOT_SOURCE_LIVE)
                 .store(0, Ordering::Relaxed);
         }
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -527,7 +532,22 @@ impl SlotWrite<'_> {
         captured_at_micros: u64,
         scene_revision: Option<u64>,
     ) -> u64 {
+        self.publish_with_evidence(source_sequence, captured_at_micros, scene_revision, None)
+    }
+
+    /// Publishes the scene and source evidence that belongs to this frame.
+    pub fn publish_with_evidence(
+        self,
+        source_sequence: u64,
+        captured_at_micros: u64,
+        scene_revision: Option<u64>,
+        source_live: Option<bool>,
+    ) -> u64 {
         let layout = &self.writer.layout;
+        layout.slot_u32(self.slot, SLOT_SOURCE_LIVE).store(
+            source_live.map_or(0, |live| if live { 1 } else { 2 }),
+            Ordering::Relaxed,
+        );
         layout
             .slot_u64(self.slot, SLOT_SCENE_REVISION)
             .store(scene_revision.unwrap_or(0), Ordering::Relaxed);
@@ -697,6 +717,15 @@ impl RingReader {
                     0 => None,
                     revision => Some(revision),
                 };
+                let source_live = match self
+                    .layout
+                    .slot_u32(slot, SLOT_SOURCE_LIVE)
+                    .load(Ordering::Relaxed)
+                {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
                 return Some(LeasedFrame {
                     reader: self,
                     slot,
@@ -704,6 +733,7 @@ impl RingReader {
                     source_sequence,
                     captured_at_micros,
                     scene_revision,
+                    source_live,
                 });
             }
             lease.store(0, Ordering::SeqCst);
@@ -811,6 +841,8 @@ pub struct LeasedFrame<'a> {
     pub captured_at_micros: u64,
     /// The scene revision the frame was drawn from, when the writer knew it.
     pub scene_revision: Option<u64>,
+    /// Source evidence for this D3D11 frame, absent for compositor frames.
+    pub source_live: Option<bool>,
 }
 
 impl LeasedFrame<'_> {
@@ -948,16 +980,19 @@ mod tests {
             let reader = RingReader::open(writer.handle()).unwrap();
             let mut slot = writer.begin().unwrap();
             slot.pixels_mut().fill(0x22);
-            slot.publish_with_scene(901, 10, Some(1_795_900_000_123));
+            slot.publish_with_evidence(901, 10, Some(1_795_900_000_123), Some(true));
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.scene_revision, Some(1_795_900_000_123));
+            assert_eq!(leased.source_live, Some(true));
             drop(leased);
             // The next frame in the same slot set, with no revision known,
             // reads None rather than the previous frame's.
             let mut slot = writer.begin().unwrap();
             slot.pixels_mut().fill(0x33);
             slot.publish(902, 20);
-            assert_eq!(reader.lease_latest().unwrap().scene_revision, None);
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.scene_revision, None);
+            assert_eq!(leased.source_live, None);
         }
 
         #[test]

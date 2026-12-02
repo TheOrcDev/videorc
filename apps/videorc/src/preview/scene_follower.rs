@@ -87,8 +87,9 @@ pub(crate) fn follow(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
     logger: videorc_app_core::Logger,
-    mut setup_open: tokio::sync::watch::Receiver<bool>,
+    mut surface: tokio::sync::watch::Receiver<crate::screens::first_run::ShellSurface>,
 ) {
+    use crate::screens::first_run::ShellSurface;
     use videorc_app_core::Level;
     use videorc_app_core::studio::preview_scene::preview_scene_request;
     use videorc_app_core::studio::scene_switch::{
@@ -133,7 +134,10 @@ pub(crate) fn follow(
                     }
                 }
             }
-            if committed && !captures_started && !*setup_open.borrow_and_update() {
+            if committed
+                && !captures_started
+                && *surface.borrow_and_update() == ShellSurface::Workspace
+            {
                 captures_started = true;
                 studio.start_scene_captures().await;
             }
@@ -143,7 +147,7 @@ pub(crate) fn follow(
                         break;
                     }
                 }
-                changed = setup_open.changed(), if !captures_started => {
+                changed = surface.changed(), if !captures_started => {
                     if changed.is_err() {
                         // The window is gone; the scene still follows.
                         captures_started = true;

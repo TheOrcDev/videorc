@@ -41,6 +41,9 @@ use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
 use videorc_preview::words::{self, PreviewWords};
 
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+use crate::screens::first_run::ShellSurface;
+
 #[cfg(not(target_os = "macos"))]
 use gpui::canvas;
 #[cfg(target_os = "macos")]
@@ -175,7 +178,8 @@ pub struct Preview {
     smoke_slots: [Option<gpui::Bounds<gpui::Pixels>>; 2],
 }
 
-/// Who commits the Studio's scene to the engine (and starts its captures).
+/// Who commits the Studio's scene to the engine. The follower also starts
+/// its captures; with the element, `start_scene_captures_at_launch` does.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneCommitter {
@@ -229,16 +233,65 @@ pub fn scene_committer(life: PreviewLife) -> Option<SceneCommitter> {
 
 /// Windows, when the preview element didn't start ([`scene_committer`]):
 /// the Studio's scene is committed and its captures started with no
-/// preview element; `setup_open` holds the captures back while first-run
-/// setup shows.
+/// preview element; the captures wait for the first-run workspace.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn follow_scene_without_preview(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
     logger: Logger,
-    setup_open: watch::Receiver<bool>,
+    surface: watch::Receiver<ShellSurface>,
 ) {
-    scene_follower::follow(studio, runtime, logger, setup_open);
+    scene_follower::follow(studio, runtime, logger, surface);
+}
+
+/// The camera and screen may start after hydration and the setup decision.
+#[cfg(any(test, target_os = "windows"))]
+fn launch_captures_ready(has_scene: bool, devices_known: bool, surface: ShellSurface) -> bool {
+    has_scene && devices_known && surface == ShellSurface::Workspace
+}
+
+/// On Windows the preview element commits the scene but starts no capture.
+/// Start its camera and screen once the scene, devices, and workspace are
+/// ready, as Electron's `refreshPreview` does.
+#[cfg(target_os = "windows")]
+pub fn start_scene_captures_at_launch(
+    studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
+    runtime: &tokio::runtime::Handle,
+    mut surface: watch::Receiver<ShellSurface>,
+) {
+    use videorc_app_core::studio::preview_scene::preview_scene_request;
+
+    let studio = studio.clone();
+    runtime.spawn(async move {
+        let mut snapshots = studio.watch();
+        loop {
+            let ready = {
+                let snapshot = snapshots.borrow_and_update();
+                launch_captures_ready(
+                    preview_scene_request(&snapshot, false).is_some(),
+                    snapshot.sources.devices_known,
+                    *surface.borrow_and_update(),
+                )
+            };
+            if ready {
+                studio.start_scene_captures().await;
+                return;
+            }
+            tokio::select! {
+                changed = snapshots.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = surface.changed() => {
+                    if changed.is_err() {
+                        // The window is gone: nothing to start for.
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 impl Preview {
@@ -616,9 +669,9 @@ impl Preview {
         self.permission_words().or_else(|| words::phase(self.phase))
     }
 
-    /// The preview element started: it commits the Studio's scene and its
-    /// captures itself. Without one (a failed start), the app's scene
-    /// follower does (`follow_scene_without_preview`).
+    /// A started preview element commits the Studio's scene. On Windows,
+    /// its captures start separately at launch. If the element failed to
+    /// start, the Windows scene follower handles both.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn element_started(&self) -> bool {
         self.native.is_some()
@@ -1845,6 +1898,21 @@ mod tests {
 #[cfg(test)]
 mod scene_committer_tests {
     use super::{PreviewLife, SceneCommitter, scene_committer};
+
+    #[test]
+    fn the_launch_start_waits_for_the_scene_the_device_list_and_setup() {
+        // CodeRabbit on #2734: a scene before `devices.list` answered started
+        // the screen and skipped the camera for good.
+        use super::launch_captures_ready;
+        use crate::screens::first_run::ShellSurface::{Placeholder, Setup, Workspace};
+
+        assert!(!launch_captures_ready(true, false, Workspace));
+        assert!(!launch_captures_ready(false, true, Workspace));
+        // Tokio can receive the hydrated scene before GPUI decides about setup.
+        assert!(!launch_captures_ready(true, true, Placeholder));
+        assert!(!launch_captures_ready(true, true, Setup));
+        assert!(launch_captures_ready(true, true, Workspace));
+    }
 
     #[test]
     fn a_started_element_commits_the_scene_and_the_follower_stays_off() {
