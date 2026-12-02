@@ -1248,10 +1248,10 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P814 | Dialog "Go live" | Pre-flight check before starting | `renderer/components/go-live-dialog.tsx:285` | [x] | [ ] | [x] |
 | P815 | "Stream details" (Title/Description/Privacy) | Edit instant broadcast details; first focus | `renderer/components/go-live-dialog.tsx:299` | [x] | [ ] | [x] |
-| P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [ ] | [ ] |
+| P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [ ] | [x] |
 | P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [ ] |
 | P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [ ] | [x] |
-| P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [ ] |
+| P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [x] |
 | P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [ ] |
 | P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [ ] | [ ] |
 | P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
@@ -1267,11 +1267,11 @@ until the runtime, visual and accessibility checks above can run.
 | P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [ ] | [ ] |
 | P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice | `renderer/components/go-live-dialog.tsx:597` | [x] | [ ] | [ ] |
 | P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [x] | [ ] | [ ] |
-| P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [ ] | [ ] |
+| P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [ ] | [x] |
 | P836 | "Cancel" | Closes dialog | `renderer/components/go-live-dialog.tsx:500` | [x] | [ ] | [x] |
 | P837 | Primary "Go live" / "Go live on N destinations" / "Go live on {ready}" + key chip | Starts livestream; pending label names phase | `renderer/components/go-live-dialog.tsx:510,534` | [x] | [ ] | [x] |
 | P838 | Disabled reason "Fix the items above, then go live." | Hover/focus reason when blocked | `renderer/components/go-live-dialog.tsx:533` | [x] | [ ] | [ ] |
-| P839 | ⌘↵ / Ctrl+↵ | Triggers primary anywhere in dialog | `renderer/components/go-live-dialog.tsx:243` | [x] | [ ] | [ ] |
+| P839 | ⌘↵ / Ctrl+↵ | Triggers primary anywhere in dialog | `renderer/components/go-live-dialog.tsx:243` | [x] | [ ] | [x] |
 | P840 | Privacy confirm "Go live unlisted?" ("Go live unlisted"/"Change privacy"/"Go back") | Confirms non-public YouTube | `renderer/components/go-live-dialog.tsx:561` | [x] | [ ] | [ ] |
 
 ### Upcoming view (scheduled-streams.tsx)
@@ -1566,7 +1566,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1026 | Bell button (count "9+", tooltip with shortcut, live announcements) | Toggles notification popover | `renderer/components/notifications/notification-bell.tsx:135` | [x] | [ ] | [x] |
 | P1027 | ⌘⇧B / Ctrl+Shift+B | Toggles notifications | `renderer/lib/shortcuts.ts:41; renderer/components/notifications/stream-manager-notification-bell.tsx:33` | [x] | [ ] | [x] |
 | P1028 | Header "Notifications" + "Clear all" | Clears all clearable entries | `renderer/components/notifications/notification-center.tsx:181,183` | [x] | [ ] | [x] |
-| P1029 | "No notifications" / "Problems and finished work show up here." | Empty state | `renderer/components/notifications/notification-center.tsx:195` | [x] | [ ] | [ ] |
+| P1029 | "No notifications" / "Problems and finished work show up here." | Empty state | `renderer/components/notifications/notification-center.tsx:195` | [x] | [ ] | [x] |
 | P1030 | "Now" / "Earlier" groups | Groups entries | `renderer/components/notifications/notification-center.tsx:209` | [x] | [ ] | [x] |
 | P1031 | Entry row (icon, title, unread dot, time, detail) | One notification | `renderer/components/notifications/notification-entry.tsx:61` | [x] | [ ] | [x] |
 | P1032 | Entry action buttons | Run notification's actions (spinner while busy) | `renderer/components/notifications/notification-entry.tsx:114` | [x] | [ ] | [x] |
@@ -1744,8 +1744,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1156 | "Avatar state" segmented control | Sets the pose used while it speaks | `renderer/components/buddy-greetings-section.tsx:600` | [x] | [ ] | [x] |
 | P1157 | "Platform" select (Any + platforms) | Limits a line to one chat platform | `renderer/components/buddy-greetings-section.tsx:616` | [x] | [ ] | [x] |
 | P1158 | "Fields" popover | Inserts template fields such as the name | `renderer/components/buddy-greetings-section.tsx:630` | [x] | [ ] | [x] |
-| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [ ] | [ ] |
-| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [ ] | [ ] |
+| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [ ] | [x] |
+| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [ ] | [x] |
 | P1161 | Warning notes | Show length and platform-limit warnings | `renderer/components/buddy-greetings-section.tsx:684` | [x] | [ ] | [ ] |
 
 ### Sidekick page (⌘8, or ⌘9 with Guests): shell and Overview (tabs/buddy-tab.tsx)
@@ -1853,23 +1853,23 @@ until the runtime, visual and accessibility checks above can run.
 | P1235 | "Review" / "Cancel" (while busy) | Opens the review or cancels the job | `renderer/components/clean-cut/clean-cut-card.tsx:610` | [x] | [ ] | [x] |
 | P1236 | "Show in Finder" / "Show in Explorer" | Reveals the output file *(Label varies: "Show in Finder" on macOS, "Show in Explorer" on Windows, other text on Linux (lib/platform.ts:114))* | `renderer/components/clean-cut/clean-cut-card.tsx:630 (label renderer/lib/platform.ts:114)` | [x] | [ ] | [x] |
 | P1237 | "Open in Library" | Opens the output session in Library | `renderer/components/clean-cut/clean-cut-card.tsx:638` | [x] | [ ] | [x] |
-| P1238 | "Allow cloud AI…" | Opens the consent dialog | `renderer/components/clean-cut/clean-cut-card.tsx:685` | [x] | [ ] | [ ] |
+| P1238 | "Allow cloud AI…" | Opens the consent dialog | `renderer/components/clean-cut/clean-cut-card.tsx:685` | [x] | [ ] | [x] |
 | P1239 | Failed status alert + toasts with "Retry" | Retries a failed cut | `renderer/components/clean-cut/clean-cut-card.tsx:374` | [x] | [ ] | [x] |
-| P1240 | Consent dialog "Make a clean cut?" / "Turn on Clean cut?" | Asks for cloud-AI consent ("Allow and make it" / "Allow and turn on") | `renderer/components/clean-cut/clean-cut-consent-dialog.tsx:48` | [x] | [ ] | [ ] |
+| P1240 | Consent dialog "Make a clean cut?" / "Turn on Clean cut?" | Asks for cloud-AI consent ("Allow and make it" / "Allow and turn on") | `renderer/components/clean-cut/clean-cut-consent-dialog.tsx:48` | [x] | [ ] | [x] |
 | P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [ ] | [x] |
 | P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [ ] | [x] |
 | P1243 | "What plays" (Preview the cut / Original) | Chooses the playback source | `renderer/components/clean-cut/clean-cut-review.tsx:766` | [x] | [ ] | [x] |
 | P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [ ] | [ ] |
-| P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [ ] | [ ] |
+| P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [ ] | [x] |
 | P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [ ] | [x] |
-| P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [ ] |
+| P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [x] |
 | P1248 | "Kinds of cuts" toggle chips | Turns categories of removals on or off | `renderer/components/clean-cut/clean-cut-review.tsx:1087` | [x] | [ ] | [x] |
 | P1249 | Timeline pins (tooltip, click seeks) | Jumps to a removal | `renderer/components/clean-cut/clean-cut-review.tsx:1172` | [x] | [ ] | [x] |
 | P1250 | Transcript words / removal blocks with keep/cut button | Toggles individual removals | `renderer/components/clean-cut/clean-cut-transcript.tsx:513` | [x] | [ ] | [x] |
 | P1251 | Transcript-unreadable alert + "Try again" / empty "No speech found" | Fallback states | `renderer/components/clean-cut/clean-cut-review.tsx:861` | [x] | [ ] | [x] |
 | P1252 | Footer "Retry", "Open in Library", "Discard" | Footer actions for the job and draft | `renderer/components/clean-cut/clean-cut-review.tsx:939` | [x] | [ ] | [x] |
-| P1253 | "Save changes" (⌘/Ctrl+S) | Saves the edited cut | `renderer/components/clean-cut/clean-cut-review.tsx:978` | [x] | [ ] | [ ] |
-| P1254 | Confirm "Leave without saving?" ("Keep editing" / "Discard changes") | Guards against leaving unsaved edits | `renderer/components/clean-cut/clean-cut-review.tsx:990` | [x] | [ ] | [ ] |
+| P1253 | "Save changes" (⌘/Ctrl+S) | Saves the edited cut | `renderer/components/clean-cut/clean-cut-review.tsx:978` | [x] | [ ] | [x] |
+| P1254 | Confirm "Leave without saving?" ("Keep editing" / "Discard changes") | Guards against leaving unsaved edits | `renderer/components/clean-cut/clean-cut-review.tsx:990` | [x] | [ ] | [x] |
 | P1255 | "Couldn't open the cut" + "Try again" / waiting empty state + "Open Clean cut" | Error and waiting states | `renderer/components/clean-cut/clean-cut-review.tsx:1034` | [x] | [ ] | [ ] |
 
 ### Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx)
@@ -1914,8 +1914,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [ ] | [ ] |
 | P1287 | Image tiles (click applies, removes or imports; double-click renames) | Toggles a background on the scene | `renderer/components/tabs/assets-tab.tsx:400` | [x] | [ ] | [x] |
 | P1288 | Status badges (Empty / Ready / In use / File missing / Unsupported) | Tile status | `renderer/components/tabs/assets-tab.tsx:77` | [x] | [ ] | [x] |
-| P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [ ] | [ ] |
-| P1290 | Inline rename input (Enter / Esc) | Renames a background | `renderer/components/tabs/assets-tab.tsx:455` | [x] | [ ] | [ ] |
+| P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [ ] | [x] |
+| P1290 | Inline rename input (Enter / Esc) | Renames a background | `renderer/components/tabs/assets-tab.tsx:455` | [x] | [ ] | [x] |
 | P1291 | "Actions for {name}" menu: "Rename…", "Replace image…", Show in Finder/Explorer, "Reset style to defaults", "Remove" | Tile actions *(Reveal label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/assets-tab.tsx:485` | [x] | [ ] | [x] |
 | P1292 | "Adjust style" popover: "Fit" (Fill / Fit / Stretch) + Visibility, Scale, Pan X, Pan Y, Blur, Dim, Saturation | Tunes image placement and look | `renderer/components/tabs/assets-tab.tsx:551` | [x] | [ ] | [x] |
 | P1293 | Confirm "Remove applied background?" / "Remove {name}?" | Confirms removing a background | `renderer/components/tabs/assets-tab.tsx:310` | [x] | [ ] | [ ] |
@@ -1947,7 +1947,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [ ] | [x] |
 | P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [ ] | [x] |
 | P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [ ] |
-| P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [ ] |
+| P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [x] |
 | P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [ ] |
 
 ### Library page (⌘0): Local (tabs/library-tab.tsx, session-poster.tsx)
@@ -2180,7 +2180,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [ ] | [x] |
 | P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [x] | [ ] | [ ] |
 | P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [x] | [ ] | [ ] |
-| P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [ ] |
+| P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [x] |
 | P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [ ] | [ ] |
 | P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [ ] | [x] |
 | P1488 | Replay entry "Run setup again…" | In Settings → General and ⌘K | `renderer/components/settings/general-settings.tsx:244` | [x] | [ ] | [x] |
