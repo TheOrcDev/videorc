@@ -112,9 +112,9 @@ pub const BACKGROUND_RECHECK_INTERVAL_MS: u64 = 30 * 60 * 1000;
 /// Check again only from settled states: never while a check or a download
 /// is in flight, never once an update is staged (it applies on the next
 /// quit), and never when updates are unsupported. Two exceptions to the
-/// last: a Windows build whose feed is not published yet, since signing in
-/// or a public Alpha can open one at any time; and Linux, whose notice check
-/// keeps watching for the next release. `Available` with no download running
+/// last: a Windows build whose feed is not published yet, since an update
+/// can be published at any time; and Linux, whose notice check keeps watching
+/// for the next release. `Available` with no download running
 /// means the background download failed, and checking again retries it.
 pub fn should_background_recheck(status: &UpdateStatus) -> bool {
     match status {

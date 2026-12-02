@@ -93,7 +93,7 @@ mod tests {
             assert_eq!(
                 update_row_view(&updater.status(), false),
                 UpdateRowView::Row {
-                    description: "No Windows update is published for you yet. Sign in to get Windows Alpha updates on their own, or download the newest build from your account page.".into(),
+                    description: "No Windows update is published yet. Download the newest build from your account page.".into(),
                     control: Some(UpdateRowControl::Link {
                         label: "Open account page",
                         page: "account",
