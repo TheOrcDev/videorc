@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 import { once } from 'node:events'
 import { mkdirSync } from 'node:fs'
 import { spawnProcessGroup } from './lib/process-group.mjs'
-import { runSmokeCargoTest } from './lib/smoke-cargo-test.mjs'
+import { preflightBackendTestBinary, runSmokeCargoTest } from './lib/smoke-cargo-test.mjs'
 import './lib/smoke-env.mjs'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
 import { summarizeRecordCycles, evaluateRecordLatencyBudget } from './lib/record-latency-gate.mjs'
@@ -198,6 +198,15 @@ const executable =
         message.reason === 'compiler-artifact' && message.profile?.test && message.executable
     )?.executable
 if (!executable) throw new Error('Cargo did not report the owned runtime test executable')
+// A supplied path must be a backend test binary with the runtime test, never
+// the plain backend (which would start on real data).
+if (suppliedExecutable) {
+  await preflightBackendTestBinary(
+    suppliedExecutable,
+    ['recording::tests::source_iso_runtime_artifacts', '--exact'],
+    { cwd: root }
+  )
+}
 if (crashOnly) {
   await cases.run('process-interruption', join(directory, 'process-interruption'), () =>
     verifyCrashRecovery(join(directory, 'process-interruption'))
