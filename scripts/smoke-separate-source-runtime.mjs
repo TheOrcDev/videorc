@@ -168,7 +168,10 @@ if (controlsOnly) {
   )
   process.exit(0)
 }
-const suppliedExecutable = process.env.VIDEORC_SOURCE_ISO_RUNTIME_EXECUTABLE
+// The admission sets the first; a gate run on a prebuilt backend test binary
+// sets the second for every fixture smoke (lib/smoke-cargo-test.mjs).
+const suppliedExecutable =
+  process.env.VIDEORC_SOURCE_ISO_RUNTIME_EXECUTABLE ?? process.env.VIDEORC_BACKEND_TEST_EXECUTABLE
 const build = suppliedExecutable
   ? null
   : await runSmokeCargoTest(

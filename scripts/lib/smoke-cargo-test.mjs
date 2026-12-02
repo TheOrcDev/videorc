@@ -7,6 +7,14 @@ import { spawnProcessGroup } from './process-group.mjs'
  * give execution its own 600s. An invocation already using --no-run returns
  * the build output (e.g. Cargo JSON containing the runtime test executable).
  * SKIP_PREBUILD applies to dev-app builds only: test targets always take a slot.
+ *
+ * VIDEORC_BACKEND_TEST_EXECUTABLE names a backend test binary that is already
+ * built (the sentinel admission's, whose receipt records its SHA and hash): a
+ * `test -p videorc-backend --bin videorc-backend [FILTER] [-- ...]` run then
+ * starts that binary with the same filter and flags, and no Cargo runs. On a
+ * Mac where backend test builds go only through the admission, this lets a
+ * fixture smoke run without a second 12 GB build. The binary must be built
+ * from this checkout's backend source; the helper logs which binary it ran.
  */
 export async function runSmokeCargoTest(
   args,
@@ -16,13 +24,22 @@ export async function runSmokeCargoTest(
     capture = false,
     log = console.log,
     buildSlot = withLiveAwareBuildSlot,
-    run = runCargo
+    run = runCargo,
+    execute = runExecutable
   } = {}
 ) {
   if (args[0] !== 'test') throw new Error('Smoke Cargo helper requires cargo test arguments')
   const separator = args.indexOf('--')
   const cargoEnd = separator === -1 ? args.length : separator
   const buildOnly = args.slice(0, cargoEnd).includes('--no-run')
+  const prebuilt = env.VIDEORC_BACKEND_TEST_EXECUTABLE
+  if (prebuilt && !buildOnly) {
+    const testArgs = prebuiltBackendTestArgs(args)
+    log(
+      `[smoke:test] prebuilt backend test binary ${prebuilt} (VIDEORC_BACKEND_TEST_EXECUTABLE, no Cargo): ${testArgs.join(' ')}`
+    )
+    return execute(prebuilt, testArgs, { cwd, env, capture, timeoutMs: 600_000 })
+  }
   const buildArgs = buildOnly
     ? [...args]
     : [...args.slice(0, cargoEnd), '--no-run', ...args.slice(cargoEnd)]
@@ -49,8 +66,47 @@ export async function runSmokeCargoTest(
   return run(args, { ...options, timeoutMs: 600_000 })
 }
 
-async function runCargo(args, { cwd, env, capture, timeoutMs }) {
-  const { child, result } = spawnProcessGroup('cargo', args, {
+/**
+ * The test binary's own arguments for a prebuilt backend run: the one optional
+ * filter Cargo would pass on, then everything after `--`. Only the backend
+ * binary's shape is accepted, so a prebuilt binary never stands in for another
+ * crate, target, feature set or profile.
+ */
+export function prebuiltBackendTestArgs(args) {
+  const separator = args.indexOf('--')
+  const cargoArgs = args.slice(1, separator === -1 ? args.length : separator)
+  const testArgs = separator === -1 ? [] : args.slice(separator + 1)
+  const filters = []
+  let crate = null
+  let bin = null
+  for (let index = 0; index < cargoArgs.length; index += 1) {
+    const arg = cargoArgs[index]
+    if (arg === '-p' || arg === '--package') crate = cargoArgs[++index]
+    else if (arg === '--bin') bin = cargoArgs[++index]
+    else if (arg.startsWith('-'))
+      throw new Error(
+        `VIDEORC_BACKEND_TEST_EXECUTABLE cannot stand in for cargo test ${arg}: build with Cargo instead`
+      )
+    else filters.push(arg)
+  }
+  if (crate !== 'videorc-backend' || bin !== 'videorc-backend' || filters.length > 1) {
+    throw new Error(
+      'VIDEORC_BACKEND_TEST_EXECUTABLE runs only `cargo test -p videorc-backend --bin videorc-backend [FILTER] [-- ...]`'
+    )
+  }
+  return [...filters, ...testArgs]
+}
+
+function runExecutable(executable, args, options) {
+  return runProcess(executable, args, options, 'backend test binary')
+}
+
+function runCargo(args, options) {
+  return runProcess('cargo', args, options, 'cargo test')
+}
+
+async function runProcess(command, args, { cwd, env, capture, timeoutMs }, label) {
+  const { child, result } = spawnProcessGroup(command, args, {
     cwd,
     env,
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
@@ -65,13 +121,13 @@ async function runCargo(args, { cwd, env, capture, timeoutMs }) {
   const { status, signal, error, timedOut, interrupted } = await result
   if (error) throw error
   if (interrupted) {
-    const failure = new Error('cargo test interrupted')
+    const failure = new Error(`${label} interrupted`)
     failure.name = 'AbortError'
     throw failure
   }
   if (timedOut || status !== 0) {
     throw new Error(
-      `${timedOut ? `cargo test exceeded ${timeoutMs / 1000}s` : `cargo test exited ${status ?? signal}`}\n` +
+      `${timedOut ? `${label} exceeded ${timeoutMs / 1000}s` : `${label} exited ${status ?? signal}`}\n` +
         Buffer.concat(stderr).toString() +
         Buffer.concat(stdout).toString()
     )

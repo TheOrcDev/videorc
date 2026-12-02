@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DEV_BACKEND_PREBUILD_TIMEOUT_MS } from './app-launcher.mjs'
-import { runSmokeCargoTest } from './smoke-cargo-test.mjs'
+import { prebuiltBackendTestArgs, runSmokeCargoTest } from './smoke-cargo-test.mjs'
 
 function harness() {
   const calls = []
@@ -113,6 +113,107 @@ test('invalid prebuild overrides fall back to the dev prebuild budget', async ()
     })
     assert.equal(calls[1].timeoutMs, DEV_BACKEND_PREBUILD_TIMEOUT_MS)
   }
+})
+
+test('a prebuilt backend test binary runs with the same filter and flags, without Cargo or a slot', async () => {
+  for (const [args, expected] of [
+    [
+      [
+        'test',
+        '-p',
+        'videorc-backend',
+        '--bin',
+        'videorc-backend',
+        'compositor::scene_switch_tests::scene_switch_artifact_fixture',
+        '--',
+        '--exact',
+        '--nocapture'
+      ],
+      ['compositor::scene_switch_tests::scene_switch_artifact_fixture', '--exact', '--nocapture']
+    ],
+    [
+      [
+        'test',
+        '-p',
+        'videorc-backend',
+        '--bin',
+        'videorc-backend',
+        '--',
+        '--exact',
+        'compositor::scene_switch_tests::source_iso_artifact_fixture',
+        'session_audio::mix_tests::source_iso_audio_artifact_fixture',
+        '--nocapture'
+      ],
+      [
+        '--exact',
+        'compositor::scene_switch_tests::source_iso_artifact_fixture',
+        'session_audio::mix_tests::source_iso_audio_artifact_fixture',
+        '--nocapture'
+      ]
+    ]
+  ]) {
+    const { calls, options } = harness()
+    const executed = []
+    const env = { VIDEORC_BACKEND_TEST_EXECUTABLE: '/admitted/videorc_backend-hash', X: '1' }
+    const result = await runSmokeCargoTest(args, {
+      ...options,
+      cwd: '/owned',
+      env,
+      execute: async (executable, executableArgs, executeOptions) => {
+        executed.push({ executable, executableArgs, ...executeOptions })
+        return Buffer.from('test output')
+      }
+    })
+    assert.equal(result.toString(), 'test output')
+    assert.deepEqual(calls, [], 'no slot and no Cargo')
+    assert.deepEqual(executed, [
+      {
+        executable: '/admitted/videorc_backend-hash',
+        executableArgs: expected,
+        cwd: '/owned',
+        env,
+        capture: false,
+        timeoutMs: 600_000
+      }
+    ])
+  }
+})
+
+test('a prebuilt backend test binary never stands in for another crate, target or build flag', async () => {
+  for (const args of [
+    ['test', '-p', 'videorc-app-core', '--bin', 'videorc-backend'],
+    ['test', '-p', 'videorc-backend', '--bin', 'videorc-mcp'],
+    ['test', '-p', 'videorc-backend'],
+    ['test', '-p', 'videorc-backend', '--bin', 'videorc-backend', '--features', 'fixture'],
+    ['test', '-p', 'videorc-backend', '--bin', 'videorc-backend', '--release'],
+    ['test', '-p', 'videorc-backend', '--bin', 'videorc-backend', 'one', 'two']
+  ]) {
+    assert.throws(() => prebuiltBackendTestArgs(args), /VIDEORC_BACKEND_TEST_EXECUTABLE/)
+    const { calls, options } = harness()
+    await assert.rejects(
+      runSmokeCargoTest(args, {
+        ...options,
+        env: { VIDEORC_BACKEND_TEST_EXECUTABLE: '/admitted/test' },
+        execute: async () => {
+          throw new Error('must not run')
+        }
+      }),
+      /VIDEORC_BACKEND_TEST_EXECUTABLE/
+    )
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('a --no-run build still uses Cargo when a prebuilt binary is named', async () => {
+  const { calls, options } = harness()
+  await runSmokeCargoTest(['test', '-p', 'videorc-backend', '--no-run'], {
+    ...options,
+    env: { VIDEORC_BACKEND_TEST_EXECUTABLE: '/admitted/test' },
+    execute: async () => {
+      throw new Error('must not run')
+    }
+  })
+  assert.deepEqual(calls[1].args, ['test', '-p', 'videorc-backend', '--no-run'])
 })
 
 test('a failed precompile or slot acquisition prevents test execution', async () => {
