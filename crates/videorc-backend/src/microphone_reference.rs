@@ -23,10 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A reference peak at or above this is sound the recording should carry
-/// (-60 dBFS). A C920's quiet room peaks under it through WASAPI; the room
-/// #1064 lost read about -44 dB.
-pub(crate) const MICROPHONE_REFERENCE_SOUND_FLOOR: f32 = 1.0e-3;
+use crate::session_audio::MICROPHONE_SILENCE_FLOOR;
+
 /// A window whose loudest reference sample is under this is exact digital
 /// zero (-140 dBFS, just under one 24-bit step): the device sends nothing at
 /// all, as a mute switch or a mute in Windows does. That is the silence the
@@ -60,48 +58,63 @@ pub(crate) enum ReferenceHearing {
     Sound,
 }
 
-/// The reference's recent peaks, one per slice, oldest first.
+/// One slice of actual WASAPI audio. An empty poll contributes no coverage.
+#[derive(Debug)]
+struct PeakSlice {
+    end: Instant,
+    covered: Duration,
+    peak: f32,
+}
+
+/// The reference's recent peaks, oldest first.
 #[derive(Debug, Default)]
 pub(crate) struct ReferencePeaks {
-    /// `(end of the slice, its peak)`.
-    slices: VecDeque<(Instant, f32)>,
-    /// When the first slice started.
-    started_at: Option<Instant>,
+    slices: VecDeque<PeakSlice>,
 }
 
 impl ReferencePeaks {
-    /// Records one slice that started at `start` and ended at `end`.
-    pub(crate) fn push(&mut self, start: Instant, end: Instant, peak: f32) {
-        self.started_at.get_or_insert(start);
-        self.slices.push_back((end, peak));
-        while let Some((oldest, _)) = self.slices.front() {
-            if end.saturating_duration_since(*oldest) > REFERENCE_HISTORY {
-                self.slices.pop_front();
-            } else {
-                break;
-            }
+    fn push(&mut self, end: Instant, covered: Duration, peak: f32) {
+        if covered.is_zero() {
+            return;
+        }
+        self.slices.push_back(PeakSlice { end, covered, peak });
+        while self
+            .slices
+            .front()
+            .is_some_and(|slice| end.saturating_duration_since(slice.end) > REFERENCE_HISTORY)
+        {
+            self.slices.pop_front();
         }
     }
 
     /// What the reference heard in `[end - window, end]`, judged at `now`.
     pub(crate) fn hearing(&self, now: Instant, end: Instant, window: Duration) -> ReferenceHearing {
-        let (Some(started_at), Some((newest, _))) = (self.started_at, self.slices.back()) else {
+        let Some(newest) = self.slices.back() else {
             return ReferenceHearing::Unknown;
         };
-        if now.saturating_duration_since(*newest) > REFERENCE_STALE_AFTER || *newest < end {
+        if now.saturating_duration_since(newest.end) > REFERENCE_STALE_AFTER || newest.end < end {
             return ReferenceHearing::Unknown;
         }
         let start = end.checked_sub(window).unwrap_or(end);
-        let covered_from = started_at.max(start);
-        if end.saturating_duration_since(covered_from) < REFERENCE_MIN_COVERAGE {
-            return ReferenceHearing::Unknown;
-        }
-        let peak = self
+        let mut covered = Duration::ZERO;
+        let mut peak = 0.0_f32;
+        for slice in self
             .slices
             .iter()
-            .filter(|(slice_end, _)| *slice_end > start && *slice_end <= end)
-            .fold(0.0_f32, |peak, (_, slice)| peak.max(*slice));
-        if peak >= MICROPHONE_REFERENCE_SOUND_FLOOR {
+            .filter(|slice| slice.end > start && slice.end <= end)
+        {
+            covered += slice
+                .covered
+                .min(slice.end.saturating_duration_since(start));
+            peak = peak.max(slice.peak);
+        }
+        if covered < REFERENCE_MIN_COVERAGE {
+            return ReferenceHearing::Unknown;
+        }
+
+        // Any signal the captured path would count as audio must still
+        // raise #1064 when only WASAPI heard it.
+        if peak >= MICROPHONE_SILENCE_FLOOR {
             ReferenceHearing::Sound
         } else if peak < MICROPHONE_REFERENCE_DIGITAL_ZERO {
             ReferenceHearing::Zero
@@ -266,6 +279,9 @@ mod windows_reader {
         // SAFETY: an initialized client.
         let capture: IAudioCaptureClient = unsafe { client.GetService() }
             .map_err(|error| format!("IAudioClient::GetService: {error}"))?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // SAFETY: an initialized client.
         unsafe { client.Start() }.map_err(|error| format!("IAudioClient::Start: {error}"))?;
         tracing::info!("Microphone reference reading \"{device_name}\" through WASAPI");
@@ -282,6 +298,7 @@ mod windows_reader {
     ) -> Result<(), String> {
         let mut slice_start = Instant::now();
         let mut slice_peak = 0.0_f32;
+        let mut slice_frames = 0_u64;
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(POLL);
             loop {
@@ -297,7 +314,10 @@ mod windows_reader {
                 // SAFETY: out-pointers to locals; the buffer is released below.
                 unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
                     .map_err(|error| format!("GetBuffer: {error}"))?;
-                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data.is_null() {
+                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+                    slice_frames += u64::from(frames);
+                } else if !data.is_null() {
+                    slice_frames += u64::from(frames);
                     let count = frames as usize * usize::from(CHANNELS);
                     // SAFETY: the engine hands `frames` frames of the f32
                     // stereo format this client was initialized with.
@@ -313,13 +333,18 @@ mod windows_reader {
                     .map_err(|error| format!("ReleaseBuffer: {error}"))?;
             }
             let now = Instant::now();
-            if now.saturating_duration_since(slice_start) >= SLICE {
-                peaks
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(slice_start, now, slice_peak);
+            let elapsed = now.saturating_duration_since(slice_start);
+            if elapsed >= SLICE {
+                let covered = Duration::from_secs_f64(slice_frames as f64 / f64::from(RATE));
+                if !covered.is_zero() {
+                    peaks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(now, covered.min(elapsed), slice_peak);
+                }
                 slice_start = now;
                 slice_peak = 0.0;
+                slice_frames = 0;
             }
         }
         Ok(())
@@ -361,21 +386,14 @@ mod windows_reader {
     }
 }
 
-/// The index of the endpoint named `device_name` among `endpoints`: the
-/// exact name, or, when `device_name` is as long as DirectShow's limit (so it
-/// may be cut short), the only endpoint whose name starts with it.
+/// Finds the unique endpoint that matches the DirectShow name, which
+/// WaveIn can truncate to its UTF-16 length limit.
 fn matching_endpoint(device_name: &str, endpoints: &[&str], dshow_limit: usize) -> Option<usize> {
-    if let Some(index) = endpoints.iter().position(|name| *name == device_name) {
-        return Some(index);
-    }
-    if device_name.chars().count() < dshow_limit {
-        return None;
-    }
-    let mut prefixed = endpoints
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| name.starts_with(device_name));
-    match (prefixed.next(), prefixed.next()) {
+    let may_be_truncated = device_name.encode_utf16().count() == dshow_limit;
+    let mut candidates = endpoints.iter().enumerate().filter(|(_, name)| {
+        **name == device_name || (may_be_truncated && name.starts_with(device_name))
+    });
+    match (candidates.next(), candidates.next()) {
         (Some((index, _)), None) => Some(index),
         _ => None,
     }
@@ -389,8 +407,9 @@ mod tests {
     fn history(t0: Instant, peaks: &[f32]) -> ReferencePeaks {
         let mut history = ReferencePeaks::default();
         for (n, peak) in peaks.iter().enumerate() {
-            let start = t0 + Duration::from_millis(100 * n as u64);
-            history.push(start, start + Duration::from_millis(100), *peak);
+            let slice = Duration::from_millis(100);
+            let end = t0 + Duration::from_millis(100 * (n as u64 + 1));
+            history.push(end, slice, *peak);
         }
         history
     }
@@ -414,12 +433,12 @@ mod tests {
             ReferenceHearing::Sound
         );
         // Just under the floor is still quiet; at it is sound.
-        peaks[25] = MICROPHONE_REFERENCE_SOUND_FLOOR * 0.99;
+        peaks[25] = MICROPHONE_SILENCE_FLOOR * 0.99;
         assert_eq!(
             history(t0, &peaks).hearing(end, end, Duration::from_secs(3)),
             ReferenceHearing::Quiet
         );
-        peaks[25] = MICROPHONE_REFERENCE_SOUND_FLOOR;
+        peaks[25] = MICROPHONE_SILENCE_FLOOR;
         assert_eq!(
             history(t0, &peaks).hearing(end, end, Duration::from_secs(3)),
             ReferenceHearing::Sound
@@ -496,6 +515,42 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_signal_above_the_capture_floor_is_still_sound() {
+        let t0 = Instant::now();
+        let end = t0 + Duration::from_secs(3);
+        // -70 dBFS carries audio; one 16-bit step is still a quiet floor.
+        let mut peaks = [1.0 / 32_768.0; 30];
+        peaks[20] = 10_f32.powf(-70.0 / 20.0);
+        assert_eq!(
+            history(t0, &peaks).hearing(end, end, Duration::from_secs(3)),
+            ReferenceHearing::Sound
+        );
+    }
+
+    #[test]
+    fn empty_polls_and_sparse_packets_do_not_prove_coverage() {
+        let t0 = Instant::now();
+        let window = Duration::from_secs(3);
+        let mut sparse = ReferencePeaks::default();
+        for slice in 1..=30 {
+            sparse.push(
+                t0 + Duration::from_millis(100 * slice),
+                Duration::from_millis(20),
+                0.0,
+            );
+        }
+        let end = t0 + window;
+        assert_eq!(sparse.hearing(end, end, window), ReferenceHearing::Unknown);
+
+        let mut stalled = history(t0, &[3.0e-5; 10]);
+        for slice in 11..=30 {
+            stalled.push(t0 + Duration::from_millis(100 * slice), Duration::ZERO, 0.0);
+        }
+        assert_eq!(stalled.hearing(end, end, window), ReferenceHearing::Unknown);
+        assert_eq!(stalled.slices.len(), 10);
+    }
+
+    #[test]
     fn the_history_keeps_ten_seconds() {
         let t0 = Instant::now();
         let history = history(t0, &[0.5; 300]);
@@ -505,6 +560,22 @@ mod tests {
         assert_eq!(
             history.hearing(end, end, Duration::from_secs(3)),
             ReferenceHearing::Sound
+        );
+    }
+
+    #[test]
+    fn ambiguous_exact_and_truncated_endpoint_names_are_unavailable() {
+        let label = "Microphone";
+        assert_eq!(matching_endpoint(label, &[label, label], 31), None);
+
+        let truncated = "Headset Microphone (Some Long W";
+        assert_eq!(
+            matching_endpoint(
+                truncated,
+                &[truncated, "Headset Microphone (Some Long Wireless)"],
+                31
+            ),
+            None
         );
     }
 

@@ -1549,9 +1549,9 @@ pub(crate) const MICROPHONE_DENOISE_EPISODE_RECOVERY: Duration = Duration::from_
 /// Issue 1064: captured microphone samples under this peak are digital
 /// silence (-80 dBFS: three 16-bit steps); a 1-LSB DirectShow device sits
 /// 10 dB under it. Most rooms sit far above it, but not every microphone: a
-/// Logitech C920 holds a quiet room at one or two steps through every path,
-/// so on Windows a run under the floor is reported only when WASAPI heard
-/// sound in it (`microphone_reference`).
+/// Logitech C920 holds a quiet room at one or two steps through every path.
+/// On Windows the watchdog suppresses a report while WASAPI also hears a
+/// quiet floor (`microphone_reference`).
 pub(crate) const MICROPHONE_SILENCE_FLOOR: f32 = 1.0e-4;
 /// How long the captured microphone stays under the floor before it is
 /// reported, and how long sound must stay above it before the report ends.
@@ -1889,6 +1889,29 @@ fn microphone_reference_lag(microphone_delay_frames: u64, playout_delay: Duratio
         microphone_delay_frames.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
     ) + playout_delay
         + REFERENCE_ALIGNMENT_MARGIN
+}
+
+/// The reference follows microphone ownership even while watchdog sampling
+/// is ineligible. A muted microphone keeps its reader only for the same
+/// capture generation; a failed start is attempted once per generation.
+fn sync_microphone_reference<T>(
+    reference: &mut Option<(u64, Option<T>)>,
+    active_generation: Option<u64>,
+    eligible: bool,
+    start: impl FnOnce() -> Option<T>,
+) {
+    if reference
+        .as_ref()
+        .is_some_and(|(generation, _)| Some(*generation) != active_generation)
+    {
+        *reference = None;
+    }
+    if reference.is_none()
+        && eligible
+        && let Some(generation) = active_generation
+    {
+        *reference = Some((generation, start()));
+    }
 }
 
 enum HandoffPurpose {
@@ -5971,8 +5994,7 @@ fn run_bus_owned(
     // Issue 1064: digital silence from a live microphone, across chunks, and
     // what WASAPI hears of the same microphone (Windows), per generation.
     let mut silence_watchdog = MicrophoneSilenceWatchdog::default();
-    let mut microphone_reference: Option<MicrophoneReference> = None;
-    let mut microphone_reference_generation = None;
+    let mut microphone_reference = None;
     let system_stats = shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6628,35 +6650,34 @@ fn run_bus_owned(
         // the rest.
         {
             let (peak, captured_frames) = captured_peak(&raw);
-            let eligible = producer.is_some()
+            let active_generation =
+                (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
+            let eligible = active_generation.is_some()
                 && !ramp_in
                 && !ramp_old
-                && !draining.load(Ordering::Acquire)
                 && !settings.load().muted
                 && stats.input_state() == NativeAudioInputState::Live;
-            // A retired or draining microphone no longer owns capture: close
-            // its reader too. A muted one keeps it; the device stays open.
-            if producer.is_none() || draining.load(Ordering::Acquire) {
-                microphone_reference = None;
-                microphone_reference_generation = None;
-            }
-            // A new generation is a new (or reopened) device: read it again.
-            if eligible && microphone_reference_generation != Some(generation) {
-                let device_name = shared
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .status
-                    .device_name
-                    .clone();
-                microphone_reference = MicrophoneReference::start(&device_name);
-                microphone_reference_generation = Some(generation);
-            }
+            sync_microphone_reference(
+                &mut microphone_reference,
+                active_generation,
+                eligible,
+                || {
+                    let device_name = shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .status
+                        .device_name
+                        .clone();
+                    MicrophoneReference::start(&device_name)
+                },
+            );
             // The window the chunk under judgement was captured in: it ends
             // the microphone offset plus the playout delay (and a margin)
             // before now, the delay the bus put on the chunk.
             let reference = || {
                 microphone_reference
                     .as_ref()
+                    .and_then(|(_, reference)| reference.as_ref())
                     .map_or(ReferenceHearing::Unknown, |reference| {
                         reference.hearing(
                             Instant::now(),
@@ -7737,6 +7758,31 @@ mod tests {
                 watchdog.observe(peak, super::CHUNK_FRAMES as u64, eligible, || hearing)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_muted_microphone_swap_drops_the_old_reader_before_unmute() {
+        use super::sync_microphone_reference;
+        use std::sync::Arc;
+
+        let mut reference = None;
+        let reader = Arc::new(());
+        let retired = Arc::downgrade(&reader);
+        sync_microphone_reference(&mut reference, Some(1), true, || Some(reader));
+        sync_microphone_reference(&mut reference, Some(1), false, || panic!("still owns A"));
+        assert!(retired.upgrade().is_some());
+
+        sync_microphone_reference(&mut reference, Some(2), false, || panic!("B is muted"));
+        assert!(retired.upgrade().is_none());
+        assert!(reference.is_none());
+
+        sync_microphone_reference(&mut reference, Some(2), true, || Some(Arc::new(())));
+        assert_eq!(
+            reference.as_ref().map(|(generation, _)| *generation),
+            Some(2)
+        );
+        sync_microphone_reference(&mut reference, None, false, || panic!("bus stopped"));
+        assert!(reference.is_none());
     }
 
     /// The reference window moves back by the microphone offset too: with a
