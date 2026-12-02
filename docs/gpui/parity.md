@@ -599,8 +599,8 @@ until the runtime, visual and accessibility checks above can run.
 | P364 | Name plates (Muted / Talking) | Voice state on picture | `renderer/components/studio/show-stage.tsx:383` | [x] | [ ] | [x] |
 | P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [x] | [ ] | [ ] |
 | P366 | Local problem alert | Host media problem warning | `renderer/components/studio/show-stage.tsx:196` | [x] | [ ] | [ ] |
-| P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [ ] | [ ] |
-| P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [ ] | [ ] |
+| P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [ ] | [x] |
+| P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [ ] | [x] |
 | P369 | "Layout" cards | Choose stage layout (incl. "Two screens") | `renderer/components/studio/show-stage.tsx:598` | [x] | [ ] | [x] |
 | P370 | Layout reasons line | Why layouts are disabled | `renderer/components/studio/show-stage.tsx:617` | [x] | [ ] | [ ] |
 | P371 | "Screens" cards ("On stage"/"Put on stage") | Put shared screen on/off stage | `renderer/components/studio/show-stage.tsx:737` | [x] | [ ] | [x] |
@@ -616,7 +616,7 @@ until the runtime, visual and accessibility checks above can run.
 | P381 | Person ⋯ "Spotlight"/"End spotlight" | Spotlight layout for person | `renderer/components/studio/show-stage.tsx:1522` | [x] | [ ] | [x] |
 | P382 | Host ⋯ "Turn camera off"/"Turn camera on" | Host camera in room | `renderer/components/studio/show-stage.tsx:1541` | [x] | [ ] | [x] |
 | P383 | Guest ⋯ "Rename…", "Remove…", "Ban…" | Moderation dialogs ("Rename guest", confirms) | `renderer/components/guests/guest-moderation.tsx:93` | [x] | [ ] | [x] |
-| P384 | Backstage empty + "Invite link" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1475` | [x] | [ ] | [ ] |
+| P384 | Backstage empty + "Invite link" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1475` | [x] | [ ] | [x] |
 | P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [ ] | [x] |
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [ ] | [x] |
 | P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [ ] | [ ] |
@@ -961,7 +961,7 @@ until the runtime, visual and accessibility checks above can run.
 | P629 | Upload lock alert (entitlement) + unlock action | Captions locked by plan | `renderer/components/captions/captions-controls.tsx:213-215` | [x] | [ ] | [x] |
 | P630 | "Live captions" switch + status dot / off hint | Turns captions on or off *(disabled on Linux (lib/captions-preflight.ts:141-143))* | `renderer/components/captions/captions-controls.tsx:219-254` | [x] | [ ] | [x] |
 | P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [ ] | [ ] |
-| P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [ ] | [ ] |
+| P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [ ] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
 | P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | [ ] |
 | P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [ ] | [x] |
@@ -973,7 +973,7 @@ until the runtime, visual and accessibility checks above can run.
 | P641 | "Spoken language" select | Language or Auto-detect; locked during a session | `renderer/components/captions/captions-controls.tsx:378-408` | [x] | [ ] | [x] |
 | P642 | Live strip ("Listening…" / lines) | Recent partial and final captions | `renderer/components/captions/captions-controls.tsx:410-431` | [x] | [ ] | [ ] |
 | P643 | "Open/Close Captions reader" (⌘⇧C / Ctrl+Shift+C) | Toggles the reader window | `renderer/components/captions/captions-controls.tsx:438-452; renderer/lib/shortcuts.ts:96-99` | [x] | [ ] | [x] |
-| P644 | "Host transcript" + "Refresh transcript" + list | Loads the saved host transcript | `renderer/components/captions/host-transcript.tsx:8-61` | [x] | [ ] | [ ] |
+| P644 | "Host transcript" + "Refresh transcript" + list | Loads the saved host transcript | `renderer/components/captions/host-transcript.tsx:8-61` | [x] | [ ] | [x] |
 | P645 | Alert "The host transcript is unavailable for this room." | Transcript load failed | `renderer/components/captions/host-transcript.tsx:44-48` | [x] | [ ] | [ ] |
 
 ### Captions reader window (components/captions-reader.tsx)
@@ -1352,7 +1352,7 @@ until the runtime, visual and accessibility checks above can run.
 | P897 | Room row (status dot, phase label, "Backstage time counts after 30 min") | Room phase | `renderer/components/guests/guests-tab.tsx:157` | [x] | [ ] | [x] |
 | P898 | Count badges ("N want to join", "N on stage", "N backstage") | Room counts | `renderer/components/guests/guests-tab.tsx:171` | [x] | [ ] | [x] |
 | P899 | "Open the room" / "Opening…" | Opens cloud room with title/platforms | `renderer/components/guests/guests-tab.tsx:188` | [x] | [ ] | [x] |
-| P900 | "Sends" profile chips / output-plan description | What the room sends (hover sentence) | `renderer/components/guests/guests-tab.tsx:209` | [x] | [ ] | [ ] |
+| P900 | "Sends" profile chips / output-plan description | What the room sends (hover sentence) | `renderer/components/guests/guests-tab.tsx:209` | [x] | [ ] | [x] |
 | P901 | Room message warning alert | Backend room message | `renderer/components/guests/guests-tab.tsx:240` | [x] | [ ] | [ ] |
 
 ### Guests — On the program (guests-tab.tsx RoomProgramOptIns)
@@ -1380,10 +1380,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P913 | "The room is full…" alert | Room capacity reached | `renderer/components/guests/guests-tab.tsx:251` | [x] | [ ] | [ ] |
+| P913 | "The room is full…" alert | Room capacity reached | `renderer/components/guests/guests-tab.tsx:251` | [x] | [ ] | [x] |
 | P914 | "Nobody has joined yet. Share the link." | Empty state (+ declined line) | `renderer/components/guests/guests-tab.tsx:493` | [x] | [ ] | [x] |
 | P915 | Groups "Wants to join" / "On stage" / "Backstage" with counts | People lists | `renderer/components/guests/guests-tab.tsx:521` | [x] | [ ] | [x] |
-| P916 | Request row (initial, device icon) + "Let in" / "Decline" | Admit or decline guest | `renderer/components/guests/room-person.tsx:255,293,301` | [x] | [ ] | [ ] |
+| P916 | Request row (initial, device icon) + "Let in" / "Decline" | Admit or decline guest | `renderer/components/guests/room-person.tsx:255,293,301` | [x] | [ ] | [x] |
 | P917 | Person thumb (live camera, green rim when talking, camera-off letter) | Person picture | `renderer/components/guests/room-person.tsx:65` | [x] | [ ] | [ ] |
 | P918 | Connection dot (tooltip) | Weak connection indicator | `renderer/components/guests/room-person.tsx:115` | [x] | [ ] | [ ] |
 | P919 | "Away" badge / mic-held or mic-off badge | State words beside icons | `renderer/components/guests/room-person.tsx:145,154` | [x] | [ ] | [x] |
@@ -1415,10 +1415,10 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P932 | "Record separate files" switch | Opens consent to enable; off disables | `renderer/components/guests/cloud-iso-section.tsx:183` | [x] | [ ] | [x] |
-| P933 | "Guests" consent list | Per-guest agreement status dots | `renderer/components/guests/cloud-iso-section.tsx:203` | [x] | [ ] | [ ] |
-| P934 | "Files" list | Per-person/source file status this take | `renderer/components/guests/cloud-iso-section.tsx:217` | [x] | [ ] | [ ] |
-| P935 | Notes / "A take's separate files couldn't be read." | Warnings | `renderer/components/guests/cloud-iso-section.tsx:235` | [x] | [ ] | [ ] |
-| P936 | Dialog "Record separate files?" + cost line + "I agree…" checkbox + "Turn on separate files" | Consent and enable ISO | `renderer/components/guests/cloud-iso-section.tsx:246` | [x] | [ ] | [ ] |
+| P933 | "Guests" consent list | Per-guest agreement status dots | `renderer/components/guests/cloud-iso-section.tsx:203` | [x] | [ ] | [x] |
+| P934 | "Files" list | Per-person/source file status this take | `renderer/components/guests/cloud-iso-section.tsx:217` | [x] | [ ] | [x] |
+| P935 | Notes / "A take's separate files couldn't be read." | Warnings | `renderer/components/guests/cloud-iso-section.tsx:235` | [x] | [ ] | [x] |
+| P936 | Dialog "Record separate files?" + cost line + "I agree…" checkbox + "Turn on separate files" | Consent and enable ISO | `renderer/components/guests/cloud-iso-section.tsx:246` | [x] | [ ] | [x] |
 
 ### Guests — Allowance gating (lib/guests-view.ts, lib/livestream-tabs.ts)
 
@@ -1948,7 +1948,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [ ] | [x] |
 | P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [ ] |
 | P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [x] |
-| P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [ ] |
+| P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [x] |
 
 ### Library page (⌘0): Local (tabs/library-tab.tsx, session-poster.tsx)
 
