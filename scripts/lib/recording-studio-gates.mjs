@@ -374,6 +374,26 @@ export function buildRecordingStudioGateSteps({
   return steps
 }
 
+/** Unit-test steps: the desktop vitest run and `pnpm test:scripts`. */
+export function isRecordingStudioUnitTestStep(step) {
+  return (
+    step.command === 'pnpm' && (step.args.includes('test') || step.args.includes('test:scripts'))
+  )
+}
+
+/**
+ * The environment one gate step runs with. VIDEORC_APP picks the app an app
+ * smoke drives (`VIDEORC_APP=gpui pnpm smoke:recording-studio` runs the gate
+ * on the GPUI app), but the unit tests read it as ambient input: the launcher
+ * tests then expect the GPUI build and 21 of them fail. Unit-test steps run
+ * without it, as they do in CI.
+ */
+export function recordingStudioStepEnv(step, baseEnv, extra = {}) {
+  const env = { ...baseEnv, ...step.env, ...extra }
+  if (isRecordingStudioUnitTestStep(step)) delete env.VIDEORC_APP
+  return env
+}
+
 export function formatRecordingStudioGatePlan({ steps }) {
   const lines = ['recording-studio-gates: plan']
   for (const [index, step] of steps.entries()) {

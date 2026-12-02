@@ -5,7 +5,8 @@ import { appendFileSync, mkdirSync, createWriteStream } from 'node:fs'
 
 import {
   buildRecordingStudioGateSteps,
-  formatRecordingStudioGatePlan
+  formatRecordingStudioGatePlan,
+  recordingStudioStepEnv
 } from './lib/recording-studio-gates.mjs'
 
 const repoRoot = resolve(import.meta.dirname, '..')
@@ -99,13 +100,13 @@ function runStep(step, stepDirectory) {
     const log = stepDirectory ? createWriteStream(resolve(stepDirectory, 'command.log')) : null
     const child = spawn(command, args, {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        ...step.env,
-        ...(stepDirectory
+      env: recordingStudioStepEnv(
+        step,
+        process.env,
+        stepDirectory
           ? { VIDEORC_SMOKE_OUTPUT_DIR: stepDirectory, VIDEORC_SMOKE_STATE_DIR: stepDirectory }
-          : {})
-      },
+          : {}
+      ),
       shell: process.platform === 'win32',
       stdio: log ? ['inherit', 'pipe', 'pipe'] : 'inherit'
     })
