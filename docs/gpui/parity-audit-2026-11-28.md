@@ -73,33 +73,6 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P604 | HTML overlay status line | missing | apps/videorc/src/screens/scene/banners.rs:238-239 (comment: waits for HTML overlay statuses); app-core editor/ | The core computes the line (Loading the page…, stopped, network blocked) but the banner inspector never reads statuses or draws it (awaits videorc-page-host). |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P861 | "YouTube channel"/"X account" select | partial | apps/videorc/src/screens/destinations/schedule.rs:142-172 | Account select present and locked when editing, but label is 'Channel'/'Account', not 'YouTube channel'/'X account' |
-| P862 | "Sign in to … first." + "Open Setup" | missing | apps/videorc/src/screens/destinations/schedule.rs:134-141 | No 'Sign in to ... first.' / Open Setup state when no account |
-| P863 | Title / Description / Privacy (YouTube) | partial | apps/videorc/src/screens/destinations/schedule.rs:175-188 | Title and Description only; no Privacy (YouTube); privacy hard-coded public at :282 |
-| P864 | "Date and time" (datetime-local) + summary | partial | apps/videorc/src/screens/destinations/schedule.rs:189-195 | Plain text input (YYYY-MM-DDTHH:MM), not a datetime picker; no summary |
-| P865 | "Planned end" | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No Planned end field |
-| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | missing | apps/videorc/src/screens/destinations/schedule.rs:63 | No time zone picker; zone hard-coded Etc/UTC |
-| P867 | "This time happens twice" select | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No DST ambiguity select |
-| P868 | "Keep replay available" switch | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No Keep replay available switch |
-| P869 | "Made for kids" select | missing | apps/videorc/src/screens/destinations/schedule.rs:282 | No Made for kids select; hard-coded false |
-| P870 | Thumbnail field | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No thumbnail field in the schedule dialog |
-| P871 | "Event created." + "Open event on {platform}" | missing | apps/videorc/src/screens/destinations/schedule.rs:293 | Success just closes the dialog; no Event created. / Open event link |
-| P872 | "This event changed while you were editing" + "Reload latest changes" | missing | apps/videorc/src/screens/destinations/schedule.rs:298 | No revision-conflict alert or Reload latest changes |
-| P873 | Error / capability warning alerts | partial | apps/videorc/src/screens/destinations/schedule.rs:201 | Save error line shown; no capability warning alerts |
-| P874 | "Cancel" / "Save draft" | partial | apps/videorc/src/screens/destinations/schedule.rs:227 | Cancel present; no Save draft |
-| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | partial | apps/videorc/src/screens/destinations/schedule.rs:209,239 | Schedule on / Update labels present; no Cmd+Enter shortcut or kbd hint |
-| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | missing | apps/videorc/src/screens/destinations/schedule.rs:216 | Escape/Cancel closes immediately; no Discard changes? guard |
-
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1562 | Category select in Go Live and Schedule dialogs (X) | partial | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | Go Live X Category select is wired and proven on macOS; Schedule dialog X Category in schedule.rs remains for #2651. |
-
 ### Dialogs › Global dialogs (not owned by one page)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -108,7 +81,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 ## Lines added by S5.0 (P1560 to P1566)
 
-X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category"), `screens/destinations/x_live.rs` ("Update X"), and `screens/go_live/mod.rs` (Go Live X Category select) over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. `P1560`, `P1561`, `P1563`, `P1564`, `P1565`, and `P1566` are built and proven on macOS; `P1562` is narrowed to `partial` above (Go Live half proven; Schedule dialog half in `schedule.rs` remains for #2651).
+X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category"), `screens/destinations/x_live.rs` ("Update X"), `screens/go_live/mod.rs` (Go Live X Category select), and `screens/destinations/schedule.rs` (Schedule dialog X Category select) over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. `P1560` through `P1566` are all built and proven on macOS.
 
 ## Re-audited on 2026-11-29 (partial to present)
 

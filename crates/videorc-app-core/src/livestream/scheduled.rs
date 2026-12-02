@@ -373,6 +373,153 @@ fn zone(name: &str) -> Option<Zone> {
     BUNDLED.get(name).ok()
 }
 
+/// The zone an event's wall times are read in: its IANA name with the
+/// bundled rules (the OS's own can lag the law), or UTC for a name they don't
+/// know, as [`system_time_zone`] sends then. The time a wall clock shows and
+/// the zone sent with it always describe the same instant.
+fn event_zone(time_zone: &str) -> Zone {
+    zone(time_zone).unwrap_or(Zone::UTC)
+}
+
+/// `systemTimeZone`: the IANA name a new event's times are in (issue 2663):
+/// the zone [`fresh_metadata`] reads its wall clock from, so the time the
+/// dialog shows and the zone it sends agree. "UTC" when the system names no
+/// zone the bundled rules know.
+pub fn system_time_zone() -> String {
+    Zone::try_system()
+        .ok()
+        .and_then(|system| system.iana_name().map(str::to_string))
+        .filter(|name| zone(name).is_some())
+        .unwrap_or_else(|| "UTC".into())
+}
+
+/// All bundled IANA time zones, `"UTC"` first, paired with their formatted
+/// `"City (GMT+2)"` label at `at` (mirrors Electron's `TimeZoneList`).
+pub fn all_time_zones(at: DateTime<Utc>) -> Vec<(String, String)> {
+    let mut ids: Vec<String> = BUNDLED
+        .available()
+        .map(|name| name.as_str().to_string())
+        .filter(|name| name != "UTC" && !name.starts_with("Etc/"))
+        .collect();
+    ids.sort();
+    let mut out = Vec::with_capacity(ids.len() + 1);
+    out.push(("UTC".to_string(), "UTC".to_string()));
+    for id in ids {
+        let label = time_zone_label(&id, at);
+        out.push((id, label));
+    }
+    out
+}
+
+/// Case-insensitive filter over [`all_time_zones`], matching the label or the
+/// IANA id with underscores replaced by spaces (`TimeZoneList` keywords).
+pub fn filter_time_zones(zones: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return zones.to_vec();
+    }
+    zones
+        .iter()
+        .filter(|(id, label)| {
+            label.to_lowercase().contains(&needle)
+                || id.to_lowercase().contains(&needle)
+                || id.replace('_', " ").to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// `ScheduledTimeResolution`: backend `scheduledStreams.resolveTime` response
+/// and local bundled-tzdb preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TimeResolution {
+    pub start_utc: Option<String>,
+    pub start_offset_minutes: Option<i32>,
+    pub repeated_hour_offsets: Option<[i32; 2]>,
+}
+
+/// Resolves a `YYYY-MM-DDTHH:MM` wall time in `time_zone` against the bundled
+/// IANA rules so the Schedule dialog shows an instant summary/DST state before
+/// the debounced backend `scheduledStreams.resolveTime` RPC answers.
+pub fn resolve_local_time_preview(
+    local_start: &str,
+    time_zone: &str,
+    offset_choice: Option<&str>,
+) -> Result<TimeResolution, String> {
+    let wall = parse_local(local_start).ok_or_else(|| copy::INVALID_DATE_TIME.to_string())?;
+    let Some(tz) = zone(time_zone) else {
+        return Err(format!("Unknown time zone: {time_zone}"));
+    };
+    let offsets = local_time_offsets(local_start, time_zone);
+    match offsets.as_slice() {
+        [] => Err(copy::TIME_DOES_NOT_EXIST.to_string()),
+        [only] => {
+            let utc = wall.and_utc() - chrono::Duration::minutes(i64::from(*only));
+            let _ = tz;
+            Ok(TimeResolution {
+                start_utc: Some(utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                start_offset_minutes: Some(*only),
+                repeated_hour_offsets: None,
+            })
+        }
+        [earlier, later] => {
+            let picked = match offset_choice {
+                Some("earlier") => Some(*earlier),
+                Some("later") => Some(*later),
+                _ => None,
+            };
+            Ok(TimeResolution {
+                start_utc: picked.map(|offset| {
+                    let utc = wall.and_utc() - chrono::Duration::minutes(i64::from(offset));
+                    utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }),
+                start_offset_minutes: picked,
+                repeated_hour_offsets: Some([*earlier, *later]),
+            })
+        }
+        _ => Err(copy::INVALID_DATE_TIME.to_string()),
+    }
+}
+
+/// `ScheduleStreamDialog.submit`'s values: the dialog's metadata as the
+/// backend's `EventMetadata` reads it. X is never made for kids and always
+/// carries its planned end and replay flag; YouTube carries neither.
+pub fn submission_metadata(provider: &str, requested: &Requested) -> Value {
+    let mut values = requested.clone();
+    if provider == "x" {
+        values.made_for_kids = false;
+        values.available_for_replay = Some(values.available_for_replay.unwrap_or(true));
+    } else {
+        values.planned_end_local = None;
+        values.available_for_replay = None;
+    }
+    serde_json::to_value(values).unwrap_or(Value::Null)
+}
+
+/// The Schedule dialog's save (`state.mutate(published ? 'update' :
+/// 'saveDraft', ...)`): its action and params. A draft is new only at revision
+/// 0, so only then does it name its provider.
+pub fn save_params(
+    provider: &str,
+    account_id: &str,
+    event_id: &str,
+    expected_revision: u64,
+    published: bool,
+    metadata: Value,
+) -> (&'static str, Value) {
+    let mut params = json!({
+        "eventId": event_id,
+        "expectedRevision": expected_revision,
+        "accountId": account_id,
+        "metadata": metadata,
+    });
+    if !published && expected_revision == 0 {
+        params["provider"] = json!(provider);
+    }
+    (if published { "update" } else { "saveDraft" }, params)
+}
+
 /// This computer's zone, by its IANA name (`/etc/localtime`'s link on Unix,
 /// the CLDR mapping on Windows), with the bundled rules for that name: the
 /// OS's own rules can lag the law. `None` when the system names no zone.
@@ -564,6 +711,11 @@ pub fn default_planned_end(local_start: &str) -> String {
     }
 }
 
+/// Two hours of real time after `local_start` in the event's own IANA zone.
+pub fn default_planned_end_in_zone(local_start: &str, time_zone: &str) -> String {
+    default_planned_end_in(local_start, &event_zone(time_zone))
+}
+
 fn default_planned_end_in<Z: WallZone>(local_start: &str, zone: &Z) -> String {
     let Some(start) = parse_local(local_start) else {
         return String::new();
@@ -748,13 +900,11 @@ pub fn planned_end_error(
     }
 }
 
-/// `freshMetadata`: an hour of real time from now, in this computer's zone;
+/// `freshMetadata`: an hour of real time from now, in `time_zone`;
 /// X gets its planned end and replay.
 pub fn fresh_metadata(provider: &str, now: DateTime<Utc>, time_zone: &str) -> Requested {
-    match system_zone() {
-        Some(zone) => fresh_metadata_in(provider, now, time_zone, &zone),
-        None => fresh_metadata_in(provider, now, time_zone, &chrono::Local),
-    }
+    let tz = event_zone(time_zone);
+    fresh_metadata_in(provider, now, time_zone, &tz)
 }
 
 fn fresh_metadata_in<Z: WallZone>(
@@ -1282,5 +1432,90 @@ mod tests {
             "a start in flight"
         );
         assert!(use_for_go_live_locked(&idle, true), "a Show's room is open");
+    }
+
+    #[test]
+    fn time_zone_list_starts_with_utc_and_filters_by_city_and_iana_id() {
+        let now = Utc.with_ymd_and_hms(2035, 7, 1, 12, 0, 0).unwrap();
+        let all = all_time_zones(now);
+        assert_eq!(all[0], ("UTC".into(), "UTC".into()));
+        assert!(all.len() > 200);
+        let ny = filter_time_zones(&all, "new york");
+        assert!(ny.iter().any(|(id, _)| id == "America/New_York"));
+        let madrid = filter_time_zones(&all, "madrid");
+        assert!(
+            madrid
+                .iter()
+                .any(|(id, label)| id == "Europe/Madrid" && label == "Madrid (GMT+2)")
+        );
+        assert!(filter_time_zones(&all, "NoSuchCityXYZ").is_empty());
+    }
+
+    #[test]
+    fn resolve_local_time_preview_handles_single_ambiguous_and_gap_times() {
+        let single =
+            resolve_local_time_preview("2035-01-01T12:00", "Europe/Madrid", None).expect("single");
+        assert_eq!(single.start_utc.as_deref(), Some("2035-01-01T11:00:00Z"));
+        assert_eq!(single.start_offset_minutes, Some(60));
+        assert_eq!(single.repeated_hour_offsets, None);
+
+        // New York falls back on 2035-11-04 at 02:00 (01:30 happens twice: -240, -300).
+        let ambig =
+            resolve_local_time_preview("2035-11-04T01:30", "America/New_York", None).expect("fold");
+        assert_eq!(ambig.start_utc, None);
+        assert_eq!(ambig.repeated_hour_offsets, Some([-240, -300]));
+
+        let earlier =
+            resolve_local_time_preview("2035-11-04T01:30", "America/New_York", Some("earlier"))
+                .expect("earlier");
+        assert_eq!(earlier.start_utc.as_deref(), Some("2035-11-04T05:30:00Z"));
+        assert_eq!(earlier.repeated_hour_offsets, Some([-240, -300]));
+
+        let later =
+            resolve_local_time_preview("2035-11-04T01:30", "America/New_York", Some("later"))
+                .expect("later");
+        assert_eq!(later.start_utc.as_deref(), Some("2035-11-04T06:30:00Z"));
+
+        // New York springs forward on 2035-03-11 at 02:00 (02:30 does not exist).
+        assert!(resolve_local_time_preview("2035-03-11T02:30", "America/New_York", None).is_err());
+    }
+
+    #[test]
+    fn save_params_and_submission_metadata_match_provider_contracts() {
+        let mut req = Requested {
+            title: "Show".into(),
+            description: "Desc".into(),
+            privacy: "unlisted".into(),
+            made_for_kids: true,
+            local_start: "2035-01-01T12:00".into(),
+            time_zone: "UTC".into(),
+            planned_end_local: Some("2035-01-01T14:00".into()),
+            available_for_replay: Some(false),
+            ..Requested::default()
+        };
+        let yt = submission_metadata("youtube", &req);
+        assert!(yt["plannedEndLocal"].is_null());
+        assert!(yt["availableForReplay"].is_null());
+        assert_eq!(yt["madeForKids"], true);
+
+        let x = submission_metadata("x", &req);
+        assert_eq!(x["madeForKids"], false);
+        assert_eq!(x["plannedEndLocal"], "2035-01-01T14:00");
+        assert_eq!(x["availableForReplay"], false);
+
+        req.available_for_replay = None;
+        assert_eq!(submission_metadata("x", &req)["availableForReplay"], true);
+
+        let (action, params) = save_params("youtube", "ch1", "ev1", 0, false, yt.clone());
+        assert_eq!(action, "saveDraft");
+        assert_eq!(params["provider"], "youtube");
+
+        let (action2, params2) = save_params("youtube", "ch1", "ev1", 2, false, yt.clone());
+        assert_eq!(action2, "saveDraft");
+        assert!(params2.get("provider").is_none());
+
+        let (action3, params3) = save_params("youtube", "ch1", "ev1", 2, true, yt);
+        assert_eq!(action3, "update");
+        assert!(params3.get("provider").is_none());
     }
 }

@@ -48,6 +48,32 @@ pub fn scheduled_user_error(error: &RpcError, verb: &'static str, object: &'stat
     ))
 }
 
+/// What the Schedule dialog sends. A new event gets its id when the dialog
+/// opens, so a retry after a failed schedule saves the same draft again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmission {
+    pub provider: String,
+    pub account_id: String,
+    pub event_id: String,
+    pub expected_revision: u64,
+    pub published: bool,
+    /// `true` publishes/updates on the platform; `false` saves a local draft.
+    pub publish: bool,
+    pub metadata: scheduled::Requested,
+}
+
+/// A failed Schedule dialog submit (`schedule-stream-dialog.tsx:339-353`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmitFailure {
+    pub message: String,
+    /// Another session or provider update changed the event while editing.
+    pub conflict: bool,
+    /// When the operation itself failed (not a revision conflict), the latest
+    /// backend event so a retry carries forward the saved draft revision and
+    /// any `watch_url` already created on the platform.
+    pub latest: Option<Box<Event>>,
+}
+
 /// Upcoming's state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScheduledState {
@@ -112,6 +138,7 @@ pub(crate) fn scheduled_method(name: &str) -> Option<&'static str> {
         "operation" => methods::SCHEDULED_OPERATION,
         "candidates" => "scheduledStreams.candidates",
         "resolveTime" => "scheduledStreams.resolveTime",
+        "zoneOffsets" => "scheduledStreams.zoneOffsets",
         "saveDraft" => "scheduledStreams.saveDraft",
         "update" => "scheduledStreams.update",
         "schedule" => "scheduledStreams.schedule",
@@ -450,5 +477,139 @@ impl<B: StudioBackend> Studio<B> {
         })
         .await
         .map_err(|error| error.message)
+    }
+
+    /// `request('get', { eventId })`: one saved event.
+    pub async fn scheduled_event(&self, event_id: &str) -> Result<Event, RpcError> {
+        let value = self
+            .scheduled_request("get", json!({ "eventId": event_id }))
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            RpcError::new(methods::SCHEDULED_GET, "invalid-event", error.to_string())
+        })
+    }
+
+    /// `request('resolveTime', ...)`: backend authoritative time resolution.
+    pub async fn scheduled_resolve_time(
+        &self,
+        local_start: &str,
+        time_zone: &str,
+        offset_choice: Option<&str>,
+        planned_end_local: Option<&str>,
+    ) -> Result<scheduled::TimeResolution, RpcError> {
+        let value = self
+            .scheduled_request(
+                "resolveTime",
+                json!({
+                    "localStart": local_start,
+                    "timeZone": time_zone,
+                    "offsetChoice": offset_choice,
+                    "plannedEndLocal": planned_end_local,
+                }),
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            RpcError::new(
+                "scheduledStreams.resolveTime",
+                "invalid-time-resolution",
+                error.to_string(),
+            )
+        })
+    }
+
+    /// `ScheduleStreamDialog.submit(publish)`: saves a draft (or updates a
+    /// published event), reads it back, and when `publish` is true schedules it
+    /// on the platform if not yet published. On failure, checks `get` and
+    /// `operation` to distinguish a revision conflict from an owned failure.
+    pub async fn scheduled_submit(
+        &self,
+        submission: ScheduleSubmission,
+    ) -> Result<(), ScheduleSubmitFailure> {
+        let ScheduleSubmission {
+            provider,
+            account_id,
+            event_id,
+            expected_revision,
+            published,
+            publish,
+            metadata,
+        } = submission;
+        let (action, mut params) = scheduled::save_params(
+            &provider,
+            &account_id,
+            &event_id,
+            expected_revision,
+            published,
+            scheduled::submission_metadata(&provider, &metadata),
+        );
+        let mut operation_id = uuid::Uuid::new_v4().to_string();
+        params["operationId"] = Value::String(operation_id.clone());
+
+        let result: Result<(), RpcError> = async {
+            self.scheduled_mutate(action, params).await?;
+            let saved = self.scheduled_event(&event_id).await?;
+            if publish && saved.provider_event_id.is_none() {
+                operation_id = uuid::Uuid::new_v4().to_string();
+                self.scheduled_mutate(
+                    "schedule",
+                    json!({
+                        "operationId": operation_id,
+                        "eventId": saved.id,
+                        "expectedRevision": saved.revision,
+                    }),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let latest = self.scheduled_event(&event_id).await.ok();
+                let operation = self
+                    .scheduled_request("operation", json!({ "operationId": operation_id }))
+                    .await
+                    .ok();
+                let owns_failure = operation.as_ref().is_some_and(|op| {
+                    op.get("eventId").and_then(Value::as_str) == Some(event_id.as_str())
+                        && op.pointer("/error/code").and_then(Value::as_str)
+                            != Some("external-change")
+                });
+                let conflict = !owns_failure && latest.is_some();
+                Err(ScheduleSubmitFailure {
+                    message: scheduled_user_error(
+                        &error,
+                        if published { "update" } else { "save" },
+                        "the event",
+                    ),
+                    conflict,
+                    latest: latest.filter(|_| owns_failure).map(Box::new),
+                })
+            }
+        }
+    }
+
+    /// `ScheduleStreamDialog.reloadConflict`: reloads the latest backend event
+    /// (and refreshes from the platform when already published).
+    pub async fn scheduled_reload_conflict(&self, event_id: &str) -> Result<Event, String> {
+        let mut latest = self
+            .scheduled_event(event_id)
+            .await
+            .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+        if latest.provider_event_id.is_some() {
+            self.scheduled_mutate(
+                "refresh",
+                json!({ "eventId": latest.id, "expectedRevision": latest.revision }),
+            )
+            .await
+            .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+            latest = self
+                .scheduled_event(event_id)
+                .await
+                .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+        }
+        Ok(latest)
     }
 }
