@@ -159,53 +159,6 @@ impl<B: StudioBackend> Studio<B> {
         Ok(())
     }
 
-    /// Persist only the X live category onto the backend's saved metadata draft
-    /// without committing unrelated unsaved edits in the shared local draft.
-    pub async fn save_x_live_category(
-        &self,
-        category_id: Option<String>,
-        category_name: Option<String>,
-    ) -> Result<(), RpcError> {
-        if !self.is_connected() {
-            return Ok(());
-        }
-        let mut draft = super::backend::read_json::<MetadataDraft>(
-            methods::METADATA_GET,
-            self.backend
-                .livestream_request(methods::METADATA_GET, Value::Null)
-                .await?,
-        )?;
-        if let Some(target) = draft
-            .target_overrides
-            .iter_mut()
-            .find(|t| t.platform == "x")
-        {
-            target.x_category_id = category_id.clone();
-            target.x_category_name = category_name.clone();
-        } else {
-            draft.target_overrides.push(TargetDraft {
-                platform: "x".to_string(),
-                privacy: draft.default_privacy,
-                x_category_id: category_id.clone(),
-                x_category_name: category_name.clone(),
-                ..TargetDraft::default()
-            });
-        }
-        let value = serde_json::to_value(&draft).unwrap_or(Value::Null);
-        let saved = super::backend::read_json::<MetadataDraft>(
-            methods::METADATA_UPDATE,
-            self.backend
-                .livestream_request(methods::METADATA_UPDATE, value)
-                .await?,
-        )?;
-        let validation = self.validate_draft(&saved).await;
-        self.edit_details(|state| {
-            state.draft = Some(saved);
-            state.validation = validation;
-        });
-        Ok(())
-    }
-
     /// `patchStreamMetadataDraft`: the edit is local until Save; the last
     /// validation goes.
     pub fn patch_metadata_draft(&self, edit: impl FnOnce(&mut MetadataDraft)) {

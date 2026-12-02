@@ -2351,7 +2351,7 @@ shows, and the edit of a live X broadcast.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1560 | Stream details → X destination: "Category" select (accessible name "X category") | X's own short list of live categories; placeholder "No category", or the loading line while it loads; the picked category goes with the start | `renderer/components/streaming/x-category-field.tsx:27` | [x] | [ ] | [x] |
 | P1561 | X category note and "Try again" | A note under the select when the list is empty or failed; an outline "Try again" button reloads it when it failed | `renderer/components/streaming/x-category-field.tsx:70` | [x] | [ ] | [x] |
-| P1562 | Go Live and scheduled shows: X Category | The same select on the Go Live sheet and in the schedule dialog's X details | `renderer/lib/x-live-categories.ts:1` | [x] | [ ] | [ ] |
+| P1562 | Go Live: X Category | The same select on the Go Live sheet (Electron's Schedule dialog has no X category select; scheduled shows use the X destination's category from Stream details) | `renderer/lib/x-live-categories.ts:1` | [x] | [ ] | [ ] |
 | P1563 | Destinations → live X broadcast: "Update X" section | A panel section while X is live, with its description; "Update X" (secondary, "Updating…" while it runs) is disabled until the title or category changed | `renderer/components/streaming/x-live-edit-section.tsx:78` | [x] | [ ] | [x] |
 | P1564 | Live edit "Title" input | Edits the live X title; "X needs a title." when empty | `renderer/components/streaming/x-live-edit-section.tsx:87` | [x] | [ ] | [x] |
 | P1565 | Live edit "Category" select | Edits the live category (the same select as P1560) | `renderer/components/streaming/x-live-edit-section.tsx:99` | [x] | [ ] | [x] |

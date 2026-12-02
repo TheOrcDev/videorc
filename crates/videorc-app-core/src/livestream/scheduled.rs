@@ -12,7 +12,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Offset, Timelike, Utc};
 use jiff::tz::{AmbiguousOffset, TimeZone as Zone, TimeZoneDatabase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -484,11 +484,20 @@ pub fn resolve_local_time_preview(
 
 /// `ScheduleStreamDialog.submit`'s values: the dialog's metadata as the
 /// backend's `EventMetadata` reads it. X is never made for kids and always
-/// carries its planned end and replay flag; YouTube carries neither.
+/// has a planned end after its start; YouTube carries neither a planned end
+/// nor a replay switch.
 pub fn submission_metadata(provider: &str, requested: &Requested) -> Value {
     let mut values = requested.clone();
     if provider == "x" {
         values.made_for_kids = false;
+        let end_after_start = values
+            .planned_end_local
+            .as_deref()
+            .is_some_and(|end| !end.is_empty() && end > values.local_start.as_str());
+        if !end_after_start {
+            values.planned_end_local =
+                Some(default_planned_end(&values.local_start, &values.time_zone));
+        }
         values.available_for_replay = Some(values.available_for_replay.unwrap_or(true));
     } else {
         values.planned_end_local = None;
@@ -520,13 +529,6 @@ pub fn save_params(
     (if published { "update" } else { "saveDraft" }, params)
 }
 
-/// This computer's zone, by its IANA name (`/etc/localtime`'s link on Unix,
-/// the CLDR mapping on Windows), with the bundled rules for that name: the
-/// OS's own rules can lag the law. `None` when the system names no zone.
-fn system_zone() -> Option<Zone> {
-    zone(Zone::try_system().ok()?.iana_name()?)
-}
-
 /// Where a wall time falls in a zone, in seconds east of UTC.
 enum WallOffsets {
     Once(i32),
@@ -536,8 +538,7 @@ enum WallOffsets {
     Never,
 }
 
-/// A zone that turns wall times into instants and back: a bundled IANA zone,
-/// or `chrono::Local`, the OS's rules, when the system names no IANA zone.
+/// A zone that turns wall times into instants and back (a bundled IANA zone).
 trait WallZone {
     fn offset_at(&self, at: DateTime<Utc>) -> i32;
     fn wall_offsets(&self, wall: NaiveDateTime) -> WallOffsets;
@@ -558,27 +559,6 @@ impl WallZone for Zone {
                 WallOffsets::Twice(before.seconds(), after.seconds())
             }
             AmbiguousOffset::Gap { .. } => WallOffsets::Never,
-        }
-    }
-}
-
-impl WallZone for chrono::Local {
-    fn offset_at(&self, at: DateTime<Utc>) -> i32 {
-        self.offset_from_utc_datetime(&at.naive_utc())
-            .fix()
-            .local_minus_utc()
-    }
-
-    fn wall_offsets(&self, wall: NaiveDateTime) -> WallOffsets {
-        match self.from_local_datetime(&wall) {
-            chrono::LocalResult::Single(at) => {
-                WallOffsets::Once(at.offset().fix().local_minus_utc())
-            }
-            chrono::LocalResult::Ambiguous(a, b) => WallOffsets::Twice(
-                a.offset().fix().local_minus_utc(),
-                b.offset().fix().local_minus_utc(),
-            ),
-            chrono::LocalResult::None => WallOffsets::Never,
         }
     }
 }
@@ -702,17 +682,9 @@ fn wall_time<Z: WallZone>(at: DateTime<Utc>, zone: &Z) -> String {
         .to_string()
 }
 
-/// `defaultPlannedEnd`: two hours of real time after the start, read as this
-/// computer's local time (`datetime-local`) and written back as its wall clock.
-pub fn default_planned_end(local_start: &str) -> String {
-    match system_zone() {
-        Some(zone) => default_planned_end_in(local_start, &zone),
-        None => default_planned_end_in(local_start, &chrono::Local),
-    }
-}
-
-/// Two hours of real time after `local_start` in the event's own IANA zone.
-pub fn default_planned_end_in_zone(local_start: &str, time_zone: &str) -> String {
+/// `defaultPlannedEnd`: two hours of real time after the start, both read as
+/// wall clocks in the event's zone.
+pub fn default_planned_end(local_start: &str, time_zone: &str) -> String {
     default_planned_end_in(local_start, &event_zone(time_zone))
 }
 
@@ -1007,6 +979,8 @@ pub fn select_for_target(
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
 
     fn event(provider: &str, lifecycle: &str) -> Event {
@@ -1235,7 +1209,25 @@ mod tests {
             local_time_offsets("2035-03-25T02:30", "Europe/Madrid"),
             Vec::<i32>::new()
         );
-        assert_eq!(default_planned_end("2035-01-01T23:30"), "2035-01-02T01:30");
+        assert_eq!(
+            default_planned_end("2035-01-01T23:30", "UTC"),
+            "2035-01-02T01:30"
+        );
+        // The event's zone, not this computer's (CodeRabbit on #2669): a UTC
+        // event gets two hours in UTC, and a name the rules don't know reads
+        // as UTC, the zone `system_time_zone` sends then.
+        assert_eq!(
+            default_planned_end("2035-03-11T00:30", "UTC"),
+            "2035-03-11T02:30"
+        );
+        assert_eq!(
+            default_planned_end("2035-03-11T02:30", "America/New_York"),
+            "2035-03-11T05:30"
+        );
+        assert_eq!(
+            default_planned_end("2035-01-01T23:30", "Not/AZone"),
+            "2035-01-02T01:30"
+        );
         // New York's clocks go back at 02:00 on 2035-11-04 and forward on
         // 2035-03-11: two real hours, from the earlier 01:30 and from the 02:30
         // that doesn't exist (read as 03:30), as JavaScript's Date does.
@@ -1550,5 +1542,90 @@ mod tests {
         let (action3, params3) = save_params("youtube", "ch1", "ev1", 2, true, yt);
         assert_eq!(action3, "update");
         assert!(params3.get("provider").is_none());
+    }
+
+    /// Issue 2663 (#2669): the backend's `EventMetadata` denies unknown fields
+    /// and needs every one it names, so the dialog sends all of them, a real
+    /// zone, and the privacy chosen (never a hard-coded "public").
+    #[test]
+    fn a_submission_carries_the_whole_metadata_in_its_zone() {
+        let requested = Requested {
+            title: "Launch".into(),
+            privacy: "private".into(),
+            local_start: "2035-01-01T12:00".into(),
+            time_zone: "America/New_York".into(),
+            planned_end_local: Some("2035-01-01T14:00".into()),
+            available_for_replay: Some(true),
+            ..Requested::default()
+        };
+        let youtube = submission_metadata("youtube", &requested);
+        assert_eq!(youtube["privacy"], "private");
+        assert_eq!(youtube["timeZone"], "America/New_York");
+        assert_eq!(youtube["plannedEndLocal"], Value::Null);
+        assert_eq!(youtube["availableForReplay"], Value::Null);
+        let mut keys: Vec<_> = youtube.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "availableForReplay",
+                "description",
+                "localStart",
+                "madeForKids",
+                "offsetChoice",
+                "plannedEndLocal",
+                "privacy",
+                "thumbnailAssetId",
+                "timeZone",
+                "title"
+            ]
+        );
+
+        let x = submission_metadata(
+            "x",
+            &Requested {
+                made_for_kids: true,
+                local_start: "2035-01-01T15:00".into(),
+                ..requested.clone()
+            },
+        );
+        assert_eq!(x["madeForKids"], false);
+        assert_eq!(
+            x["plannedEndLocal"], "2035-01-01T17:00",
+            "an end before the start moves"
+        );
+        assert_eq!(x["availableForReplay"], true);
+        assert_eq!(
+            submission_metadata("x", &requested)["plannedEndLocal"],
+            "2035-01-01T14:00",
+            "an end after the start stays"
+        );
+    }
+
+    #[test]
+    fn a_new_draft_names_its_provider_and_a_published_event_updates() {
+        let (action, params) = save_params("youtube", "acc", "ev", 0, false, json!({}));
+        assert_eq!(action, "saveDraft");
+        assert_eq!(params["provider"], "youtube");
+        assert_eq!(params["eventId"], "ev");
+        assert_eq!(params["expectedRevision"], 0);
+        assert!(params.get("requested").is_none());
+
+        let (action, params) = save_params("youtube", "acc", "ev", 2, false, json!({}));
+        assert_eq!(action, "saveDraft");
+        assert!(
+            params.get("provider").is_none(),
+            "a saved draft keeps its provider"
+        );
+
+        let (action, params) = save_params("youtube", "acc", "ev", 3, true, json!({}));
+        assert_eq!(action, "update");
+        assert!(params.get("provider").is_none());
+    }
+
+    #[test]
+    fn the_system_zone_is_one_the_bundled_rules_know() {
+        let name = system_time_zone();
+        assert!(name == "UTC" || zone(&name).is_some(), "{name}");
     }
 }

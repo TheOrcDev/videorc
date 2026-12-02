@@ -301,7 +301,7 @@ impl DestinationsPanel {
         section.into_any_element()
     }
 
-    pub(super) fn save_details(&self) {
+    fn save_details(&self) {
         let studio = self.studio.clone();
         self.runtime.spawn(async move {
             studio.save_metadata_draft().await;

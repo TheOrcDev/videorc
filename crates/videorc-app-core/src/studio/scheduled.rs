@@ -583,7 +583,8 @@ impl<B: StudioBackend> Studio<B> {
                 let operation = self
                     .scheduled_request("operation", json!({ "operationId": operation_id }))
                     .await
-                    .ok();
+                    .ok()
+                    .filter(|value| !value.is_null());
                 let (conflict, adopt) = classify_submit_failure(
                     &event_id,
                     active_expected_revision,
@@ -653,7 +654,7 @@ fn classify_submit_failure(
         return (true, None);
     }
     let latest_rev = latest.as_ref().and_then(|e| e.revision.as_u64());
-    if let Some(op) = operation {
+    if let Some(op) = operation.filter(|value| !value.is_null()) {
         let same_event = op.get("eventId").and_then(Value::as_str) == Some(event_id);
         let external_change =
             op.pointer("/error/code").and_then(Value::as_str) == Some("external-change");
@@ -739,6 +740,51 @@ mod submit_failure_tests {
         // Another session moved event to rev 3 before failure-path get -> conflict!
         let (conflict, adopt) =
             classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 3)), Some(&op));
+        assert!(conflict);
+        assert!(adopt.is_none());
+    }
+
+    #[test]
+    fn json_null_operation_is_treated_as_missing_not_conflict() {
+        // New event rejected before backend records an operation: RPC returns JSON `null`.
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 0, None, false, None, Some(&Value::Null));
+        assert!(!conflict);
+        assert!(adopt.is_none());
+
+        // Existing published event at rev 3 rejected before recording: not a conflict.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            3,
+            None,
+            false,
+            Some(event_at("e1", 3)),
+            Some(&Value::Null),
+        );
+        assert!(!conflict);
+        assert!(adopt.is_none());
+
+        // Save committed rev 1, then schedule rejected with JSON `null` before recording.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            1,
+            Some(1),
+            false,
+            Some(event_at("e1", 1)),
+            Some(&Value::Null),
+        );
+        assert!(!conflict);
+        assert_eq!(adopt.and_then(|e| e.revision.as_u64()), Some(1));
+
+        // JSON `null` when another writer actually advanced rev 3 -> 4 is still a conflict.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            3,
+            None,
+            false,
+            Some(event_at("e1", 4)),
+            Some(&Value::Null),
+        );
         assert!(conflict);
         assert!(adopt.is_none());
     }

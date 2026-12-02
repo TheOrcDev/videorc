@@ -1,4 +1,4 @@
-//! Schedule / Edit dialog (`ScheduleStreamDialog`, P860–P876, P1562).
+//! Schedule / Edit dialog (`ScheduleStreamDialog`, P860–P876).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,7 +14,6 @@ use videorc_app_core::livestream::scheduled::{
     self, Event, Requested, ScheduleForm, TimeResolution,
 };
 use videorc_app_core::livestream::scheduled_copy as copy;
-use videorc_app_core::livestream::x_categories as x;
 use videorc_app_core::studio::scheduled::{ScheduleSubmission, ScheduleSubmitFailure};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -108,14 +107,10 @@ pub(super) struct ScheduleEditor {
     pub time_zone: String,
     pub offset_choice: Option<String>,
     pub available_for_replay: bool,
-    /// Local X live category pick while editing so changing it never commits
-    /// unrelated Stream Details draft edits or mutates shared state on cancel.
-    pub x_category_id: Option<String>,
-    pub x_category_name: Option<String>,
-    pub x_category_changed: bool,
     pub thumbnail_asset_id: Option<String>,
     pub thumbnail_field: ThumbnailField,
     pub thumbnail_probe: Option<ThumbnailProbe>,
+    pub thumbnail_import_epoch: u64,
     pub title: Entity<InputState>,
     pub description: Entity<TextareaState>,
     pub start: Entity<InputState>,
@@ -201,7 +196,7 @@ impl ScheduleEditor {
     }
 
     fn requested(&self, cx: &gpui::App) -> Requested {
-        let planned_end = self.planned_end.read(cx).value().to_string();
+        let planned_end = self.planned_end.read(cx).value().trim().to_string();
         Requested {
             title: self.title.read(cx).value().to_string(),
             description: self.description.read(cx).value().to_string(),
@@ -211,7 +206,7 @@ impl ScheduleEditor {
             } else {
                 self.made_for_kids.unwrap_or(false)
             },
-            local_start: self.start.read(cx).value().to_string(),
+            local_start: self.start.read(cx).value().trim().to_string(),
             time_zone: self.time_zone.clone(),
             offset_choice: self.offset_choice.clone(),
             thumbnail_asset_id: self.thumbnail_asset_id.clone(),
@@ -364,7 +359,7 @@ impl DestinationsPanel {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
-            let value = state.read(cx).value().to_string();
+            let value = state.read(cx).value().trim().to_string();
             let should_resolve = if let Some(editor) = this.schedule.as_mut()
                 && !editor.syncing
             {
@@ -417,13 +412,6 @@ impl DestinationsPanel {
         dialog.open(window, cx);
         let discard_dialog = DialogHandle::new(false);
         let instance = EDITOR_INSTANCES.fetch_add(1, Ordering::Relaxed);
-        let x_override = self
-            .details
-            .draft
-            .as_ref()
-            .and_then(|d| d.target_overrides.iter().find(|o| o.platform == "x"));
-        let x_category_id = x_override.and_then(|o| o.x_category_id.clone());
-        let x_category_name = x_override.and_then(|o| o.x_category_name.clone());
 
         let mut editor = ScheduleEditor {
             instance,
@@ -439,12 +427,10 @@ impl DestinationsPanel {
             time_zone,
             offset_choice: metadata.offset_choice,
             available_for_replay,
-            x_category_id,
-            x_category_name,
-            x_category_changed: false,
             thumbnail_asset_id,
             thumbnail_field: ThumbnailField::default(),
             thumbnail_probe: None,
+            thumbnail_import_epoch: 0,
             title,
             description,
             start,
@@ -482,11 +468,11 @@ impl DestinationsPanel {
         editor.resolve_epoch = editor.resolve_epoch.wrapping_add(1);
         let instance = editor.instance;
         let epoch = editor.resolve_epoch;
-        let local_start = editor.start.read(cx).value().to_string();
+        let local_start = editor.start.read(cx).value().trim().to_string();
         let time_zone = editor.time_zone.clone();
         let offset_choice = editor.offset_choice.clone();
         let planned_end_local = if editor.provider == "x" {
-            let v = editor.planned_end.read(cx).value().to_string();
+            let v = editor.planned_end.read(cx).value().trim().to_string();
             (!v.is_empty()).then_some(v)
         } else {
             None
@@ -605,7 +591,12 @@ impl DestinationsPanel {
         let Some(editor) = self.schedule.as_mut() else {
             return;
         };
+        if editor.saving {
+            return;
+        }
+        editor.thumbnail_import_epoch = editor.thumbnail_import_epoch.wrapping_add(1);
         let instance = editor.instance;
+        let thumb_epoch = editor.thumbnail_import_epoch;
         editor.thumbnail_field.choose_started();
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -633,7 +624,7 @@ impl DestinationsPanel {
                 let Some(editor) = this.schedule.as_mut() else {
                     return;
                 };
-                if editor.instance != instance {
+                if editor.instance != instance || editor.thumbnail_import_epoch != thumb_epoch {
                     return;
                 }
                 match result {
@@ -663,6 +654,7 @@ impl DestinationsPanel {
         let Some(editor) = self.schedule.as_mut() else {
             return;
         };
+        editor.thumbnail_import_epoch = editor.thumbnail_import_epoch.wrapping_add(1);
         editor.thumbnail_field.removed();
         editor.thumbnail_probe = None;
         editor.thumbnail_asset_id = None;
@@ -702,6 +694,8 @@ impl DestinationsPanel {
                     match result {
                         Ok(Ok(latest)) => {
                             editor.syncing = true;
+                            editor.thumbnail_import_epoch =
+                                editor.thumbnail_import_epoch.wrapping_add(1);
                             editor.revision = latest.revision.as_u64().unwrap_or(editor.revision);
                             editor.published = latest.provider_event_id.is_some();
                             editor.watch_url = latest.watch_url;
@@ -792,8 +786,8 @@ impl DestinationsPanel {
 
         let title_text = editor.title.read(cx).value().to_string();
         let description_text = editor.description.read(cx).value().to_string();
-        let start_text = editor.start.read(cx).value().to_string();
-        let planned_end_text = editor.planned_end.read(cx).value().to_string();
+        let start_text = editor.start.read(cx).value().trim().to_string();
+        let planned_end_text = editor.planned_end.read(cx).value().trim().to_string();
         let (title_issue, description_issue) =
             details::info_issues(&title_text, &description_text, editor.title_touched);
         let planned_end_err = scheduled::planned_end_error(
@@ -836,7 +830,7 @@ impl DestinationsPanel {
             } else {
                 copy::CHOOSE_CONNECTED_CHANNEL
             })
-            .disabled(editor.editing || accounts.is_empty() || editor.saving)
+            .disabled(editor.editing || editor.revision > 0 || accounts.is_empty() || editor.saving)
             .value(
                 (!editor.account_id.is_empty())
                     .then(|| SharedString::from(editor.account_id.clone())),
@@ -1069,7 +1063,7 @@ impl DestinationsPanel {
                                     entity.update(cx, |this, cx| {
                                         if let Some(editor) = this.schedule.as_mut() {
                                             let current_start =
-                                                editor.start.read(cx).value().to_string();
+                                                editor.start.read(cx).value().trim().to_string();
                                             editor.time_zone = picked;
                                             editor.offset_choice = None;
                                             editor.zone_open = false;
@@ -1125,7 +1119,8 @@ impl DestinationsPanel {
                             let choice = value.to_string();
                             entity.update(cx, |this, cx| {
                                 if let Some(editor) = this.schedule.as_mut() {
-                                    let current_start = editor.start.read(cx).value().to_string();
+                                    let current_start =
+                                        editor.start.read(cx).value().trim().to_string();
                                     editor.offset_choice = Some(choice);
                                     editor.dirty = true;
                                     editor.apply_local_time_preview(&current_start);
@@ -1141,7 +1136,7 @@ impl DestinationsPanel {
                     .child(select)
             });
 
-        // --- Platform settings section (P868, P869, P1562) ---
+        // --- Platform settings section (P868, P869) ---
         let platform_settings = if is_x {
             let replay_field = KitField::new("schedule-replay-field")
                 .horizontal()
@@ -1164,36 +1159,7 @@ impl DestinationsPanel {
                             }
                         }),
                 );
-            let x_category = self.x_category_field(
-                &t,
-                "schedule-x-category",
-                editor.x_category_id.as_deref(),
-                editor.x_category_name.as_deref(),
-                editor.saving,
-                {
-                    let entity = entity.clone();
-                    move |value, items, cx| {
-                        entity.update(cx, |this, cx| {
-                            if let Some(editor) = this.schedule.as_mut() {
-                                let item = (value != x::X_NO_CATEGORY)
-                                    .then(|| items.iter().find(|entry| entry.value == value))
-                                    .flatten();
-                                editor.x_category_id = item.map(|entry| entry.value.clone());
-                                editor.x_category_name = item.map(|entry| entry.label.clone());
-                                editor.x_category_changed = true;
-                                editor.dirty = true;
-                            }
-                            cx.notify();
-                        });
-                    }
-                },
-            );
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(replay_field)
-                .child(x_category)
+            div().child(replay_field)
         } else {
             let mut audience_select = Select::new("schedule-audience")
                 .accessibility_label(copy::MADE_FOR_KIDS)
@@ -1244,7 +1210,7 @@ impl DestinationsPanel {
                 .inline_action(
                     Button::new("schedule-open-event")
                         .label(copy::open_event_on(label))
-                        .variant(ButtonVariant::Link)
+                        .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(move |_, _, cx| {
                             crate::app::menus::open_url_or_capture(&url, cx);
@@ -1659,8 +1625,8 @@ impl DestinationsPanel {
         }
         let title_text = editor.title.read(cx).value().to_string();
         let description_text = editor.description.read(cx).value().to_string();
-        let start_text = editor.start.read(cx).value().to_string();
-        let planned_end_text = editor.planned_end.read(cx).value().to_string();
+        let start_text = editor.start.read(cx).value().trim().to_string();
+        let planned_end_text = editor.planned_end.read(cx).value().trim().to_string();
         let planned_end_err = scheduled::planned_end_error(
             &editor.provider,
             &start_text,
@@ -1690,9 +1656,6 @@ impl DestinationsPanel {
         }
 
         let token = SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
-        let x_category_update = (editor.provider == "x" && editor.x_category_changed)
-            .then(|| (editor.x_category_id.clone(), editor.x_category_name.clone()));
-        let details_dirty = self.details_dirty;
         let submission = ScheduleSubmission {
             provider: editor.provider.clone(),
             account_id: editor.account_id.clone(),
@@ -1713,17 +1676,8 @@ impl DestinationsPanel {
         let runtime = self.runtime.clone();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let async_x_cat = (!details_dirty)
-                .then(|| x_category_update.clone())
-                .flatten();
             let result = runtime
-                .spawn(async move {
-                    studio.scheduled_submit(submission).await?;
-                    if let Some((cat_id, cat_name)) = async_x_cat {
-                        let _ = studio.save_x_live_category(cat_id, cat_name).await;
-                    }
-                    Ok(())
-                })
+                .spawn(async move { studio.scheduled_submit(submission).await })
                 .await
                 .map_err(|_| ());
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -1731,17 +1685,7 @@ impl DestinationsPanel {
                     let waiting = this.schedule.as_ref().and_then(|e| e.submission);
                     match submit_outcome(waiting, token, result) {
                         SubmitOutcome::Stale => {}
-                        SubmitOutcome::Saved => {
-                            if details_dirty && let Some((cat_id, cat_name)) = x_category_update {
-                                // Preserve unsaved Stream Details edits; patch only the X
-                                // category locally so unrelated fields are never committed.
-                                this.studio.patch_target_metadata_draft("x", |draft| {
-                                    draft.x_category_id = cat_id;
-                                    draft.x_category_name = cat_name;
-                                });
-                            }
-                            this.close_schedule(window, cx);
-                        }
+                        SubmitOutcome::Saved => this.close_schedule(window, cx),
                         SubmitOutcome::Failed(failure) => {
                             if let Some(editor) = this.schedule.as_mut() {
                                 editor.saving = false;
