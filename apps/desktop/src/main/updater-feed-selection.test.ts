@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,11 +25,14 @@ const mocks = vi.hoisted(() => ({
     requestHeaders: null as Record<string, string> | null,
     logger: null as unknown
   },
-  app: { isPackaged: true, getVersion: () => '0.38.0' }
+  app: { isPackaged: true, getVersion: () => '0.38.0', on: vi.fn(), quit: vi.fn() }
 }))
+
+const nativeMacUpdater = Object.assign(new EventEmitter(), { checkForUpdates: vi.fn() })
 
 vi.mock('electron', () => ({
   app: mocks.app,
+  autoUpdater: nativeMacUpdater,
   net: {},
   Notification: Object.assign(vi.fn(), { isSupported: () => false })
 }))
@@ -108,9 +112,25 @@ const ELECTRON_FEED = 'https://www.videorc.com/api/updates/'
 /** The handler updater.ts registered for an electron-updater event. */
 function updaterEvent(name: string): (...args: unknown[]) => void {
   const calls = mocks.autoUpdater.on.mock.calls as unknown[][]
-  const call = [...calls].reverse().find((args) => args[0] === name)
-  if (!call) throw new Error(`no ${name} listener`)
-  return call[1] as (...args: unknown[]) => void
+  const listeners = calls.filter((args) => args[0] === name)
+  if (listeners.length === 0) throw new Error(`no ${name} listener`)
+  return (...args) => {
+    for (const [, listener] of listeners) (listener as (...values: unknown[]) => void)(...args)
+  }
+}
+
+function finishMacDownload(): void {
+  updaterEvent('update-available')({ version: '0.40.1' })
+  updaterEvent('update-downloaded')({ version: '0.40.1' })
+  // MacUpdater reads this just after dispatch and immediately starts Squirrel if true.
+  if (mocks.autoUpdater.autoInstallOnAppQuit) nativeMacUpdater.checkForUpdates()
+}
+
+function willQuit(): ReturnType<typeof vi.fn> {
+  const preventDefault = vi.fn()
+  const listener = mocks.app.on.mock.calls.find(([event]) => event === 'will-quit')?.[1]
+  listener?.({ defaultPrevented: false, preventDefault })
+  return preventDefault
 }
 
 /** The handler updater.ts registered for an IPC channel (the last registration). */
@@ -131,6 +151,10 @@ beforeEach(() => {
   mocks.autoUpdater.autoInstallOnAppQuit = false
   mocks.autoUpdater.disableDifferentialDownload = false
   mocks.app.isPackaged = true
+  mocks.app.on.mockClear()
+  mocks.app.quit.mockClear()
+  nativeMacUpdater.checkForUpdates.mockReset()
+  nativeMacUpdater.removeAllListeners()
 })
 
 afterEach(() => {
@@ -307,7 +331,7 @@ describe('the bridge and HTML banners (plan 260 D17, R3)', () => {
   })
 
   it('hides and restores install when an HTML banner is added and removed after download', async () => {
-    const updater = await launch({ marker: true, banners: [] })
+    const updater = await launch({ marker: true, banners: [], platform: 'win32' })
     const { sendElectronEvent } = await import('./secure-ipc')
     const acquire = vi.fn()
     const webContents = { isDestroyed: () => false }
@@ -339,8 +363,96 @@ describe('the bridge and HTML banners (plan 260 D17, R3)', () => {
     expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(true)
   })
 
+  it('does not stage on macOS at download or quit when an HTML banner is added after download', async () => {
+    const updater = await launch({ marker: true, banners: [] })
+    finishMacDownload()
+    expect(nativeMacUpdater.checkForUpdates).not.toHaveBeenCalled()
+
+    updater.setBridgeBanners([HTML_BANNER])
+    expect(willQuit()).not.toHaveBeenCalled()
+    expect(nativeMacUpdater.checkForUpdates).not.toHaveBeenCalled()
+    expect(mocks.autoUpdater.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('stages the macOS update once at quit when the HTML banner hold lifts', async () => {
+    const updater = await launch({ marker: true, banners: [] })
+    finishMacDownload()
+    updater.setBridgeBanners([HTML_BANNER])
+    updater.setBridgeBanners([])
+    expect(mocks.autoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(nativeMacUpdater.checkForUpdates).not.toHaveBeenCalled()
+
+    expect(willQuit()).toHaveBeenCalledOnce()
+    expect(willQuit()).toHaveBeenCalledOnce()
+    expect(nativeMacUpdater.checkForUpdates).toHaveBeenCalledOnce()
+    expect(mocks.app.quit).not.toHaveBeenCalled()
+    nativeMacUpdater.emit('update-downloaded')
+    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledOnce())
+    expect(willQuit()).not.toHaveBeenCalled()
+    expect(mocks.autoUpdater.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('uses the normal quit guards before staging a macOS Restart & install', async () => {
+    const updater = await launch({ marker: true, banners: [] })
+    const lease = { consume: vi.fn(), release: vi.fn(), expiresInMs: 1_000, renew: vi.fn() }
+    updater.registerUpdaterIpc(
+      () => null,
+      () => false,
+      vi.fn().mockResolvedValue(lease)
+    )
+    finishMacDownload()
+    const install = await ipcHandler('updates:install')
+    await install()
+    expect(lease.consume).toHaveBeenCalledOnce()
+    expect(mocks.app.quit).toHaveBeenCalledOnce()
+    expect(nativeMacUpdater.checkForUpdates).not.toHaveBeenCalled()
+
+    expect(willQuit()).toHaveBeenCalledOnce()
+    nativeMacUpdater.emit('update-downloaded')
+    await vi.waitFor(() => expect(mocks.autoUpdater.quitAndInstall).toHaveBeenCalledOnce())
+  })
+
+  it('refuses a macOS Restart & install if a banner arrives during backend admission', async () => {
+    const updater = await launch({ marker: true, banners: [] })
+    const lease = {
+      consume: vi.fn(async () => updater.setBridgeBanners([HTML_BANNER])),
+      release: vi.fn(async () => {}),
+      expiresInMs: 1_000,
+      renew: vi.fn()
+    }
+    updater.registerUpdaterIpc(
+      () => null,
+      () => false,
+      vi.fn().mockResolvedValue(lease)
+    )
+    finishMacDownload()
+    const install = await ipcHandler('updates:install')
+    await install()
+    expect(lease.release).toHaveBeenCalledOnce()
+    expect(mocks.app.quit).not.toHaveBeenCalled()
+    expect(nativeMacUpdater.checkForUpdates).not.toHaveBeenCalled()
+  })
+
+  it('allows the macOS app to quit when Squirrel rejects the update', async () => {
+    await launch({ marker: true, banners: [] })
+    finishMacDownload()
+    expect(willQuit()).toHaveBeenCalledOnce()
+    nativeMacUpdater.emit('error', new Error('Signature rejected'))
+    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledOnce())
+    expect(willQuit()).not.toHaveBeenCalled()
+    expect(mocks.autoUpdater.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('keeps eager staging for an Electron update on a held macOS bridge', async () => {
+    await launch({ marker: true, banners: [HTML_BANNER] })
+    finishMacDownload()
+    expect(nativeMacUpdater.checkForUpdates).toHaveBeenCalledOnce()
+    expect(willQuit()).not.toHaveBeenCalled()
+  })
+
   it('finishes a GPUI download on hold if the banner list becomes unknown mid-download', async () => {
     const updater = await launch({ marker: true, banners: [] })
+    updaterEvent('update-available')({ version: '0.40.1' })
     updaterEvent('download-progress')({ percent: 50 })
     updater.setBridgeBanners(null)
     updaterEvent('update-downloaded')({ version: '0.40.1' })

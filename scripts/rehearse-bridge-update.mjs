@@ -293,6 +293,7 @@ async function runScenario(name) {
   }
   if (scenario.bridgeVar) env[constants.bridgeEnv] = '1'
   if (scenario.gpuiFeed) env[constants.feedEnv] = gpuiFeed.url
+  env.REHEARSAL_LATE_BANNERS = scenario.lateBanners ? JSON.stringify(scenario.lateBanners) : ''
 
   // Squirrel keeps its state in ~/Library/Caches/<bundle id>.ShipIt (HOME does not
   // move it). Remove what this run made, only that.
@@ -316,7 +317,7 @@ async function runScenario(name) {
       })
     }
     const exited = new Promise((resolveExit) => app.once('exit', resolveExit))
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 180_000))])
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 180_000).unref())])
     await stopProcess(app)
   } finally {
     runningApp = null
@@ -337,7 +338,9 @@ async function runScenario(name) {
       zipName,
       download: downloads[0] ?? null,
       gpuiBundleId,
-      isPackaged: verdict?.isPackaged === true
+      isPackaged: verdict?.isPackaged === true,
+      nativeChecksBeforeQuit: verdict?.nativeChecksBeforeQuit,
+      nativeChecks: verdict?.nativeChecks
     })
   )
   const result = {
@@ -346,6 +349,8 @@ async function runScenario(name) {
     gpuiFeedRequests: gpuiFeed.requests.map((r) => `${r.method} ${r.path} ${r.status}`),
     electronFeedRequests: electronFeed.requests.map((r) => `${r.method} ${r.path} ${r.status}`),
     status: verdict?.status ?? null,
+    nativeChecksBeforeQuit: verdict?.nativeChecksBeforeQuit ?? null,
+    nativeChecks: verdict?.nativeChecks ?? null,
     downloads,
     updaterLines: (verdict?.events ?? []).map((event) => `${event.level} ${event.message}`),
     failures
