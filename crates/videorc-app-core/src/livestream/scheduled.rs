@@ -913,12 +913,30 @@ fn fresh_metadata_in<Z: WallZone>(
     time_zone: &str,
     zone: &Z,
 ) -> Requested {
-    let local = wall_time(now + chrono::Duration::hours(1), zone);
+    let start_utc = now + chrono::Duration::hours(1);
+    let local = wall_time(start_utc, zone);
+    let offset_choice = parse_local(&local).and_then(|wall| {
+        if let WallOffsets::Twice(before, after) = zone.wall_offsets(wall) {
+            let actual = zone.offset_at(start_utc);
+            if actual == before {
+                Some("earlier".to_string())
+            } else if actual == after {
+                Some("later".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    let planned_end_local =
+        (provider == "x").then(|| wall_time(start_utc + chrono::Duration::hours(2), zone));
     Requested {
         privacy: "private".into(),
-        planned_end_local: (provider == "x").then(|| default_planned_end_in(&local, zone)),
+        planned_end_local,
         local_start: local,
         time_zone: time_zone.to_string(),
+        offset_choice,
         available_for_replay: Some(true),
         ..Requested::default()
     }
@@ -1240,6 +1258,21 @@ mod tests {
         let fresh = fresh_metadata_in("x", at("2035-03-11T06:30:00Z"), "America/New_York", &ny);
         assert_eq!(fresh.local_start, "2035-03-11T03:30");
         assert_eq!(fresh.planned_end_local.as_deref(), Some("2035-03-11T05:30"));
+        assert_eq!(fresh.offset_choice, None);
+        // 05:30 UTC on the fall-back night in New York: an hour on is 06:30 UTC,
+        // the second 01:30 (EST, UTC-5); two hours after that instant is 03:30 EST.
+        let fold = fresh_metadata_in("x", at("2035-11-04T05:30:00Z"), "America/New_York", &ny);
+        assert_eq!(fold.local_start, "2035-11-04T01:30");
+        assert_eq!(fold.offset_choice.as_deref(), Some("later"));
+        assert_eq!(fold.planned_end_local.as_deref(), Some("2035-11-04T03:30"));
+        // 04:30 UTC -> 05:30 UTC, the first 01:30 (EDT, UTC-4); two hours on is 02:30 EST.
+        let earlier = fresh_metadata_in("x", at("2035-11-04T04:30:00Z"), "America/New_York", &ny);
+        assert_eq!(earlier.local_start, "2035-11-04T01:30");
+        assert_eq!(earlier.offset_choice.as_deref(), Some("earlier"));
+        assert_eq!(
+            earlier.planned_end_local.as_deref(),
+            Some("2035-11-04T02:30")
+        );
         assert_eq!(
             planned_end_error("x", "2035-01-01T12:00", Some("2035-01-01T11:00")),
             Some("The planned end must be after the start.")

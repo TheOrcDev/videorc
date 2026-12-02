@@ -41,9 +41,9 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Thumbnail field (thumbnail-field.tsx) | 6 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Chat command dialog (chat-command-dialog.tsx) | 6 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Upcoming view (scheduled-streams.tsx) | 19 | 0 | 0 |
-| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx) | 1 | 6 | 10 |
+| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx) | 17 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Discord view (discord-section.tsx) | 19 | 0 | 0 |
-| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566) | 6 | 0 | 1 |
+| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566) | 7 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - stats bar (stats-bar.tsx) | 6 | 1 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - panes and shortcuts (stream-manager.tsx) | 2 | 2 | 1 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - chat pane filters and list (chat-pane.tsx) | 4 | 7 | 3 |
@@ -108,6 +108,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Go Live X Category (`P1562` Go Live half), Stream Manager `stats.rs` (`P946`, `P949`, plus `P945` ON AIR/Recording and `StatsView::apply_history`), and `activity.rs` (`P988` Show on stream/Take off stream + `thank_you_draft` + `ActivityEvent::PrefillChat`, `P985` narrow trigger polish): `P946` and `P949` are proven `[x]` on macOS and removed from the gaps table; `P1562` narrowed from `missing` to `partial` (Schedule dialog half remains in `schedule.rs` for `#2651`); `P988` narrowed to its 2-line `ActivityEvent::PrefillChat` subscription in `stream_manager/window.rs` (`#2647`).
 - Stream Manager Chat Filters, List & Cross-Pane Hooks (`feat/gpui-sm-chat-filters-list-parity`): built and proven on macOS across all 17 remaining Stream Manager rows (`P945`, `P957` to `P970`, `P985`, `P988`) with 17/17 `--keywalk` and 13/13 interactive smoke passes, ticking all 17 `[x]` on macOS and removing the remaining 11 Chat & Activity rows (`P957`, `P958`, `P960`, `P961`, `P963`, `P965` to `P969`, `P988`) from the gaps table.
 - Stream Manager final 2 in-scope macOS rows (`feat/gpui-sm-p1004-p1021-complete`): wired and proven `P1004` ("Let {name} post as you?" posting-consent dialog with persona name sync on live settings updates, no close button, deferred close handling without re-entrant borrow, Escape / Not now / Allow proof) and `P1021` ("Show or hide stats" submenu inside the Narrow More menu wired to `StreamManager.stats_layout`), ticking both `[x]` on macOS (100% Stream Manager, 1,474/1,495 = 98.6% total macOS) and removing `P1021` from the gaps table.
+- Schedule dialog parity & X Category (`feat/gpui-schedule-dialog-parity`, `#2796`): built and proven all 18 remaining non-D15 macOS screen lines (`P860` to `P876` and the Schedule dialog half of `P1562`), removing them from the gaps table and updating the Schedule dialog (`17 / 0 / 0`) and X live categories (`7 / 0 / 0`) section counts above. Only the two D15 (`videorc-page-host`) lines (`P604` and `P1453`) remain in the gaps table.
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 

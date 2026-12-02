@@ -50,6 +50,11 @@ const ZONE_LIST_IDLE_LIMIT: usize = 80;
 /// closed and opened again.
 static SUBMISSIONS: AtomicU64 = AtomicU64::new(1);
 
+/// Each opened editor's instance token, unique for the process: async time
+/// resolutions, thumbnail imports, and conflict reloads answer only the editor
+/// that started them.
+static EDITOR_INSTANCES: AtomicU64 = AtomicU64::new(1);
+
 /// `AUDIENCE_ITEMS`: YouTube's made-for-kids answer, matching Electron.
 const AUDIENCE_ITEMS: [(&str, &str); 2] = [("false", copy::NOT_FOR_KIDS), ("true", copy::FOR_KIDS)];
 
@@ -85,6 +90,8 @@ fn submit_outcome(
 }
 
 pub(super) struct ScheduleEditor {
+    /// Process-unique token binding async responses to this editor instance.
+    pub instance: u64,
     pub provider: String,
     /// Opened from an existing event (Edit), not Schedule.
     pub editing: bool,
@@ -101,6 +108,11 @@ pub(super) struct ScheduleEditor {
     pub time_zone: String,
     pub offset_choice: Option<String>,
     pub available_for_replay: bool,
+    /// Local X live category pick while editing so changing it never commits
+    /// unrelated Stream Details draft edits or mutates shared state on cancel.
+    pub x_category_id: Option<String>,
+    pub x_category_name: Option<String>,
+    pub x_category_changed: bool,
     pub thumbnail_asset_id: Option<String>,
     pub thumbnail_field: ThumbnailField,
     pub thumbnail_probe: Option<ThumbnailProbe>,
@@ -114,6 +126,7 @@ pub(super) struct ScheduleEditor {
     pub zone_catalog: Vec<(String, String)>,
     pub title_touched: bool,
     pub dirty: bool,
+    pub pending_open_setup: bool,
     pub syncing: bool,
     pub resolution: Option<TimeResolution>,
     pub time_error: Option<String>,
@@ -403,8 +416,17 @@ impl DestinationsPanel {
         let dialog = DialogHandle::new(false);
         dialog.open(window, cx);
         let discard_dialog = DialogHandle::new(false);
+        let instance = EDITOR_INSTANCES.fetch_add(1, Ordering::Relaxed);
+        let x_override = self
+            .details
+            .draft
+            .as_ref()
+            .and_then(|d| d.target_overrides.iter().find(|o| o.platform == "x"));
+        let x_category_id = x_override.and_then(|o| o.x_category_id.clone());
+        let x_category_name = x_override.and_then(|o| o.x_category_name.clone());
 
         let mut editor = ScheduleEditor {
+            instance,
             provider,
             editing,
             event_id,
@@ -417,6 +439,9 @@ impl DestinationsPanel {
             time_zone,
             offset_choice: metadata.offset_choice,
             available_for_replay,
+            x_category_id,
+            x_category_name,
+            x_category_changed: false,
             thumbnail_asset_id,
             thumbnail_field: ThumbnailField::default(),
             thumbnail_probe: None,
@@ -430,6 +455,7 @@ impl DestinationsPanel {
             zone_catalog: Vec::new(),
             title_touched: editing,
             dirty: false,
+            pending_open_setup: false,
             syncing: false,
             resolution: None,
             time_error: None,
@@ -454,6 +480,7 @@ impl DestinationsPanel {
             return;
         };
         editor.resolve_epoch = editor.resolve_epoch.wrapping_add(1);
+        let instance = editor.instance;
         let epoch = editor.resolve_epoch;
         let local_start = editor.start.read(cx).value().to_string();
         let time_zone = editor.time_zone.clone();
@@ -472,7 +499,7 @@ impl DestinationsPanel {
                 .read_with(cx, |this, _| {
                     this.schedule
                         .as_ref()
-                        .is_some_and(|e| e.resolve_epoch == epoch)
+                        .is_some_and(|e| e.instance == instance && e.resolve_epoch == epoch)
                 })
                 .unwrap_or(false);
             if !still_current {
@@ -494,7 +521,7 @@ impl DestinationsPanel {
                 let Some(editor) = this.schedule.as_mut() else {
                     return;
                 };
-                if editor.resolve_epoch != epoch {
+                if editor.instance != instance || editor.resolve_epoch != epoch {
                     return;
                 }
                 match result {
@@ -558,10 +585,27 @@ impl DestinationsPanel {
         cx.notify();
     }
 
+    fn request_open_setup_from_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.schedule.as_mut() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        if editor.dirty {
+            editor.pending_open_setup = true;
+            self.request_close_schedule(window, cx);
+            return;
+        }
+        self.set_tab(DestinationsTab::Setup, cx);
+        self.close_schedule(window, cx);
+    }
+
     fn choose_schedule_thumbnail(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.schedule.as_mut() else {
             return;
         };
+        let instance = editor.instance;
         editor.thumbnail_field.choose_started();
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -589,6 +633,9 @@ impl DestinationsPanel {
                 let Some(editor) = this.schedule.as_mut() else {
                     return;
                 };
+                if editor.instance != instance {
+                    return;
+                }
                 match result {
                     Ok(Ok(id)) => {
                         editor.thumbnail_field.picked();
@@ -630,6 +677,7 @@ impl DestinationsPanel {
         if editor.saving {
             return;
         }
+        let instance = editor.instance;
         let event_id = editor.event_id.clone();
         editor.saving = true;
         editor.error = None;
@@ -647,6 +695,9 @@ impl DestinationsPanel {
                     let Some(editor) = this.schedule.as_mut() else {
                         return;
                     };
+                    if editor.instance != instance {
+                        return;
+                    }
                     editor.saving = false;
                     match result {
                         Ok(Ok(latest)) => {
@@ -828,12 +879,12 @@ impl DestinationsPanel {
                             .label(copy::OPEN_SETUP)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
+                            .disabled(editor.saving)
                             .on_click({
                                 let entity = entity.clone();
                                 move |_, window, cx| {
                                     entity.update(cx, |this, cx| {
-                                        this.set_tab(DestinationsTab::Setup, cx);
-                                        this.close_schedule(window, cx);
+                                        this.request_open_setup_from_schedule(window, cx);
                                     });
                                 }
                             }),
@@ -1113,26 +1164,25 @@ impl DestinationsPanel {
                             }
                         }),
                 );
-            let x_override = self
-                .details
-                .draft
-                .as_ref()
-                .and_then(|d| d.target_overrides.iter().find(|o| o.platform == "x"));
             let x_category = self.x_category_field(
                 &t,
                 "schedule-x-category",
-                x_override.and_then(|o| o.x_category_id.as_deref()),
-                x_override.and_then(|o| o.x_category_name.as_deref()),
+                editor.x_category_id.as_deref(),
+                editor.x_category_name.as_deref(),
                 editor.saving,
                 {
                     let entity = entity.clone();
                     move |value, items, cx| {
                         entity.update(cx, |this, cx| {
-                            this.studio.patch_target_metadata_draft("x", |draft| {
-                                x::apply_x_category(draft, &value, &items);
-                            });
-                            this.details_dirty = true;
-                            this.save_details();
+                            if let Some(editor) = this.schedule.as_mut() {
+                                let item = (value != x::X_NO_CATEGORY)
+                                    .then(|| items.iter().find(|entry| entry.value == value))
+                                    .flatten();
+                                editor.x_category_id = item.map(|entry| entry.value.clone());
+                                editor.x_category_name = item.map(|entry| entry.label.clone());
+                                editor.x_category_changed = true;
+                                editor.dirty = true;
+                            }
                             cx.notify();
                         });
                     }
@@ -1410,6 +1460,18 @@ impl DestinationsPanel {
         .size(DialogSize::Sm)
         .close_button(false)
         .description(copy::DISCARD_DESCRIPTION)
+        .on_open_change({
+            let entity = entity.clone();
+            move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&entity.downgrade(), window, cx, |this, _, _| {
+                        if let Some(editor) = this.schedule.as_mut() {
+                            editor.pending_open_setup = false;
+                        }
+                    });
+                }
+            }
+        })
         .footer(
             Button::new("schedule-discard-keep")
                 .label(copy::KEEP_EDITING)
@@ -1418,7 +1480,8 @@ impl DestinationsPanel {
                     let entity = entity.clone();
                     move |_, window, cx| {
                         entity.update(cx, |this, cx| {
-                            if let Some(editor) = this.schedule.as_ref() {
+                            if let Some(editor) = this.schedule.as_mut() {
+                                editor.pending_open_setup = false;
                                 editor.discard_dialog.close(window, cx);
                             }
                             cx.notify();
@@ -1433,7 +1496,16 @@ impl DestinationsPanel {
                 .on_click({
                     let entity = entity.clone();
                     move |_, window, cx| {
-                        entity.update(cx, |this, cx| this.close_schedule(window, cx));
+                        entity.update(cx, |this, cx| {
+                            let open_setup = this
+                                .schedule
+                                .as_ref()
+                                .is_some_and(|editor| editor.pending_open_setup);
+                            if open_setup {
+                                this.set_tab(DestinationsTab::Setup, cx);
+                            }
+                            this.close_schedule(window, cx);
+                        });
                     }
                 }),
         )
@@ -1618,6 +1690,9 @@ impl DestinationsPanel {
         }
 
         let token = SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+        let x_category_update = (editor.provider == "x" && editor.x_category_changed)
+            .then(|| (editor.x_category_id.clone(), editor.x_category_name.clone()));
+        let details_dirty = self.details_dirty;
         let submission = ScheduleSubmission {
             provider: editor.provider.clone(),
             account_id: editor.account_id.clone(),
@@ -1638,8 +1713,17 @@ impl DestinationsPanel {
         let runtime = self.runtime.clone();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
+            let async_x_cat = (!details_dirty)
+                .then(|| x_category_update.clone())
+                .flatten();
             let result = runtime
-                .spawn(async move { studio.scheduled_submit(submission).await })
+                .spawn(async move {
+                    studio.scheduled_submit(submission).await?;
+                    if let Some((cat_id, cat_name)) = async_x_cat {
+                        let _ = studio.save_x_live_category(cat_id, cat_name).await;
+                    }
+                    Ok(())
+                })
                 .await
                 .map_err(|_| ());
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -1647,7 +1731,17 @@ impl DestinationsPanel {
                     let waiting = this.schedule.as_ref().and_then(|e| e.submission);
                     match submit_outcome(waiting, token, result) {
                         SubmitOutcome::Stale => {}
-                        SubmitOutcome::Saved => this.close_schedule(window, cx),
+                        SubmitOutcome::Saved => {
+                            if details_dirty && let Some((cat_id, cat_name)) = x_category_update {
+                                // Preserve unsaved Stream Details edits; patch only the X
+                                // category locally so unrelated fields are never committed.
+                                this.studio.patch_target_metadata_draft("x", |draft| {
+                                    draft.x_category_id = cat_id;
+                                    draft.x_category_name = cat_name;
+                                });
+                            }
+                            this.close_schedule(window, cx);
+                        }
                         SubmitOutcome::Failed(failure) => {
                             if let Some(editor) = this.schedule.as_mut() {
                                 editor.saving = false;
