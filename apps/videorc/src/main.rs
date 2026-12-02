@@ -169,23 +169,33 @@ fn main() -> Result<()> {
     };
     let mut instance = match acquired {
         Ok(Acquired::Primary(primary)) => Some(primary),
-        Ok(Acquired::Secondary(second)) => match second.hand_off(&args.links, HANDOFF_WAIT) {
-            Ok(pid) => {
-                eprintln!(
-                    "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
-                    paths.user_data_dir.display(),
-                    args.links.len()
-                );
-                std::process::exit(0);
+        Ok(Acquired::Secondary(second)) => {
+            #[cfg(target_os = "windows")]
+            let handoff = second.hand_off_before_send(
+                &args.links,
+                HANDOFF_WAIT,
+                platform::windows::allow_handoff_focus,
+            );
+            #[cfg(not(target_os = "windows"))]
+            let handoff = second.hand_off(&args.links, HANDOFF_WAIT);
+            match handoff {
+                Ok(pid) => {
+                    eprintln!(
+                        "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
+                        paths.user_data_dir.display(),
+                        args.links.len()
+                    );
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
+                        paths.user_data_dir.display()
+                    );
+                    std::process::exit(1);
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
-                    paths.user_data_dir.display()
-                );
-                std::process::exit(1);
-            }
-        },
+        }
         Err(error) => {
             eprintln!(
                 "[videorc-app] the single-instance lock is unavailable ({error}); running without it"
