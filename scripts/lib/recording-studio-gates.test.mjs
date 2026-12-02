@@ -6,19 +6,27 @@ import {
   buildRecordingStudioGateSteps,
   bundledFfmpegPath,
   formatRecordingStudioGatePlan,
+  RECORDING_STUDIO_APP_TARGET_ENV,
   recordingStudioStepEnv
 } from './recording-studio-gates.mjs'
 
 describe('recordingStudioStepEnv', () => {
   const steps = buildRecordingStudioGateSteps()
   const byArg = (arg) => steps.find((step) => step.args.includes(arg))
-  const base = { VIDEORC_APP: 'gpui', VIDEORC_GPUI_APP_BINARY: '/t/Videorc', PATH: '/bin' }
+  const base = {
+    VIDEORC_APP: 'gpui',
+    VIDEORC_GPUI_APP_BINARY: '/t/Videorc',
+    VIDEORC_DEV_BACKEND_PROFILE: 'release',
+    VIDEORC_SMOKE_AGENT_BRIDGE: '/t/videorc-mcp',
+    VIDEORC_BACKEND_TEST_EXECUTABLE: '/t/videorc_backend-hash',
+    PATH: '/bin'
+  }
   const out = { VIDEORC_SMOKE_OUTPUT_DIR: '/e/01' }
 
-  it('runs the unit tests without the app choice, which they read as ambient input', () => {
+  it('runs the unit tests without the app-target variables, which they read as ambient input', () => {
     for (const arg of ['test', 'test:scripts']) {
       const env = recordingStudioStepEnv(byArg(arg), base, out)
-      assert.equal('VIDEORC_APP' in env, false, arg)
+      for (const name of RECORDING_STUDIO_APP_TARGET_ENV) assert.equal(name in env, false, name)
       assert.equal(env.PATH, '/bin')
       assert.equal(env.VIDEORC_SMOKE_OUTPUT_DIR, '/e/01')
     }
@@ -27,7 +35,7 @@ describe('recordingStudioStepEnv', () => {
   it('keeps the app choice for app smokes and the step env on top', () => {
     const env = recordingStudioStepEnv(byArg('smoke:dev'), base, out)
     assert.equal(env.VIDEORC_APP, 'gpui')
-    assert.equal(env.VIDEORC_GPUI_APP_BINARY, '/t/Videorc')
+    for (const name of RECORDING_STUDIO_APP_TARGET_ENV) assert.equal(env[name], base[name], name)
     const surface = byArg('smoke:preview-surface')
     assert.equal(
       recordingStudioStepEnv(surface, base).VIDEORC_PREVIEW_SURFACE_MIN_FPS,

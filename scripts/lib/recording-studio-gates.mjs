@@ -382,15 +382,32 @@ export function isRecordingStudioUnitTestStep(step) {
 }
 
 /**
- * The environment one gate step runs with. VIDEORC_APP picks the app an app
- * smoke drives (`VIDEORC_APP=gpui pnpm smoke:recording-studio` runs the gate
- * on the GPUI app), but the unit tests read it as ambient input: the launcher
- * tests then expect the GPUI build and 21 of them fail. Unit-test steps run
- * without it, as they do in CI.
+ * What an app smoke runs against: the app (`VIDEORC_APP=gpui`), a prebuilt
+ * GPUI binary from its own target dir, the backend profile, the MCP bridge
+ * and a prebuilt backend test binary. The launcher reads them from the
+ * ambient environment, so the unit tests must not see them.
+ */
+export const RECORDING_STUDIO_APP_TARGET_ENV = [
+  'VIDEORC_APP',
+  'VIDEORC_GPUI_APP_BINARY',
+  'VIDEORC_DEV_BACKEND_PROFILE',
+  'VIDEORC_SMOKE_AGENT_BRIDGE',
+  'VIDEORC_BACKEND_TEST_EXECUTABLE'
+]
+
+/**
+ * The environment one gate step runs with. `VIDEORC_APP=gpui pnpm
+ * smoke:recording-studio` runs the gate on the GPUI app (with
+ * VIDEORC_GPUI_APP_BINARY for a build in its own target dir), but the unit
+ * tests read those variables as ambient input: the launcher tests then expect
+ * the GPUI build at that path, and 21 of them fail. Unit-test steps run
+ * without the app-target variables, as they do in CI; app smokes keep them.
  */
 export function recordingStudioStepEnv(step, baseEnv, extra = {}) {
   const env = { ...baseEnv, ...step.env, ...extra }
-  if (isRecordingStudioUnitTestStep(step)) delete env.VIDEORC_APP
+  if (isRecordingStudioUnitTestStep(step)) {
+    for (const name of RECORDING_STUDIO_APP_TARGET_ENV) delete env[name]
+  }
   return env
 }
 
