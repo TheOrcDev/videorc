@@ -2373,7 +2373,7 @@ a change there is made in both places in one PR.
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
-| W09 | Hide from stream: Notes, the floating Preview and the Stream Manager are absent from screen shares and from Videorc's own screen capture | [ ] |
+| W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [ ] |
 | W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [ ] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
 | W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [ ] |
