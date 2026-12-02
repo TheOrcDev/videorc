@@ -7904,7 +7904,7 @@ mod tests {
         // Timeline fill (no captured frames) counts for nothing either way.
         for _ in 0..1_000 {
             assert_eq!(
-                watchdog.observe(0.0, 0, true, || ReferenceHearing::Unknown),
+                watchdog.observe(0.0, 0, true, 0, |_| ReferenceHearing::Unknown),
                 None
             );
         }
