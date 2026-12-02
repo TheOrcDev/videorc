@@ -19,11 +19,13 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::session_audio::MICROPHONE_SILENCE_FLOOR;
+use crate::audio::NATIVE_AUDIO_SAMPLE_RATE;
+use crate::session_audio::{CHUNK_FRAMES, MICROPHONE_SILENCE_FLOOR};
 
 /// A window whose loudest reference sample is under this is exact digital
 /// zero (-140 dBFS, just under one 24-bit step): the device sends nothing at
@@ -39,10 +41,32 @@ const REFERENCE_STALE_AFTER: Duration = Duration::from_secs(1);
 /// The reference starts with the microphone, a little after the bus does,
 /// so the watchdog's first window is never fully covered.
 const REFERENCE_MIN_COVERAGE: Duration = Duration::from_secs(1);
-/// How far the window ends before the chunk being judged was rendered: the
-/// bus plays a chunk out `playout_delay` after capture, and a word the
-/// reference has heard but the recording has not reached yet must not count.
-pub(crate) const REFERENCE_ALIGNMENT_MARGIN: Duration = Duration::from_millis(500);
+/// WASAPI windows leave this much space at each edge. Slice timestamps
+/// lag capture, so the first included slice must clear the previous speech,
+/// and the last must precede the end of the chunk being judged.
+const REFERENCE_ALIGNMENT_MARGIN: Duration = Duration::from_millis(500);
+
+/// The capture interval used to compare one silent run with WASAPI. Both
+/// frame positions are on the bus timeline, where a microphone offset has
+/// already shifted their samples. Wall time and playout delay do not move
+/// the samples this chunk contains.
+pub(crate) fn microphone_reference_window(
+    epoch: Instant,
+    run_start_frame: u64,
+    chunk_start_frame: u64,
+    microphone_delay_frames: u64,
+) -> Option<Range<Instant>> {
+    let capture_time = |frame: u64| {
+        let captured = frame.saturating_sub(microphone_delay_frames);
+        epoch.checked_add(Duration::from_nanos(
+            captured.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+        ))
+    };
+    let start = capture_time(run_start_frame)?.checked_add(REFERENCE_ALIGNMENT_MARGIN)?;
+    let end = capture_time(chunk_start_frame.checked_add(CHUNK_FRAMES as u64)?)?
+        .checked_sub(REFERENCE_ALIGNMENT_MARGIN)?;
+    (start < end).then_some(start..end)
+}
 
 /// What the reference heard over a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,20 +192,13 @@ impl MicrophoneReference {
         }
     }
 
-    /// What the reference heard in the `window` that ends `lag` before `now`.
-    pub(crate) fn hearing(
-        &self,
-        now: Instant,
-        lag: Duration,
-        window: Duration,
-    ) -> ReferenceHearing {
-        let Some(end) = now.checked_sub(lag) else {
-            return ReferenceHearing::Unknown;
-        };
+    /// What the reference heard in the chunk's capture window. `now` only
+    /// checks that the reader still supplies audio.
+    pub(crate) fn hearing(&self, now: Instant, window: Range<Instant>) -> ReferenceHearing {
         self.peaks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .hearing(now, end, window)
+            .hearing(now, window.end, window.end.duration_since(window.start))
     }
 }
 
@@ -481,6 +498,65 @@ mod tests {
         );
         assert_eq!(
             history.hearing(now, now, Duration::from_millis(2500)),
+            ReferenceHearing::Sound
+        );
+    }
+
+    #[test]
+    fn the_word_ending_at_the_silent_runs_start_is_outside_the_window() {
+        let epoch = Instant::now();
+        let rate = u64::from(NATIVE_AUDIO_SAMPLE_RATE);
+        let mut peaks = [3.0e-5; 50];
+        // The last word ends at 2 s. Receipt timestamps put its final slice
+        // at 2.1 s, inside the silent run without an opening margin.
+        peaks[20] = 0.1;
+        let history = history(epoch, &peaks);
+        let now = epoch + Duration::from_secs(5);
+        let window =
+            microphone_reference_window(epoch, 2 * rate, 5 * rate - CHUNK_FRAMES as u64, 0)
+                .unwrap();
+        assert_eq!(window.start, epoch + Duration::from_millis(2500));
+        assert_eq!(
+            history.hearing(now, window.end, window.end.duration_since(window.start)),
+            ReferenceHearing::Quiet
+        );
+        assert_eq!(
+            history.hearing(now, window.end, Duration::from_millis(2500)),
+            ReferenceHearing::Sound,
+            "without the opening margin the previous word would be included"
+        );
+    }
+
+    #[test]
+    fn the_capture_window_excludes_later_speech_when_the_bus_runs_behind() {
+        let epoch = Instant::now();
+        let rate = u64::from(NATIVE_AUDIO_SAMPLE_RATE);
+        let offset = 850 * rate / 1000;
+        let mut peaks = [3.0e-5; 67];
+        peaks[50] = 0.1; // WASAPI heard a later word at 5.1 s.
+        let history = history(epoch, &peaks);
+        let now = epoch + Duration::from_millis(6700);
+        let window = microphone_reference_window(
+            epoch,
+            2 * rate + offset,
+            5 * rate + offset - CHUNK_FRAMES as u64,
+            offset,
+        )
+        .unwrap();
+
+        assert_eq!(
+            window,
+            epoch + Duration::from_millis(2500)..epoch + Duration::from_millis(4500)
+        );
+        assert_eq!(
+            history.hearing(now, window.end, window.end.duration_since(window.start)),
+            ReferenceHearing::Quiet
+        );
+        // Backing up from the delayed wall clock instead of the cursor lets
+        // the later word leak in, even after both margins.
+        let wall_clock_end = now - Duration::from_millis(850 + 120 + 500);
+        assert_eq!(
+            history.hearing(now, wall_clock_end, Duration::from_secs(2)),
             ReferenceHearing::Sound
         );
     }

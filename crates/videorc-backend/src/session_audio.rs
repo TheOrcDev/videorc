@@ -452,7 +452,7 @@ use crate::audio::{
     fold_interleaved_f32_into,
 };
 use crate::microphone_reference::{
-    MicrophoneReference, REFERENCE_ALIGNMENT_MARGIN, ReferenceHearing,
+    MicrophoneReference, ReferenceHearing, microphone_reference_window,
 };
 use crate::sound_mix::{SoundVoices, VoiceStart};
 
@@ -1590,6 +1590,8 @@ impl MicrophoneSilenceVerdict {
 pub(crate) struct MicrophoneSilenceWatchdog {
     /// Captured frames under the floor in the current run.
     silent_frames: u64,
+    /// Bus position of the first chunk of that run.
+    silent_start_frame: u64,
     /// Captured frames above the floor since the run, while reported silent.
     sounding_frames: u64,
     silent: bool,
@@ -1608,13 +1610,14 @@ impl MicrophoneSilenceWatchdog {
     /// One chunk: `peak` is its loudest captured sample and `captured_frames`
     /// how many frames the device really delivered. `reference` is asked,
     /// only when a run has held long enough to report, what WASAPI heard of
-    /// the same microphone over that time.
+    /// the same microphone since the run's first chunk on the bus timeline.
     pub(crate) fn observe(
         &mut self,
         peak: f32,
         captured_frames: u64,
         eligible: bool,
-        reference: impl FnOnce() -> ReferenceHearing,
+        chunk_start_frame: u64,
+        reference: impl FnOnce(u64) -> ReferenceHearing,
     ) -> Option<MicrophoneSilenceVerdict> {
         if !eligible || captured_frames == 0 {
             self.silent_frames = 0;
@@ -1625,6 +1628,9 @@ impl MicrophoneSilenceWatchdog {
             (hold.as_secs_f64() * f64::from(NATIVE_AUDIO_SAMPLE_RATE)).round() as u64
         };
         if peak < MICROPHONE_SILENCE_FLOOR {
+            if self.silent_frames == 0 {
+                self.silent_start_frame = chunk_start_frame;
+            }
             self.sounding_frames = 0;
             self.silent_frames += captured_frames;
             if !self.silent && self.silent_frames >= hold_frames(MICROPHONE_SILENCE_HOLD) {
@@ -1632,7 +1638,7 @@ impl MicrophoneSilenceWatchdog {
                 // microphone. The run keeps counting and asks again with
                 // the next chunk, so sound the recording misses still raises
                 // it.
-                if reference() == ReferenceHearing::Quiet {
+                if reference(self.silent_start_frame) == ReferenceHearing::Quiet {
                     return None;
                 }
                 self.silent = true;
@@ -1878,17 +1884,6 @@ fn handoff_budget(microphone_delay_frames: u64, playout_delay: Duration) -> Dura
                 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
         )
         + playout_delay
-}
-
-/// How far before now the silence watchdog's reference window ends (issue
-/// 1064): the chunk under judgement reached the cursor the microphone offset
-/// plus the playout delay after it was captured, and a margin keeps a word
-/// WASAPI heard after that chunk out of the window.
-fn microphone_reference_lag(microphone_delay_frames: u64, playout_delay: Duration) -> Duration {
-    Duration::from_nanos(
-        microphone_delay_frames.saturating_mul(1_000_000_000) / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
-    ) + playout_delay
-        + REFERENCE_ALIGNMENT_MARGIN
 }
 
 /// The reference follows microphone ownership even while watchdog sampling
@@ -6671,23 +6666,25 @@ fn run_bus_owned(
                     MicrophoneReference::start(&device_name)
                 },
             );
-            // The window the chunk under judgement was captured in: it ends
-            // the microphone offset plus the playout delay (and a margin)
-            // before now, the delay the bus put on the chunk.
-            let reference = || {
-                microphone_reference
+            let reference = |run_start_frame| {
+                let Some(reference) = microphone_reference
                     .as_ref()
                     .and_then(|(_, reference)| reference.as_ref())
-                    .map_or(ReferenceHearing::Unknown, |reference| {
-                        reference.hearing(
-                            Instant::now(),
-                            microphone_reference_lag(timing.microphone_delay_frames, playout_delay),
-                            MICROPHONE_SILENCE_HOLD.saturating_sub(REFERENCE_ALIGNMENT_MARGIN),
-                        )
-                    })
+                else {
+                    return ReferenceHearing::Unknown;
+                };
+                microphone_reference_window(
+                    epoch,
+                    run_start_frame,
+                    start,
+                    timing.microphone_delay_frames,
+                )
+                .map_or(ReferenceHearing::Unknown, |window| {
+                    reference.hearing(Instant::now(), window)
+                })
             };
             if let Some(verdict) =
-                silence_watchdog.observe(peak, captured_frames, eligible, reference)
+                silence_watchdog.observe(peak, captured_frames, eligible, start, reference)
             {
                 let after_ms =
                     (stats.recording_window_elapsed_secs().unwrap_or_default() * 1_000.0) as u64;
@@ -7754,8 +7751,9 @@ mod tests {
             / super::CHUNK_FRAMES as f64)
             .round() as usize;
         (0..chunks)
-            .filter_map(|_| {
-                watchdog.observe(peak, super::CHUNK_FRAMES as u64, eligible, || hearing)
+            .filter_map(|chunk| {
+                let frames = super::CHUNK_FRAMES as u64;
+                watchdog.observe(peak, frames, eligible, chunk as u64 * frames, |_| hearing)
             })
             .collect()
     }
@@ -7783,22 +7781,6 @@ mod tests {
         );
         sync_microphone_reference(&mut reference, None, false, || panic!("bus stopped"));
         assert!(reference.is_none());
-    }
-
-    /// The reference window moves back by the microphone offset too: with a
-    /// +850 ms offset the chunk under judgement was captured 850 ms earlier.
-    #[test]
-    fn the_reference_window_ends_before_the_delayed_chunk() {
-        let playout = Duration::from_millis(120);
-        assert_eq!(
-            microphone_reference_lag(0, playout),
-            playout + REFERENCE_ALIGNMENT_MARGIN
-        );
-        let offset_frames = u64::from(NATIVE_AUDIO_SAMPLE_RATE) * 850 / 1_000;
-        assert_eq!(
-            microphone_reference_lag(offset_frames, playout),
-            Duration::from_millis(850) + playout + REFERENCE_ALIGNMENT_MARGIN
-        );
     }
 
     /// A C920 in a quiet room sits at one 16-bit step through DirectShow and
@@ -7853,8 +7835,9 @@ mod tests {
         // The reference is only asked once a run could be reported.
         let mut watchdog = MicrophoneSilenceWatchdog::default();
         let mut asked = 0;
-        for _ in 0..10 {
-            watchdog.observe(lsb, super::CHUNK_FRAMES as u64, true, || {
+        for chunk in 0..10 {
+            let frames = super::CHUNK_FRAMES as u64;
+            watchdog.observe(lsb, frames, true, chunk * frames, |_| {
                 asked += 1;
                 ReferenceHearing::Quiet
             });
