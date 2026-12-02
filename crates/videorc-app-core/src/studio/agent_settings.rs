@@ -40,8 +40,10 @@ pub mod copy {
         "Locked while you're recording or live. Changes apply the next time you record or go live.";
     pub const RECORD_OFF: &str = "Turn on Save a local recording in Videorc → Output first: the size and rate are the recording file’s.";
     pub const FOLDER_PICKER: &str = "Only \"default\" is accepted: choose another recordings folder in Videorc → Output → Choose….";
+    /// The Output row's own words, as the renderer's agent refuses
+    /// (`separateSourceRecordingsIneligibilityCopy('unsupported-platform')`).
     pub const SEPARATE_SOURCES_UNSUPPORTED: &str =
-        "Separate source recordings are only available on macOS right now.";
+        crate::studio::output_quality::SEPARATE_SOURCE_UNSUPPORTED;
 
     pub fn not_curated(name: &str) -> String {
         format!(
@@ -111,7 +113,8 @@ pub fn curated_settings_json(
         .as_deref()
         .filter(|t| THEMES.contains(t))
         .unwrap_or("system");
-    let separate_supported = current_platform() == "darwin";
+    let separate_supported =
+        crate::studio::output_quality::separate_source_supported(current_platform());
     let separate_enabled = snapshot
         .settings
         .capture_doc
@@ -286,7 +289,7 @@ impl<B: StudioBackend> Studio<B> {
                     "separateSourceRecordings must be true or false.",
                 );
             };
-            if on && os != "darwin" {
+            if on && !crate::studio::output_quality::separate_source_supported(os) {
                 return AgentIntentOutcome::refused(copy::SEPARATE_SOURCES_UNSUPPORTED);
             }
             if session_active {
