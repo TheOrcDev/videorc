@@ -21,6 +21,8 @@ pub struct Snapshot {
     pub surface_live: bool,
     /// The layer is attached and the presenter thread is running.
     pub native_presenting: bool,
+    /// Whether the shown frame's capture sources are live, when reported.
+    pub source_live: Option<bool>,
     /// The compositor's `framesRendered` advanced since the previous tick.
     pub frames_advancing: bool,
     /// The presenter's presented frame id advanced since the previous tick.
@@ -141,6 +143,7 @@ pub enum Assessment {
 pub fn contract_met(snapshot: &Snapshot) -> bool {
     snapshot.surface_live
         && snapshot.native_presenting
+        && snapshot.source_live != Some(false)
         && snapshot.frames_advancing
         && snapshot.metal_target_present
         && snapshot.renderer_scene_revision.is_some()
@@ -153,6 +156,9 @@ pub fn contract_met(snapshot: &Snapshot) -> bool {
 pub fn blocked_reason(snapshot: &Snapshot) -> String {
     if !snapshot.surface_live {
         return "Preview surface is starting.".to_string();
+    }
+    if snapshot.source_live == Some(false) {
+        return "Waiting for the Preview's capture sources.".to_string();
     }
     let Some(renderer) = snapshot.renderer_scene_revision else {
         return "Waiting for the app to commit its scene.".to_string();
@@ -198,6 +204,7 @@ fn preferred_action(snapshot: &Snapshot) -> HealingAction {
         return HealingAction::ResyncScene;
     }
     if snapshot.surface_live
+        && snapshot.source_live != Some(false)
         && snapshot.metal_target_present
         && snapshot.frames_advancing
         && (!snapshot.native_presenting || !snapshot.presentation_advancing)
@@ -313,6 +320,7 @@ pub enum Presenting {
 fn is_soft_stall(snapshot: &Snapshot) -> bool {
     snapshot.surface_live
         && snapshot.native_presenting
+        && snapshot.source_live != Some(false)
         && snapshot.metal_target_present
         && snapshot.renderer_scene_revision.is_some()
         && snapshot.compositor_scene_revision == snapshot.renderer_scene_revision
@@ -377,6 +385,7 @@ mod tests {
             elapsed_ms: 0,
             surface_live: true,
             native_presenting: true,
+            source_live: None,
             frames_advancing: true,
             presentation_advancing: true,
             renderer_scene_revision: Some(42),
@@ -384,6 +393,23 @@ mod tests {
             compositor_frame_scene_revision: Some(42),
             metal_target_present: true,
         }
+    }
+
+    #[test]
+    fn advancing_placeholder_frames_do_not_prove_live_sources() {
+        let missing = Snapshot {
+            source_live: Some(false),
+            ..snapshot()
+        };
+        assert!(!contract_met(&missing));
+        assert_eq!(
+            blocked_reason(&missing),
+            "Waiting for the Preview's capture sources."
+        );
+        assert!(!is_soft_stall(&Snapshot {
+            frames_advancing: false,
+            ..missing
+        }));
     }
 
     fn first(snapshot: &Snapshot, ledger: &Ledger) -> (Assessment, Ledger) {

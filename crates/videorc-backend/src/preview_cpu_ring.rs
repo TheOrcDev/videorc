@@ -576,7 +576,12 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        slot.publish_with_scene(frame.sequence, captured_at_micros, frame.scene_revision);
+        slot.publish_with_evidence(
+            frame.sequence,
+            captured_at_micros,
+            frame.scene_revision,
+            Some(frame.source_live),
+        );
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
         counters
@@ -1463,6 +1468,7 @@ mod tests {
             height: 4,
             bgra,
             scene_revision: Some(77),
+            source_live: false,
             captured_at: Instant::now(),
         });
         let ring = wait_ring(641);
@@ -1481,6 +1487,7 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.source_sequence, 40);
             assert_eq!(leased.scene_revision, Some(77));
+            assert_eq!(leased.source_live, Some(false));
             assert_eq!(&leased.pixels()[..4], &[200, 100, 0, 255]);
         }
 
@@ -1494,9 +1501,18 @@ mod tests {
             Instant::now(),
             vec![16; i420_len(width, height)],
         );
+        let idle_before = service.status().frames_idle;
         service.notify_frame();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(service.status().ring.map(|ring| ring.width), Some(641));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = service.status();
+            assert_eq!(status.ring.map(|ring| ring.width), Some(641));
+            if status.frames_idle > idle_before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "writer did not handle the wake");
+            std::thread::yield_now();
+        }
 
         // The session ends: once the read-back is stale the compositor's
         // newest frame is written again.

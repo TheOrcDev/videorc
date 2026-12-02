@@ -4845,7 +4845,9 @@ mod runtime {
         texture_pool: &WindowsD3d11TexturePoolOwner,
         media_runtime: &mut WindowsD3d11MediaRuntimeState,
     ) {
-        use crate::windows_d3d11_cpu_readback::{WindowsD3d11CpuReadback, bgra_size};
+        use crate::windows_d3d11_cpu_readback::{
+            FrameMetadata, WindowsD3d11CpuReadback, bgra_size,
+        };
         let readback = crate::preview_cpu_readback::readback();
         if !readback.wanted() {
             media_runtime.cpu_readback = None;
@@ -4885,11 +4887,15 @@ mod runtime {
                     .step(
                         device.immediate_context(),
                         texture,
-                        metadata.width,
-                        metadata.height,
-                        metadata.sequence,
-                        frame.scene_revision,
-                        frame.offered_at,
+                        FrameMetadata {
+                            width: metadata.width,
+                            height: metadata.height,
+                            sequence: metadata.sequence,
+                            scene_revision: frame.scene_revision,
+                            source_live: frame.source_live,
+                            captured_at: frame.offered_at,
+                        },
+                        Instant::now(),
                     )
                     .map_err(|error| failed("Map", error))
             });

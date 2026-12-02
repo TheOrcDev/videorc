@@ -21,15 +21,19 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
 use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame};
 
-/// What a copy in a staging texture is of.
+pub(crate) struct FrameMetadata {
+    pub(crate) sequence: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scene_revision: Option<u64>,
+    pub(crate) source_live: bool,
+    pub(crate) captured_at: Instant,
+}
+
 struct Pending {
     /// Rises with each copy: which of the two is newer.
     copy: u64,
-    sequence: u64,
-    width: u32,
-    height: u32,
-    scene_revision: Option<u64>,
-    captured_at: Instant,
+    frame: FrameMetadata,
 }
 
 /// The two staging textures for one Preview size.
@@ -113,16 +117,12 @@ impl WindowsD3d11CpuReadback {
     /// stale and dropped), and copies this frame into a free texture when
     /// one is due. Returns the mapped frame (`id` 0: the hand-off assigns
     /// it).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
         context: &ID3D11DeviceContext,
         texture: &ID3D11Texture2D,
-        width: u32,
-        height: u32,
-        sequence: u64,
-        scene_revision: Option<u64>,
-        captured_at: Instant,
+        mut frame: FrameMetadata,
+        now: Instant,
     ) -> windows::core::Result<Option<ReadbackFrame>> {
         let mut mapped = None;
         for slot in map_order(self.copy_numbers()) {
@@ -143,7 +143,7 @@ impl WindowsD3d11CpuReadback {
         }
         let due = self
             .last_copy
-            .is_none_or(|at| at.elapsed() >= READBACK_INTERVAL);
+            .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
         let slot = free_slot(self.copy_numbers(), self.next);
         if let (true, Some(slot)) = (due, slot) {
             // SAFETY: same-device textures of one size and format (`fits`),
@@ -156,15 +156,13 @@ impl WindowsD3d11CpuReadback {
                 context.Flush();
             }
             self.copies += 1;
+            frame.width = frame.width.min(self.width);
+            frame.height = frame.height.min(self.height);
             self.pending[slot] = Some(Pending {
                 copy: self.copies,
-                sequence,
-                width: width.min(self.width),
-                height: height.min(self.height),
-                scene_revision,
-                captured_at,
+                frame,
             });
-            self.last_copy = Some(Instant::now());
+            self.last_copy = Some(now);
             self.next = 1 - slot;
         }
         Ok(mapped)
@@ -206,11 +204,12 @@ impl WindowsD3d11CpuReadback {
             unsafe { context.Unmap(&self.staging[slot], 0) };
             return Ok(None);
         };
-        let row = pending.width as usize * 4;
+        let frame = pending.frame;
+        let row = frame.width as usize * 4;
         let pitch = mapped.RowPitch as usize;
-        let mut bgra = Vec::with_capacity(row * pending.height as usize);
+        let mut bgra = Vec::with_capacity(row * frame.height as usize);
         if !mapped.pData.is_null() && pitch >= row {
-            for y in 0..pending.height as usize {
+            for y in 0..frame.height as usize {
                 // SAFETY: the mapping holds `height` rows of `RowPitch`
                 // bytes, each at least `row` long (checked above).
                 let source = unsafe {
@@ -221,17 +220,18 @@ impl WindowsD3d11CpuReadback {
         }
         // SAFETY: mapped just above.
         unsafe { context.Unmap(&self.staging[slot], 0) };
-        if bgra.len() != row * pending.height as usize {
+        if bgra.len() != row * frame.height as usize {
             return Ok(None);
         }
         Ok(Some(ReadbackFrame {
             id: 0,
-            sequence: pending.sequence,
-            width: pending.width,
-            height: pending.height,
+            sequence: frame.sequence,
+            width: frame.width,
+            height: frame.height,
             bgra,
-            scene_revision: pending.scene_revision,
-            captured_at: pending.captured_at,
+            scene_revision: frame.scene_revision,
+            source_live: frame.source_live,
+            captured_at: frame.captured_at,
         }))
     }
 }
@@ -325,7 +325,19 @@ mod tests {
         assert!(!readback.fits(64, 37));
         let now = Instant::now();
         let first = readback
-            .step(&context, &red, 64, 36, 1, Some(9), now)
+            .step(
+                &context,
+                &red,
+                FrameMetadata {
+                    width: 64,
+                    height: 36,
+                    sequence: 1,
+                    scene_revision: Some(9),
+                    source_live: true,
+                    captured_at: now,
+                },
+                now,
+            )
             .unwrap();
         assert!(first.is_none(), "nothing copied before the first step");
 
@@ -333,17 +345,30 @@ mod tests {
         // until one lands (each step is non-blocking). Newest first: when a
         // green copy made meanwhile finishes before the red one is read, the
         // green one comes back and the red one is dropped.
+        let green = filled(&device, &context, (64, 36), [0.0, 1.0, 0.0, 1.0]);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let frame = loop {
-            std::thread::sleep(READBACK_INTERVAL);
-            let green = filled(&device, &context, (64, 36), [0.0, 1.0, 0.0, 1.0]);
+            let at = Instant::now();
             if let Some(frame) = readback
-                .step(&context, &green, 64, 36, 2, None, Instant::now())
+                .step(
+                    &context,
+                    &green,
+                    FrameMetadata {
+                        width: 64,
+                        height: 36,
+                        sequence: 2,
+                        scene_revision: None,
+                        source_live: false,
+                        captured_at: at,
+                    },
+                    at,
+                )
                 .unwrap()
             {
                 break frame;
             }
-            assert!(Instant::now() < deadline, "no frame within 5 s");
+            assert!(at < deadline, "no frame within 5 s");
+            std::thread::yield_now();
         };
         // Each copy comes back with its own pixels and scene.
         let (pixel, scene_revision) = match frame.sequence {
@@ -352,6 +377,7 @@ mod tests {
             other => panic!("no copy has sequence {other}"),
         };
         assert_eq!(frame.scene_revision, scene_revision);
+        assert_eq!(frame.source_live, frame.sequence == 1);
         assert_eq!((frame.width, frame.height), (64, 36));
         assert_eq!(frame.bgra.len(), 64 * 36 * 4);
         assert_eq!(&frame.bgra[..4], &pixel);
@@ -364,20 +390,25 @@ mod tests {
         let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
         let mut readback = WindowsD3d11CpuReadback::create(&device, &texture).unwrap();
         let now = Instant::now();
-        readback
-            .step(&context, &texture, 16, 16, 1, None, now)
-            .unwrap();
-        // A second frame at once is not copied: the slot it would use
-        // stays empty, and anything mapped is the first frame.
+        let frame = |sequence| FrameMetadata {
+            width: 16,
+            height: 16,
+            sequence,
+            scene_revision: None,
+            source_live: true,
+            captured_at: now,
+        };
+        readback.step(&context, &texture, frame(1), now).unwrap();
+        let before_due = now + READBACK_INTERVAL - std::time::Duration::from_millis(1);
         let second = readback
-            .step(&context, &texture, 16, 16, 2, None, now)
+            .step(&context, &texture, frame(2), before_due)
             .unwrap();
-        assert!(
-            readback.pending[readback.next].is_none(),
-            "frame 2 was not copied"
-        );
+        assert_eq!(readback.copies, 1, "frame 2 was not copied");
         if let Some(frame) = second {
             assert_eq!(frame.sequence, 1);
         }
+        let due = now + READBACK_INTERVAL;
+        readback.step(&context, &texture, frame(3), due).unwrap();
+        assert_eq!(readback.copies, 2, "the next copy is due");
     }
 }

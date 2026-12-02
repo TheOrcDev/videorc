@@ -47,6 +47,7 @@ pub(crate) struct ReadbackFrame {
     /// Tight BGRA rows, `width * 4` bytes each.
     pub(crate) bgra: Vec<u8>,
     pub(crate) scene_revision: Option<u64>,
+    pub(crate) source_live: bool,
     pub(crate) captured_at: Instant,
 }
 
@@ -207,6 +208,7 @@ mod tests {
             height,
             bgra,
             scene_revision: Some(3),
+            source_live: true,
             captured_at: Instant::now(),
         }
     }

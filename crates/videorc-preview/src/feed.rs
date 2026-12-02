@@ -398,8 +398,10 @@ pub struct Telemetry {
     /// S4.1d: the CPU ring is mapped and read.
     pub cpu_ring_open: bool,
     pub cpu_ring_generation: u64,
-    /// S4.1d: the compositor sequence of the frame presented last.
+    /// The producer's sequence of the frame presented last.
     pub cpu_last_source_sequence: Option<u64>,
+    /// Source evidence for the last shown D3D11 read-back frame.
+    pub cpu_source_live: Option<bool>,
     /// S4.1d: the last frame's upload to the UI's bind, ms.
     pub cpu_upload_to_bind_ms: f64,
     /// S4.2c: what shows the CPU frames now (the presenter's surface, or
@@ -413,7 +415,7 @@ pub struct Telemetry {
     pub cpu_fallback_reason: Option<String>,
     /// The compositor's `framesRendered` on the latest `preview.frameReady`.
     pub frames_rendered: u64,
-    /// The last frame id the presenter committed to the layer.
+    /// The native frame ID or the CPU presenter's monotonic report ID.
     pub presented_frame_id: u64,
     /// Frames presented since the feed started.
     pub presented: u64,
@@ -709,9 +711,9 @@ impl Telemetry {
             frames_rendered: self
                 .frames_rendered
                 .saturating_sub(measurement.frames_rendered_before),
-            compositor_frame_lag: self.frames_rendered.saturating_sub(self.presented_frame_id),
+            compositor_frame_lag: self.compositor_frame_lag().unwrap_or_default(),
             presented_frame_id: self.presented_frame_id,
-            source_pixels_present: self.presented > 0,
+            source_pixels_present: self.source_pixels_present(),
             frame_width: self.frame_width,
             frame_height: self.frame_height,
         }
@@ -742,6 +744,45 @@ impl Telemetry {
         Series::of(&self.intervals_ms())
     }
 
+    pub(crate) fn note_cpu_frame(
+        &mut self,
+        source_sequence: u64,
+        scene_revision: Option<u64>,
+        source_live: Option<bool>,
+        new_frame: bool,
+    ) {
+        self.presented += 1;
+        if new_frame {
+            // Producer sequences can restart across rings or on hand-off.
+            // The backend orders reports by this presenter-owned ID.
+            self.presented_frame_id = self.presented_frame_id.saturating_add(1);
+        }
+        self.cpu_last_source_sequence = Some(source_sequence);
+        self.cpu_source_live = source_live;
+        self.presented_scene_revision = scene_revision;
+    }
+
+    fn compositor_frame_lag(&self) -> Option<u64> {
+        if self.cpu_route {
+            // A D3D11 sequence and the idle compositor's count are unrelated.
+            if self.cpu_source_live.is_some() {
+                return None;
+            }
+            return self
+                .cpu_last_source_sequence
+                .map(|sequence| self.frames_rendered.saturating_sub(sequence));
+        }
+        Some(self.frames_rendered.saturating_sub(self.presented_frame_id))
+    }
+
+    fn source_pixels_present(&self) -> bool {
+        if self.cpu_route {
+            self.cpu_last_source_sequence.is_some() && self.cpu_source_live != Some(false)
+        } else {
+            self.presented > 0
+        }
+    }
+
     /// `preview.surface.present`'s params from the telemetry.
     pub fn present_params(&self) -> PreviewSurfacePresentParams {
         let interval = self.commit_interval();
@@ -770,9 +811,7 @@ impl Telemetry {
             transport: Some(transport),
             backing: Some(backing),
             presented_frame_id: (self.presented_frame_id > 0).then_some(self.presented_frame_id),
-            compositor_frame_lag: Some(
-                self.frames_rendered.saturating_sub(self.presented_frame_id),
-            ),
+            compositor_frame_lag: self.compositor_frame_lag(),
             dropped_frames: self.dropped,
             // S3.1b: source to present (the frame's age at the lease, plus
             // the lease to the commit), as main's pump reports it.
@@ -798,7 +837,7 @@ impl Telemetry {
             ),
             message,
             frame_polling_suppressed: false,
-            source_pixels_present: self.presented > 0,
+            source_pixels_present: self.source_pixels_present(),
         }
     }
 }
@@ -2732,6 +2771,42 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    #[test]
+    fn cpu_reports_advance_across_producer_handoffs_and_keep_exact_source_evidence() {
+        let mut t = Telemetry {
+            cpu_route: true,
+            frames_rendered: 2003,
+            ..Telemetry::default()
+        };
+        t.note_cpu_frame(2000, Some(41), None, true);
+        let idle = t.present_params();
+        assert_eq!(idle.compositor_frame_lag, Some(3));
+        assert!(idle.source_pixels_present);
+
+        t.note_cpu_frame(2, None, Some(false), true);
+        let session = t.present_params();
+        assert!(session.presented_frame_id > idle.presented_frame_id);
+        assert!(session.compositor_frame_lag.is_none());
+        assert!(!session.source_pixels_present);
+        assert_eq!(t.presented_scene_revision, None);
+
+        // A kick re-presents the same lease without producing another frame.
+        t.note_cpu_frame(2, None, Some(false), false);
+        assert_eq!(
+            t.present_params().presented_frame_id,
+            session.presented_frame_id
+        );
+        t.note_cpu_frame(2, Some(42), None, true);
+        let resumed = t.present_params();
+        assert!(resumed.presented_frame_id > session.presented_frame_id);
+        assert!(resumed.source_pixels_present);
+        assert_eq!(t.presented_scene_revision, Some(42));
+
+        let wire = serde_json::to_value(&resumed).unwrap();
+        let reported: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
+        assert_eq!(reported.presented_frame_id, resumed.presented_frame_id);
     }
 
     #[test]

@@ -1300,7 +1300,6 @@ async fn watchdog(
     };
     let mut was_connected = false;
     let mut last_frames_rendered: Option<u64> = None;
-    let mut last_ring_sequence: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
     // The host hid the video at the last tick.
     let mut was_hidden = false;
@@ -1336,7 +1335,6 @@ async fn watchdog(
         if !t.connected {
             was_connected = false;
             last_frames_rendered = None;
-            last_ring_sequence = None;
             last_presented = None;
             let reason = t
                 .last_error
@@ -1351,7 +1349,6 @@ async fn watchdog(
             // starts the contract again.
             was_connected = false;
             last_frames_rendered = None;
-            last_ring_sequence = None;
             last_presented = None;
             let reason = if t.suspended {
                 SUSPENDED_REASON
@@ -1372,7 +1369,6 @@ async fn watchdog(
             // so a Preview that was presenting is still presenting when it
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
             last_frames_rendered = None;
-            last_ring_sequence = None;
             last_presented = None;
             was_hidden = true;
             continue;
@@ -1387,41 +1383,38 @@ async fn watchdog(
             was_connected = true;
             seen_rearm = rearmed;
             last_frames_rendered = None;
-            last_ring_sequence = None;
             last_presented = None;
             mode = Mode::FirstFrame {
                 started_at: Instant::now(),
                 ledger: Ledger::default(),
             };
         }
-        let ring_sequence = t
-            .cpu_ring_open
-            .then_some(t.cpu_last_source_sequence)
-            .flatten();
-        let frames_advancing = frames_advanced(
-            t.frames_rendered,
-            last_frames_rendered,
-            ring_sequence,
-            last_ring_sequence,
-        );
-        let ring_advancing = frames_advanced(0, None, ring_sequence, last_ring_sequence);
+        let presentation_advancing = t.presented_frame_id > 0
+            && last_presented.is_none_or(|last| t.presented_frame_id > last);
+        let ring_advancing = t.cpu_ring_open && presentation_advancing;
+        let source_live = if t.cpu_ring_open {
+            t.cpu_source_live
+        } else {
+            None
+        };
+        let readback = source_live.is_some();
+        let frames_advancing = ring_advancing
+            || (!readback
+                && t.frames_rendered > 0
+                && last_frames_rendered.is_none_or(|last| t.frames_rendered > last));
         let (compositor_scene_revision, compositor_frame_scene_revision) = program_scene_revisions(
             t.compositor_scene_revision,
             t.compositor_frame_scene_revision,
-            ring_advancing
-                .then_some(t.presented_scene_revision)
-                .flatten(),
+            readback || (ring_advancing && t.presented_scene_revision.is_some()),
+            t.presented_scene_revision,
         );
-        let presentation_advancing = t.presented_frame_id > 0
-            && (last_presented.is_none_or(|last| t.presented_frame_id > last)
-                || (ring_sequence.is_some() && last_presented != Some(t.presented_frame_id)));
         last_frames_rendered = Some(t.frames_rendered);
-        last_ring_sequence = ring_sequence;
         last_presented = Some(t.presented_frame_id);
         let snapshot = Snapshot {
             elapsed_ms: 0,
             surface_live: t.surface_live,
             native_presenting: t.presenter_attached,
+            source_live,
             frames_advancing,
             presentation_advancing,
             renderer_scene_revision: t.renderer_scene_revision,
@@ -1498,47 +1491,25 @@ async fn watchdog(
     }
 }
 
+/// A read-back frame carries its own scene evidence, including when its
+/// scene is unknown. The suspended compositor cannot vouch for that frame.
+fn program_scene_revisions(
+    compositor: Option<u64>,
+    compositor_frame: Option<u64>,
+    use_ring: bool,
+    ring_revision: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if use_ring {
+        (ring_revision, ring_revision)
+    } else {
+        (compositor, compositor_frame)
+    }
+}
+
 /// The host shows the video again after hiding it: the contract's clocks
 /// start fresh, so the hidden stretch counts as neither a first frame's wait
 /// nor a stall. The phase stays; if the frames really stopped, the ladder
 /// takes it from there.
-/// Whether the program's frames advanced since the last tick: the
-/// compositor's `preview.frameReady` count rose, or, on the CPU route, the
-/// ring showed another frame. A Windows D3D11 session suspends the CPU
-/// compositor (no `preview.frameReady` for the session) and its Preview
-/// reaches the ring read back from the GPU (plan 260 D17/R2) with
-/// sequences of its own, so for the ring any change counts.
-fn frames_advanced(
-    frames_rendered: u64,
-    last_rendered: Option<u64>,
-    ring_sequence: Option<u64>,
-    last_ring_sequence: Option<u64>,
-) -> bool {
-    let compositor = frames_rendered > 0 && last_rendered.is_none_or(|last| frames_rendered > last);
-    let ring = ring_sequence.is_some_and(|sequence| Some(sequence) != last_ring_sequence);
-    compositor || ring
-}
-
-/// The scene evidence the contracts read: on the CPU route, while the ring
-/// keeps showing frames, the scene its newest shown frame was drawn from
-/// (`ring_revision`), which is the frame on screen; otherwise the
-/// compositor's (`compositor.status`, `preview.frameReady`). The
-/// compositor's status is not the program on Windows around a D3D11 session
-/// (D17/R2): the session suspends the CPU compositor and its Preview reaches
-/// the ring read back from the GPU, and the replacement compositor started
-/// after it may report no committed scene while the read-back still shows
-/// the app's. The contracts still compare it with the app's revision.
-fn program_scene_revisions(
-    compositor: Option<u64>,
-    compositor_frame: Option<u64>,
-    ring_revision: Option<u64>,
-) -> (Option<u64>, Option<u64>) {
-    match ring_revision {
-        Some(revision) => (Some(revision), Some(revision)),
-        None => (compositor, compositor_frame),
-    }
-}
-
 fn resume_after_hidden(mode: &mut Mode) {
     match mode {
         Mode::FirstFrame { started_at, ledger } => {
@@ -1647,39 +1618,19 @@ mod tests {
         ));
     }
 
-    /// Plan 260 D17/R2: during a Windows D3D11 session no
-    /// `preview.frameReady` arrives, but the ring keeps showing frames (with
-    /// the session's own, lower sequences): that is advancing, not a stall.
     #[test]
-    fn ring_frames_advance_the_program_when_the_compositor_is_quiet() {
-        // The compositor's count rising is advancing, as before.
-        assert!(frames_advanced(11, Some(10), None, None));
-        assert!(!frames_advanced(10, Some(10), None, None));
-        assert!(!frames_advanced(0, None, None, None));
-        // The compositor is quiet and the ring shows a new frame: advancing,
-        // even when its sequence is below the last one (a new source).
-        assert!(frames_advanced(10, Some(10), Some(41), Some(40)));
-        assert!(frames_advanced(4800, Some(4800), Some(3), Some(4799)));
-        assert!(frames_advanced(10, Some(10), Some(3), None));
-        // Neither moved: a stall.
-        assert!(!frames_advanced(10, Some(10), Some(41), Some(41)));
-    }
-
-    /// While only the ring shows frames, the scene its frame was drawn from
-    /// is the program's; otherwise the compositor's own evidence stands.
-    #[test]
-    fn the_rings_frame_names_the_scene_while_the_compositor_is_quiet() {
+    fn the_rings_current_frame_owns_its_scene_evidence() {
         assert_eq!(
-            program_scene_revisions(None, None, Some(7)),
+            program_scene_revisions(Some(5), Some(4), true, Some(7)),
             (Some(7), Some(7))
         );
         assert_eq!(
-            program_scene_revisions(Some(5), Some(4), Some(7)),
-            (Some(7), Some(7)),
-            "the suspended compositor's last scene is not the program"
+            program_scene_revisions(Some(7), Some(7), true, None),
+            (None, None),
+            "an untagged frame cannot inherit the last reported scene"
         );
         assert_eq!(
-            program_scene_revisions(Some(5), Some(4), None),
+            program_scene_revisions(Some(5), Some(4), false, None),
             (Some(5), Some(4))
         );
     }

@@ -880,13 +880,18 @@ fn main() -> Result<()> {
                 // so the scene's captures start at launch beside it, on
                 // every platform. Windows: when the element didn't start,
                 // nothing commits the scene either; the follower does both.
-                // Either way the captures wait while first-run setup shows
-                // (Electron's `refreshPreview` skips them then).
+                // Either way captures wait until first-run setup has decided
+                // whether to show and the workspace is available.
                 {
-                    let (setup_tx, setup_rx) =
-                        tokio::sync::watch::channel(first_run.read(cx).is_open());
+                    let (first_run_tx, first_run_rx) =
+                        tokio::sync::watch::channel(first_run.read(cx).shell_surface());
                     cx.observe(&first_run, move |first_run, cx| {
-                        setup_tx.send_replace(first_run.read(cx).is_open());
+                        first_run_tx.send_if_modified(|surface| {
+                            let next = first_run.read(cx).shell_surface();
+                            let changed = *surface != next;
+                            *surface = next;
+                            changed
+                        });
                     })
                     .detach();
                     #[cfg(not(target_os = "windows"))]
@@ -894,7 +899,7 @@ fn main() -> Result<()> {
                         preview::start_scene_captures_at_launch(
                             &studio,
                             &preview_runtime,
-                            setup_rx,
+                            first_run_rx,
                         );
                     }
                     #[cfg(target_os = "windows")]
@@ -906,14 +911,14 @@ fn main() -> Result<()> {
                                 &studio,
                                 &preview_runtime,
                                 preview_logger.clone(),
-                                setup_rx,
+                                first_run_rx,
                             );
                         }
                         Some(preview::SceneCommitter::Element) => {
                             preview::start_scene_captures_at_launch(
                                 &studio,
                                 &preview_runtime,
-                                setup_rx,
+                                first_run_rx,
                             );
                         }
                         None => {}

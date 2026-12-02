@@ -41,6 +41,8 @@ use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
 use videorc_preview::words::{self, PreviewWords};
 
+use crate::screens::first_run::ShellSurface;
+
 #[cfg(not(target_os = "macos"))]
 use gpui::canvas;
 #[cfg(target_os = "macos")]
@@ -230,39 +232,36 @@ pub fn scene_committer(life: PreviewLife) -> Option<SceneCommitter> {
 
 /// Windows, when the preview element didn't start ([`scene_committer`]):
 /// the Studio's scene is committed and its captures started with no
-/// preview element; `setup_open` holds the captures back while first-run
-/// setup shows.
+/// preview element; the captures wait for the first-run workspace.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn follow_scene_without_preview(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
     logger: Logger,
-    setup_open: watch::Receiver<bool>,
+    surface: watch::Receiver<ShellSurface>,
 ) {
-    scene_follower::follow(studio, runtime, logger, setup_open);
+    scene_follower::follow(studio, runtime, logger, surface);
+}
+
+/// The camera and screen may start after hydration and the setup decision.
+fn launch_captures_ready(has_scene: bool, devices_known: bool, surface: ShellSurface) -> bool {
+    has_scene && devices_known && surface == ShellSurface::Workspace
 }
 
 /// Electron's `refreshPreview` at launch where the preview element commits
 /// the scene (every platform): the element's feed only commits it
 /// (`scene.load_from_capture_config` starts no capture), so the scene's
 /// camera and screen start here, once, as soon as the Studio has a scene,
-/// `devices.list` has answered, and first-run setup (`setup_open`) is closed. Without it the camera never
-/// opened at launch: the Clips ring refused (`replay-sources-not-ready`), a
+/// `devices.list` has answered, and the workspace is ready. Without it the
+/// camera never opened at launch: the Clips ring refused (`replay-sources-not-ready`), a
 /// camera scene's Record was refused for a camera with no frames, and its
 /// Preview waited for one, until a Camera pick. B1 gave Windows its element,
 /// so Windows' follower, which starts them where no element does, no longer
 /// runs there either.
-/// Whether the launch start may run. The camera starts only when the device
-/// list names it available, so a start before `devices.list` answered would
-/// skip it and the Preview would wait for a Camera pick.
-fn launch_captures_ready(has_scene: bool, devices_known: bool, setup_open: bool) -> bool {
-    has_scene && devices_known && !setup_open
-}
-
 pub fn start_scene_captures_at_launch(
     studio: &std::sync::Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
     runtime: &tokio::runtime::Handle,
-    mut setup_open: watch::Receiver<bool>,
+    mut surface: watch::Receiver<ShellSurface>,
 ) {
     use videorc_app_core::studio::preview_scene::preview_scene_request;
 
@@ -275,7 +274,7 @@ pub fn start_scene_captures_at_launch(
                 launch_captures_ready(
                     preview_scene_request(&snapshot, false).is_some(),
                     snapshot.sources.devices_known,
-                    *setup_open.borrow_and_update(),
+                    *surface.borrow_and_update(),
                 )
             };
             if ready {
@@ -288,7 +287,7 @@ pub fn start_scene_captures_at_launch(
                         return;
                     }
                 }
-                changed = setup_open.changed() => {
+                changed = surface.changed() => {
                     if changed.is_err() {
                         // The window is gone: nothing to start for.
                         return;
@@ -1909,10 +1908,15 @@ mod scene_committer_tests {
     fn the_launch_start_waits_for_the_scene_the_device_list_and_setup() {
         // CodeRabbit on #2734: a scene before `devices.list` answered started
         // the screen and skipped the camera for good.
-        assert!(!super::launch_captures_ready(true, false, false));
-        assert!(!super::launch_captures_ready(false, true, false));
-        assert!(!super::launch_captures_ready(true, true, true));
-        assert!(super::launch_captures_ready(true, true, false));
+        use super::launch_captures_ready;
+        use crate::screens::first_run::ShellSurface::{Placeholder, Setup, Workspace};
+
+        assert!(!launch_captures_ready(true, false, Workspace));
+        assert!(!launch_captures_ready(false, true, Workspace));
+        // Tokio can receive the hydrated scene before GPUI decides about setup.
+        assert!(!launch_captures_ready(true, true, Placeholder));
+        assert!(!launch_captures_ready(true, true, Setup));
+        assert!(launch_captures_ready(true, true, Workspace));
     }
 
     #[test]
