@@ -1712,25 +1712,69 @@ impl DestinationsPanel {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn submit_outcome_ignores_stale_tokens_and_maps_results() {
-        assert_eq!(submit_outcome(None, 1, Ok(Ok(()))), SubmitOutcome::Stale);
-        assert_eq!(submit_outcome(Some(2), 1, Ok(Ok(()))), SubmitOutcome::Stale);
-        assert_eq!(submit_outcome(Some(2), 2, Ok(Ok(()))), SubmitOutcome::Saved);
+    fn saved_event(revision: u64, published: bool) -> Event {
+        serde_json::from_value(json!({
+            "id": "ev-1",
+            "revision": revision,
+            "provider": "youtube",
+            "lifecycle": if published { "scheduled" } else { "draft" },
+            "providerEventId": if published { json!("yt-1") } else { json!(null) },
+            "requested": {
+                "title": "Launch",
+                "localStart": "2035-01-01T12:00",
+                "timeZone": "UTC"
+            }
+        }))
+        .unwrap()
+    }
 
+    #[test]
+    fn a_finished_submit_answers_only_the_editor_waiting_on_it() {
+        let retryable = ScheduleSubmitFailure {
+            message: "Couldn't save.".into(),
+            conflict: false,
+            latest: Some(Box::new(saved_event(3, true))),
+        };
+        // The same event closed and opened again, and submitted again while
+        // the first save finished: the old success, old failure, and old lost
+        // job all leave the newer editor alone (#2669, 5c5538f53).
+        assert_eq!(submit_outcome(Some(8), 7, Ok(Ok(()))), SubmitOutcome::Stale);
+        assert_eq!(
+            submit_outcome(Some(8), 7, Ok(Err(retryable.clone()))),
+            SubmitOutcome::Stale
+        );
+        assert_eq!(submit_outcome(Some(8), 7, Err(())), SubmitOutcome::Stale);
+
+        // Dismissed, or opened again without a submit yet.
+        assert_eq!(submit_outcome(None, 7, Ok(Ok(()))), SubmitOutcome::Stale);
+        assert_eq!(
+            submit_outcome(None, 7, Ok(Err(retryable.clone()))),
+            SubmitOutcome::Stale
+        );
+        assert_eq!(submit_outcome(None, 7, Err(())), SubmitOutcome::Stale);
+
+        // Matching token: success, retryable failure carrying latest event,
+        // conflict failure, and lost runtime job.
+        assert_eq!(submit_outcome(Some(7), 7, Ok(Ok(()))), SubmitOutcome::Saved);
+        assert_eq!(
+            submit_outcome(Some(7), 7, Ok(Err(retryable.clone()))),
+            SubmitOutcome::Failed(retryable)
+        );
         let conflict = ScheduleSubmitFailure {
             message: "Conflict".into(),
             conflict: true,
             latest: None,
         };
         assert_eq!(
-            submit_outcome(Some(3), 3, Ok(Err(conflict.clone()))),
+            submit_outcome(Some(9), 9, Ok(Err(conflict.clone()))),
             SubmitOutcome::Failed(conflict)
         );
         assert_eq!(
-            submit_outcome(Some(4), 4, Err(())),
+            submit_outcome(Some(7), 7, Err(())),
             SubmitOutcome::Failed(ScheduleSubmitFailure {
                 message: copy::RECONNECTING.to_string(),
                 conflict: false,

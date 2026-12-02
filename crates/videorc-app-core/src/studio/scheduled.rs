@@ -559,7 +559,7 @@ impl<B: StudioBackend> Studio<B> {
                     "Event changed. Reload before editing.",
                 ));
             }
-            if publish && saved.provider_event_id.is_none() {
+            if publish && !published && saved.provider_event_id.is_none() {
                 operation_id = uuid::Uuid::new_v4().to_string();
                 active_expected_revision = save_revision;
                 self.scheduled_mutate(
