@@ -120,7 +120,7 @@ pub fn clamp_text(text: &str) -> String {
 
 /// Text and font scale from `notes-window.json`.
 pub fn load(prefs: &WindowPrefsFile) -> Result<(String, FontScale), String> {
-    let map = prefs.load();
+    let map = prefs.try_load()?;
     let text = clamp_text(map.get("text").and_then(Value::as_str).unwrap_or(""));
     let scale = map
         .get("fontScale")
@@ -167,5 +167,24 @@ mod tests {
         let over: String = std::iter::repeat_n('a', copy::MAX_TEXT_LENGTH + 10).collect();
         assert_eq!(clamp_text(&over).chars().count(), copy::MAX_TEXT_LENGTH);
         assert_eq!(clamp_text("short"), "short");
+    }
+
+    #[test]
+    fn load_and_save_round_trip_and_surface_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = WindowPrefsFile::new(dir.path(), "notes-window.json", true);
+        assert_eq!(load(&prefs).unwrap(), (String::new(), FontScale::Md));
+
+        save(&prefs, "Intro talking points", FontScale::Lg).unwrap();
+        assert_eq!(
+            load(&prefs).unwrap(),
+            ("Intro talking points".to_string(), FontScale::Lg)
+        );
+
+        std::fs::write(prefs.path(), "{not valid json").unwrap();
+        assert!(load(&prefs).is_err());
+
+        std::fs::write(prefs.path(), "[]").unwrap();
+        assert!(load(&prefs).is_err());
     }
 }

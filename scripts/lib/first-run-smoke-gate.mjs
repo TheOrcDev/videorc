@@ -52,6 +52,7 @@ export function firstRunPerformanceCheckSettled({ check, recording, completed = 
 }
 
 const STEPS = ['permissions', 'goal', 'look', 'sound', 'destinations']
+const LINUX_STEPS = ['goal', 'look', 'sound', 'destinations']
 const STILL_REASONS = ['no-gpu', 'software-gpu', 'hardware-acceleration-off']
 
 // Plan 208 D3: light turns the Polished chrome around, a CSS invert over the
@@ -65,6 +66,8 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
     if (!condition) failures.push(message)
   }
   const o = observation
+  const isLinux = o.platform === 'linux'
+  const expectedSteps = isLinux ? LINUX_STEPS : STEPS
   // A failure Videorc can't explain is never part of setup: its notice is
   // "Videorc hit a problem" (plan 174 S2.4), a notification since plan 250.
   // `toasts` holds every toast and every notification the smoke saw. Every
@@ -95,12 +98,19 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
   }
   switch (step) {
     case 'fresh':
-      setup('first-run')
-      check(
-        validRecord(['in-progress']) && o.record.step === 'permissions',
-        'fresh install did not write in-progress at permissions'
-      )
-      check(o.workspaceBeforeSetup === false, 'workspace appeared before fresh setup')
+      if (isLinux) {
+        // P1454: first-run setup never auto-shows on Linux; a fresh install
+        // opens directly in the workspace.
+        workspace()
+        check(o.setupEver === false, 'fresh Linux install auto-opened setup')
+      } else {
+        setup('first-run')
+        check(
+          validRecord(['in-progress']) && o.record.step === 'permissions',
+          'fresh install did not write in-progress at permissions'
+        )
+        check(o.workspaceBeforeSetup === false, 'workspace appeared before fresh setup')
+      }
       break
     case 'moving':
       check(o.backdrop === 'moving', `backdrop did not move (reason: ${o.reason ?? 'none'})`)
@@ -229,35 +239,57 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
       }
       break
     case 'replay-open':
-      setup('replay')
-      check(
-        o.recordRaw === o.beforeRecordRaw && typeof o.recordRaw === 'string',
-        'replay changed the record'
-      )
+      if (isLinux) {
+        check(o.setup === 'open' && o.mode === 'replay', 'expected open replay setup')
+        check(
+          o.cardStep === 'goal' && o.position === '1/4',
+          'Linux replay did not open at goal 1/4'
+        )
+        check(o.sidebar === false, 'workspace sidebar appeared during setup')
+        check(
+          o.primaryCount === 0 && o.goalOptions?.join(',') === 'record,stream,both',
+          'goal must have three choice rows and no primary'
+        )
+        check(
+          o.whatsNew === false && o.whatsNewOverSetup === false,
+          "What's New appeared over setup"
+        )
+        check(o.recordRaw === o.beforeRecordRaw, 'replay changed the record')
+      } else {
+        setup('replay')
+        check(
+          o.recordRaw === o.beforeRecordRaw && typeof o.recordRaw === 'string',
+          'replay changed the record'
+        )
+      }
       break
     case 'replay-return':
       workspace()
       check(o.settingsGeneral === true, 'replay did not return to Settings → General')
       check(
-        o.recordRaw === o.beforeRecordRaw && typeof o.recordRaw === 'string',
+        o.recordRaw === o.beforeRecordRaw && (isLinux || typeof o.recordRaw === 'string'),
         'leaving replay changed the record'
       )
       check(
-        o.configRaw === o.beforeConfigRaw && typeof o.configRaw === 'string',
+        o.configRaw === o.beforeConfigRaw && (isLinux || typeof o.configRaw === 'string'),
         'leaving replay changed captureConfig'
       )
       check(
-        JSON.stringify(o.visitedSteps) === JSON.stringify(STEPS),
+        JSON.stringify(o.visitedSteps) === JSON.stringify(expectedSteps),
         'replay did not walk every step'
       )
       check(o.pressedPrimary === 'Done', 'replay did not finish with Done')
       break
     case 'goal':
       check(
-        o.setup === 'open' && o.cardStep === 'goal' && o.position === '2/5',
-        'permissions did not advance to goal at 2/5'
+        o.setup === 'open' && o.cardStep === 'goal' && o.position === (isLinux ? '1/4' : '2/5'),
+        isLinux
+          ? 'Linux setup did not open goal at 1/4'
+          : 'permissions did not advance to goal at 2/5'
       )
-      check(validRecord(['in-progress']) && o.record.step === 'goal', 'goal record was not saved')
+      if (!(isLinux && o.mode === 'replay')) {
+        check(validRecord(['in-progress']) && o.record.step === 'goal', 'goal record was not saved')
+      }
       check(
         o.primaryCount === 0 && o.goalOptions?.join(',') === 'record,stream,both',
         'goal must have three choice rows and no primary'
@@ -265,13 +297,17 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
       break
     case 'record-look':
       check(
-        o.setup === 'open' && o.cardStep === 'look' && o.position === '3/4',
+        o.setup === 'open' && o.cardStep === 'look' && o.position === (isLinux ? '2/3' : '3/4'),
         'Recordings did not drop destinations'
       )
-      check(
-        validRecord(['in-progress']) && o.record.step === 'look' && o.record.goal === 'record',
-        'Recordings goal/step was not saved'
-      )
+      if (isLinux && o.mode === 'replay') {
+        check(o.goal === 'record', 'Recordings goal was not selected')
+      } else {
+        check(
+          validRecord(['in-progress']) && o.record.step === 'look' && o.record.goal === 'record',
+          'Recordings goal/step was not saved'
+        )
+      }
       break
     case 'look': {
       check(o.setup === 'open' && o.cardStep === 'look', 'look is not open')
@@ -426,7 +462,10 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
       break
     }
     case 'destinations':
-      check(o.cardStep === 'destinations' && o.position === '5/5', 'streaming step is missing')
+      check(
+        o.cardStep === 'destinations' && o.position === (isLinux ? '4/4' : '5/5'),
+        'streaming step is missing'
+      )
       check(
         o.destinationRows?.map((row) => row.platform).join(',') === 'youtube,twitch,kick,x' &&
           o.destinationRows.every(
@@ -443,18 +482,22 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
       break
     case 'livestream':
       workspace()
-      check(
-        validRecord(['done']) && o.record.goal === 'stream',
-        'Open Destinations did not write done for Livestreams'
-      )
+      if (!(isLinux && o.replay === true)) {
+        check(
+          validRecord(['done']) && o.record.goal === 'stream',
+          'Open Destinations did not write done for Livestreams'
+        )
+      }
       check(o.livestreamSetup === true, 'Open Destinations did not land on Destinations → Setup')
       break
     case 'skip-look':
       workspace()
-      check(
-        validRecord(['skipped']) && o.record.step === 'look',
-        'Skip setup did not write skipped from look'
-      )
+      if (!(isLinux && o.replay === true)) {
+        check(
+          validRecord(['skipped']) && o.record.step === 'look',
+          'Skip setup did not write skipped from look'
+        )
+      }
       check(
         o.configRaw === o.beforeConfigRaw &&
           typeof o.configRaw === 'string' &&
@@ -488,8 +531,8 @@ export function evaluateFirstRunSmokeStep(step, observation = {}) {
         'theme seed did not apply'
       )
       check(
-        JSON.stringify(o.visitedSteps) === JSON.stringify(STEPS) &&
-          o.screenshots?.length === 5 &&
+        JSON.stringify(o.visitedSteps) === JSON.stringify(expectedSteps) &&
+          o.screenshots?.length === expectedSteps.length &&
           o.screenshots.every((path) => typeof path === 'string' && path.endsWith('.png')),
         'missing a step screenshot in the theme walk'
       )

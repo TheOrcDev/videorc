@@ -1427,14 +1427,14 @@ impl Render for FirstRunScreen {
                             .line_height(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(t.foreground))
-                            .child(title),
+                            .child(videorc_kit::label::static_text(title)),
                     )
                     .child(
                         div()
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .text_color(hsla(t.muted_foreground))
-                            .child(description),
+                            .child(videorc_kit::label::static_text(description)),
                     ),
             );
         let head = div()
@@ -1652,7 +1652,10 @@ impl Render for FirstRunScreen {
                     .flex_none()
                     .w_full()
                     .h(px(size::TOOLBAR))
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                        crate::app::titlebar::handle_double_click(event, window);
+                    }),
             )
             .child(
                 div()
@@ -1811,6 +1814,7 @@ fn permissions_body(
 
         list = list.item(
             div()
+                .id(("first-run-perm-row", index))
                 .flex()
                 .items_start()
                 .gap(px(12.))

@@ -8,11 +8,13 @@ use videorc_app_core::stream_manager::buddy::{CLOUD_AI_KEEPS, cloud_ai_uses};
 use videorc_app_core::studio::families;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::Dialog;
+use videorc_kit::label::static_text;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
 use super::gate::{ALLOW_CLOUD_AI, GateInput};
 use super::{AvatarScreen, sync_handle};
+use crate::screens::dialogs::after_open_change;
 use videorc_app_core::account::entitlements::{EntitlementGate, live_cohost_gate, read_snapshot};
 
 impl AvatarScreen {
@@ -94,6 +96,7 @@ pub(super) fn consent_dialog(
 ) -> AnyElement {
     let t = theme::resolve(None, window, cx);
     let entity = cx.entity();
+    let owner = entity.downgrade();
     let (decline, accept) = (entity.clone(), entity);
     let mut uses = div().flex().flex_col().gap(px(4.)).pl(px(16.));
     for line in cloud_ai_uses() {
@@ -101,7 +104,7 @@ pub(super) fn consent_dialog(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(format!("• {line}")),
+                .child(static_text(format!("• {line}"))),
         );
     }
     Dialog::new(
@@ -111,6 +114,14 @@ pub(super) fn consent_dialog(
     )
     .description(CLOUD_AI_KEEPS)
     .close_button(false)
+    .on_open_change(move |open, _, window, cx| {
+        if !open {
+            after_open_change(&owner, window, cx, |screen, _, cx| {
+                screen.consent_want_open = false;
+                cx.notify();
+            });
+        }
+    })
     .child(uses)
     .footer(
         Button::new("avatar-consent-not-now")

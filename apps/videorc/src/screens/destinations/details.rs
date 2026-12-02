@@ -236,8 +236,10 @@ impl DestinationsPanel {
             .account("youtube")
             .is_some_and(|a| !a.account_id.is_empty());
         let draft = state.draft.as_ref();
+        let thumbnail_asset_id = draft.and_then(|d| d.thumbnail_asset_id.as_deref());
+        self.sync_thumbnail_preview(thumbnail_asset_id);
         section = section.child(self.thumbnail_row(
-            draft.and_then(|d| d.thumbnail_asset_id.as_deref()),
+            thumbnail_asset_id,
             youtube_signed_in,
             disabled || state.save_pending,
             window,

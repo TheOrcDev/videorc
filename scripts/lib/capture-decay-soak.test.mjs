@@ -1784,6 +1784,12 @@ test('soak orchestration wires scene, sustained source, recovery, duration, and 
   ]) {
     assert.ok(soak.includes(contract), `missing soak orchestration contract: ${contract}`)
   }
+  assert.ok(sessionDecay.includes('mkdirSync(outputDirectory, { recursive: true })'))
+  assert.ok(
+    sessionDecay.indexOf('mkdirSync(outputDirectory, { recursive: true })') <
+      sessionDecay.indexOf('launchDevApp({'),
+    'session-decay must create outputDirectory before launching and authorizing it as VIDEORC_SMOKE_STATE_DIR'
+  )
   assert.ok(sessionDecay.includes('evaluateLongRecordingRuntimeEvidence({'))
   assert.ok(sessionDecay.includes("message?.event === 'events.lagged'"))
   assert.ok(sessionDecay.includes("backendRequest(ws, 'capture.recovery.status')"))

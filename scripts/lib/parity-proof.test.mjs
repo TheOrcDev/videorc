@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   PROOF_LOOKS,
+  SWAY_BOUNDS_COMMAND_ROLES,
+  buildSwayBoundsCommand,
+  buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
   flatTree,
@@ -20,8 +23,10 @@ import {
   personIsPresent,
   radioGroupLabels,
   renderSummary,
+  selectSwayWindow,
   shiftTabExpectation,
-  waitForQuiet
+  waitForQuiet,
+  withPreservedClipboard
 } from './parity-proof.mjs'
 import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
 
@@ -645,4 +650,145 @@ test('an optional command step that throws is skipped, a plain one still fails, 
     ),
     {}
   )
+})
+
+test('a row spec with id pins the exact node when another control shares its label', () => {
+  const tree = {
+    role: 'window',
+    children: [
+      { id: 'Shell::settings', role: 'button', label: 'Settings', actions: [] },
+      { id: 'camera-background-settings', role: 'button', label: 'Settings', actions: ['focus'] }
+    ]
+  }
+  const [verdict] = buildVerdicts({
+    rows: [
+      {
+        row: 'P262',
+        title: '"Settings" button',
+        kind: 'control',
+        states: ['popover'],
+        id: 'camera-background-settings',
+        label: '^Settings$',
+        role: 'button'
+      }
+    ],
+    readState: () => ({
+      nodes: collectNodes(tree),
+      result: { tabWalk: ['button Off', 'button Settings'] },
+      shots: { dark: true, light: true, contrast: true }
+    })
+  })
+  assert.equal(verdict.verdict, 'PASS')
+  assert.equal(verdict.tab, 'reached')
+})
+
+test('withPreservedClipboard saves before and restores in finally even after an error', async () => {
+  let clipboard = 'owner-secret'
+  await withPreservedClipboard({
+    enabled: true,
+    read: () => clipboard,
+    write: (value) => {
+      clipboard = value
+    },
+    body: async () => {
+      clipboard = 'Grace: Second row for arrow navigation.'
+    }
+  })
+  assert.equal(clipboard, 'owner-secret')
+
+  await assert.rejects(
+    withPreservedClipboard({
+      enabled: true,
+      read: () => clipboard,
+      write: (value) => {
+        clipboard = value
+      },
+      body: async () => {
+        clipboard = 'clobbered'
+        throw new Error('boom')
+      }
+    }),
+    /boom/
+  )
+  assert.equal(clipboard, 'owner-secret')
+
+  let wrote = false
+  await withPreservedClipboard({
+    enabled: true,
+    read: () => null,
+    write: () => {
+      wrote = true
+    },
+    body: async () => {}
+  })
+  assert.equal(wrote, false)
+})
+
+test('selectSwayWindow picks the main or secondary Videorc window by pid and role', () => {
+  const swayTree = {
+    nodes: [
+      {
+        pid: 999,
+        name: 'Other App',
+        rect: { x: 0, y: 0, width: 1920, height: 1080 }
+      },
+      {
+        pid: 1234,
+        name: 'Videorc - Studio',
+        rect: { x: 0, y: 0, width: 1280, height: 1080 }
+      }
+    ],
+    floating_nodes: [
+      {
+        id: 42,
+        pid: 1234,
+        name: 'Notes',
+        rect: { x: 1300, y: 40, width: 420, height: 560 }
+      },
+      {
+        id: 77,
+        pid: 1234,
+        name: 'Stream Manager',
+        rect: { x: 1280, y: 0, width: 640, height: 1080 }
+      }
+    ]
+  }
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234 })?.rect, {
+    x: 0,
+    y: 0,
+    width: 1280,
+    height: 1080
+  })
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234, role: 'notes' })?.rect, {
+    x: 1300,
+    y: 40,
+    width: 420,
+    height: 560
+  })
+  assert.equal(selectSwayWindow(swayTree, { pid: 1234, role: 'notes' })?.id, 42)
+  assert.deepEqual(selectSwayWindow(swayTree, { pid: 1234, role: 'comments' })?.rect, {
+    x: 1280,
+    y: 0,
+    width: 640,
+    height: 1080
+  })
+  assert.equal(selectSwayWindow(swayTree, { pid: 1234, role: 'comments' })?.id, 77)
+  assert.equal(selectSwayWindow(swayTree, { pid: 5555 }), null)
+  assert.equal(selectSwayWindow(null, { pid: 1234 }), null)
+})
+
+test('buildSwayBoundsCommand and buildSwayFocusCommand format clamped Wayland Sway commands', () => {
+  assert.equal(SWAY_BOUNDS_COMMAND_ROLES['comments-window-set-bounds'], 'comments')
+  assert.equal(
+    buildSwayBoundsCommand(77, { x: 100, y: 80, width: 1120, height: 700 }),
+    '[con_id=77] floating enable, resize set width 1120 px height 700 px, move position 100 px 80 px'
+  )
+  assert.equal(
+    buildSwayBoundsCommand(77, { x: 2500, y: -20, width: 520, height: 640 }),
+    '[con_id=77] floating enable, resize set width 520 px height 640 px, move position 1400 px 0 px'
+  )
+  assert.equal(buildSwayBoundsCommand(null, { width: 500, height: 400 }), null)
+  assert.equal(buildSwayBoundsCommand(77, { width: NaN, height: 400 }), null)
+  assert.equal(buildSwayFocusCommand(77), '[con_id=77] focus')
+  assert.equal(buildSwayFocusCommand(null), null)
 })

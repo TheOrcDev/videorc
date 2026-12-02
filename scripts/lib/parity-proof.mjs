@@ -35,6 +35,20 @@ export async function runCommandStep(step, run) {
   }
 }
 
+// Saves the system clipboard before a scenario that presses Copy (`c`), and restores it in `finally`
+// even if the scenario throws. When `read` returns null (unavailable or unsupported OS), leaves the
+// clipboard untouched.
+export async function withPreservedClipboard({ enabled, read, write, body }) {
+  const saved = enabled ? read() : null
+  try {
+    return await body()
+  } finally {
+    if (enabled && saved !== null) {
+      write(saved)
+    }
+  }
+}
+
 export function lookParams(look) {
   if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
   if (look === 'dark' || look === 'light') {
@@ -47,6 +61,87 @@ export function lookParams(look) {
 export function isInside(child, parent) {
   const path = relative(resolve(parent), resolve(child))
   return path === '' || (!path.startsWith('..') && !isAbsolute(path))
+}
+
+const SWAY_WINDOW_TITLE = Object.freeze({
+  notes: /\bnotes\b/i,
+  comments: /stream manager|comments/i,
+  'stream-manager': /stream manager|comments/i,
+  captions: /\bcaptions\b/i,
+  preview: /\bpreview\b/i
+})
+
+export const SWAY_BOUNDS_COMMAND_ROLES = Object.freeze({
+  'comments-window-set-bounds': 'comments',
+  'notes-window-set-bounds': 'notes',
+  'captions-window-set-bounds': 'captions',
+  'preview-window-set-bounds': 'preview'
+})
+
+/**
+ * Picks the Sway window belonging to `pid` for `role` (`null`/`'main'` for the main window, or a secondary window
+ * role like `'notes'`, `'comments'`, `'captions'`, `'preview'`). Returns `{ id, name, focused, rect }` or `null`.
+ */
+export function selectSwayWindow(tree, { pid, role = null } = {}) {
+  if (!tree || typeof tree !== 'object' || !Number.isFinite(pid)) return null
+  const windows = []
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (node.pid === pid && node.rect && node.rect.width > 0 && node.rect.height > 0) {
+      windows.push({
+        id: node.id ?? null,
+        name: String(node.name ?? ''),
+        focused: node.focused === true,
+        rect: {
+          x: node.rect.x,
+          y: node.rect.y,
+          width: node.rect.width,
+          height: node.rect.height
+        }
+      })
+    }
+    for (const child of node.nodes ?? []) walk(child)
+    for (const child of node.floating_nodes ?? []) walk(child)
+  }
+  walk(tree)
+  if (windows.length === 0) return null
+  const byAreaDesc = (a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height
+  if (role && role !== 'main') {
+    const pattern = SWAY_WINDOW_TITLE[role]
+    if (pattern) {
+      const titled = windows.filter((win) => pattern.test(win.name))
+      if (titled.length > 0) return titled.sort(byAreaDesc)[0]
+    }
+    const nonMain = windows.filter((win) => !/^videorc\b/i.test(win.name))
+    if (nonMain.length > 0) return nonMain.sort(byAreaDesc)[0]
+  }
+  const mainNamed = windows.filter((win) => /\bvideorc\b/i.test(win.name))
+  if (mainNamed.length > 0) return mainNamed.sort(byAreaDesc)[0]
+  return windows.sort(byAreaDesc)[0]
+}
+
+/**
+ * Formats a Sway command that floats, resizes, and positions `conId` to match `bounds` inside `output`
+ * (used on Wayland where clients cannot place their own windows via GPUI smoke `*-window-set-bounds`).
+ */
+export function buildSwayBoundsCommand(conId, bounds, output = { width: 1920, height: 1080 }) {
+  if (!Number.isFinite(conId) || !bounds || typeof bounds !== 'object') return null
+  if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return null
+  const maxW = Math.max(200, Math.round(output?.width ?? 1920))
+  const maxH = Math.max(200, Math.round(output?.height ?? 1080))
+  const w = Math.max(200, Math.min(maxW, Math.round(bounds.width)))
+  const h = Math.max(200, Math.min(maxH, Math.round(bounds.height)))
+  const rawX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : 80
+  const rawY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : 60
+  const x = Math.max(0, Math.min(maxW - w, rawX))
+  const y = Math.max(0, Math.min(maxH - h, rawY))
+  return `[con_id=${Math.trunc(conId)}] floating enable, resize set width ${w} px height ${h} px, move position ${x} px ${y} px`
+}
+
+/** Formats a Sway focus command for `conId` (Wayland fallback for smoke `raise-window`). */
+export function buildSwayFocusCommand(conId) {
+  if (!Number.isFinite(conId)) return null
+  return `[con_id=${Math.trunc(conId)}] focus`
 }
 
 // -- The quiet-Mac guard ---------------------------------------------------------------------------------------
@@ -104,6 +199,7 @@ export function collectNodes(tree) {
   const walk = (node, depth) => {
     if (!node || typeof node !== 'object') return
     out.push({
+      id: typeof node.id === 'string' ? node.id : '',
       role: node.role ?? '?',
       label: nodeName(node),
       focus: (node.actions ?? []).includes('focus'),
@@ -210,7 +306,10 @@ export function buildVerdicts({ rows, readState }) {
     for (const id of spec.states) {
       const state = readState(id)
       const at = state?.nodes?.findIndex(
-        (candidate) => rx.test(candidate.label) && (!spec.role || candidate.role === spec.role)
+        (candidate) =>
+          rx.test(candidate.label) &&
+          (!spec.role || candidate.role === spec.role) &&
+          (!spec.id || candidate.id === spec.id)
       )
       if (at >= 0) {
         found = { id, node: state.nodes[at], index: at, state }

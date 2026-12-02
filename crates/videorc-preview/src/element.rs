@@ -383,6 +383,12 @@ impl Native {
         }
     }
 
+    fn is_hidden(&self) -> bool {
+        self.presenter
+            .as_ref()
+            .is_some_and(LinuxPresenter::is_hidden)
+    }
+
     fn set_hidden(&mut self, hidden: bool) {
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.set_hidden(hidden);
@@ -773,7 +779,18 @@ impl PreviewElement {
     /// The layer's hidden flag: the host's decision and the route's.
     fn apply_layer_hidden(&mut self) {
         let shown = self.visible && layer_shown(self.route, self.handover);
+        #[cfg(target_os = "linux")]
+        let was_hidden = self.native.is_hidden();
         self.native.set_hidden(!shown);
+        #[cfg(target_os = "linux")]
+        if was_hidden
+            && shown
+            && let Some(feed) = &self.feed
+        {
+            // Zero-copy ring slots detached while hidden may have been
+            // overwritten; kick the feed so the latest slot shows at once.
+            feed.send(FeedCommand::Kick);
+        }
     }
 
     /// Adds the layer to the window (main thread, after the native window

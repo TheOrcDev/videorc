@@ -67,9 +67,19 @@ impl SourcesState {
 
     /// Seeds the room fixture devices into this list and every later one.
     pub fn seed_fixture_devices(&mut self, fixtures: Vec<Device>) {
+        let previous: Vec<String> = self
+            .fixture_devices
+            .iter()
+            .map(|device| device.id.clone())
+            .collect();
         self.fixture_devices = fixtures;
         let known = self.devices_known;
-        let current = self.devices.clone();
+        let mut current = self.devices.clone();
+        if !previous.is_empty() {
+            current
+                .devices
+                .retain(|device| !previous.iter().any(|id| id == &device.id));
+        }
         self.set_devices(current);
         self.devices_known = known;
     }

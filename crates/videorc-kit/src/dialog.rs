@@ -158,9 +158,31 @@ impl RenderOnce for Dialog {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| DialogFocus {
             inside: cx.focus_handle(),
             before: None,
+            focused_open: false,
         });
         let focus = state.read(cx).inside.clone();
         let open = self.handle.is_open();
+        // A dialog that mounts already open (for example `ConfirmDialog`,
+        // which only mounts once a question is set) never sees a closed-to-open
+        // `on_open_change` edge; move focus in on its first open frame so
+        // Tab stays trapped inside the dialog and Escape dismisses it.
+        if open && !state.read(cx).focused_open {
+            let before = window.focused(cx);
+            let inside = state.update(cx, |state, _| {
+                state.before = before;
+                state.focused_open = true;
+                state.inside.clone()
+            });
+            window.defer(cx, move |window, cx| inside.focus(window, cx));
+        } else if !open && state.read(cx).focused_open {
+            let before = state.update(cx, |state, _| {
+                state.focused_open = false;
+                state.before.take()
+            });
+            if let Some(before) = before {
+                window.defer(cx, move |window, cx| before.focus(window, cx));
+            }
+        }
         let shown = presence(
             SharedString::from(format!("{}/motion", self.id)),
             open,
@@ -273,11 +295,17 @@ impl RenderOnce for Dialog {
                     if open {
                         let before = window.focused(cx);
                         let inside = state.update(cx, |state, _| {
-                            state.before = before;
+                            if !state.focused_open {
+                                state.before = before;
+                                state.focused_open = true;
+                            }
                             state.inside.clone()
                         });
                         inside.focus(window, cx);
-                    } else if let Some(before) = state.update(cx, |state, _| state.before.take()) {
+                    } else if let Some(before) = state.update(cx, |state, _| {
+                        state.focused_open = false;
+                        state.before.take()
+                    }) {
                         before.focus(window, cx);
                     }
                     if let Some(handler) = &self.on_open_change {
@@ -295,8 +323,10 @@ impl RenderOnce for Dialog {
     }
 }
 
-/// A dialog's focus: its own handle, and what had focus before it opened.
+/// A dialog's focus: its own handle, what had focus before it opened, and
+/// whether this open cycle already moved focus in.
 struct DialogFocus {
     inside: FocusHandle,
     before: Option<FocusHandle>,
+    focused_open: bool,
 }

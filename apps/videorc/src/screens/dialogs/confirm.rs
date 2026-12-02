@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, Window, div, prelude::*};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::Dialog;
 
-use super::{ConfirmRequest, ConfirmVariant, DialogsHost};
+use super::{ConfirmRequest, ConfirmVariant, DialogsHost, after_open_change};
 
 impl DialogsHost {
     pub(super) fn confirm_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -27,9 +27,17 @@ impl DialogsHost {
             ConfirmVariant::Destructive => ButtonVariant::Destructive,
             ConfirmVariant::Default => ButtonVariant::Default,
         };
+        let host = cx.entity().downgrade();
         Dialog::new("shell-confirm", &self.confirm, question.title)
             .description(question.description)
             .close_button(false)
+            .on_open_change(move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&host, window, cx, |host, window, cx| {
+                        host.sync_confirm(window, cx);
+                    });
+                }
+            })
             .footer(
                 Button::new("shell-confirm-cancel")
                     .label(cancel)

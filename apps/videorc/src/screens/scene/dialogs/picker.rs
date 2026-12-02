@@ -39,6 +39,7 @@ use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -748,7 +749,10 @@ impl SceneDialogs {
                 Alert::new("scene-picker-screen-recording-alert")
                     .variant(AlertVariant::Warning)
                     .title(alert.alert.title)
-                    .description(div().child(alert.alert.description))
+                    .description(static_text_with_id(
+                        "scene-picker-screen-recording-description",
+                        alert.alert.description,
+                    ))
                     .action(
                         Button::new("scene-picker-screen-recording-action")
                             .variant(ButtonVariant::Outline)
@@ -771,7 +775,7 @@ impl SceneDialogs {
                     .type_scale(text::META)
                     .text_color(muted)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(copy::APPS),
+                    .child(static_text_with_id("scene-picker-apps-heading", copy::APPS)),
             );
             // P491: the device list hasn't answered yet.
             if apps.is_empty() && !snapshot.sources.devices_known {
@@ -783,12 +787,12 @@ impl SceneDialogs {
                         .gap(px(8.))
                         .py(px(16.))
                         .child(Spinner::new("scene-picker-finding-apps").size(16.))
-                        .child(
-                            div()
-                                .type_scale(text::META)
-                                .text_color(muted)
-                                .child(inspector_copy::FINDING_APPS),
-                        ),
+                        .child(div().type_scale(text::META).text_color(muted).child(
+                            static_text_with_id(
+                                "scene-picker-finding-apps-label",
+                                inspector_copy::FINDING_APPS,
+                            ),
+                        )),
                 );
             } else if apps.is_empty() {
                 group = group.child(
@@ -798,9 +802,16 @@ impl SceneDialogs {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            Empty::new()
-                                .title(copy::NO_APPS_TITLE)
-                                .description(copy::NO_APPS_DESCRIPTION),
+                            div()
+                                .id("scene-picker-no-apps")
+                                .role(gpui::Role::Status)
+                                .aria_label(copy::NO_APPS_TITLE)
+                                .w_full()
+                                .child(
+                                    Empty::new()
+                                        .title(copy::NO_APPS_TITLE)
+                                        .description(copy::NO_APPS_DESCRIPTION),
+                                ),
                         )
                         .child(
                             Button::new("scene-picker-refresh")
@@ -840,6 +851,7 @@ impl SceneDialogs {
                 Button::new("scene-picker-specific-window")
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Xs)
+                    .accessibility_label(copy::SPECIFIC_WINDOW)
                     .child(icon(
                         if open {
                             IconName::CaretDown
@@ -858,19 +870,16 @@ impl SceneDialogs {
                     })),
             );
             if open {
-                group = group.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(muted)
-                        .child(copy::SPECIFIC_WINDOW_LINE),
-                );
+                group = group.child(div().type_scale(text::META).text_color(muted).child(
+                    static_text_with_id(
+                        "scene-picker-specific-window-line",
+                        copy::SPECIFIC_WINDOW_LINE,
+                    ),
+                ));
                 if windows.is_empty() {
-                    group = group.child(
-                        div()
-                            .type_scale(text::META)
-                            .text_color(muted)
-                            .child(copy::NO_WINDOWS),
-                    );
+                    group = group.child(div().type_scale(text::META).text_color(muted).child(
+                        static_text_with_id("scene-picker-no-windows", copy::NO_WINDOWS),
+                    ));
                 } else {
                     let mut list = GroupedList::new().label("Windows");
                     for device in windows {
@@ -906,13 +915,23 @@ impl SceneDialogs {
                     .type_scale(text::META)
                     .text_color(muted)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(copy::DISPLAYS),
+                    .child(static_text_with_id(
+                        "scene-picker-displays-heading",
+                        copy::DISPLAYS,
+                    )),
             );
             if displays.is_empty() {
                 group = group.child(
-                    Empty::new()
-                        .title(copy::NO_DISPLAYS_TITLE)
-                        .description(copy::NO_DISPLAYS_DESCRIPTION),
+                    div()
+                        .id("scene-picker-no-displays")
+                        .role(gpui::Role::Status)
+                        .aria_label(copy::NO_DISPLAYS_TITLE)
+                        .w_full()
+                        .child(
+                            Empty::new()
+                                .title(copy::NO_DISPLAYS_TITLE)
+                                .description(copy::NO_DISPLAYS_DESCRIPTION),
+                        ),
                 );
             } else {
                 let mut grid = div().flex().flex_wrap().gap(px(12.));
@@ -1035,7 +1054,10 @@ impl SceneDialogs {
                             .id("scene-picker-layout-note")
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(copy::layout_note(name, label)),
+                            .child(static_text_with_id(
+                                "scene-picker-layout-note-text",
+                                copy::layout_note(name, label),
+                            )),
                     );
                 }
             }

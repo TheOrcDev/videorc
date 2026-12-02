@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 import { once } from 'node:events'
 import { mkdirSync } from 'node:fs'
 import { spawnProcessGroup } from './lib/process-group.mjs'
-import { runSmokeCargoTest } from './lib/smoke-cargo-test.mjs'
+import { preflightBackendTestBinary, runSmokeCargoTest } from './lib/smoke-cargo-test.mjs'
 import './lib/smoke-env.mjs'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
 import { summarizeRecordCycles, evaluateRecordLatencyBudget } from './lib/record-latency-gate.mjs'
@@ -168,7 +168,10 @@ if (controlsOnly) {
   )
   process.exit(0)
 }
-const suppliedExecutable = process.env.VIDEORC_SOURCE_ISO_RUNTIME_EXECUTABLE
+// The admission sets the first; a gate run on a prebuilt backend test binary
+// sets the second for every fixture smoke (lib/smoke-cargo-test.mjs).
+const suppliedExecutable =
+  process.env.VIDEORC_SOURCE_ISO_RUNTIME_EXECUTABLE ?? process.env.VIDEORC_BACKEND_TEST_EXECUTABLE
 const build = suppliedExecutable
   ? null
   : await runSmokeCargoTest(
@@ -195,6 +198,15 @@ const executable =
         message.reason === 'compiler-artifact' && message.profile?.test && message.executable
     )?.executable
 if (!executable) throw new Error('Cargo did not report the owned runtime test executable')
+// A supplied path must be a backend test binary with the runtime test, never
+// the plain backend (which would start on real data).
+if (suppliedExecutable) {
+  await preflightBackendTestBinary(
+    suppliedExecutable,
+    ['recording::tests::source_iso_runtime_artifacts', '--exact'],
+    { cwd: root }
+  )
+}
 if (crashOnly) {
   await cases.run('process-interruption', join(directory, 'process-interruption'), () =>
     verifyCrashRecovery(join(directory, 'process-interruption'))

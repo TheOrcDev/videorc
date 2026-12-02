@@ -10,6 +10,7 @@ use videorc_app_core::livestream::scheduled_copy as copy;
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::Dialog;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::select::Select;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
@@ -27,7 +28,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     /// `title · when-or-profile · id`, as the Electron select writes it.
-    fn from_json(value: &Value) -> Option<Self> {
+    pub(super) fn from_json(value: &Value) -> Option<Self> {
         let id = value.get("id")?.as_str()?.to_string();
         let kind = value
             .get("candidateKind")
@@ -87,7 +88,9 @@ impl DestinationsPanel {
         if self.cancel_target.take().is_none() {
             return;
         }
-        self.cancel_dialog.close(window, cx);
+        if self.cancel_dialog.is_open() {
+            self.cancel_dialog.close(window, cx);
+        }
         cx.notify();
     }
 
@@ -117,7 +120,15 @@ impl DestinationsPanel {
             )
         };
         let entity = cx.entity();
-        let busy = self.question_busy || !self.scheduled.pending.is_empty();
+        #[cfg(debug_assertions)]
+        let pending_any = self
+            .smoke_upcoming
+            .as_ref()
+            .map(|ov| !ov.state.pending.is_empty())
+            .unwrap_or_else(|| !self.scheduled.pending.is_empty());
+        #[cfg(not(debug_assertions))]
+        let pending_any = !self.scheduled.pending.is_empty();
+        let busy = self.question_busy || pending_any;
         Dialog::new("scheduled-cancel", &self.cancel_dialog, title)
             .description(description)
             .close_button(false)
@@ -162,6 +173,20 @@ impl DestinationsPanel {
         if self.question_busy {
             return;
         }
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            ov.actions.push(format!("cancel:{}", event.id));
+            if let Some(row) = ov.state.events.iter_mut().find(|e| e.id == event.id) {
+                row.lifecycle = "canceled".to_string();
+                row.error = None;
+            }
+            self.cancel_target = None;
+            if self.cancel_dialog.is_open() {
+                self.cancel_dialog.close(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.question_busy = true;
         cx.notify();
         let studio = self.studio.clone();
@@ -201,7 +226,32 @@ impl DestinationsPanel {
             .and_then(Value::as_str)
             == Some("creating-stream");
         if event.provider_event_id.is_some() && !creating_stream {
-            self.event_action("recover", &event);
+            self.event_action("recover", &event, cx);
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            let id = event.id.clone();
+            self.repairs.remove(&id);
+            ov.actions.push(format!("candidates:{id}"));
+            if let Some(error) = ov.candidates_error.clone() {
+                self.repairs.insert(
+                    id,
+                    super::upcoming::RepairUi {
+                        fixing: false,
+                        error: Some(error),
+                    },
+                );
+            } else {
+                let candidates = ov.candidates.get(&id).cloned().unwrap_or_default();
+                self.recovering = Some(Recovering {
+                    event,
+                    candidates,
+                    selected: None,
+                });
+                self.recover_dialog.open(window, cx);
+            }
+            cx.notify();
             return;
         }
         let studio = self.studio.clone();
@@ -255,7 +305,9 @@ impl DestinationsPanel {
         if self.recovering.take().is_none() {
             return;
         }
-        self.recover_dialog.close(window, cx);
+        if self.recover_dialog.is_open() {
+            self.recover_dialog.close(window, cx);
+        }
         cx.notify();
     }
 
@@ -314,11 +366,18 @@ impl DestinationsPanel {
         for candidate in &recovering.candidates {
             select = select.option(candidate.id.clone(), candidate.label.clone());
         }
-        let busy = self.question_busy || !self.scheduled.pending.is_empty();
+        #[cfg(debug_assertions)]
+        let pending_any = self
+            .smoke_upcoming
+            .as_ref()
+            .map(|ov| !ov.state.pending.is_empty())
+            .unwrap_or_else(|| !self.scheduled.pending.is_empty());
+        #[cfg(not(debug_assertions))]
+        let pending_any = !self.scheduled.pending.is_empty();
+        let busy = self.question_busy || pending_any;
         let chosen = recovering.selected.is_some();
         Dialog::new("scheduled-recover", &self.recover_dialog, title)
             .description(description)
-            .close_button(false)
             .child(select)
             .on_open_change({
                 let entity = entity.clone();
@@ -361,6 +420,26 @@ impl DestinationsPanel {
             return;
         };
         if self.question_busy {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut() {
+            let event_id = recovering.event.id.clone();
+            ov.actions.push(format!("recover:{event_id}:{selected}"));
+            if let Some(row) = ov.state.events.iter_mut().find(|e| e.id == event_id) {
+                row.create_uncertain = false;
+                row.preparation = None;
+                row.operation_state = Some("idle".to_string());
+                row.error = None;
+                if row.provider_event_id.is_none() {
+                    row.provider_event_id = Some(selected.clone());
+                }
+            }
+            self.recovering = None;
+            if self.recover_dialog.is_open() {
+                self.recover_dialog.close(window, cx);
+            }
+            cx.notify();
             return;
         }
         self.question_busy = true;
@@ -416,33 +495,25 @@ impl DestinationsPanel {
         if self.starting.take().is_none() {
             return;
         }
-        self.start_dialog.close(window, cx);
+        if self.start_dialog.is_open() {
+            self.start_dialog.close(window, cx);
+        }
         cx.notify();
     }
 
     /// The destinations that sign in as the event's own account
     /// (`startTargets`): the platform's OAuth destinations of that account.
     fn start_targets(&self, event: &Event) -> Vec<(String, String)> {
+        #[cfg(debug_assertions)]
+        if let Some(targets) = self
+            .smoke_upcoming
+            .as_ref()
+            .and_then(|ov| ov.start_targets.as_ref())
+        {
+            return matching_start_targets(&json!({ "streaming": { "targets": targets } }), event);
+        }
         let doc = self.studio.snapshot().settings.capture_doc;
-        doc["streaming"]["targets"]
-            .as_array()
-            .map(|targets| {
-                targets
-                    .iter()
-                    .filter(|target| {
-                        target["platform"] == event.provider()
-                            && target["authMode"] == "oauth"
-                            && target["accountId"].as_str() == event.account_id.as_deref()
-                    })
-                    .filter_map(|target| {
-                        Some((
-                            target["id"].as_str()?.to_string(),
-                            target["label"].as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        matching_start_targets(&doc, event)
     }
 
     pub(super) fn start_dialog_element(
@@ -472,7 +543,10 @@ impl DestinationsPanel {
             Alert::new("upcoming-no-destination")
                 .variant(AlertVariant::Quiet)
                 .title(copy::no_destination_signs_in(label, &account))
-                .description(copy::NO_DESTINATION_HOWTO)
+                .description(static_text_with_id(
+                    "upcoming-no-destination-description",
+                    copy::NO_DESTINATION_HOWTO,
+                ))
                 .action(
                     Button::new("upcoming-open-setup")
                         .label(copy::OPEN_SETUP)
@@ -514,9 +588,15 @@ impl DestinationsPanel {
             if let Some(error) = &starting.error {
                 column = column.child(
                     div()
+                        .id("scheduled-start-error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(error.clone())
                         .type_scale(text::META)
                         .text_color(hsla(t.destructive))
-                        .child(error.clone()),
+                        .child(static_text_with_id(
+                            "scheduled-start-error-text",
+                            error.clone(),
+                        )),
                 );
             }
             column.into_any_element()
@@ -531,7 +611,6 @@ impl DestinationsPanel {
             &event.requested.title,
             &event.account_label,
         ))
-        .close_button(false)
         .child(body)
         .on_open_change({
             let entity = entity.clone();
@@ -574,6 +653,19 @@ impl DestinationsPanel {
         if self.question_busy {
             return;
         }
+        #[cfg(debug_assertions)]
+        if let Some(ov) = self.smoke_upcoming.as_mut()
+            && ov.start_targets.is_some()
+        {
+            let event_id = starting.event.id.clone();
+            ov.actions.push(format!("start:{event_id}:{target_id}"));
+            self.starting = None;
+            if self.start_dialog.is_open() {
+                self.start_dialog.close(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.question_busy = true;
         cx.notify();
         let event = starting.event.clone();
@@ -588,7 +680,9 @@ impl DestinationsPanel {
                 match result {
                     Ok(Ok(())) => {
                         this.starting = None;
-                        this.start_dialog.close(window, cx);
+                        if this.start_dialog.is_open() {
+                            this.start_dialog.close(window, cx);
+                        }
                     }
                     Ok(Err(message)) => {
                         if let Some(starting) = this.starting.as_mut() {
@@ -601,5 +695,67 @@ impl DestinationsPanel {
             });
         })
         .detach();
+    }
+}
+
+fn matching_start_targets(doc: &Value, event: &Event) -> Vec<(String, String)> {
+    let Some(account_id) = event.account_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Vec::new();
+    };
+    doc["streaming"]["targets"]
+        .as_array()
+        .map(|targets| {
+            targets
+                .iter()
+                .filter(|target| {
+                    target["platform"] == event.provider()
+                        && target["authMode"] == "oauth"
+                        && target["accountId"].as_str() == Some(account_id)
+                })
+                .filter_map(|target| {
+                    Some((
+                        target["id"].as_str()?.to_string(),
+                        target["label"].as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_targets_never_matches_unlinked_account_none_to_none() {
+        let doc = json!({
+            "streaming": {
+                "targets": [
+                    { "id": "yt-unlinked", "label": "YouTube (unlinked)", "platform": "youtube", "authMode": "oauth" },
+                    { "id": "yt-linked", "label": "YouTube Main", "platform": "youtube", "authMode": "oauth", "accountId": "acct-1" },
+                    { "id": "yt-rtmp", "label": "YouTube RTMP", "platform": "youtube", "authMode": "rtmp", "accountId": "acct-1" },
+                    { "id": "x-linked", "label": "X Main", "platform": "x", "authMode": "oauth", "accountId": "acct-1" }
+                ]
+            }
+        });
+        let unlinked_event = Event {
+            id: "ev-none".into(),
+            provider: Some("youtube".into()),
+            account_id: None,
+            ..Event::default()
+        };
+        assert!(matching_start_targets(&doc, &unlinked_event).is_empty());
+
+        let linked_event = Event {
+            id: "ev-linked".into(),
+            provider: Some("youtube".into()),
+            account_id: Some("acct-1".into()),
+            ..Event::default()
+        };
+        assert_eq!(
+            matching_start_targets(&doc, &linked_event),
+            vec![("yt-linked".to_string(), "YouTube Main".to_string())]
+        );
     }
 }

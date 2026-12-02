@@ -22,13 +22,11 @@ use videorc_app_core::chat::highlight_driver::{
     self as highlight, STATUS_EVENT as HIGHLIGHT_EVENT,
 };
 use videorc_app_core::chat::model::{CommentHighlightPhase, CommentHighlightState};
-/// Re-export for cohost_list's accelerator chip.
-pub(super) use videorc_app_core::stream_manager::buddy::REMOVE_FLAGGED_KEY;
 use videorc_app_core::stream_manager::buddy::{
-    BuddyOverlaySnapshot, CohostSettingsView, CohostState, PaneGate, RowCommand, RowKey,
+    BuddyOverlaySnapshot, CohostSettingsView, CohostState, PaneGate, PaneMode, RowCommand, RowKey,
     apply_cohost_state, buddy_outputs, draft_for_question, enable_patch, grouped_delta_flash,
-    move_selection, pane_rows, resolve_selection, row_command, say_text, with_buddy_on_stream,
-    words as pane_words,
+    move_selection, pane_mode, pane_rows, resolve_selection, row_command, say_text,
+    with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
@@ -128,6 +126,12 @@ pub enum SidekickEvent {
     JumpTo(String),
     /// Remove a flagged message from chat (P1268 / Shift+Backspace).
     RemoveFromChat(String),
+    /// A milestone welcome's card goes on stream, never the message text
+    /// (plan 225 B6).
+    ShowMilestone(videorc_app_core::stream_manager::buddy::CohostUtteranceMilestone),
+    /// Open question message ids currently held by Sidekick (P958: Chat's
+    /// `Questions` filter chip + menu item).
+    QuestionMessages(Vec<String>),
 }
 
 impl EventEmitter<SidekickEvent> for SidekickPane {}
@@ -140,6 +144,7 @@ pub struct Cohost {
     /// The selected row's key (`q:…`, `f:…`).
     pub(super) selected: Option<String>,
     pub(super) list_focus: FocusHandle,
+    pub(super) status_focus: FocusHandle,
     pub(super) say: Entity<InputState>,
     clear_say: bool,
     pub(super) say_pending: bool,
@@ -157,6 +162,8 @@ pub struct Cohost {
     pub(super) highlighted: Option<String>,
     /// "grouped 2 questions" for two seconds after a pass added some.
     pub(super) flash: Option<String>,
+    /// Last question message ids emitted to Chat (P958).
+    last_question_messages: Vec<String>,
     flash_mark: u64,
     /// "+2" under Answered on air is open.
     pub(super) answered_open: bool,
@@ -183,7 +190,8 @@ impl Cohost {
         Self {
             gate: None,
             selected: None,
-            list_focus: cx.focus_handle(),
+            list_focus: cx.focus_handle().tab_stop(true),
+            status_focus: cx.focus_handle().tab_stop(true),
             say,
             clear_say: false,
             say_pending: false,
@@ -194,6 +202,7 @@ impl Cohost {
             packs: None,
             highlighted: None,
             flash: None,
+            last_question_messages: Vec::new(),
             flash_mark: 0,
             answered_open: false,
             nudge_dismissed_session: None,
@@ -320,6 +329,18 @@ impl SidekickPane {
             .detach();
         }
         self.state = apply_cohost_state(Some(&self.state), next);
+        let mut question_ids: Vec<String> = Vec::new();
+        for question in &self.state.questions {
+            for id in &question.message_ids {
+                if !question_ids.contains(id) {
+                    question_ids.push(id.clone());
+                }
+            }
+        }
+        if self.cohost.last_question_messages != question_ids {
+            self.cohost.last_question_messages = question_ids.clone();
+            cx.emit(SidekickEvent::QuestionMessages(question_ids));
+        }
         cx.notify();
     }
 
@@ -379,7 +400,12 @@ impl SidekickPane {
     /// The live chat's session: the pane's actions name it, and Sidekick's
     /// list shows only while there is one (`mode === 'Live'`).
     pub(super) fn chat_session(&self) -> Option<String> {
-        self.studio.live_chat().borrow().session_id.clone()
+        let live = self.studio.live_chat().borrow().session_id.clone();
+        #[cfg(debug_assertions)]
+        if live.is_none() && self.state.session_id.as_deref() == Some("seed-session-1") {
+            return self.state.session_id.clone();
+        }
+        live
     }
 
     /// Recording or streaming (`onAir`).
@@ -411,6 +437,10 @@ impl SidekickPane {
 
     /// `cohostNudgeVisible`: live, allowed, consented, and simply off.
     pub(super) fn nudge_visible(&self, session: Option<&str>) -> bool {
+        #[cfg(debug_assertions)]
+        if self.seed_force_nudge {
+            return true;
+        }
         let Some(gate) = self.cohost.gate.as_ref() else {
             return false;
         };
@@ -456,9 +486,21 @@ impl SidekickPane {
 
     // --- The list's keys -----------------------------------------------------
 
-    /// ⌘J: the list takes focus, so its keys run.
+    /// ⌘J: the list takes focus when live, otherwise keep window focus so
+    /// Stream Manager shortcuts (⌘L, ⌘F, ⇧⌘J) remain live offline.
     pub fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cohost.list_focus.focus(window, cx);
+        let list_mounted = self.chat_session().is_some()
+            && self.cohost.pane_gate().is_some_and(|gate| {
+                matches!(
+                    pane_mode(gate, self.consented, self.settings.enabled),
+                    PaneMode::Live
+                )
+            });
+        if list_mounted {
+            self.cohost.list_focus.focus(window, cx);
+        } else {
+            self.window_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -502,6 +544,12 @@ impl SidekickPane {
     /// Whether the flagged message can still be removed (same rules as the
     /// chat row's ⋯ menu).
     pub(super) fn flag_removable(&self, message_id: &str) -> bool {
+        #[cfg(debug_assertions)]
+        if message_id == "seed-msg-flag"
+            && self.state.session_id.as_deref() == Some("seed-session-1")
+        {
+            return true;
+        }
         let chat = self.studio.live_chat_now();
         if chat.session_id.is_none() {
             return false;

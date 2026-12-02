@@ -18,7 +18,6 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod floating;
-#[cfg(target_os = "macos")]
 pub(crate) mod frame;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -152,7 +151,6 @@ pub struct Preview {
     opening: bool,
     /// The Preview window's `preview-window.json` (P1549, P132), once the
     /// shell hands it over ([`Preview::remember_window`]).
-    #[cfg(target_os = "macos")]
     frame: Option<frame::PreviewFrame>,
     /// The output's size (`captureConfig.video`): the floating window keeps
     /// its aspect, so a vertical preset makes it portrait.
@@ -385,8 +383,7 @@ impl Preview {
                 "[preview] no video layer in the Studio slot to fit to it",
             );
         }
-        let mut status = element.status_watch();
-        let phase = status.borrow().phase;
+        let phase = element.status().phase;
         let mut settings = studio.watch();
         let output = output_size(&settings.borrow());
         cx.new(|cx: &mut Context<Self>| {
@@ -410,28 +407,12 @@ impl Preview {
                 }
             })
             .detach();
-            // The slot's words follow the element's phase; nothing else of
-            // the status (its frame counter moves every second) redraws.
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                while status.changed().await.is_ok() {
-                    let next = status.borrow_and_update().phase;
-                    let alive = this.update(cx, |preview, cx| {
-                        if preview.phase != next {
-                            preview.phase = next;
-                            cx.notify();
-                        }
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            // The watchdog's requests for the UI thread.
+            // The watchdog's requests for the UI thread (including status phase
+            // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Some(request) = requests_rx.recv().await {
                     if this
-                        .update(cx, |preview, _| preview.on_request(request))
+                        .update(cx, |preview, cx| preview.on_request(request, cx))
                         .is_err()
                     {
                         break;
@@ -597,7 +578,7 @@ impl Preview {
             if self.native.is_none() {
                 return false;
             }
-            self.on_request(UiRequest::ResetNativePath);
+            self.on_request(UiRequest::ResetNativePath, cx);
             if let Some(native) = self.native.as_mut() {
                 native.element.rearm();
             }
@@ -919,23 +900,30 @@ impl Preview {
     }
 
     /// Close Preview off macOS (P541): Linux's child, or Windows's image,
-    /// goes home from its own window and hides.
+    /// goes home from its own window and hides, saving `open: false` while
+    /// preserving the remembered mode.
     #[cfg(not(target_os = "macos"))]
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.closed_from = self.mode;
+        if let Some(handle) = self
+            .native
+            .as_mut()
+            .and_then(|native| native.floating.take())
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         #[cfg(target_os = "linux")]
-        if self.mode == WindowMode::Floating {
-            self.dock_linux(cx);
-        }
+        self.return_to_dock_linux();
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        if self.mode == WindowMode::Floating {
-            self.dock_windows(cx);
-        }
+        self.return_to_dock_windows();
         self.closed = true;
         #[cfg(target_os = "linux")]
         self.apply_linux_visibility();
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         self.apply_windows_visibility();
+        if let Some(frame) = &self.frame {
+            frame.closed();
+        }
         self.logger
             .log(Level::Info, "[preview] the Preview is closed");
         cx.notify();
@@ -958,16 +946,16 @@ impl Preview {
     #[cfg(not(target_os = "macos"))]
     pub fn open_docked(&mut self, cx: &mut Context<Self>) {
         self.closed = false;
-        #[cfg(target_os = "linux")]
         if self.mode == WindowMode::Floating {
+            #[cfg(target_os = "linux")]
             self.dock_linux(cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.dock_windows(cx);
+        } else if let Some(frame) = &self.frame {
+            frame.docked();
         }
         #[cfg(target_os = "linux")]
         self.apply_linux_visibility();
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        if self.mode == WindowMode::Floating {
-            self.dock_windows(cx);
-        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         self.apply_windows_visibility();
         cx.notify();
@@ -1043,14 +1031,12 @@ impl Preview {
     }
 
     /// The Preview window's remembered frame, mode and Keep on top.
-    #[cfg(target_os = "macos")]
     pub fn remember_window(&mut self, frame: frame::PreviewFrame) {
         self.frame = Some(frame);
     }
 
     /// `restorePreviewWindowOnLaunch` (P1549): a Preview left floating
     /// floats again, once the workspace shows.
-    #[cfg(target_os = "macos")]
     pub fn restore_at_launch(&mut self, cx: &mut Context<Self>) {
         if self.mode == WindowMode::Docked
             && self
@@ -1058,7 +1044,12 @@ impl Preview {
                 .as_ref()
                 .is_some_and(frame::PreviewFrame::floats_at_launch)
         {
+            #[cfg(target_os = "macos")]
             self.float(cx);
+            #[cfg(target_os = "linux")]
+            self.float_linux(cx);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.float_windows(cx);
         } else if self
             .frame
             .as_ref()
@@ -1075,7 +1066,12 @@ impl Preview {
             } else {
                 WindowMode::Docked
             };
+            #[cfg(target_os = "macos")]
             self.apply_visibility();
+            #[cfg(target_os = "linux")]
+            self.apply_linux_visibility();
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            self.apply_windows_visibility();
             cx.notify();
         }
     }
@@ -1088,7 +1084,6 @@ impl Preview {
     }
 
     /// Keep on top of other apps (P132), off unless turned on.
-    #[cfg(target_os = "macos")]
     pub fn keep_on_top(&self) -> bool {
         self.frame
             .as_ref()
@@ -1096,12 +1091,16 @@ impl Preview {
     }
 
     /// Turns Keep on top on or off: saved, and applied to the open window.
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_keep_on_top(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             frame.set_always_on_top(on);
         }
-        if let Some(handle) = self.floating {
+        #[cfg(target_os = "macos")]
+        let handle = self.floating;
+        #[cfg(not(target_os = "macos"))]
+        let handle = self.native.as_ref().and_then(|native| native.floating);
+        if let Some(handle) = handle {
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::platform::current().set_keep_on_top(window, on) {
                     self.logger.log(
@@ -1141,7 +1140,12 @@ impl Preview {
         #[cfg(target_os = "macos")]
         self.apply_visibility();
         #[cfg(target_os = "linux")]
-        self.apply_linux_visibility();
+        {
+            if !shown {
+                self.clear_docked_dialog_cover();
+            }
+            self.apply_linux_visibility();
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         self.apply_windows_visibility();
     }
@@ -1668,7 +1672,7 @@ impl Preview {
     /// The watchdog's UI half: place the layer again (`present-kick`), or
     /// rebuild the presenter and the layer (`reset-native-path`).
     #[cfg(target_os = "macos")]
-    fn on_request(&mut self, request: UiRequest) {
+    fn on_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
         let Some(native) = self.native.as_mut() else {
             return;
         };
@@ -1676,6 +1680,10 @@ impl Preview {
             UiRequest::Status(status) => {
                 self.logger
                     .log(Level::Info, &format!("[preview] {}", status.describe()));
+                if self.phase != status.phase {
+                    self.phase = status.phase;
+                    cx.notify();
+                }
             }
             UiRequest::Kick => native.element.kick(),
             UiRequest::ResetNativePath => {

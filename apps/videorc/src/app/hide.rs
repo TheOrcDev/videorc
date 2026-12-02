@@ -124,4 +124,17 @@ impl HideFromStream {
         ids.dedup();
         self.filter_ids.send_replace(ids);
     }
+
+    /// Snapshot of currently filtered capture window IDs for diagnostics/smoke.
+    #[cfg(debug_assertions)]
+    pub fn filtered_window_ids(cx: &App) -> Vec<u32> {
+        cx.try_global::<Self>()
+            .map(|this| {
+                let mut ids: Vec<u32> = this.filtered.values().copied().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            })
+            .unwrap_or_default()
+    }
 }

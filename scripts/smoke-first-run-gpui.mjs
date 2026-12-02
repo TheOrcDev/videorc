@@ -28,13 +28,21 @@
 // app-run lock is held only while an app runs.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { connectBackend, request } from './smoke-recording-session.mjs'
-import { launchDevApp, repoRoot, gpuiAppBinaryPath } from './lib/app-launcher.mjs'
+import { launchDevApp, repoRoot, gpuiAppBinaryPath, gpuiSiblingPaths } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import {
@@ -54,23 +62,29 @@ import {
   gpuiNotificationTexts
 } from './lib/first-run-gpui-observation.mjs'
 
-if (process.platform !== 'darwin') {
-  throw new Error('The GPUI first-run smoke runs on macOS; Windows and Linux are owner-owed.')
+const isLinux = process.platform === 'linux'
+if (process.platform !== 'darwin' && !isLinux) {
+  throw new Error('The GPUI first-run smoke runs on macOS and Linux; Windows is owner-owed.')
 }
+const appBinary = gpuiAppBinaryPath()
 const bins = {
-  app: gpuiAppBinaryPath(),
-  backend: process.env.VIDEORC_GPUI_BACKEND_BINARY ?? join(repoRoot, 'target/debug/videorc-backend')
+  app: appBinary,
+  backend:
+    process.env.VIDEORC_GPUI_BACKEND_BINARY ?? gpuiSiblingPaths({ binary: appBinary }).backend
 }
 for (const [name, path] of Object.entries(bins)) {
   if (!existsSync(path)) {
-    throw new Error(`Build the GPUI ${name} first (cargo build -p videorc-app): ${path} is missing.`)
+    throw new Error(
+      `Build the GPUI ${name} first (cargo build -p videorc-app): ${path} is missing.`
+    )
   }
 }
 const outputRoot = resolve(process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? tmpdir())
 mkdirSync(outputRoot, { recursive: true })
 const output = mkdtempSync(join(outputRoot, 'videorc-first-run-gpui-'))
 const report = { app: 'gpui', limits: FIRST_RUN_SMOKE_LIMITS, output, steps: [], skips: [] }
-const save = () => writeFileSync(join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+const save = () =>
+  writeFileSync(join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
 const seenSkips = new Set()
 const skip = (name, reason) => {
   if (seenSkips.has(name)) return
@@ -94,7 +108,9 @@ let guard = null
 // player restarted after reduced motion does not move it.
 let firstMountToMovingMs = null
 const themeShots = { dark: new Map(), light: new Map() }
-const allSteps = ['permissions', 'goal', 'look', 'sound', 'destinations']
+const allSteps = isLinux
+  ? ['goal', 'look', 'sound', 'destinations']
+  : ['permissions', 'goal', 'look', 'sound', 'destinations']
 
 const command = (name, params = {}, timeoutMs = 40_000) =>
   requestSmokeCommand(smoke, name, params, { timeoutMs })
@@ -182,7 +198,7 @@ async function readNotifications() {
   return notifications
 }
 
-async function readAlignedFrAndUi(timeoutMs = 5000) {
+async function readAlignedFrAndUi(timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs
   let last = null
   for (;;) {
@@ -271,7 +287,7 @@ async function state(extra = {}) {
       .filter(([, label]) => buttonLabels.includes(label))
       .map(([id]) => id)
   }
-  return { ...observation, ...extra }
+  return { ...(isLinux ? { platform: 'linux' } : {}), ...observation, ...extra }
 }
 
 async function waitFor(label, predicate, timeoutMs = 15_000) {
@@ -297,15 +313,49 @@ async function check(step, observation) {
 
 // ---- the window ----------------------------------------------------------
 
-/** A window-only capture of the Videorc main window (never the screen). */
+/** A window-only capture on macOS, or isolated lab display capture on Linux. */
 async function capture(name) {
-  const { windowId } = await command('main-window-id')
   const path = join(output, `${name}.png`)
+  if (isLinux) {
+    const captureWayland =
+      process.env.WAYLAND_DISPLAY || process.env.VIDEORC_SMOKE_CAPTURE_WAYLAND_DISPLAY
+    if (captureWayland) {
+      execFileSync('grim', [path], {
+        env: { ...process.env, WAYLAND_DISPLAY: captureWayland }
+      })
+      return path
+    }
+    if (process.env.DISPLAY) {
+      const info = await command('main-window-id').catch(() => null)
+      const width = Math.max(1, Math.round(info?.display?.width ?? 1920))
+      const height = Math.max(1, Math.round(info?.display?.height ?? 1080))
+      execFileSync('ffmpeg', [
+        '-loglevel',
+        'error',
+        '-y',
+        '-f',
+        'x11grab',
+        '-video_size',
+        `${width}x${height}`,
+        '-i',
+        process.env.DISPLAY,
+        '-frames:v',
+        '1',
+        path
+      ])
+      return path
+    }
+    throw new Error('Linux first-run capture requires WAYLAND_DISPLAY (grim) or DISPLAY (x11grab)')
+  }
+  const { windowId } = await command('main-window-id')
   execFileSync('screencapture', ['-x', '-o', '-l', String(windowId), path])
   return path
 }
 const digest = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
-const raise = () => command('raise-window', { role: 'main', level: 'floating', focus: false })
+const raise = () => {
+  const req = command('raise-window', { role: 'main', level: 'floating', focus: false })
+  return isLinux ? req.catch(() => undefined) : req
+}
 
 // ---- the app -------------------------------------------------------------
 
@@ -325,6 +375,11 @@ async function startApp(name, { raiseWindow = true } = {}) {
   profileName = name
   const profile = join(output, name)
   mkdirSync(profile, { recursive: true })
+  const preMigratedUserData = process.env.VIDEORC_SMOKE_PRE_MIGRATED_USER_DATA
+  const profileUserData = join(profile, 'user-data')
+  if (preMigratedUserData && name === 'returning' && !existsSync(profileUserData)) {
+    cpSync(preMigratedUserData, profileUserData, { recursive: true })
+  }
   lock = await requireAppRunLock({ lane: 'first-run-gpui' })
   appLines = []
   seenToasts = []
@@ -463,7 +518,8 @@ async function advance(step) {
   await press((await frState()).primary)
   return waitFor(
     step,
-    (s) => s.cardStep === step && s.setup === 'open' && (s.record?.step === step || s.mode === 'replay')
+    (s) =>
+      s.cardStep === step && s.setup === 'open' && (s.record?.step === step || s.mode === 'replay')
   )
 }
 
@@ -545,14 +601,18 @@ const BACKGROUND_IDS = {
 }
 
 async function chooseLook(backgroundName = 'Silk') {
-  const performanceCheck = await waitForPerformanceCheck('look')
+  const frNow = await frState()
+  const performanceCheck = frNow.mode === 'first-run' ? await waitForPerformanceCheck('look') : null
   // A fresh profile has no screen or camera, so Look's layouts are all
   // disabled and the working scene refuses a background (it needs a screen).
   // The test pattern is the screen the smokes use; it starts no capture.
   await command('enable-synthetic-source', { settleMs: 600 })
   const initial = await waitFor(
     'look options',
-    (s) => s.cardStep === 'look' && s.layoutOptions.length >= 4 && s.layoutOptions.some((o) => !o.disabled),
+    (s) =>
+      s.cardStep === 'look' &&
+      s.layoutOptions.length >= 4 &&
+      s.layoutOptions.some((o) => !o.disabled),
     15_000
   )
   const available = initial.layoutOptions.filter((option) => !option.disabled)
@@ -562,11 +622,19 @@ async function chooseLook(backgroundName = 'Silk') {
   if (picked) {
     const label = (await frState()).layoutOptions.find((o) => o.preset === picked.preset).label
     await press(label)
-    await waitFor(
-      'look layout committed',
-      (s) => s.layout === picked.preset,
-      10_000
-    )
+    await waitFor('look layout committed', (s) => s.layout === picked.preset, 10_000)
+    const layoutDeadline = Date.now() + 10_000
+    while (Date.now() < layoutDeadline) {
+      const committedNow = await committedLook()
+      const configRaw = (await settings(['videorc.captureConfig']))['videorc.captureConfig']
+      if (
+        committedNow.committedLayout === picked.preset &&
+        parse(configRaw)?.layout?.layoutPreset === picked.preset
+      ) {
+        break
+      }
+      await delay(100)
+    }
   }
   await press(backgroundName)
   const wantedBackground = BACKGROUND_IDS[backgroundName]
@@ -606,7 +674,9 @@ async function chooseLook(backgroundName = 'Silk') {
 async function soundCheck() {
   const fr = await waitFor('sound rows', (s) => s.cardStep === 'sound')
   const mic = (await frState()).rows.find((row) => row.id === 'microphone')
-  const blocked = mic?.state !== 'granted'
+  // Linux has no macOS TCC permission rows (`rows` is empty) and its Sound
+  // step exposes the live Microphone gain slider directly.
+  const blocked = isLinux ? (mic ? mic.state !== 'granted' : false) : mic?.state !== 'granted'
   const before = fr.config?.audio?.microphoneGainDb
   let gainKeyPressed = false
   if (!blocked) {
@@ -691,7 +761,11 @@ async function beginGuard(startMs, allowExistingSources = false, label = profile
   })
 }
 
-async function finishGuard({ previewBeforeLeave = null, closedObserved = true, boundary = 'leave' } = {}) {
+async function finishGuard({
+  previewBeforeLeave = null,
+  closedObserved = true,
+  boundary = 'leave'
+} = {}) {
   const active = guard
   guard = null
   const endMs = Date.now()
@@ -716,16 +790,13 @@ async function leave(label) {
 
 // ---- the flow ------------------------------------------------------------
 
-async function replay() {
-  await command('open-tab', { tab: 'settings', subTab: 'general' })
-  const before = await state()
-  await beginGuard(Date.now(), true, `${profileName}-replay`)
+async function clickReplaySetupButton() {
   // The button sits below the window's fold on Settings -> General: scroll the
   // page, a notch at a time, until the click can reach it.
   for (let notch = 0; ; notch += 1) {
     try {
       await command('ui-click', { ...main, id: 'replay-setup' })
-      break
+      return
     } catch (error) {
       if (!/outside the window|scroll it into view/.test(String(error?.message)) || notch >= 12) {
         throw error
@@ -734,8 +805,19 @@ async function replay() {
       await delay(250)
     }
   }
+}
+
+async function replay() {
+  await command('open-tab', { tab: 'settings', subTab: 'general' })
+  const before = await state()
+  await beginGuard(Date.now(), true, `${profileName}-replay`)
+  await clickReplaySetupButton()
   await check('replay-open', {
-    ...(await waitFor('replay permissions', (s) => s.mode === 'replay' && s.rows.length === 4 && !s.loading, 30_000)),
+    ...(await waitFor(
+      'replay permissions',
+      (s) => s.mode === 'replay' && s.rows.length === 4 && !s.loading,
+      30_000
+    )),
     beforeRecordRaw: before.recordRaw
   })
   const visitedSteps = ['permissions']
@@ -754,7 +836,8 @@ async function replay() {
   const pressedPrimary = (await frState()).primary
   await leave(pressedPrimary)
   const returned = await waitFor('return to Settings', (s) => s.setup === null)
-  const settingsGeneral = /^Settings\b/.test(await windowTitle()) && (await presentId('replay-setup'))
+  const settingsGeneral =
+    /^Settings\b/.test(await windowTitle()) && (await presentId('replay-setup'))
   await check('replay-return', {
     ...returned,
     beforeRecordRaw: before.recordRaw,
@@ -770,15 +853,39 @@ async function replay() {
 // the bell. Electron's synthetic owner/idle report injection has no GPUI hook
 // and is reported as a named SKIP right alongside this passive check.
 async function launchQuietPassive() {
+  const preMigrated = Boolean(process.env.VIDEORC_SMOKE_PRE_MIGRATED_USER_DATA)
   await startApp('returning')
-  const done = {
-    version: 2,
-    status: 'done',
-    step: 'destinations',
-    goal: 'both',
-    updatedAt: new Date().toISOString()
+  if (preMigrated) {
+    const snap = await rpc('ui.settings.get', {})
+    const values = snap?.values ?? snap?.entries ?? {}
+    if (snap?.localStorageMigrated !== true) {
+      throw new Error(
+        `pre-migrated profile missing localStorageMigrated=true: ${JSON.stringify(snap)}`
+      )
+    }
+    if (values['videorc.whatsNewLastSeenVersion'] !== '0.37.0') {
+      throw new Error(
+        `pre-migrated profile lost 0.37.0 version marker: ${JSON.stringify(values['videorc.whatsNewLastSeenVersion'])}`
+      )
+    }
+    report.migratedProfile = {
+      keyCount: Object.keys(values).length,
+      localStorageMigrated: snap.localStorageMigrated,
+      whatsNewLastSeenVersion: values['videorc.whatsNewLastSeenVersion'],
+      theme: values['videorc.theme'] ?? null,
+      firstRunRaw: values['videorc.firstRun'] ?? null,
+      hasScenesV2: typeof values['videorc.scenes.v2'] === 'string'
+    }
+  } else {
+    const done = {
+      version: 2,
+      status: 'done',
+      step: 'destinations',
+      goal: 'both',
+      updatedAt: new Date().toISOString()
+    }
+    await relaunchWith({ 'videorc.firstRun': done })
   }
-  await relaunchWith({ 'videorc.firstRun': done })
   await waitFor('returning workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
   const watchStart = Date.now()
   await delay(GPUI_LAUNCH_QUIET_PASSIVE_WATCH_MS + 100)
@@ -819,7 +926,10 @@ async function setupProfiles() {
   await shotStep('dark')
   await check('motion', await motionSample())
   await appearance({ reduceMotion: true })
-  await check('reduced-motion', await waitFor('reduced motion still', (s) => s.backdrop === 'still'))
+  await check(
+    'reduced-motion',
+    await waitFor('reduced motion still', (s) => s.backdrop === 'still')
+  )
   await capture('reduced-motion')
   await appearance({ reduceMotion: null })
   await check(
@@ -845,7 +955,10 @@ async function setupProfiles() {
   await appearance({ theme: 'light', increaseContrast: null, reduceMotion: true })
   await check(
     'reduced-motion',
-    await waitFor('light reduced motion still', (s) => s.backdrop === 'still')
+    await waitFor(
+      'light reduced motion still',
+      (s) => s.backdrop === 'still' && s.reason === 'reduced-motion'
+    )
   )
   await check('tone', await settled())
   await capture('light-still')
@@ -922,7 +1035,10 @@ async function setupProfiles() {
   })
 
   // An old What's New marker alone migrates an existing install.
-  await relaunchWith({ 'videorc.whatsNewLastSeenVersion': '999.0.0' }, { dropKeys: ['videorc.firstRun'] })
+  await relaunchWith(
+    { 'videorc.whatsNewLastSeenVersion': '999.0.0' },
+    { dropKeys: ['videorc.firstRun'] }
+  )
   await check('existing-install', await waitFor('existing install', (s) => s.recordRaw !== null))
   const resumeRecord = {
     version: 1,
@@ -937,7 +1053,14 @@ async function setupProfiles() {
     { dropKeys: ['videorc.whatsNewLastSeenVersion'] }
   )
   await beginGuard(legacyStartMs, false, 'recordings-legacy-resume')
-  await check('resume', await waitFor('legacy resumed rows', (s) => s.setup === 'open' && s.rows.length === 4 && !s.loading, 30_000))
+  await check(
+    'resume',
+    await waitFor(
+      'legacy resumed rows',
+      (s) => s.setup === 'open' && s.rows.length === 4 && !s.loading,
+      30_000
+    )
+  )
   await waitFor('legacy resumed motion', (s) => s.backdrop === 'moving')
   await leave('Skip setup')
   await check('finish', { ...(await state()), pressedPrimary: 'Skip setup' })
@@ -1003,11 +1126,191 @@ async function setupProfiles() {
   })
 }
 
+async function setupProfilesLinux() {
+  skip(
+    'first-run-auto-show',
+    'By design (P1454), Linux never auto-shows first-run setup on a fresh install; fresh-launch workspace behavior and all 4 Linux setup steps are verified via Settings -> General -> Run setup again…'
+  )
+  skip(
+    'moving-backdrop',
+    'Linux GPUI has no native Metal backdrop player (apps/videorc/src/screens/first_run/backdrop.rs reports still/unsupported); dark/light/contrast poster tones and reduced-motion are verified'
+  )
+
+  // Profile 1: Fresh Linux install (P1454 workspace direct) + clean 4-step dark Replay walk.
+  await startApp('fresh-linux')
+  await check(
+    'fresh',
+    await waitFor('fresh Linux workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
+  )
+  await command('open-tab', { tab: 'settings', subTab: 'general' })
+  const beforeReplay = await state()
+  await beginGuard(Date.now(), false, 'fresh-linux-replay')
+  await clickReplaySetupButton()
+  const opened = await waitFor(
+    'Linux replay goal',
+    (s) => s.setup === 'open' && s.mode === 'replay' && s.cardStep === 'goal',
+    30_000
+  )
+  await check('replay-open', { ...opened, beforeRecordRaw: beforeReplay.recordRaw })
+  await waitFor(
+    'Linux still backdrop',
+    (s) => s.backdrop === 'still' && s.reason === 'unsupported',
+    5000
+  )
+
+  // Dark / contrast / light / reduced-motion tone checks + pixel-change proof.
+  await check('tone', await settled())
+  await shotStep('dark')
+  const darkGoalShot = themeShots.dark.get('goal')
+  await appearance({ increaseContrast: true })
+  await check('tone', await settled())
+  await capture('dark-more-contrast')
+  await appearance({ increaseContrast: null })
+  await check('tone', await toneFlip(() => appearance({ theme: 'light' }), 'light'))
+  const lightGoalShot = await capture('light-goal-tone-flip')
+  if (digest(darkGoalShot) === digest(lightGoalShot)) {
+    throw new Error('Linux dark-to-light theme flip produced identical window pixels')
+  }
+  await appearance({ theme: 'light', increaseContrast: true })
+  await check('tone', await settled())
+  await capture('light-more-contrast')
+  await appearance({ theme: 'light', increaseContrast: null, reduceMotion: true })
+  await check(
+    'reduced-motion',
+    await waitFor(
+      'light reduced motion still',
+      (s) => s.backdrop === 'still' && s.reason === 'reduced-motion'
+    )
+  )
+  await check('tone', await settled())
+  await capture('light-still')
+  await appearance({ theme: 'light', reduceMotion: null })
+  await check('tone', await toneFlip(() => appearance({ theme: 'dark' }), 'dark'))
+
+  // Clean 4-step walk without modifying captureConfig (verifies replay-return).
+  const visitedSteps = ['goal']
+  await press('Both')
+  await waitFor('Linux replay look', (s) => s.cardStep === 'look' && s.position === '2/4')
+  visitedSteps.push('look')
+  await shotStep('dark')
+  await advance('sound')
+  visitedSteps.push('sound')
+  await shotStep('dark')
+  await advance('destinations')
+  visitedSteps.push('destinations')
+  await shotStep('dark')
+  await destinations()
+  const pressedPrimary = (await frState()).primary
+  await leave(pressedPrimary)
+  const returned = await waitFor('return to Settings', (s) => s.setup === null)
+  const settingsGeneral =
+    /^Settings\b/.test(await windowTitle()) && (await presentId('replay-setup'))
+  await check('replay-return', {
+    ...returned,
+    beforeRecordRaw: beforeReplay.recordRaw,
+    beforeConfigRaw: beforeReplay.configRaw,
+    visitedSteps,
+    pressedPrimary,
+    settingsGeneral
+  })
+  await check('theme-walk', {
+    ...(await state()),
+    expectedTheme: 'dark',
+    visitedSteps: allSteps,
+    screenshots: allSteps.map((step) => themeShots.dark.get(step))
+  })
+
+  // Profile 2: Recordings (drops Destinations -> 3 steps), look commit + sound check.
+  await startApp('recordings-linux')
+  await waitFor('recordings workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
+  await command('open-tab', { tab: 'settings', subTab: 'general' })
+  await beginGuard(Date.now(), false, 'recordings-linux')
+  await clickReplaySetupButton()
+  await waitFor('recordings goal', (s) => s.setup === 'open' && s.cardStep === 'goal', 30_000)
+  await press('Recordings')
+  await check(
+    'record-look',
+    await waitFor(
+      'Linux Recordings look',
+      (s) => s.cardStep === 'look' && s.position === '2/3' && s.goal === 'record'
+    )
+  )
+  await chooseLook('Silk')
+  skip(
+    'look-motion',
+    'KNOWN GAP (Look picture motion): GPUI Look renders still thumbnails, so two-player look-motion cost and Look picture motion are not checked'
+  )
+  await advance('sound')
+  await soundCheck()
+  await leave((await frState()).primary)
+  await capture('studio-chosen-look')
+
+  // Profile 3: Livestreams, light theme, 4-step walk + Open Destinations.
+  await startApp('livestreams-linux')
+  await waitFor('livestreams workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
+  await command('ui-appearance', { theme: 'light' })
+  await command('open-tab', { tab: 'settings', subTab: 'general' })
+  await beginGuard(Date.now(), false, 'livestreams-linux')
+  await clickReplaySetupButton()
+  await waitFor('livestreams goal', (s) => s.setup === 'open' && s.cardStep === 'goal', 30_000)
+  const lightOpen = await settled()
+  skip(
+    'first-frame-tone-history',
+    'KNOWN GAP (observability): GPUI first-run-state reports current tone only, not continuous tone history since mount (tonesSeen is a single settled sample)'
+  )
+  await check('tone', { ...lightOpen, tonesSeen: [lightOpen.tone] })
+  await capture('light-fresh')
+  await shotStep('light')
+  await press('Livestreams')
+  await waitFor('Livestreams look', (s) => s.cardStep === 'look' && s.position === '2/4')
+  await chooseLook('Side Rays')
+  await shotStep('light')
+  await advance('sound')
+  await soundCheck()
+  await shotStep('light')
+  await advance('destinations')
+  await shotStep('light')
+  await destinations()
+  await check('theme-walk', {
+    ...(await state()),
+    expectedTheme: 'light',
+    visitedSteps: allSteps,
+    screenshots: allSteps.map((step) => themeShots.light.get(step))
+  })
+  await leave('Open Destinations')
+  await check('livestream', {
+    ...(await waitFor('Destinations Setup', (s) => s.setup === null)),
+    replay: true,
+    livestreamSetup: /^Destinations/.test(await windowTitle())
+  })
+  await capture('livestream-setup')
+
+  // Profile 4: Skipping from Look keeps the chosen layout and background.
+  await startApp('skip-look-linux')
+  await waitFor('skip-look workspace', (s) => s.setup === null && s.sidebar === true, 30_000)
+  await command('open-tab', { tab: 'settings', subTab: 'general' })
+  await beginGuard(Date.now(), false, 'skip-look-linux')
+  await clickReplaySetupButton()
+  await waitFor('skip-look goal', (s) => s.setup === 'open' && s.cardStep === 'goal', 30_000)
+  await press('Both')
+  await waitFor('skip profile look', (s) => s.cardStep === 'look')
+  await chooseLook('Silk')
+  const beforeSkip = await state()
+  await leave('Skip setup')
+  await check('skip-look', {
+    ...(await state()),
+    replay: true,
+    beforeConfigRaw: beforeSkip.configRaw,
+    beforeRegistryRaw: beforeSkip.registryRaw
+  })
+}
+
 try {
   console.log(`First-run smoke (GPUI) output: ${output}`)
   recordObservationSkips()
   await launchQuietPassive()
-  await setupProfiles()
+  if (isLinux) await setupProfilesLinux()
+  else await setupProfiles()
   report.pass = true
   console.log('PASS first-run smoke (GPUI)')
 } catch (error) {

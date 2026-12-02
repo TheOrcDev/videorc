@@ -179,7 +179,7 @@ pub fn install(cx: &mut App, frame: CaptionsFrame, app_id: &'static str) {
         window: None,
         quitting: false,
     });
-    cx.on_action(|_: &ToggleCaptions, cx| toggle(cx));
+    cx.on_action(|_: &ToggleCaptions, cx| cx.defer(toggle));
     cx.on_window_closed(|cx, id| {
         let open = cx.global_mut::<Open>();
         if open.window.is_some_and(|window| window.window_id() == id) {
@@ -207,6 +207,10 @@ pub fn install(cx: &mut App, frame: CaptionsFrame, app_id: &'static str) {
 }
 
 pub fn toggle(cx: &mut App) {
+    if !crate::app::menus::window_enabled(videorc_app_core::desktop::menu::WindowId::Captions) {
+        return;
+    }
+    crate::app::exit::ExitGuard::show_main_window(cx);
     match cx.global::<Open>().window {
         Some(window) => {
             let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -253,6 +257,7 @@ pub fn show(cx: &mut App) {
 }
 
 pub struct CaptionsReader {
+    focus: gpui::FocusHandle,
     frame: CaptionsFrame,
     feed: Entity<CaptionsFeed>,
     pinned: bool,
@@ -270,6 +275,8 @@ impl CaptionsReader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let pinned =
             frame.always_on_top() && platform::current().set_keep_on_top(window, true).is_ok();
         frame.moved(window);
@@ -281,6 +288,7 @@ impl CaptionsReader {
         // Part of the show: the stream may capture it.
         let _ = HideFromStream::apply(window, WindowRole::Captions, false, cx);
         Self {
+            focus,
             _tab_focus: crate::app::tab_focus::install(window, cx),
             frame,
             feed,
@@ -423,7 +431,7 @@ impl Render for CaptionsReader {
             .font_family(FONT)
             .type_scale(text::LABEL)
             .text_color(hsla(t.foreground))
-            .child(
+            .child(crate::app::titlebar::wrap_header(
                 WindowHeader::new(c::READER_NAME)
                     .mac(mac)
                     .meta(
@@ -431,15 +439,15 @@ impl Render for CaptionsReader {
                             .tone(status_tone(status.tone(None)))
                             .label(status.label(None, false)),
                     )
-                    .child(
+                    .child(crate::app::titlebar::stop_double_click(
                         PinWindowButton::new("captions-reader-keep-on-top")
                             .pinned(pinned)
                             .on_pinned_change(move |next, _, window, app| {
                                 let _ =
                                     this.update(app, |this, cx| this.set_pinned(next, window, cx));
                             }),
-                    ),
-            )
+                    )),
+            ))
             .child(body)
             // Screen readers hear settled lines only.
             .children(latest_final.map(|text| {
@@ -453,6 +461,7 @@ impl Render for CaptionsReader {
             }));
         div()
             .size_full()
+            .track_focus(&self.focus)
             .tab_root(cx)
             .child(WindowFrame::new().child(root))
     }

@@ -47,6 +47,7 @@ use videorc_preview::lifecycle::WindowMode;
 use videorc_preview::linux::Stacking;
 use videorc_protocol::PreviewSurfaceSource;
 
+use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
 use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, words_card};
 
 /// Where the child is.
@@ -76,11 +77,15 @@ pub(super) struct Native {
 
 type CoverProbe = Rc<dyn Fn(&App) -> bool>;
 
-/// What covers the docked slot from above, as its canvas last saw it.
+/// What covers the docked slot from above, as its canvas or shell probe last saw it.
 #[derive(Default)]
 pub(super) struct Cover {
-    /// A dialog or the Shell's overlay is open: the docked child hides.
-    covered: bool,
+    /// A full-window overlay (first-run setup, Go Live) reported by `probe`.
+    /// Updated both by `sync_cover_probe` (even when Studio is unmounted) and
+    /// by `note_docked_cover`.
+    overlay_covered: bool,
+    /// A focus-trapping kit dialog over the docked slot (`dialog_focused`).
+    dialog_focused: bool,
     /// The element focused at the last look. A dialog moves focus as it
     /// opens and gives it back as it closes, and the key-context path is
     /// the drawn frame's, so a change asks for one more frame to read it.
@@ -92,6 +97,12 @@ pub(super) struct Cover {
     /// first draw, when there is no drawn frame to read a path from (GPUI
     /// asserts on the empty dispatch tree: ogre, 2026-11-26, launch panic).
     primed: bool,
+}
+
+impl Cover {
+    fn is_covered(&self) -> bool {
+        self.overlay_covered || self.dialog_focused
+    }
 }
 
 /// gpui-base's modal host traps a dialog's focus in this key context.
@@ -128,6 +139,7 @@ fn failed(logger: Logger) -> Preview {
         docked_shown: true,
         logger,
         native: None,
+        frame: None,
         closed: false,
         closed_from: WindowMode::Docked,
         studio: None,
@@ -197,8 +209,7 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             &format!("[preview] {}", super::X11_SCHEMATIC_REASON),
         );
     }
-    let mut status = element.status_watch();
-    let phase = status.borrow().phase;
+    let phase = element.status().phase;
     let mut snapshots = studio.watch();
     let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
@@ -226,24 +237,8 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             }
         })
         .detach();
-        // The slot's words follow the element's phase; nothing else of the
-        // status redraws.
-        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
-            while status.changed().await.is_ok() {
-                let next = status.borrow_and_update().phase;
-                let alive = this.update(cx, |preview, cx| {
-                    if preview.phase != next {
-                        preview.phase = next;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        // The watchdog's requests for the UI thread.
+        // The watchdog's requests for the UI thread (including status phase
+        // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while let Some(request) = requests_rx.recv().await {
                 if this
@@ -269,6 +264,7 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
                 opening: false,
                 cover: Cover::default(),
             }),
+            frame: None,
             closed: false,
             closed_from: WindowMode::Docked,
             studio: Some(words_studio),
@@ -386,34 +382,69 @@ impl Preview {
         }
     }
 
+    /// Evaluates the Shell's cover probe immediately (even when the docked
+    /// Studio slot is unmounted, e.g. while First-Run replaces the workspace).
+    pub fn sync_cover_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        let was_covered = native.cover.is_covered();
+        native.cover.overlay_covered = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
+        let now_covered = native.cover.is_covered();
+        if now_covered == was_covered {
+            return;
+        }
+        self.logger.log(
+            Level::Info,
+            if now_covered {
+                "[preview] a dialog is over the Studio: the docked child hides"
+            } else {
+                "[preview] nothing is over the Studio: the docked child shows"
+            },
+        );
+        self.apply_linux_visibility();
+        cx.notify();
+    }
+
+    /// Clears stale dialog-focus cover when leaving the docked host so a
+    /// dialog dismissed off-Studio cannot leave the docked child stuck hidden.
+    pub(super) fn clear_docked_dialog_cover(&mut self) {
+        if let Some(native) = self.native.as_mut() {
+            native.cover.dialog_focused = false;
+            native.cover.focus = None;
+        }
+    }
+
     /// The docked slot's canvas, each frame: is a dialog or the Shell's
     /// overlay over the slot? The child hides while one is.
     pub(super) fn note_docked_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(native) = self.native.as_mut() else {
             return;
         };
+        let was_covered = native.cover.is_covered();
+        native.cover.overlay_covered = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
         if !native.cover.primed {
-            // No drawn frame yet, maybe: look from the next one on.
+            // No drawn frame yet, maybe: defer `context_stack()` until the next
+            // frame, while still honoring the Shell's cover probe immediately.
             native.cover.primed = true;
             window.request_animation_frame();
+        } else {
+            let focus = window.focused(cx);
+            if focus != native.cover.focus {
+                // The path below is the drawn frame's: read it again once the
+                // new focus is drawn.
+                native.cover.focus = focus;
+                window.request_animation_frame();
+            }
+            native.cover.dialog_focused = dialog_focused(window);
+        }
+        let now_covered = native.cover.is_covered();
+        if now_covered == was_covered {
             return;
         }
-        let focus = window.focused(cx);
-        if focus != native.cover.focus {
-            // The path below is the drawn frame's: read it again once the
-            // new focus is drawn.
-            native.cover.focus = focus;
-            window.request_animation_frame();
-        }
-        let overlay = native.cover.probe.as_ref().is_some_and(|probe| probe(cx));
-        let covered = overlay || dialog_focused(window);
-        if covered == native.cover.covered {
-            return;
-        }
-        native.cover.covered = covered;
         self.logger.log(
             Level::Info,
-            if covered {
+            if now_covered {
                 "[preview] a dialog is over the Studio: the docked child hides"
             } else {
                 "[preview] nothing is over the Studio: the docked child shows"
@@ -437,7 +468,7 @@ impl Preview {
         let covered = self
             .native
             .as_ref()
-            .is_some_and(|native| native.cover.covered);
+            .is_some_and(|native| native.cover.is_covered());
         let visible = child_visible(
             self.closed,
             self.mode == WindowMode::Floating,
@@ -564,6 +595,9 @@ impl Preview {
         {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
+        if let Some(frame) = &self.frame {
+            frame.docked();
+        }
         cx.notify();
     }
 
@@ -578,13 +612,16 @@ impl Preview {
         self.closed_from = WindowMode::Floating;
         self.closed = true;
         self.apply_linux_visibility();
+        if let Some(frame) = &self.frame {
+            frame.closed();
+        }
         self.logger
             .log(Level::Info, "[preview] the Preview is closed");
         cx.notify();
     }
 
     /// The child is due in the Studio slot at its next layout.
-    fn return_to_dock_linux(&mut self) {
+    pub(super) fn return_to_dock_linux(&mut self) {
         if self.mode == WindowMode::Docked {
             return;
         }
@@ -607,6 +644,10 @@ impl Preview {
             UiRequest::Status(status) => {
                 self.logger
                     .log(Level::Info, &format!("[preview] {}", status.describe()));
+                if self.phase != status.phase {
+                    self.phase = status.phase;
+                    cx.notify();
+                }
             }
             UiRequest::Kick => native.element.kick(),
             UiRequest::ResetNativePath => {
@@ -621,6 +662,9 @@ impl Preview {
     pub(super) fn stop_linux(&mut self, cx: &mut Context<Self>) {
         if let Some(mut native) = self.native.take() {
             if let Some(handle) = native.floating.take() {
+                if let Some(frame) = &self.frame {
+                    frame.quitting();
+                }
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             native.element.stop();
@@ -632,11 +676,18 @@ impl Preview {
 /// Opens the floating Preview window, outside any update of the Preview
 /// entity (see [`Preview::float_linux`]), and hands it to the Preview.
 fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
+    let frame = preview
+        .upgrade()
+        .and_then(|preview| preview.read(cx).frame.clone());
+    let bounds = frame
+        .as_ref()
+        .map(|frame| frame.opening(cx))
+        .unwrap_or_else(|| Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx));
     let builder = preview.clone();
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Preview".into()),
                 ..Default::default()
@@ -645,7 +696,7 @@ fn open_floating(preview: WeakEntity<Preview>, cx: &mut App) {
             app_id: Some(crate::APP_ID.into()),
             ..Default::default()
         },
-        move |window, cx| FloatingPreview::build(builder, window, cx),
+        move |window, cx| FloatingPreview::build(builder, frame, window, cx),
     );
     let window = opened.as_ref().ok().copied();
     if preview
@@ -667,7 +718,15 @@ pub(super) struct FloatingPreview {
 }
 
 impl FloatingPreview {
-    fn build(preview: WeakEntity<Preview>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+    fn build(
+        preview: WeakEntity<Preview>,
+        frame: Option<PreviewFrame>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        if frame.as_ref().is_some_and(PreviewFrame::always_on_top) {
+            let _ = crate::platform::current().set_keep_on_top(window, true);
+        }
         let closing = preview.clone();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = closing.update(cx, |preview, cx| preview.floating_closed_linux(cx));
@@ -676,6 +735,11 @@ impl FloatingPreview {
         cx.new(|cx: &mut Context<Self>| {
             if let Some(entity) = preview.upgrade() {
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            if let Some(frame) = frame {
+                frame.moved(window);
+                cx.observe_window_bounds(window, move |_, window, _| frame.moved(window))
+                    .detach();
             }
             Self { preview }
         })
@@ -751,5 +815,19 @@ mod tests {
         assert!(!child_visible(false, false, true, true, false));
         assert!(!child_visible(false, false, false, false, false));
         assert!(!child_visible(true, true, true, false, false));
+    }
+
+    #[test]
+    fn cover_tracks_overlay_and_dialog_independently() {
+        let mut cover = Cover::default();
+        assert!(!cover.is_covered());
+        cover.overlay_covered = true;
+        assert!(cover.is_covered());
+        cover.dialog_focused = true;
+        assert!(cover.is_covered());
+        cover.overlay_covered = false;
+        assert!(cover.is_covered());
+        cover.dialog_focused = false;
+        assert!(!cover.is_covered());
     }
 }

@@ -709,7 +709,10 @@ impl<B: StudioBackend> Studio<B> {
             .scene_request(OVERLAY_LAYOUT_SET_METHOD, layout)
             .await
         {
-            Ok(saved) => Some(saved),
+            Ok(saved) => {
+                self.set_chat_overlay_layout(saved.clone());
+                Some(saved)
+            }
             Err(error) => {
                 if let Some(command) =
                     toast_user_error(Failure::Rpc(&error), MOVE_THE_OVERLAY, "overlay-layout")

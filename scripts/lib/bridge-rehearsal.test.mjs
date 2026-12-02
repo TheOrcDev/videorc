@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { bridgeConstants, judge, SCENARIOS } from './bridge-rehearsal.mjs'
+import { bridgeConstants, judge, scenarioBanners, SCENARIOS } from './bridge-rehearsal.mjs'
 
 const ZIP = 'Videorc-9.9.9-mac-arm64.zip'
 const GPUI_ID = 'dev.example.gpui'
@@ -12,6 +12,8 @@ const bridgeRun = {
   zipName: ZIP,
   download: { matchesFeed: true, bundleId: GPUI_ID },
   gpuiBundleId: GPUI_ID,
+  nativeChecksBeforeQuit: 0,
+  nativeChecks: 1,
   isPackaged: true
 }
 const plainRun = {
@@ -20,6 +22,8 @@ const plainRun = {
   zipName: ZIP,
   download: null,
   gpuiBundleId: GPUI_ID,
+  nativeChecksBeforeQuit: 0,
+  nativeChecks: 0,
   isPackaged: true
 }
 
@@ -86,6 +90,14 @@ test('every other run passes only when it never touched the GPUI feed', () => {
   )
 })
 
+test('Squirrel checks only at quit and only when the bridge is free', () => {
+  const lateHold = { ...bridgeRun, nativeChecks: 0 }
+  assert.deepEqual(judge('late-html-banner', lateHold), [])
+  assert.match(judge('late-html-banner', bridgeRun).join(), /expected 0 Squirrel check/)
+  assert.match(judge('marker', { ...bridgeRun, nativeChecksBeforeQuit: 1 }).join(), /before quit/)
+  assert.match(judge('marker', lateHold).join(), /expected 1 Squirrel check/)
+})
+
 test('a rehearsal app that was not a packaged build proves nothing', () => {
   assert.match(judge('plain', { ...plainRun, isPackaged: false }).join(), /not a packaged build/)
 })
@@ -97,8 +109,16 @@ test('the scenarios cover the bridge and the three ways a build is not one', () 
       ['marker', true],
       ['rehearsal', true],
       ['plain', false],
-      ['variable-alone', false]
+      ['variable-alone', false],
+      ['html-banner', false],
+      ['late-html-banner', true]
     ]
   )
+  // Every scenario's app reports a banner list (the hold waits for one); only
+  // html-banner's has an HTML banner, and it is a marked build.
+  assert.deepEqual(scenarioBanners('marker'), [])
+  assert.deepEqual(scenarioBanners('html-banner'), [{ kind: 'html' }])
+  assert.equal(SCENARIOS['html-banner'].marker, true)
+  assert.throws(() => scenarioBanners('nope'), /unknown scenario/)
   assert.throws(() => judge('nope', plainRun), /unknown scenario/)
 })

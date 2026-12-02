@@ -180,6 +180,14 @@ impl<B: StudioBackend> Studio<B> {
                 .find(|t| t.platform == platform)
             {
                 edit(target);
+            } else {
+                let mut target = TargetDraft {
+                    platform,
+                    privacy: draft.default_privacy,
+                    ..TargetDraft::default()
+                };
+                edit(&mut target);
+                draft.target_overrides.push(target);
             }
         });
     }
@@ -242,6 +250,12 @@ impl<B: StudioBackend> Studio<B> {
     /// `scheduledThumbnail.import`: pick a file path into the managed
     /// thumbnail root. Answers the asset id, or `None` when refused.
     pub async fn import_scheduled_thumbnail(&self, path: &str) -> Option<String> {
+        self.import_scheduled_thumbnail_result(path).await.ok()
+    }
+
+    /// `scheduledThumbnail.import`, returning the backend's refusal message
+    /// when import fails so the field can show it under Thumbnail.
+    pub async fn import_scheduled_thumbnail_result(&self, path: &str) -> Result<String, String> {
         match self
             .backend
             .livestream_request("scheduledThumbnail.import", json!({ "path": path }))
@@ -251,12 +265,18 @@ impl<B: StudioBackend> Studio<B> {
                 .get("id")
                 .or_else(|| value.get("assetId"))
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(str::to_string)
+                .ok_or_else(|| "Couldn't import that image.".to_string()),
             Err(error) => {
                 self.config.logger.warn(format!(
                     "Studio: scheduledThumbnail.import did not import ({error})."
                 ));
-                None
+                let message = error.message.trim();
+                if message.is_empty() {
+                    Err("Couldn't import that image.".to_string())
+                } else {
+                    Err(message.to_string())
+                }
             }
         }
     }
@@ -268,7 +288,31 @@ impl<B: StudioBackend> Studio<B> {
         if trimmed.chars().count() < 2 {
             self.edit_details(|state| {
                 state.category_results.clear();
+                state.category_pending = false;
                 state.category_searched = None;
+            });
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(seed) = self.details_now().smoke_category_search {
+            if seed.pending {
+                self.edit_details(|state| {
+                    state.category_results.clear();
+                    state.category_pending = true;
+                    state.category_searched = None;
+                });
+                return;
+            }
+            let needle = trimmed.to_lowercase();
+            let filtered: Vec<(String, String)> = seed
+                .results
+                .into_iter()
+                .filter(|(_, name)| name.to_lowercase().contains(&needle))
+                .collect();
+            self.edit_details(|state| {
+                state.category_results = filtered;
+                state.category_pending = false;
+                state.category_searched = Some(trimmed.clone());
             });
             return;
         }
@@ -326,6 +370,149 @@ impl<B: StudioBackend> Studio<B> {
                 },
             );
         }
+    }
+
+    /// Debug-only smoke/parity seam (`studio-destinations-parity-seed`):
+    /// seeds or clears synthetic Destinations platform accounts/credentials,
+    /// category search results/pending state, and thumbnail state.
+    #[cfg(debug_assertions)]
+    pub fn seed_destinations_parity_for_smoke(&self, seed: SmokeDestinationsParitySeed) {
+        if seed.clear
+            || seed.accounts.is_some()
+            || seed.credentials.is_some()
+            || seed.x_live_categories.is_some()
+            || seed.x_live_categories_status.is_some()
+        {
+            self.edit_platforms(|state| {
+                if seed.clear {
+                    state.accounts.clear();
+                    state.credentials.clear();
+                    state.x_live_categories.clear();
+                    state.x_live_categories_status =
+                        crate::livestream::x_categories::XLiveCategoriesStatus::Idle;
+                }
+                if let Some(accounts) = seed.accounts {
+                    state.accounts = accounts;
+                    state.loaded = true;
+                }
+                if let Some(credentials) = seed.credentials {
+                    state.credentials = credentials;
+                }
+                if let Some(categories) = seed.x_live_categories {
+                    state.x_live_categories = categories;
+                }
+                if let Some(status) = seed.x_live_categories_status {
+                    state.x_live_categories_status = status;
+                }
+            });
+        }
+        self.edit_details(|state| {
+            if seed.clear {
+                state.category_results.clear();
+                state.category_pending = false;
+                state.category_searched = None;
+                state.smoke_category_search = None;
+                state.smoke_thumbnail_error = None;
+                state.smoke_x_live = None;
+                if let Some(draft) = state.draft.as_mut() {
+                    draft.thumbnail_asset_id = None;
+                    if let Some(twitch) = draft
+                        .target_overrides
+                        .iter_mut()
+                        .find(|t| t.platform == "twitch")
+                    {
+                        twitch.twitch_category_id = None;
+                        twitch.twitch_category_name = None;
+                    }
+                    if let Some(x) = draft
+                        .target_overrides
+                        .iter_mut()
+                        .find(|t| t.platform == "x")
+                    {
+                        x.x_category_id = None;
+                        x.x_category_name = None;
+                    }
+                }
+            }
+            if let Some(category_search) = seed.category_search {
+                state.category_results.clear();
+                state.category_pending = false;
+                state.category_searched = None;
+                state.smoke_category_search = category_search;
+            }
+            if let Some(twitch_category) = seed.twitch_category {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                let target = if let Some(existing) = draft
+                    .target_overrides
+                    .iter_mut()
+                    .find(|t| t.platform == "twitch")
+                {
+                    existing
+                } else {
+                    draft.target_overrides.push(TargetDraft {
+                        platform: "twitch".to_string(),
+                        ..TargetDraft::default()
+                    });
+                    draft
+                        .target_overrides
+                        .last_mut()
+                        .expect("pushed twitch override")
+                };
+                match twitch_category {
+                    Some((id, name)) => {
+                        target.twitch_category_id = Some(id);
+                        target.twitch_category_name = Some(name);
+                    }
+                    None => {
+                        target.twitch_category_id = None;
+                        target.twitch_category_name = None;
+                    }
+                }
+            }
+            if let Some(x_category) = seed.x_category {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                let target = if let Some(existing) = draft
+                    .target_overrides
+                    .iter_mut()
+                    .find(|t| t.platform == "x")
+                {
+                    existing
+                } else {
+                    draft.target_overrides.push(TargetDraft {
+                        platform: "x".to_string(),
+                        ..TargetDraft::default()
+                    });
+                    draft
+                        .target_overrides
+                        .last_mut()
+                        .expect("pushed x override")
+                };
+                match x_category {
+                    Some((id, name)) => {
+                        target.x_category_id = Some(id);
+                        target.x_category_name = Some(name);
+                    }
+                    None => {
+                        target.x_category_id = None;
+                        target.x_category_name = None;
+                    }
+                }
+            }
+            if let Some(draft_title) = seed.draft_title {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                draft.title = draft_title;
+            }
+            if let Some(x_live) = seed.x_live {
+                state.smoke_x_live = x_live;
+            }
+            if let Some(asset_id) = seed.thumbnail_asset_id {
+                let draft = state.draft.get_or_insert_with(MetadataDraft::default);
+                draft.thumbnail_asset_id = asset_id;
+            }
+            if let Some(error) = seed.thumbnail_error {
+                state.smoke_thumbnail_error = error;
+            }
+        });
     }
 
     // --- Discord -------------------------------------------------------
@@ -386,6 +573,15 @@ impl<B: StudioBackend> Studio<B> {
     /// `update(patch)`: `None` when saved, else the refusal (also shown
     /// under the section).
     pub async fn discord_update(&self, patch: Value) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            return self.smoke_discord_update(patch);
+        }
         match self
             .backend
             .livestream_request(discord::methods::UPDATE, patch)
@@ -410,6 +606,30 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `saveWebhook(url)`: `None` when saved (the URL is never kept).
     pub async fn discord_save_webhook(&self, url: &str) -> Option<String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            if let Some(err) = discord::webhook_format_error(url) {
+                return Some(err.to_string());
+            }
+            self.edit_details(|state| {
+                let snap = state.discord.get_or_insert_with(Snapshot::default);
+                let next = snap.webhooks.len() + 1;
+                snap.webhooks.push(discord::Webhook {
+                    id: format!("smoke-wh-added-{next}"),
+                    name: Some("Added Webhook".to_string()),
+                    hint: "…added".to_string(),
+                    last_post: None,
+                    last_error: None,
+                });
+                state.discord_error = None;
+            });
+            return None;
+        }
         match self
             .backend
             .livestream_request(discord::methods::WEBHOOK_SAVE, json!({ "url": url }))
@@ -426,6 +646,21 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     pub async fn discord_remove_webhook(&self, webhook_id: &str) {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            let target = webhook_id.to_string();
+            self.edit_details(|state| {
+                if let Some(snap) = state.discord.as_mut() {
+                    snap.webhooks.retain(|w| w.id != target);
+                }
+            });
+            return;
+        }
         match self
             .backend
             .livestream_request(
@@ -446,6 +681,19 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `sendTest(webhookId)`: `Ok(messageUrl)` or the refusal.
     pub async fn discord_send_test(&self, webhook_id: &str) -> Result<Option<String>, String> {
+        #[cfg(debug_assertions)]
+        if self
+            .details_now()
+            .smoke_discord
+            .as_ref()
+            .is_some_and(|s| s.mock_actions)
+        {
+            let _ = webhook_id;
+            return Ok(Some(
+                "https://discord.com/channels/100000000000000000/200000000000000000/300000000000000000"
+                    .to_string(),
+            ));
+        }
         let capture = self.snapshot().settings.capture_doc;
         let targets = crate::livestream::targets::targets(&capture);
         let params = json!({
@@ -463,6 +711,125 @@ impl<B: StudioBackend> Studio<B> {
                 .map(str::to_string)),
             Err(error) => Err(self.discord_refusal(&error, "send", "the test message")),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn smoke_discord_update(&self, patch: Value) -> Option<String> {
+        if let Some(link_override) = patch.get("linkOverride").and_then(Value::as_object) {
+            let target_id = link_override
+                .get("targetId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let raw_link = link_override
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref url) = raw_link
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Some("Use a link starting with https://.".to_string());
+            }
+            self.edit_details(|state| {
+                if let Some(preview) = state.discord_preview.as_mut()
+                    && let Some(row) = preview.links.iter_mut().find(|r| r.target_id == target_id)
+                {
+                    match raw_link {
+                        Some(url) => {
+                            row.link_kind = "typed".to_string();
+                            row.link = Some(url);
+                            row.included = true;
+                        }
+                        None => {
+                            row.link_kind = "none".to_string();
+                            row.link = None;
+                            row.included = false;
+                        }
+                    }
+                }
+            });
+            return None;
+        }
+        self.edit_details(|state| {
+            let Some(snap) = state.discord.as_mut() else {
+                return;
+            };
+            if let Some(enabled) = patch.get("enabled").and_then(Value::as_bool) {
+                snap.enabled = enabled;
+            }
+            if let Some(post_as) = patch.get("postAs") {
+                snap.post_as = post_as.clone();
+            }
+            if let Some(ping) = patch.get("ping").and_then(Value::as_str) {
+                snap.ping = ping.to_string();
+            }
+            if let Some(branding) = patch.get("branding").and_then(Value::as_bool) {
+                snap.branding = branding;
+            }
+            if let Some(excluded) = patch.get("excludedTargetIds").and_then(Value::as_array) {
+                let ids: Vec<String> = excluded
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                snap.excluded_target_ids = ids.clone();
+                if let Some(preview) = state.discord_preview.as_mut() {
+                    for row in &mut preview.links {
+                        if row.link_kind != "none" {
+                            row.included = !ids.contains(&row.target_id);
+                        }
+                    }
+                }
+            }
+        });
+        None
+    }
+
+    /// Debug-only smoke/parity seam (`studio-discord-parity-seed`): seeds or
+    /// clears synthetic Destinations Discord announcements state (`P877`-`P895`).
+    #[cfg(debug_assertions)]
+    pub fn seed_discord_parity_for_smoke(&self, seed: SmokeDiscordParitySeed) {
+        self.edit_details(|state| {
+            if seed.clear {
+                state.smoke_discord = None;
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = None;
+                return;
+            }
+            state.smoke_discord = Some(crate::livestream::SmokeDiscordParityOverride {
+                mock_actions: seed.mock_actions,
+                session_active: seed.session_active,
+                connecting: seed.connecting,
+            });
+            if seed.loading {
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = None;
+                return;
+            }
+            if let Some(error) = seed.error {
+                state.discord = None;
+                state.discord_preview = None;
+                state.discord_error = error;
+                return;
+            }
+            state.discord_error = None;
+            if let Some(snapshot) = seed.snapshot {
+                state.discord = Some(snapshot);
+            }
+            if let Some(preview) = seed.preview {
+                state.discord_preview = Some(preview);
+            }
+        });
+    }
+
+    /// Debug-only helper to reload real Discord settings after clearing a seed.
+    #[cfg(debug_assertions)]
+    pub async fn refresh_discord_for_smoke(&self) {
+        self.read_discord().await;
     }
 
     // --- The output check ---------------------------------------------
@@ -569,4 +936,38 @@ impl<B: StudioBackend> Drop for RunningCheck<'_, B> {
             }
         });
     }
+}
+
+/// Debug-only smoke seed payload for Destinations parity scenarios
+/// (`studio-destinations-parity-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeDestinationsParitySeed {
+    pub clear: bool,
+    pub accounts: Option<Vec<crate::livestream::accounts::PlatformAccount>>,
+    pub credentials: Option<Vec<crate::livestream::accounts::ProviderCredentials>>,
+    pub category_search: Option<Option<crate::livestream::SmokeCategorySearchSeed>>,
+    pub twitch_category: Option<Option<(String, String)>>,
+    pub x_category: Option<Option<(String, String)>>,
+    pub x_live_categories: Option<Vec<crate::livestream::x_categories::XLiveCategory>>,
+    pub x_live_categories_status: Option<crate::livestream::x_categories::XLiveCategoriesStatus>,
+    pub draft_title: Option<String>,
+    pub x_live: Option<Option<crate::livestream::SmokeXLiveParityOverride>>,
+    pub thumbnail_asset_id: Option<Option<String>>,
+    pub thumbnail_error: Option<Option<String>>,
+}
+
+/// Debug-only smoke seed payload for Destinations Discord parity scenarios
+/// (`studio-discord-parity-seed`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Default)]
+pub struct SmokeDiscordParitySeed {
+    pub clear: bool,
+    pub loading: bool,
+    pub error: Option<Option<String>>,
+    pub snapshot: Option<Snapshot>,
+    pub preview: Option<Preview>,
+    pub session_active: bool,
+    pub connecting: bool,
+    pub mock_actions: bool,
 }

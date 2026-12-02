@@ -10,7 +10,7 @@ use videorc_app_core::livestream::x_categories::{
     X_CATEGORIES_RETRY, X_CATEGORY_ACCESSIBLE_LABEL, X_NO_CATEGORY_LABEL, XLiveCategoriesStatus,
 };
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
-use videorc_kit::label::Label;
+use videorc_kit::label::{Label, static_text_with_id};
 use videorc_kit::select::Select;
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::switch::Switch;
@@ -88,6 +88,7 @@ impl DestinationsPanel {
         let pick = x::x_category_pick(&platforms.x_live_categories, status, saved_id, saved_name);
         let select_disabled = disabled || pick.unavailable;
 
+        let loading_empty = status == XLiveCategoriesStatus::Loading && saved_id.is_none();
         let mut select = Select::new(id)
             .accessibility_label(X_CATEGORY_ACCESSIBLE_LABEL)
             .full_width(true)
@@ -97,7 +98,7 @@ impl DestinationsPanel {
             } else {
                 X_NO_CATEGORY_LABEL
             })
-            .value(Some(SharedString::from(pick.value.clone())));
+            .value((!loading_empty).then(|| SharedString::from(pick.value.clone())));
         for item in &pick.items {
             select = select.option(item.value.clone(), item.label.clone());
         }
@@ -122,7 +123,10 @@ impl DestinationsPanel {
                 .gap(px(4.))
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(note);
+                .child(static_text_with_id(
+                    SharedString::from(format!("{id}-note")),
+                    note,
+                ));
             if failed {
                 let studio = self.studio.clone();
                 let runtime = self.runtime.clone();

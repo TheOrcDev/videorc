@@ -47,6 +47,10 @@ pub enum Navigate {
     /// Open Audio (P172 / P180): the Studio with its Microphone strip
     /// focused and in view (`StudioPage::reveal_audio`), not only the page.
     StudioAudio,
+    /// Open Destinations from a Videorc Cloud notification (`cloud-section-focus`,
+    /// plan 260 S1.6c C5): Destinations on Setup with Videorc Cloud scrolled
+    /// into view and focused.
+    DestinationsCloud,
 }
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
@@ -191,6 +195,41 @@ impl Hub {
             self.shown = self.store.snapshot().to_vec();
             cx.notify();
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_emit_agent_activity(
+        &mut self,
+        id: String,
+        notice: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.event(
+            BackendEvent::Untyped {
+                event: sources::app::AGENTS_ACTIVITY_EVENT.to_string(),
+                payload: serde_json::json!({
+                    "id": id,
+                    "notice": notice,
+                }),
+            },
+            cx,
+        );
+        self.flush(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn smoke_clear_agent_notices(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .store
+            .snapshot()
+            .iter()
+            .filter(|entry| entry.key.starts_with("agent:"))
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in keys {
+            self.store.clear(&key, now());
+        }
+        self.flush(cx);
     }
     /// P1536: the global shortcuts' registration, behind the bell
     /// (Electron's `publishGlobalShortcutsProblem` / `resolveGlobalShortcuts`
@@ -360,6 +399,8 @@ impl Hub {
         matches!(
             action,
             NoticeAction::RetryStart
+                | NoticeAction::SignIn
+                | NoticeAction::OpenSettings(_)
                 | NoticeAction::OpenLibrary { .. }
                 | NoticeAction::Copy { .. }
                 | NoticeAction::OpenHealth
@@ -401,6 +442,13 @@ impl Hub {
             ) =>
             {
                 cx.emit(Navigate::EnableRoomDevices)
+            }
+            _ if matches!(
+                videorc_app_core::notices::sources::cloud::cloud_press(key, id),
+                Some(videorc_app_core::notices::sources::cloud::CloudPress::OpenCloud)
+            ) =>
+            {
+                cx.emit(Navigate::DestinationsCloud)
             }
             _ => {
                 if let Some(job) = self.watchdog_job(key, id) {
@@ -540,6 +588,9 @@ impl Centre {
     }
     pub fn toasts(&self) -> Entity<Toaster> {
         self.toaster.clone()
+    }
+    pub fn unread_count(&self, cx: &gpui::App) -> u32 {
+        self.hub.read(cx).store.count().unread
     }
     fn act(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
         if self.hub.update(cx, |hub, cx| hub.run(key, id, cx)) == Some(ActionKind::Door) {
@@ -762,5 +813,19 @@ mod tests {
             "open-audio",
             &NoticeAction::OpenPage(PageId::Sources)
         ));
+    }
+
+    #[test]
+    fn open_destinations_on_cloud_notice_targets_cloud_section() {
+        use videorc_app_core::notices::sources::cloud::{CloudPress, cloud_press};
+        assert_eq!(
+            cloud_press("cloud-status", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(
+            cloud_press("cloud-announce", "open-destinations"),
+            Some(CloudPress::OpenCloud)
+        );
+        assert_eq!(cloud_press("stream-target:tw", "open-destinations"), None);
     }
 }

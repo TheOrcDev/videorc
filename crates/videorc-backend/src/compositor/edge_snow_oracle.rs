@@ -1196,3 +1196,211 @@ fn metal_key_pass_drops_the_owners_speck_and_keeps_a_real_patch_or_skips() {
         cpu.alpha.len()
     );
 }
+
+/// Shadowed-left-head regression (2026-12-01 owner 4K recording): dark
+/// shadowed hair with green bounce spill next to a green screen sits in the
+/// low-saturation region (`sat = 7..13`) where the 4.8° smoothness band is
+/// narrower than 1 CbCr unit and camera chroma noise flips raw alpha binary
+/// `0 <-> 1` across frames. On a 1:1 full-frame draw (`720p`, `matte_cell = 1`),
+/// both the CPU keyed plane and Metal key pass must suppress these shadow-edge
+/// flips by >90 % compared to the raw unrefined alpha and agree with each other.
+fn shadowed_left_head_noisy_frame(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut rng = Rng::new(seed);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut cb_raw = vec![0.0f32; cw * ch];
+    let mut cr_raw = vec![0.0f32; cw * ch];
+    for i in 0..cw * ch {
+        cb_raw[i] = rng.normal(2.2);
+        cr_raw[i] = rng.normal(2.2);
+    }
+    // Slight 3x3 spatial correlation on 2x2 chroma blocks (ISP / codec shadow blotches).
+    let mut cb_n = vec![0.0f32; cw * ch];
+    let mut cr_n = vec![0.0f32; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let (mut sc, mut sr) = (0.0f32, 0.0f32);
+            for dy in -1isize..=1 {
+                let yy = (cy as isize + dy).clamp(0, ch as isize - 1) as usize;
+                for dx in -1isize..=1 {
+                    let xx = (cx as isize + dx).clamp(0, cw as isize - 1) as usize;
+                    sc += cb_raw[yy * cw + xx];
+                    sr += cr_raw[yy * cw + xx];
+                }
+            }
+            let idx = cy * cw + cx;
+            cb_n[idx] = 0.55 * cb_raw[idx] + 0.45 * (sc / 3.0);
+            cr_n[idx] = 0.55 * cr_raw[idx] + 0.45 * (sr / 3.0);
+        }
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
+        for x in 0..w {
+            let d = x as f32 - edge;
+            // Smooth optical transition (~2 px sigma) from green screen to shadowed dark hair + green spill.
+            let cov = 1.0 / (1.0 + (-d / 1.5).exp());
+            let bg = [26.0f32, 108.0, 46.0];
+            let spill = if d > -4.0 {
+                (-d.max(0.0) / 14.0).exp()
+            } else {
+                0.0
+            };
+            let fg = [22.0 + 3.0 * spill, 16.0 + 22.0 * spill, 10.0 + 6.0 * spill];
+            let ny = rng.normal(1.8);
+            let cidx = (y / 2) * cw + (x / 2);
+            let (ncb, ncr) = (cb_n[cidx], cr_n[cidx]);
+            let r = bg[0] * (1.0 - cov) + fg[0] * cov + ny + 1.402 * ncr;
+            let g = bg[1] * (1.0 - cov) + fg[1] * cov + ny - 0.344 * ncb - 0.714 * ncr;
+            let b = bg[2] * (1.0 - cov) + fg[2] * cov + ny + 1.772 * ncb;
+            let o = (y * w + x) * 4;
+            rgba[o] = r.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 1] = g.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 2] = b.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 3] = 255;
+        }
+    }
+    rgba
+}
+
+#[test]
+fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
+    in_own_rayon_pool(|| {
+        let (w, h) = (1280u32, 720u32);
+        let spec = default_key_spec();
+        let frame1 = shadowed_left_head_noisy_frame(w, h, 101);
+        let frame2 = shadowed_left_head_noisy_frame(w, h, 102);
+
+        // Baseline: raw unrefined pass-1 alpha flips violently along the shadowed edge.
+        let raw_alpha = |bytes: &[u8]| -> Vec<f32> {
+            let source = RgbaSource {
+                bytes,
+                width: w,
+                height: h,
+                format: SourcePixelFormat::Rgba,
+            };
+            let judged = &KeyJudgedPlane::build(&source);
+            let spec = &spec;
+            (0..h)
+                .flat_map(move |y| {
+                    (0..w).map(move |x| {
+                        f32::from(chroma_key_alpha_rgb(spec, judged.rgb(x, y))) / 255.0
+                    })
+                })
+                .collect()
+        };
+        let raw1 = raw_alpha(&frame1);
+        let raw2 = raw_alpha(&frame2);
+        let raw_flips = raw1
+            .iter()
+            .zip(&raw2)
+            .filter(|&(&a, &b)| (a - b).abs() > 0.5)
+            .count();
+        assert!(
+            raw_flips > 200,
+            "fixture must reproduce severe raw shadow-edge boiling, got {raw_flips} flips"
+        );
+
+        // Refined CPU keyed plane at level 0 (1:1 full-frame).
+        let cpu_plane = |bytes: &[u8]| {
+            let source = RgbaSource {
+                bytes,
+                width: w,
+                height: h,
+                format: SourcePixelFormat::Rgba,
+            };
+            KeyedLevelPlane::build(&source, &spec, crate::protocol::CameraLook::default(), 0)
+        };
+        let plane1 = cpu_plane(&frame1);
+        let plane2 = cpu_plane(&frame2);
+        let cpu_flips = plane1
+            .texels
+            .iter()
+            .zip(&plane2.texels)
+            .filter(|&(a, b)| (a[3] - b[3]).abs() > 0.5)
+            .count();
+        eprintln!("[shadowed-left-head] raw flips={raw_flips}, CPU refined flips={cpu_flips}");
+        assert!(
+            cpu_flips * 20 <= raw_flips,
+            "CPU guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, cpu={cpu_flips}"
+        );
+
+        // Also check Metal 1:1 full-frame parity when a Metal device is present.
+        #[cfg(target_os = "macos")]
+        {
+            use crate::metal_compositor::{
+                GpuSource, GpuSourceContentKey, GpuSourceKind, GpuSourceSampler,
+                MetalSceneCompositor, SourceMask,
+            };
+            if let Some(mut gpu) = MetalSceneCompositor::new() {
+                let mut metal_alpha = |bytes: &[u8], rev: u64| -> Vec<f32> {
+                    let bgra: Vec<u8> = bytes
+                        .chunks_exact(4)
+                        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                        .collect();
+                    let mut compose = |bg: f64| -> Vec<u8> {
+                        let source = GpuSource {
+                            kind: GpuSourceKind::Camera,
+                            bgra: &bgra,
+                            content_key: Some(GpuSourceContentKey {
+                                namespace: CAMERA_CAPTURE_STORAGE_CONTENT_NAMESPACE,
+                                revision: rev,
+                                variant: 0,
+                            }),
+                            iosurface: None,
+                            pixel_buffer: None,
+                            texture: None,
+                            width: w as usize,
+                            height: h as usize,
+                            dest: [0.0, 0.0, 1.0, 1.0],
+                            crop: [0.0; 4],
+                            mirror: false,
+                            mask: SourceMask::None,
+                            blend: true,
+                            chroma_key: scene_chroma_key_into_metal(&spec),
+                            camera_look: None,
+                            corners: None,
+                            sampler: GpuSourceSampler::Scene,
+                            opacity: 1.0,
+                        };
+                        gpu.compose_bgra(w as usize, h as usize, [bg, bg, bg, 1.0], &[source])
+                            .expect("metal compose")
+                    };
+                    let black = compose(0.0);
+                    let white = compose(1.0);
+                    (0..(w * h) as usize)
+                        .map(|i| {
+                            let diff = f32::from(white[i * 4 + 1]) - f32::from(black[i * 4 + 1]);
+                            (1.0 - diff / 255.0).clamp(0.0, 1.0)
+                        })
+                        .collect()
+                };
+                let gpu1 = metal_alpha(&frame1, 1);
+                let gpu2 = metal_alpha(&frame2, 2);
+                let gpu_flips = gpu1
+                    .iter()
+                    .zip(&gpu2)
+                    .filter(|&(&a, &b)| (a - b).abs() > 0.5)
+                    .count();
+                let parity_apart = plane1
+                    .texels
+                    .iter()
+                    .zip(&gpu1)
+                    .filter(|&(c, &g)| (c[3] - g).abs() > 0.05)
+                    .count();
+                eprintln!(
+                    "[shadowed-left-head] Metal refined flips={gpu_flips}, CPU/Metal alpha apart (>0.05)={parity_apart} of {}",
+                    w * h
+                );
+                assert!(
+                    gpu_flips * 20 <= raw_flips,
+                    "Metal guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, metal={gpu_flips}"
+                );
+                assert!(
+                    parity_apart * 1000 <= (w * h) as usize,
+                    "CPU and Metal guided matte must agree within 0.05 on >=99.9% of pixels, apart={parity_apart}"
+                );
+            }
+        }
+    });
+}

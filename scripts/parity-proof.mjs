@@ -44,6 +44,9 @@ import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { SCREENS, WINDOW, LOOKS } from './lib/gpui-gallery.mjs'
 import {
   PROOF_LOOKS,
+  SWAY_BOUNDS_COMMAND_ROLES,
+  buildSwayBoundsCommand,
+  buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
   flatTree,
@@ -54,9 +57,11 @@ import {
   renderSummary,
   runCommandStep,
   runWithCleanup,
+  selectSwayWindow,
   shiftTabExpectation,
   stopName,
-  waitForQuiet
+  waitForQuiet,
+  withPreservedClipboard
 } from './lib/parity-proof.mjs'
 import { PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
 import * as seedLib from './lib/rust-ui-baseline-profile.mjs'
@@ -409,8 +414,46 @@ try {
   }
   const app = await launch()
   const smoke = app.connections['preview-motion-ready']
-  const command = (name, params = {}, timeoutMs = 30_000) =>
-    requestSmokeCommand(smoke, name, params, { timeoutMs })
+  const command = async (name, params = {}, timeoutMs = 30_000) => {
+    try {
+      return await requestSmokeCommand(smoke, name, params, { timeoutMs })
+    } catch (error) {
+      if (
+        process.platform === 'linux' &&
+        process.env.SWAYSOCK &&
+        /Wayland/i.test(String(error?.message ?? error))
+      ) {
+        if (name === 'raise-window') {
+          const swayTree = JSON.parse(
+            execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+          )
+          const target = selectSwayWindow(swayTree, {
+            pid: app.process.pid,
+            role: params?.role ?? null
+          })
+          const cmd = buildSwayFocusCommand(target?.id)
+          if (cmd) {
+            execFileSync('swaymsg', [cmd], { stdio: 'ignore' })
+            return { ok: true, windowId: target.id, swayFocused: true }
+          }
+          return { ok: true, windowId: null }
+        }
+        const role = SWAY_BOUNDS_COMMAND_ROLES[name]
+        if (role) {
+          const swayTree = JSON.parse(
+            execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+          )
+          const target = selectSwayWindow(swayTree, { pid: app.process.pid, role })
+          const cmd = buildSwayBoundsCommand(target?.id, params)
+          if (cmd) {
+            execFileSync('swaymsg', [cmd], { stdio: 'ignore' })
+            return { ok: true, swayResized: true }
+          }
+        }
+      }
+      throw error
+    }
+  }
   const ui = createUiDriver(smoke, { app: 'gpui' })
   await command('resize-window', WINDOW)
   let mainWindowId = null
@@ -463,6 +506,20 @@ try {
             `${name}: screencapture could not capture the window; using the app's own capture-page`
           )
         }
+      }
+    }
+    if (process.platform === 'linux' && process.env.SWAYSOCK) {
+      const swayTree = JSON.parse(
+        execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' })
+      )
+      const target = selectSwayWindow(swayTree, { pid: app.process.pid, role: currentWindow })
+      if (target) {
+        const { x, y, width, height } = target.rect
+        const geom = `${x},${y} ${width}x${height}`
+        execFileSync('grim', ['-g', geom, file], { stdio: 'ignore' })
+        await sleep(250)
+        execFileSync('grim', ['-g', geom, file], { stdio: 'ignore' })
+        return
       }
     }
     const shot = await ui.capture(name, currentWindow ? { window: currentWindow } : {})
@@ -578,8 +635,15 @@ try {
         if (windowName)
           await command('ui-key', { key: step.key, modifiers: step.mods ?? [], window: windowName })
         else await ui.press(step.key, step.mods ? { modifiers: step.mods } : {})
-      } else if (step.type) await ui.type(step.type.selector, step.type.text)
-      else if (step.cmd) await runCommandStep(step, command)
+      } else if (step.type) {
+        if (windowName) {
+          await command('ui-type', {
+            ...gpuiSelector(step.type.selector),
+            text: step.type.text,
+            window: windowName
+          })
+        } else await ui.type(step.type.selector, step.type.text)
+      } else if (step.cmd) await runCommandStep(step, command)
       else if (step.scroll)
         await command('ui-scroll', {
           ...step.scroll,
@@ -592,7 +656,9 @@ try {
   const walkKeys = async (scenarioId, tree, result) => {
     const maxTabs = Number(values['max-tabs'])
     const focusable = collectNodes(tree).filter((node) => node.focus && node.role !== 'window')
-    const walk = []
+    const initial = focusedStop(tree)
+    const walk = initial && initial !== '(none)' ? [initial] : []
+    let firstAfterTab = null
     for (let i = 0; i < maxTabs; i++) {
       await pressKey('Tab')
       await sleep(200)
@@ -600,6 +666,8 @@ try {
         await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null)
       )
       if (walk.length > 0 && here === walk[0]) break
+      if (firstAfterTab && here === firstAfterTab) break
+      if (i === 0 && here !== '(none)') firstAfterTab = here
       walk.push(here)
     }
     result.tabWalk = walk
@@ -642,76 +710,99 @@ try {
     )
   }
 
+  const readClipboard = () => {
+    if (process.platform !== 'darwin') return null
+    try {
+      return execFileSync('pbpaste')
+    } catch {
+      return null
+    }
+  }
+  const writeClipboard = (data) => {
+    if (process.platform !== 'darwin') return
+    try {
+      execFileSync('pbcopy', [], { input: data })
+    } catch {
+      /* Best-effort restore. */
+    }
+  }
+
   const only = values.only ? values.only.split(',') : null
   for (const scenario of scenarioSet.filter((entry) => !only || only.includes(entry.id))) {
     currentId = scenario.id
     const result = { id: scenario.id, rows: scenario.rows ?? [], missing: [], found: [] }
-    const outcome = await runWithCleanup(
-      async () => {
-        for (const look of looks) {
-          await command('ui-appearance', lookParams(look))
-          await command('open-tab', scenario.open ?? { tab: 'studio' })
-          await sleep(1500)
-          await closeDock()
-          await command('ui-scroll', { dy: -100000 }).catch(() => {})
-          await sleep(300)
-          await runSteps(scenario.steps)
-          currentWindow = scenario.window ?? null
-          if (currentWindow) {
-            await sleep(1200)
-            await runSteps(scenario.windowSteps, { window: currentWindow })
-          }
-          await sleep(900)
-          await shoot(
-            recordPath(scenario.id, `${scenario.id}-${look}.png`),
-            `${scenario.id}-${look}`
-          )
-          if (look === 'dark') {
-            const tree = await readTree()
-            writeFileSync(
-              recordPath(scenario.id, `${scenario.id}-tree.txt`),
-              flatTree(tree).join('\n')
-            )
-            writeFileSync(
-              recordPath(scenario.id, `${scenario.id}-tree.json`),
-              JSON.stringify(tree, null, 1)
-            )
-            const have = labelsIn(tree)
-            for (const expected of scenario.expect ?? []) {
-              const hit = [...have].some((label) =>
-                expected instanceof RegExp ? expected.test(label) : label === expected
-              )
-              ;(hit ? result.found : result.missing).push(String(expected))
-            }
-            if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
-              await walkMenu(scenario.id, scenario.menuWalk, result)
-            } else if (values.tabwalk || values.keywalk) {
-              if (values.tabwalk && !(await waitForQuietMac(scenario.id))) {
-                result.tabWalkSkipped =
-                  'a person was at the Mac (HIDIdleTime under 120 s) for 30 min'
-                log(`${scenario.id}: Tab walk skipped, a person is at the Mac`)
-              } else {
-                if (values.tabwalk)
-                  result.hidIdleSecondsBeforeWalk = Math.round(idleSeconds() ?? -1)
-                await walkKeys(scenario.id, tree, result)
+    const outcome = await withPreservedClipboard({
+      enabled: Boolean(scenario.preserveClipboard),
+      read: readClipboard,
+      write: writeClipboard,
+      body: () =>
+        runWithCleanup(
+          async () => {
+            for (const look of looks) {
+              await command('ui-appearance', lookParams(look))
+              await command('open-tab', scenario.open ?? { tab: 'studio' })
+              await sleep(1500)
+              await closeDock()
+              await command('ui-scroll', { dy: -100000 }).catch(() => {})
+              await sleep(300)
+              await runSteps(scenario.steps)
+              currentWindow = scenario.window ?? null
+              if (currentWindow) {
+                await sleep(1200)
+                await runSteps(scenario.windowSteps, { window: currentWindow })
               }
+              await sleep(900)
+              await shoot(
+                recordPath(scenario.id, `${scenario.id}-${look}.png`),
+                `${scenario.id}-${look}`
+              )
+              if (look === 'dark') {
+                const tree = await readTree()
+                writeFileSync(
+                  recordPath(scenario.id, `${scenario.id}-tree.txt`),
+                  flatTree(tree).join('\n')
+                )
+                writeFileSync(
+                  recordPath(scenario.id, `${scenario.id}-tree.json`),
+                  JSON.stringify(tree, null, 1)
+                )
+                const have = labelsIn(tree)
+                for (const expected of scenario.expect ?? []) {
+                  const hit = [...have].some((label) =>
+                    expected instanceof RegExp ? expected.test(label) : label === expected
+                  )
+                  ;(hit ? result.found : result.missing).push(String(expected))
+                }
+                if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
+                  await walkMenu(scenario.id, scenario.menuWalk, result)
+                } else if (values.tabwalk || values.keywalk) {
+                  if (values.tabwalk && !(await waitForQuietMac(scenario.id))) {
+                    result.tabWalkSkipped =
+                      'a person was at the Mac (HIDIdleTime under 120 s) for 30 min'
+                    log(`${scenario.id}: Tab walk skipped, a person is at the Mac`)
+                  } else {
+                    if (values.tabwalk)
+                      result.hidIdleSecondsBeforeWalk = Math.round(idleSeconds() ?? -1)
+                    await walkKeys(scenario.id, tree, result)
+                  }
+                }
+              }
+              currentWindow = null
+              await runSteps(scenario.close ?? [{ key: 'Escape' }])
+              await ui.press('Escape').catch(() => {})
+              await sleep(400)
             }
+            if (shotFailures.length > 0) result.shotsUnavailable = shotFailures.splice(0)
+            result.ok = result.missing.length === 0
+          },
+          async () => {
+            // Always runs, even when a step threw: put back anything the scenario switched off
+            // (for example the Notes window's capture protection).
+            currentWindow = null
+            if (scenario.finally?.length) await runSteps(scenario.finally)
           }
-          currentWindow = null
-          await runSteps(scenario.close ?? [{ key: 'Escape' }])
-          await ui.press('Escape').catch(() => {})
-          await sleep(400)
-        }
-        if (shotFailures.length > 0) result.shotsUnavailable = shotFailures.splice(0)
-        result.ok = result.missing.length === 0
-      },
-      async () => {
-        // Always runs, even when a step threw: put back anything the scenario switched off
-        // (for example the Notes window's capture protection).
-        currentWindow = null
-        if (scenario.finally?.length) await runSteps(scenario.finally)
-      }
-    )
+        )
+    })
     if (outcome.error) {
       result.error = outcome.error.message
       await ui.press('Escape').catch(() => {})

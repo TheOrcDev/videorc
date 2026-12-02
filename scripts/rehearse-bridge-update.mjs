@@ -16,6 +16,8 @@
 //   plain           no marker, the override pointing at the GPUI feed: still asks
 //                   only Electron's feed, never the GPUI one.
 //   variable-alone  the rehearsal variable and nothing else: Electron's feed only.
+//   html-banner     the marker, a loopback feed override, and an HTML banner in the
+//                   install (plan 260 D17, R3): Electron's feed only, never the GPUI one.
 //
 // What it cannot show: Squirrel.Mac's swap. It needs the new app signed by the same
 // team as the running one, and these are ad-hoc builds. The download, its SHA-512
@@ -48,7 +50,7 @@ import { createInterface } from 'node:readline'
 
 import { repoRoot, stopProcess } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
-import { bridgeConstants, judge, SCENARIOS } from './lib/bridge-rehearsal.mjs'
+import { bridgeConstants, judge, scenarioBanners, SCENARIOS } from './lib/bridge-rehearsal.mjs'
 import { sha512Base64, startFakeUpdateFeed } from './lib/fake-update-feed.mjs'
 
 if (process.platform !== 'darwin') {
@@ -280,12 +282,18 @@ async function runScenario(name) {
   const profile = join(output, name, 'profile')
   mkdirSync(profile, { recursive: true })
   const { executable } = packagedCopy(name, scenario)
-  const env = { ...process.env, HOME: profile, REHEARSAL_OUT: join(output, name) }
+  const env = {
+    ...process.env,
+    HOME: profile,
+    REHEARSAL_OUT: join(output, name),
+    REHEARSAL_BANNERS: JSON.stringify(scenarioBanners(name))
+  }
   for (const key of [constants.bridgeEnv, constants.feedEnv, 'VIDEORC_DISABLE_AUTO_UPDATE']) {
     delete env[key]
   }
   if (scenario.bridgeVar) env[constants.bridgeEnv] = '1'
   if (scenario.gpuiFeed) env[constants.feedEnv] = gpuiFeed.url
+  env.REHEARSAL_LATE_BANNERS = scenario.lateBanners ? JSON.stringify(scenario.lateBanners) : ''
 
   // Squirrel keeps its state in ~/Library/Caches/<bundle id>.ShipIt (HOME does not
   // move it). Remove what this run made, only that.
@@ -309,7 +317,7 @@ async function runScenario(name) {
       })
     }
     const exited = new Promise((resolveExit) => app.once('exit', resolveExit))
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 180_000))])
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 180_000).unref())])
     await stopProcess(app)
   } finally {
     runningApp = null
@@ -330,7 +338,9 @@ async function runScenario(name) {
       zipName,
       download: downloads[0] ?? null,
       gpuiBundleId,
-      isPackaged: verdict?.isPackaged === true
+      isPackaged: verdict?.isPackaged === true,
+      nativeChecksBeforeQuit: verdict?.nativeChecksBeforeQuit,
+      nativeChecks: verdict?.nativeChecks
     })
   )
   const result = {
@@ -339,6 +349,8 @@ async function runScenario(name) {
     gpuiFeedRequests: gpuiFeed.requests.map((r) => `${r.method} ${r.path} ${r.status}`),
     electronFeedRequests: electronFeed.requests.map((r) => `${r.method} ${r.path} ${r.status}`),
     status: verdict?.status ?? null,
+    nativeChecksBeforeQuit: verdict?.nativeChecksBeforeQuit ?? null,
+    nativeChecks: verdict?.nativeChecks ?? null,
     downloads,
     updaterLines: (verdict?.events ?? []).map((event) => `${event.level} ${event.message}`),
     failures

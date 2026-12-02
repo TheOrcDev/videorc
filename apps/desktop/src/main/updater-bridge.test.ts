@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import {
   BRIDGE_ENV,
   BRIDGE_MARKER_FILE,
+  bridgeBannerHold,
   bridgeFeedSelection,
   GPUI_MIRROR_UPDATE_FEED_URL,
   GPUI_PRIMARY_UPDATE_FEED_URL,
@@ -221,6 +222,23 @@ describe('a normal Electron release build', () => {
     expect(feed.pinned).toBe(false)
     expect(updaterFeed(null, true).pinned).toBe(true)
     expect(updaterFeed(null, true).urls).toBe(UPDATE_FEED_URLS)
+  })
+
+  it('holds the hand-over for an HTML banner, and until the banner list is read (D17, R3)', () => {
+    expect(bridgeBannerHold(null)).toBe('unknown')
+    expect(bridgeBannerHold(undefined)).toBe('unknown')
+    expect(bridgeBannerHold([])).toBe('free')
+    expect(bridgeBannerHold([{}, { kind: undefined }])).toBe('free')
+    expect(bridgeBannerHold([{}, { kind: 'html' }])).toBe('held')
+    const bridge = bridgeFeedSelection({ env: {}, resourcesPath: '/r', fileExists: MARKED })
+    expect(updaterFeed(bridge, false, 'free').urls).toBe(bridge?.urls)
+    for (const hold of ['held', 'unknown'] as const) {
+      // Held: Electron's own feed object, still pinned in code.
+      expect(updaterFeed(bridge, false, hold).urls).toBe(UPDATE_FEED_URLS)
+      expect(updaterFeed(bridge, false, hold).pinned).toBe(true)
+      // A build that is not the bridge is the same whatever the hold.
+      expect(updaterFeed(null, false, hold)).toEqual(updaterFeed(null, false))
+    }
   })
 
   it('only the bridge changes the feed', () => {

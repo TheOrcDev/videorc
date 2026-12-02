@@ -102,6 +102,56 @@ pub trait ShellSmoke: 'static {
     /// `room-switch-set`: one of the open room's switches, through the code
     /// its control runs ([`ROOM_SWITCHES`]).
     fn room_switch(&self, switch: &str, enabled: bool, cx: &mut App) -> Result<Value, String>;
+    /// Debug-only parity seed (`shell-dialogs-parity-seed`) for global dialogs
+    /// and shell error panels.
+    #[cfg(debug_assertions)]
+    fn dialogs_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// Debug-only parity seed (`scene-stage-parity-seed`) for Resolve scene
+    /// sources and layout-only stage states.
+    #[cfg(debug_assertions)]
+    fn scene_stage_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`) for Studio
+    /// Room sounds/routing and Picker/On-stream device states.
+    #[cfg(debug_assertions)]
+    fn room_picker_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// `main-window-state`: live main-window visibility, page, and aux windows.
+    fn main_window_state(&self, cx: &mut App) -> Result<Value, String>;
+    /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
+    /// integration parity verification.
+    #[cfg(debug_assertions)]
+    fn os_integration_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// Debug-only parity seed (`os-integration-2-parity-seed`) for macOS OS
+    /// integration part 2 parity verification (`P1538`-`P1559`).
+    #[cfg(debug_assertions)]
+    fn os_integration_2_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
+    /// Destinations -> Upcoming parity verification (`P842`, `P844`, `P846`-`P859`).
+    #[cfg(debug_assertions)]
+    fn destinations_upcoming_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -203,15 +253,32 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == FORCE_APP_PANIC)
             || command == "open-tab"
             || command == "main-window-id"
+            || command == "main-window-state"
+            || command == "app-menu"
+            || command == "app-menu-activate"
+            || command == "app-menu-key"
             || command == "global-shortcuts-state"
+            || command == "global-shortcuts-recorder"
             || command == "deep-link-apple-event"
             || command == "deep-links-state"
             || command == "global-shortcuts-fire"
+            || command == "permissions-state"
+            || command == "permissions-request"
+            || command == "permissions-recheck"
+            || command == "permissions-relaunch"
+            || command == "camera-extension-request"
             || command == "studio-reveal-vertical-stream"
             || command == "scene-stage-state"
             || command == "scene-stage-gesture"
             || command == "scene-stage-select"
+            || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
+            || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
+            || (cfg!(debug_assertions) && command == "studio-soundboard-parity-seed")
+            || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
+            || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
+            || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
             || command == "room-switch-set"
+            || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
     }
 
@@ -277,8 +344,317 @@ impl SmokeCommandHandler for ShellCommands {
             if command == FORCE_APP_PANIC {
                 return force_app_panic(&self.ui, &params);
             }
+            #[cfg(debug_assertions)]
+            if command == "shell-dialogs-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.dialogs_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "scene-stage-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.scene_stage_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "studio-room-picker-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.room_picker_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "studio-soundboard-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let soundboard = crate::screens::studio::soundboard::shared(cx)
+                            .ok_or("studio-soundboard-parity-seed: soundboard is not mounted.")?;
+                        let result = soundboard
+                            .update(cx, |section, cx| section.smoke_seed_soundboard(&params, cx));
+                        cx.refresh_windows();
+                        result
+                    })
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "os-integration-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.os_integration_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "os-integration-2-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "destinations-upcoming-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.destinations_upcoming_parity_seed(&params, cx))
+                    .await?;
+            }
+            if command == "permissions-state" {
+                return self
+                    .ui
+                    .run(|cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let snap = perms.snapshot();
+                        #[cfg(debug_assertions)]
+                        let (deferred, ov_counts) = {
+                            let ov = perms.smoke_override_snapshot();
+                            (
+                                perms.smoke_deferred_reason(),
+                                serde_json::json!({
+                                    "screenRequestCount": ov.screen_request_count,
+                                    "promptRequestCount": ov.prompt_request_count,
+                                    "relaunchInterceptedCount": ov.relaunch_intercepted_count,
+                                }),
+                            )
+                        };
+                        #[cfg(not(debug_assertions))]
+                        let (deferred, ov_counts): (Option<String>, Value) =
+                            (None, serde_json::Value::Null);
+                        Ok(serde_json::json!({
+                            "screen": snap.screen.as_str(),
+                            "camera": snap.camera.as_str(),
+                            "microphone": snap.microphone.as_str(),
+                            "deferredReason": deferred,
+                            "smoke": ov_counts,
+                        }))
+                    })
+                    .await?;
+            }
+            if command == "permissions-recheck" {
+                return self
+                    .ui
+                    .run(|cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        perms.recheck();
+                        Ok(serde_json::json!({ "rechecked": true }))
+                    })
+                    .await?;
+            }
+            if command == "permissions-request" {
+                use videorc_app_core::desktop::permissions::SystemPermissionPane;
+                let pane_name = params
+                    .get("pane")
+                    .and_then(Value::as_str)
+                    .ok_or("permissions-request needs pane.")?
+                    .to_string();
+                let pane = match pane_name.as_str() {
+                    "camera" => SystemPermissionPane::Camera,
+                    "microphone" => SystemPermissionPane::Microphone,
+                    "screen" | "screen-recording" => SystemPermissionPane::ScreenRecording,
+                    "privacy" | "accessibility" => SystemPermissionPane::Privacy,
+                    other => return Err(format!("permissions-request: unknown pane {other:?}.")),
+                };
+                let open_settings = params.get("openSettings") == Some(&Value::Bool(true));
+                if open_settings {
+                    return self
+                        .ui
+                        .run(move |cx| {
+                            let perms = cx
+                                .try_global::<crate::app::permissions::PermissionsGlobal>()
+                                .ok_or("Permissions are not installed.")?
+                                .0
+                                .clone();
+                            perms.open_settings(cx, pane)?;
+                            Ok(serde_json::json!({ "openedSettings": true, "pane": pane_name }))
+                        })
+                        .await?;
+                }
+                let (tx, rx) = oneshot::channel::<Result<bool, String>>();
+                self.ui
+                    .run(move |cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let task = perms.request(cx, pane);
+                        cx.spawn(async move |_| {
+                            let _ = tx.send(task.await);
+                        })
+                        .detach();
+                        Ok::<(), String>(())
+                    })
+                    .await??;
+                let granted = rx
+                    .await
+                    .map_err(|_| "permissions-request task dropped.".to_string())??;
+                return Ok(serde_json::json!({ "pane": pane_name, "granted": granted }));
+            }
+            if command == "permissions-relaunch" {
+                let (tx, rx) = oneshot::channel::<Result<bool, String>>();
+                self.ui
+                    .run(move |cx| {
+                        let perms = cx
+                            .try_global::<crate::app::permissions::PermissionsGlobal>()
+                            .ok_or("Permissions are not installed.")?
+                            .0
+                            .clone();
+                        let task = perms.relaunch(cx);
+                        cx.spawn(async move |_| {
+                            let _ = tx.send(task.await);
+                        })
+                        .detach();
+                        Ok::<(), String>(())
+                    })
+                    .await??;
+                let relaunched = rx
+                    .await
+                    .map_err(|_| "permissions-relaunch task dropped.".to_string())??;
+                return Ok(serde_json::json!({ "relaunched": relaunched }));
+            }
+            if command == "camera-extension-request" {
+                let camera = self
+                    .ui
+                    .run(|cx| {
+                        cx.try_global::<crate::app::camera::CameraGlobal>()
+                            .map(|g| g.0.clone())
+                            .ok_or_else(|| "Camera controller is not installed.".to_string())
+                    })
+                    .await??;
+                #[cfg(debug_assertions)]
+                if let Some(phase_name) = params.get("phase").and_then(Value::as_str) {
+                    use videorc_app_core::desktop::camera_extension::CameraExtensionPhase;
+                    let phase = match phase_name {
+                        "idle" => CameraExtensionPhase::Idle,
+                        "activating" => CameraExtensionPhase::Activating,
+                        "needs-approval" => CameraExtensionPhase::NeedsApproval,
+                        "replacing" => CameraExtensionPhase::Replacing,
+                        "active" => CameraExtensionPhase::Active,
+                        "reboot-required" => CameraExtensionPhase::RebootRequired,
+                        "deactivating" => CameraExtensionPhase::Deactivating,
+                        "removed" => CameraExtensionPhase::Removed,
+                        "failed" => CameraExtensionPhase::Failed,
+                        "unavailable" => CameraExtensionPhase::Unavailable,
+                        other => {
+                            return Err(format!(
+                                "camera-extension-request: unknown phase {other:?}."
+                            ));
+                        }
+                    };
+                    let detail = params
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let report = camera.smoke_report_phase(phase, detail).await?;
+                    return Ok(serde_json::json!({ "reported": report }));
+                }
+                let state = camera.state();
+                return serde_json::to_value(&state)
+                    .map_err(|error| format!("camera-extension-request serialize: {error}"));
+            }
             if command == "main-window-id" {
                 return self.ui.run(main_window_id).await?;
+            }
+            if command == "main-window-state" {
+                return self.ui.run(|cx| shell(cx)?.main_window_state(cx)).await?;
+            }
+            if command == "app-menu" {
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(crate::platform::macos::menu_inspect::snapshot_main_menu)
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err("app-menu is only available on macOS.".into());
+            }
+            if command == "app-menu-activate" {
+                let path: Vec<String> = params
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .ok_or("app-menu-activate needs path (array of menu titles).")?
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "app-menu-activate path entries must be strings.".into())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || {
+                        crate::platform::macos::menu_inspect::activate_menu_item(&path)
+                    })
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = path;
+                    return Err("app-menu-activate is only available on macOS.".into());
+                }
+            }
+            if command == "app-menu-key" {
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("app-menu-key needs key.")?
+                    .to_string();
+                let modifiers: Vec<String> = match params.get("modifiers") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| "app-menu-key modifiers must be strings.".into())
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                    Some(_) => return Err("app-menu-key modifiers must be an array.".into()),
+                };
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || {
+                        crate::platform::macos::menu_inspect::perform_menu_key(&key, &modifiers)
+                    })
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (key, modifiers);
+                    return Err("app-menu-key is only available on macOS.".into());
+                }
+            }
+            if command == "global-shortcuts-recorder" {
+                let armed = params.get("armed").and_then(Value::as_bool);
+                #[cfg(debug_assertions)]
+                let expire_idle = params.get("expireIdle") == Some(&Value::Bool(true));
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let keys = cx
+                            .try_global::<crate::app::hotkeys::HotkeysGlobal>()
+                            .ok_or("The global shortcuts are not installed.")?;
+                        if let Some(armed) = armed {
+                            keys.0.set_recorder_armed(armed);
+                        }
+                        #[cfg(debug_assertions)]
+                        if expire_idle {
+                            keys.0.smoke_expire_recorder_idle();
+                        }
+                        Ok(serde_json::json!({
+                            "armed": keys.0.is_recorder_armed(),
+                            "registration": keys.0.registration(),
+                        }))
+                    })
+                    .await?;
             }
             // The global shortcuts as registered (each action's key taken
             // or not, why none can be), and one action run as its key press
@@ -349,8 +725,11 @@ impl SmokeCommandHandler for ShellCommands {
                     .await?;
             }
             if command == "scene-stage-gesture" {
-                let (action, at) = stage_gesture_params(&params)?;
-                return self.ui.run(move |cx| stage_gesture(action, at, cx)).await?;
+                let (action, at, modifiers) = stage_gesture_params(&params)?;
+                return self
+                    .ui
+                    .run(move |cx| stage_gesture(action, at, modifiers, cx))
+                    .await?;
             }
             if command == "scene-stage-select" {
                 if params.keys().any(|key| key != "id") {
@@ -526,16 +905,17 @@ enum StageGestureAction {
     Release,
 }
 
-/// `{action: "press" | "move" | "release", x, y}`, main-window points.
+/// `{action: "press" | "move" | "release", x, y, modifiers?: ["shift" | "alt" | ...]}`,
+/// main-window points.
 fn stage_gesture_params(
     params: &serde_json::Map<String, Value>,
-) -> Result<(StageGestureAction, (f64, f64)), String> {
+) -> Result<(StageGestureAction, (f64, f64), gpui::Modifiers), String> {
     if let Some(key) = params
         .keys()
-        .find(|key| !matches!(key.as_str(), "action" | "x" | "y"))
+        .find(|key| !matches!(key.as_str(), "action" | "x" | "y" | "modifiers"))
     {
         return Err(format!(
-            "scene-stage-gesture takes action, x and y, not {key:?}."
+            "scene-stage-gesture takes action, x, y and optional modifiers, not {key:?}."
         ));
     }
     let action = match params.get("action").and_then(Value::as_str) {
@@ -551,7 +931,26 @@ fn stage_gesture_params(
             .filter(|value| value.is_finite())
             .ok_or_else(|| format!("scene-stage-gesture needs {key} in main-window points."))
     };
-    Ok((action, (number("x")?, number("y")?)))
+    let mut modifiers = gpui::Modifiers::none();
+    if let Some(raw) = params.get("modifiers") {
+        let Some(items) = raw.as_array() else {
+            return Err(
+                "scene-stage-gesture's modifiers must be an array of modifier names.".into(),
+            );
+        };
+        for item in items {
+            match item.as_str() {
+                Some("shift") => modifiers.shift = true,
+                Some("alt") => modifiers.alt = true,
+                Some("control") => modifiers.control = true,
+                Some("command" | "meta") => modifiers.platform = true,
+                _ => {
+                    return Err(format!("scene-stage-gesture: unknown modifier {item:?}."));
+                }
+            }
+        }
+    }
+    Ok((action, (number("x")?, number("y")?), modifiers))
 }
 
 /// One pointer step on the main window, between two frames: the one it hits
@@ -560,12 +959,12 @@ fn stage_gesture_params(
 fn stage_gesture(
     action: StageGestureAction,
     at: (f64, f64),
+    modifiers: gpui::Modifiers,
     cx: &mut App,
 ) -> Result<Value, String> {
     let handle = shell(cx)?
         .window(UiWindow::Main, cx)
         .ok_or(MAIN_WINDOW_NOT_READY)?;
-    let modifiers = gpui::Modifiers::none();
     handle
         .update(cx, |_, window, cx| {
             // Hit-testing reads the last frame's hitboxes: draw the page as it
@@ -616,7 +1015,14 @@ fn room_switch_params(
     Ok((switch, enabled))
 }
 
-type Job = Box<dyn FnOnce(&mut App) + Send>;
+enum UiJob {
+    WithApp(Box<dyn FnOnce(&mut App) + Send>),
+    /// Runs directly on the foreground executor without borrowing `App`, so
+    /// AppKit callbacks such as `validateMenuItem:` and `on_app_menu_action`
+    /// can borrow `App` re-entrantly without panicking.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OnMain(Box<dyn FnOnce() + Send>),
+}
 
 /// `force-app-panic`: a panic on GPUI's foreground, as a bug in a UI
 /// callback would raise one, for `smoke:gpui-app-crash-survival`'s panic mode
@@ -643,16 +1049,21 @@ fn force_app_panic(
 /// A handle the server's tasks use to run work on GPUI's foreground.
 #[derive(Clone)]
 pub struct UiThread {
-    jobs: mpsc::UnboundedSender<Job>,
+    jobs: mpsc::UnboundedSender<UiJob>,
 }
 
 impl UiThread {
     /// Starts the foreground loop that runs each job with the app.
     pub fn install(cx: &mut App) -> Self {
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        let (jobs, mut queue) = mpsc::unbounded_channel::<UiJob>();
         cx.spawn(async move |cx| {
             while let Some(job) = queue.recv().await {
-                cx.update(job);
+                match job {
+                    UiJob::WithApp(work) => {
+                        cx.update(work);
+                    }
+                    UiJob::OnMain(work) => work(),
+                }
             }
         })
         .detach();
@@ -663,7 +1074,7 @@ impl UiThread {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn post(&self, work: impl FnOnce(&mut App) + Send + 'static) -> Result<(), String> {
         self.jobs
-            .send(Box::new(work))
+            .send(UiJob::WithApp(Box::new(work)))
             .map_err(|_| "The app's UI thread has stopped.".to_string())
     }
 
@@ -674,9 +1085,26 @@ impl UiThread {
     ) -> Result<R, String> {
         let (answer, answered) = oneshot::channel();
         self.jobs
-            .send(Box::new(move |cx| {
+            .send(UiJob::WithApp(Box::new(move |cx| {
                 let _ = answer.send(work(cx));
-            }))
+            })))
+            .map_err(|_| "The app's UI thread has stopped.".to_string())?;
+        answered
+            .await
+            .map_err(|_| "The app's UI thread dropped the command.".to_string())
+    }
+
+    /// Runs `work` on the foreground thread with no `App` borrow held.
+    #[cfg(target_os = "macos")]
+    pub async fn run_on_main<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, String> {
+        let (answer, answered) = oneshot::channel();
+        self.jobs
+            .send(UiJob::OnMain(Box::new(move || {
+                let _ = answer.send(work());
+            })))
             .map_err(|_| "The app's UI thread has stopped.".to_string())?;
         answered
             .await
@@ -773,11 +1201,36 @@ mod tests {
     fn a_stage_gesture_is_one_pointer_step_in_window_points() {
         assert_eq!(
             stage_gesture_params(&params(json!({ "action": "press", "x": 10.5, "y": 20 }))),
-            Ok((StageGestureAction::Press, (10.5, 20.0)))
+            Ok((
+                StageGestureAction::Press,
+                (10.5, 20.0),
+                gpui::Modifiers::none()
+            ))
+        );
+        assert_eq!(
+            stage_gesture_params(&params(json!({
+                "action": "move",
+                "x": 12,
+                "y": 24,
+                "modifiers": ["shift", "alt"]
+            }))),
+            Ok((
+                StageGestureAction::Move,
+                (12.0, 24.0),
+                gpui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..gpui::Modifiers::none()
+                }
+            ))
         );
         assert_eq!(
             stage_gesture_params(&params(json!({ "action": "release", "x": 0, "y": 0 }))),
-            Ok((StageGestureAction::Release, (0.0, 0.0)))
+            Ok((
+                StageGestureAction::Release,
+                (0.0, 0.0),
+                gpui::Modifiers::none()
+            ))
         );
         assert!(
             stage_gesture_params(&params(json!({ "action": "tap", "x": 1, "y": 2 })))
@@ -795,6 +1248,13 @@ mod tests {
             ))
             .unwrap_err()
             .contains("\"steps\"")
+        );
+        assert!(
+            stage_gesture_params(&params(
+                json!({ "action": "move", "x": 1, "y": 2, "modifiers": ["bogus"] })
+            ))
+            .unwrap_err()
+            .contains("unknown modifier")
         );
     }
 

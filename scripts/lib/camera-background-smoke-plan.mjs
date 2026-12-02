@@ -167,9 +167,16 @@ export function effectRequestFrom(pass, status) {
   return { requested: wanted.mode, applied: true, reason: null }
 }
 
-/** D6: the cover must stand in once the newest matte is 100 ms old: at the first capture past it. */
+/**
+ * Grace window (`STALL_COVER_GRACE` in `camera_background.rs`): transient stalls
+ * below this hold the last already-composited frame so the person never blinks
+ * out; sustained stalls past it fail closed to the cover.
+ */
+export const STALL_COVER_GRACE_MS = 500
+
+/** D6: the cover must stand in once the newest matte passes STALL_COVER_GRACE_MS: at the first capture past it. */
 export function stallCoverBudgetMs(fps) {
-  return 100 + Math.ceil(1000 / Math.max(1, fps))
+  return STALL_COVER_GRACE_MS + Math.ceil(1000 / Math.max(1, fps))
 }
 
 /**
@@ -188,7 +195,7 @@ export function judgeStall({ coverSeen, coverAfterMaskAgeMs, recovered, fps }) {
     failures.push(
       `the cover took over with a ${coverAfterMaskAgeMs} ms old matte; D6 allows ${budget} ms at ${fps} fps`
     )
-  } else if (coverAfterMaskAgeMs < 100) {
+  } else if (coverAfterMaskAgeMs < STALL_COVER_GRACE_MS) {
     failures.push(`the cover took over early, at ${coverAfterMaskAgeMs} ms`)
   }
   if (!recovered) failures.push('processed frames never came back after the stall ended')

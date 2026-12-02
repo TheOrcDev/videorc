@@ -9538,7 +9538,14 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_agent_activity_at ON agent_activity(at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_activity_agent_at
-                ON agent_activity(agent_id, at DESC, id DESC);",
+                ON agent_activity(agent_id, at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS persistent_output_directories (
+                id TEXT PRIMARY KEY,
+                canonical_path TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                identity_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
         )?;
         if created_by_this_open {
             mark_new_database_purged(&mut conn)?;
@@ -11373,6 +11380,249 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remember a canonical output directory with its filesystem object identity
+    /// so renderers can keep an opaque handle instead of a raw path (plan 260 S1.5).
+    pub(crate) fn remember_output_directory(
+        &self,
+        raw_path: &str,
+    ) -> Result<PersistentDirectoryHandle> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+            bail!("Directory path must be an absolute path.");
+        }
+        let canonical = crate::resource_authority::canonicalize_resource_path(
+            trimmed,
+            crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+        )?;
+        let Some(identity) = capture_session_directory_object_identity(&canonical)? else {
+            bail!("Selected directory is not available.");
+        };
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let display_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&canonical_str)
+            .to_string();
+        let identity_json = serde_json::to_string(&identity)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM persistent_output_directories
+                 WHERE canonical_path = ?1 AND identity_json = ?2
+                 LIMIT 1",
+                params![&canonical_str, &identity_json],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = existing_id.unwrap_or_else(|| format!("backend-directory:{}", Uuid::new_v4()));
+        tx.execute(
+            "INSERT INTO persistent_output_directories
+                (id, canonical_path, display_name, identity_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                canonical_path = excluded.canonical_path,
+                display_name = excluded.display_name,
+                identity_json = excluded.identity_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![&id, &canonical_str, &display_name, &identity_json, now_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM persistent_output_directories
+             WHERE id NOT IN (
+                 SELECT id FROM persistent_output_directories
+                 ORDER BY updated_at_ms DESC, id DESC
+                 LIMIT 32
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(PersistentDirectoryHandle {
+            directory_handle_id: id,
+            display_name,
+        })
+    }
+
+    /// Resolve a backend-issued persistent output directory handle after checking
+    /// that the directory still exists with the same canonical path and object identity.
+    pub(crate) fn resolve_output_directory(
+        &self,
+        handle_id: &str,
+    ) -> std::result::Result<ResolvedOutputDirectory, OutputDirectoryResolveError> {
+        let Some(raw_uuid) = handle_id.strip_prefix("backend-directory:") else {
+            return Err(OutputDirectoryResolveError::Invalid(
+                "Directory handle is invalid.".to_string(),
+            ));
+        };
+        if Uuid::parse_str(raw_uuid).is_err() {
+            return Err(OutputDirectoryResolveError::Invalid(
+                "Directory handle is invalid.".to_string(),
+            ));
+        }
+
+        let row: Option<(String, String, String)> = {
+            let conn = self.lock().map_err(|error| {
+                OutputDirectoryResolveError::Invalid(format!(
+                    "Directory authority is unavailable: {error}"
+                ))
+            })?;
+            conn.query_row(
+                "SELECT canonical_path, display_name, identity_json
+                 FROM persistent_output_directories
+                 WHERE id = ?1",
+                params![handle_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| {
+                OutputDirectoryResolveError::Invalid(format!(
+                    "Directory authority read failed: {error}"
+                ))
+            })?
+        };
+        let Some((canonical_path, display_name, identity_json)) = row else {
+            return Err(OutputDirectoryResolveError::Unknown(
+                "Directory handle is unknown. Choose the folder again.".to_string(),
+            ));
+        };
+        let stored_identity: SessionFileObjectIdentity = serde_json::from_str(&identity_json)
+            .map_err(|_| {
+                OutputDirectoryResolveError::Invalid(
+                    "Directory authority entry is corrupted. Choose the folder again.".to_string(),
+                )
+            })?;
+
+        let current_canonical = match crate::resource_authority::canonicalize_resource_path(
+            &canonical_path,
+            crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+        ) {
+            Ok(path) => path,
+            Err(_) => {
+                let exists = std::fs::metadata(&canonical_path).is_ok();
+                if exists {
+                    return Err(OutputDirectoryResolveError::IdentityChanged(
+                        "Directory identity changed. Choose the folder again.".to_string(),
+                    ));
+                }
+                return Err(OutputDirectoryResolveError::Unavailable { display_name });
+            }
+        };
+        let current_identity = match capture_session_directory_object_identity(&current_canonical) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return Err(OutputDirectoryResolveError::Unavailable { display_name }),
+            Err(_) => return Err(OutputDirectoryResolveError::Unavailable { display_name }),
+        };
+        if current_canonical.to_string_lossy() != canonical_path
+            || current_identity != stored_identity
+        {
+            return Err(OutputDirectoryResolveError::IdentityChanged(
+                "Directory identity changed. Choose the folder again.".to_string(),
+            ));
+        }
+        Ok(ResolvedOutputDirectory {
+            path: canonical_path,
+            display_name,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PersistentDirectoryHandle {
+    pub directory_handle_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedOutputDirectory {
+    pub path: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputDirectoryResolveError {
+    Invalid(String),
+    Unknown(String),
+    Unavailable { display_name: String },
+    IdentityChanged(String),
+}
+
+impl std::fmt::Display for OutputDirectoryResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg) | Self::Unknown(msg) | Self::IdentityChanged(msg) => {
+                f.write_str(msg)
+            }
+            Self::Unavailable { display_name } => write!(
+                f,
+                "Videorc can’t find your recordings folder “{display_name}”. If it’s on a drive, reconnect the drive. Otherwise choose a folder in Output → Where recordings go."
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod persistent_output_directory_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn remembers_resolves_deduplicates_and_detects_missing_or_replaced_directories() {
+        let database = Database::open_in_memory_for_tests();
+        let root = std::env::temp_dir().join(format!("videorc-dir-auth-{}", Uuid::new_v4()));
+        let folder = root.join("Recordings");
+        fs::create_dir_all(&folder).unwrap();
+
+        let first = database
+            .remember_output_directory(folder.to_str().unwrap())
+            .unwrap();
+        assert!(first.directory_handle_id.starts_with("backend-directory:"));
+        assert_eq!(first.display_name, "Recordings");
+
+        let again = database
+            .remember_output_directory(folder.to_str().unwrap())
+            .unwrap();
+        assert_eq!(again.directory_handle_id, first.directory_handle_id);
+
+        let resolved = database
+            .resolve_output_directory(&first.directory_handle_id)
+            .unwrap();
+        let expected_canonical = crate::resource_authority::canonicalize_resource_path(
+            folder.to_str().unwrap(),
+            crate::resource_authority::ResourceCapabilityKind::OutputDirectory,
+        )
+        .unwrap();
+        assert_eq!(resolved.path, expected_canonical.to_string_lossy());
+        assert_eq!(resolved.display_name, "Recordings");
+
+        assert!(matches!(
+            database.resolve_output_directory("not-a-handle"),
+            Err(OutputDirectoryResolveError::Invalid(_))
+        ));
+        assert!(matches!(
+            database
+                .resolve_output_directory("backend-directory:00000000-0000-4000-8000-000000000000"),
+            Err(OutputDirectoryResolveError::Unknown(_))
+        ));
+
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(matches!(
+            database.resolve_output_directory(&first.directory_handle_id),
+            Err(OutputDirectoryResolveError::Unavailable { display_name })
+                if display_name == "Recordings"
+        ));
+
+        fs::create_dir_all(&folder).unwrap();
+        assert!(matches!(
+            database.resolve_output_directory(&first.directory_handle_id),
+            Err(OutputDirectoryResolveError::IdentityChanged(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

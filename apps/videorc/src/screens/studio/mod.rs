@@ -368,11 +368,7 @@ impl StudioPage {
 /// mode it opens in again.
 fn stage_view(preview: &Preview) -> PreviewStageView {
     let reopens_floating = preview.reopens_floating();
-    // Keep on top is the macOS Preview window's (its saved frame).
-    #[cfg(target_os = "macos")]
     let always_on_top = preview.keep_on_top();
-    #[cfg(not(target_os = "macos"))]
-    let always_on_top = false;
     let open = !preview.is_closed();
     let floating = if open {
         preview.mode() == WindowMode::Floating
@@ -468,8 +464,10 @@ fn startup_shows(preview: &Preview) -> bool {
 pub struct PreviewStartup {
     inputs: PreviewStartupInputs,
     clock: StallClock,
-    /// The slot shows the card; the stall clock runs only while it does.
+    /// The slot shows the card; the stall clock and telemetry watch run only
+    /// while it does.
     shown: bool,
+    shown_tx: tokio::sync::watch::Sender<bool>,
     /// Wakes the card when the running step stalls.
     _stall: Option<Task<()>>,
 }
@@ -486,14 +484,15 @@ impl PreviewStartup {
         let mut telemetry = studio.telemetry();
         let mut snapshot = studio.watch();
         let inputs = PreviewStartupInputs::of(&snapshot.borrow(), &telemetry.borrow());
+        let initial_shown = startup_shows(preview.read(cx));
+        let (shown_tx, mut shown_rx) = tokio::sync::watch::channel(initial_shown);
         cx.spawn(async move |this, cx| {
             loop {
-                let open = tokio::select! {
-                    changed = telemetry.changed() => changed.is_ok(),
-                    changed = snapshot.changed() => changed.is_ok(),
-                };
-                if !open {
-                    break;
+                if !*shown_rx.borrow_and_update() {
+                    if shown_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 let inputs = PreviewStartupInputs::of(
                     &snapshot.borrow_and_update(),
@@ -509,13 +508,22 @@ impl PreviewStartup {
                 if alive.is_err() {
                     break;
                 }
+                let open = tokio::select! {
+                    changed = shown_rx.changed() => changed.is_ok(),
+                    changed = telemetry.changed() => changed.is_ok(),
+                    changed = snapshot.changed() => changed.is_ok(),
+                };
+                if !open {
+                    break;
+                }
             }
         })
         .detach();
         let mut card = Self {
             inputs,
             clock: StallClock::default(),
-            shown: startup_shows(preview.read(cx)),
+            shown: initial_shown,
+            shown_tx,
             _stall: None,
         };
         card.arm(cx);
@@ -527,6 +535,7 @@ impl PreviewStartup {
             return;
         }
         self.shown = shown;
+        let _ = self.shown_tx.send(shown);
         // Each showing gives its step a full budget
         // (`usePreviewStartupStalled` runs while the card is mounted).
         self.clock.reset();
@@ -1334,6 +1343,41 @@ impl StudioPage {
             })),
             other => Err(format!("No room switch is called {other:?}.")),
         }
+    }
+
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`): seeds or
+    /// clears synthetic Room sounds and Room audio routing controls.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_room_audio(
+        &mut self,
+        aux: Option<videorc_app_core::soundboard::RoomAux>,
+        routing: Option<videorc_app_core::soundboard::RoomAudioRouting>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.soundboard.update(cx, |soundboard, cx| {
+            soundboard.smoke_seed_room_audio(aux, routing, window, cx);
+        });
+    }
+
+    /// Debug-only parity seed (`studio-room-picker-parity-seed`): seeds or
+    /// clears synthetic `sources.devices` and `sources.devices_known`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_seed_devices(
+        &self,
+        override_devices: Option<(bool, Vec<videorc_protocol::Device>)>,
+        cx: &gpui::App,
+    ) {
+        self.soundboard
+            .read(cx)
+            .smoke_seed_devices(override_devices);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_live_session_for_stop_test(&self, live: bool, cx: &gpui::App) {
+        self.soundboard
+            .read(cx)
+            .smoke_set_live_session_for_stop_test(live);
     }
 }
 

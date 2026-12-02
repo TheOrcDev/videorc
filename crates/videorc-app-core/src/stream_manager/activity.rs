@@ -50,6 +50,10 @@ pub struct ActivityItem {
     pub filter: Option<ActivityFilter>,
     pub platform: String,
     pub name: String,
+    /// Login/handle when distinct from `name` (for `@mention` in Thank in chat).
+    pub handle: Option<String>,
+    /// Watch-streak length in streams ("Thank in chat" says it).
+    pub streak: Option<u64>,
     pub line: String,
     pub short: String,
     pub message: Option<String>,
@@ -348,6 +352,10 @@ fn item_from_message(message: &LiveChatMessage) -> Option<ActivityItem> {
     } else {
         None
     };
+    let handle = str_field(details, "handle")
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
     let base = |activity_kind: ActivityKind,
                 filter: Option<ActivityFilter>,
                 line: String,
@@ -358,6 +366,8 @@ fn item_from_message(message: &LiveChatMessage) -> Option<ActivityItem> {
             filter,
             platform: message.platform.clone(),
             name: message.author_name.clone(),
+            handle: handle.clone(),
+            streak: None,
             line,
             short,
             message: viewer_words.clone(),
@@ -474,7 +484,7 @@ fn item_from_message(message: &LiveChatMessage) -> Option<ActivityItem> {
         }
         "watch-streak" => {
             let streak = u64_field(details, "streakCount").unwrap_or(0);
-            base(
+            let mut item = base(
                 ActivityKind::WatchStreak,
                 Some(ActivityFilter::Streaks),
                 format!(
@@ -482,7 +492,9 @@ fn item_from_message(message: &LiveChatMessage) -> Option<ActivityItem> {
                     group_thousands(streak as i64)
                 ),
                 format!("Streak · {}", plural(streak as i64, "stream", "streams")),
-            )
+            );
+            item.streak = Some(streak);
+            item
         }
         "announcement" => {
             let mut item = base(
@@ -538,6 +550,8 @@ fn item_from_destination(event: &DestinationEvent) -> ActivityItem {
         filter: Some(ActivityFilter::Destinations),
         platform: event.platform.clone(),
         name: event.label.clone(),
+        handle: None,
+        streak: None,
         line: if failed {
             "Destination failed".into()
         } else {
@@ -610,6 +624,8 @@ fn items_from_follower_gains(audience: Option<&AudienceSnapshot>) -> Vec<Activit
                 filter: Some(ActivityFilter::Follows),
                 platform: entry.platform.clone(),
                 name,
+                handle: None,
+                streak: None,
                 line: format!(
                     "{}. {why}",
                     plural(gain.count as i64, "new follower", "new followers")
@@ -670,6 +686,39 @@ pub fn activity_items(
     items.extend(items_from_follower_gains(audience));
     items.sort_by_key(|item| std::cmp::Reverse(parse_at(&item.at)));
     items
+}
+
+/// The action text "Thank in chat" prefills for an activity row (`thankYouDraft`).
+pub fn thank_you_draft(item: &ActivityItem) -> String {
+    if item.unnamed {
+        return "Thanks for the follows, and welcome in!".into();
+    }
+    let mention = item.handle.as_deref().unwrap_or(item.name.as_str());
+    let name = if mention.starts_with('@') {
+        mention.to_string()
+    } else {
+        format!("@{mention}")
+    };
+    match item.kind {
+        ActivityKind::Follow => format!("Thanks for the follow, {name}!"),
+        ActivityKind::Subscription | ActivityKind::Membership => {
+            format!("Thank you for the support, {name}!")
+        }
+        ActivityKind::Cheer
+        | ActivityKind::Kicks
+        | ActivityKind::SuperChat
+        | ActivityKind::SuperSticker
+        | ActivityKind::PowerUp => format!("Thank you so much, {name}!"),
+        ActivityKind::Redemption => format!("Thanks for redeeming, {name}!"),
+        ActivityKind::Raid => format!("Thanks for the raid, {name}! Welcome in, everyone!"),
+        ActivityKind::WatchStreak => format!(
+            "Thanks for watching {} in a row, {name}!",
+            plural(item.streak.unwrap_or(0) as i64, "stream", "streams")
+        ),
+        ActivityKind::Announcement
+        | ActivityKind::DestinationFailed
+        | ActivityKind::DestinationRecovered => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -740,5 +789,61 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].unnamed);
         assert!(items[0].line.contains("2 new followers"));
+        assert_eq!(
+            thank_you_draft(&items[0]),
+            "Thanks for the follows, and welcome in!"
+        );
+    }
+
+    #[test]
+    fn thank_you_draft_matches_electron_wording_and_prefers_handle() {
+        let follow = message("01", "follow", serde_json::json!({ "handle": "cool_user" }));
+        let raid = message("02", "raid", serde_json::json!({ "viewerCount": 42 }));
+        let streak = message(
+            "03",
+            "watch-streak",
+            serde_json::json!({ "streakCount": 5 }),
+        );
+        let tip = message("04", "cheer", serde_json::json!({ "bits": 500 }));
+        let redeem = message(
+            "05",
+            "redemption",
+            serde_json::json!({ "reward": "custom", "title": "Hydrate" }),
+        );
+        let failed = DestinationEvent {
+            id: "d1".into(),
+            kind: "failed",
+            target_id: "t".into(),
+            platform: "youtube".into(),
+            label: "Main".into(),
+            message: None,
+            at: "2026-11-10T10:00:06Z".into(),
+        };
+        let items = activity_items(&[follow, raid, streak, tip, redeem], &[failed], None);
+        let by_kind = |kind: ActivityKind| items.iter().find(|i| i.kind == kind).unwrap();
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::Follow)),
+            "Thanks for the follow, @cool_user!"
+        );
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::Raid)),
+            "Thanks for the raid, @Ada! Welcome in, everyone!"
+        );
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::WatchStreak)),
+            "Thanks for watching 5 streams in a row, @Ada!"
+        );
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::Cheer)),
+            "Thank you so much, @Ada!"
+        );
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::Redemption)),
+            "Thanks for redeeming, @Ada!"
+        );
+        assert_eq!(
+            thank_you_draft(by_kind(ActivityKind::DestinationFailed)),
+            ""
+        );
     }
 }

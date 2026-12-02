@@ -5,9 +5,10 @@
 //!
 //! The portal answers BindShortcuts after the desktop's own dialog, which can
 //! stay open for minutes, so the whole client runs on a thread of its own:
-//! the app sends it the list ([`PortalShortcutsHandle::apply`]) and reads
-//! what was bound and which action fired from two channels, the way
-//! `app/hotkeys.rs` reads `global-hotkey`'s events on the main thread.
+//! the app sends it the list ([`PortalShortcutsHandle::apply`]) and awaits
+//! what was bound and which action fired on one async channel
+//! ([`PortalShortcutsHandle::take_events`]) so the GPUI main thread stays at
+//! 0 Hz while idle.
 //!
 //! ashpd keeps a session's object path to itself, so each session gets a
 //! handle of ours, and a signal is credited to the one live session (the
@@ -39,21 +40,29 @@ enum Message {
     Close,
 }
 
+/// Events pushed by the shortcuts portal thread to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalEvent {
+    /// What each apply, retry, or desktop ShortcutsChanged bound, for
+    /// Settings -> Shortcuts and the notice.
+    Result(PortalShortcutsResult),
+    /// The action of each key the desktop says was pressed.
+    Action(String),
+}
+
 /// The app's side of the portal client.
 pub struct PortalShortcutsHandle {
     sender: mpsc::Sender<Message>,
-    /// What each apply bound, for Settings → Shortcuts and the notice.
-    pub results: mpsc::Receiver<PortalShortcutsResult>,
-    /// The action of each key the desktop says was pressed.
-    pub actions: mpsc::Receiver<String>,
+    /// Async stream of binding outcomes and activated actions, awaited on the
+    /// GPUI main thread with zero idle polling.
+    events: Option<tokio::sync::mpsc::UnboundedReceiver<PortalEvent>>,
 }
 
 impl PortalShortcutsHandle {
     /// Starts the client's thread.
     pub fn start(bus: Arc<Bus>) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
-        let (results_tx, results) = mpsc::channel();
-        let (actions_tx, actions) = mpsc::channel();
+        let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let signals = sender.clone();
         std::thread::Builder::new()
             .name("videorc-shortcuts-portal".into())
@@ -66,19 +75,18 @@ impl PortalShortcutsHandle {
                     signals,
                     listening: false,
                 };
-                serve(
-                    PortalShortcuts::new(portal),
-                    &receiver,
-                    &results_tx,
-                    &actions_tx,
-                );
+                serve(PortalShortcuts::new(portal), &receiver, &events_tx);
             })
             .map_err(|error| format!("the shortcuts portal thread didn't start: {error}"))?;
         Ok(Self {
             sender,
-            results,
-            actions,
+            events: Some(events),
         })
+    }
+
+    /// Takes the async event stream once, for the main-thread task to await.
+    pub fn take_events(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<PortalEvent>> {
+        self.events.take()
     }
 
     /// Binds this list (unless it is what the session holds).
@@ -101,23 +109,22 @@ impl Drop for PortalShortcutsHandle {
 fn serve(
     mut shortcuts: PortalShortcuts<AshpdPortal>,
     receiver: &mpsc::Receiver<Message>,
-    results: &mpsc::Sender<PortalShortcutsResult>,
-    actions: &mpsc::Sender<String>,
+    events: &tokio::sync::mpsc::UnboundedSender<PortalEvent>,
 ) {
     while let Ok(message) = receiver.recv() {
         match message {
             Message::Apply(list) => {
-                let _ = results.send(shortcuts.apply(&list));
+                let _ = events.send(PortalEvent::Result(shortcuts.apply(&list)));
             }
             Message::Retry => {
-                let _ = results.send(shortcuts.retry());
+                let _ = events.send(PortalEvent::Result(shortcuts.retry()));
             }
             Message::Activated(id) => {
                 let Some(session) = shortcuts.session().cloned() else {
                     continue;
                 };
                 if let Some(action) = shortcuts.activated(&session, &id) {
-                    let _ = actions.send(action.to_string());
+                    let _ = events.send(PortalEvent::Action(action.to_string()));
                 }
             }
             Message::Changed(bound) => {
@@ -125,7 +132,7 @@ fn serve(
                     continue;
                 };
                 if let Some(result) = shortcuts.shortcuts_changed(&session, bound) {
-                    let _ = results.send(result);
+                    let _ = events.send(PortalEvent::Result(result));
                 }
             }
             Message::Close => break,

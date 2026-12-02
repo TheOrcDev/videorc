@@ -27,7 +27,7 @@ const CONTEXT: &str = "TabRoot";
 const INPUT_CONTEXT: &str = "Input";
 
 /// The keys, in the order they are bound.
-fn bindings() -> Vec<KeyBinding> {
+pub(crate) fn bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("tab", FocusNextControl, Some(CONTEXT)),
         KeyBinding::new("shift-tab", FocusPrevControl, Some(CONTEXT)),

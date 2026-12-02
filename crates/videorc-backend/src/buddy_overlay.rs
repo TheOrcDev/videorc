@@ -1445,6 +1445,18 @@ mod tests {
         }
     }
 
+    /// Installs an active bubble without spawning a wall-clock expiry timer, so
+    /// tests exercising `set_buddy_overlay` rendering or staleness cannot flake
+    /// if cold system font initialization on a saturated CI host outlasts the
+    /// default bubble duration.
+    async fn pin_bubble(app: &AppState, text: &str, state: CohostUtteranceState) {
+        let text = bubble_text(text).expect("valid test bubble text");
+        let persona_id = crate::cohost::get_cohost_settings(app).await.persona.id;
+        let mut buddy = app.buddy_overlay_state.lock().await;
+        buddy.set_persona(persona_id);
+        buddy.show_bubble(text, state, Duration::from_secs(3600), Utc::now());
+    }
+
     /// Plan 220 S1.2d: the line that is up is drawn at each target's own
     /// canvas, wrapped to the Buddy's rect there, and lands in that target's
     /// slot only: the recording's landscape canvas and the vertical leg's
@@ -1453,9 +1465,7 @@ mod tests {
     async fn the_bubble_that_is_up_is_drawn_at_each_targets_canvas() {
         let (app, _rx) = test_app();
         let line = "Welcome in, everyone. Grab a seat and stay a while!";
-        show_bubble(&app, line, CohostUtteranceState::Talk)
-            .await
-            .unwrap();
+        pin_bubble(&app, line, CohostUtteranceState::Talk).await;
         let landscape = OverlayRect::new(0.7, 0.3, 0.2, 0.62);
         let info = set_buddy_overlay(
             &app,
@@ -1532,18 +1542,14 @@ mod tests {
         assert_eq!(buddy_overlay_error_code(&error), "buddy-overlay-stale");
         assert!(!crate::captions::caption_overlay_targets_metadata(&app.buddy_overlay).active);
 
-        show_bubble(&app, "First line", CohostUtteranceState::Talk)
-            .await
-            .unwrap();
+        pin_bubble(&app, "First line", CohostUtteranceState::Talk).await;
         let shown = set_buddy_overlay(
             &app,
             bubble_line("First line", CaptionOverlayTarget::Primary, canvas, None),
         )
         .await
         .unwrap();
-        show_bubble(&app, "Second line", CohostUtteranceState::Laugh)
-            .await
-            .unwrap();
+        pin_bubble(&app, "Second line", CohostUtteranceState::Laugh).await;
         let error = set_buddy_overlay(
             &app,
             bubble_line("First line", CaptionOverlayTarget::Primary, canvas, None),
@@ -1625,9 +1631,7 @@ mod tests {
     #[tokio::test]
     async fn bubble_requests_without_a_line_or_a_canvas_are_invalid() {
         let (app, _rx) = test_app();
-        show_bubble(&app, "Hello horde", CohostUtteranceState::Talk)
-            .await
-            .unwrap();
+        pin_bubble(&app, "Hello horde", CohostUtteranceState::Talk).await;
         let line = |canvas| bubble_line("Hello horde", CaptionOverlayTarget::Primary, canvas, None);
         let mut blank = line((1280, 720));
         blank.text = Some("   ".to_string());

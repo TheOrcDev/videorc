@@ -165,6 +165,48 @@ impl PlatformsState {
     }
 }
 
+/// Debug-only smoke seed for deterministic category search responses
+/// (`studio-destinations-parity-seed`, `P753`-`P757`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeCategorySearchSeed {
+    /// When true, `search_categories` stays pending ("Searching…").
+    pub pending: bool,
+    /// Candidate `(id, name)` pairs filtered case-insensitively by query.
+    pub results: Vec<(String, String)>,
+}
+
+/// Debug-only smoke seed for deterministic Discord announcements states
+/// (`studio-discord-parity-seed`, `P877`-`P895`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeDiscordParityOverride {
+    /// Intercepts Discord save/remove/test/update locally so no real webhook
+    /// network traffic is ever sent.
+    pub mock_actions: bool,
+    /// Forces the `"Changes apply to your next stream."` live notice (`P894`).
+    pub session_active: bool,
+    /// Forces the `"Connecting…"` pending label on Connect (`P880`).
+    pub connecting: bool,
+}
+
+/// Debug-only smoke seed for deterministic Live on X and X Category parity
+/// states (`studio-destinations-parity-seed`, `P1560`-`P1561`, `P1563`-`P1566`).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmokeXLiveParityOverride {
+    pub broadcast_id: String,
+    pub account_id: Option<String>,
+    /// Forces the `"Updating…"` pending state (`P1563`).
+    pub pending: bool,
+    /// Forces a failure line (`P1566`).
+    pub failure: Option<String>,
+    /// Local response for `update_x_broadcast` so no real X API call runs.
+    pub update_result: Option<Result<x_live_edit::XBroadcastUpdated, String>>,
+    /// Local response for `load_x_live_categories` ("Try again" button, `P1561`).
+    pub retry_categories: Option<Vec<x_categories::XLiveCategory>>,
+}
+
 /// S3.5b: Stream details, the output check and Discord, apart from the
 /// snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,4 +227,12 @@ pub struct DetailsState {
     pub discord_error: Option<String>,
     /// The announcement failure already toasted (`discordFailureToastedAt`).
     pub discord_toasted_at: Option<String>,
+    #[cfg(debug_assertions)]
+    pub smoke_category_search: Option<SmokeCategorySearchSeed>,
+    #[cfg(debug_assertions)]
+    pub smoke_thumbnail_error: Option<String>,
+    #[cfg(debug_assertions)]
+    pub smoke_discord: Option<SmokeDiscordParityOverride>,
+    #[cfg(debug_assertions)]
+    pub smoke_x_live: Option<SmokeXLiveParityOverride>,
 }
