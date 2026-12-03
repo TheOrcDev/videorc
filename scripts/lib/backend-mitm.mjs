@@ -9,6 +9,9 @@
  *   that RPC method itself (the backend never sees the request);
  * - an override `{ patch }` deep-merges into the backend's own successful
  *   reply (an empty list, a flag flipped);
+ * - an override `{ delayMs }` holds the request that long before the
+ *   backend sees it, so a loading state stays on screen (with `patch`, the
+ *   patched reply comes late);
  * - a pushed event `{ event, payload }` goes to every connected app socket,
  *   as if the backend sent it.
  *
@@ -18,6 +21,9 @@
  * proxy reaches nothing but the local backend.
  */
 import http from 'node:http'
+
+/** The longest an override may hold a request (a loading state's screenshot). */
+export const MAX_DELAY_MS = 120_000
 
 /** `patch` merged into `base`: objects deeply, anything else replaced. */
 export function deepMerge(base, patch) {
@@ -42,11 +48,19 @@ export function validateOverride(method, spec) {
     throw new Error(`${method}: an override is { ok, payload }, { ok: false, error } or { patch }`)
   }
   const kinds = ['patch' in spec, 'ok' in spec].filter(Boolean).length
-  if (kinds !== 1) {
-    throw new Error(`${method}: an override is either a reply (ok) or a patch, not both or neither`)
+  if (kinds > 1 || (kinds === 0 && !('delayMs' in spec))) {
+    throw new Error(
+      `${method}: an override is a reply (ok), a patch or a delay, not a reply and a patch`
+    )
   }
   if ('ok' in spec && typeof spec.ok !== 'boolean')
     throw new Error(`${method}: ok is true or false`)
+  if (
+    'delayMs' in spec &&
+    !(Number.isInteger(spec.delayMs) && spec.delayMs >= 0 && spec.delayMs <= MAX_DELAY_MS)
+  ) {
+    throw new Error(`${method}: delayMs is a whole number of ms up to ${MAX_DELAY_MS}`)
+  }
   return spec
 }
 
@@ -65,7 +79,7 @@ export function routeAppFrame(raw, overrides) {
     return { forward: raw, method: null }
   }
   const override = overrides.get(message.method)
-  if (override && !('patch' in override)) {
+  if (override && 'ok' in override) {
     return {
       reply: JSON.stringify(
         override.ok
@@ -79,7 +93,12 @@ export function routeAppFrame(raw, overrides) {
       method: message.method
     }
   }
-  return { forward: raw, method: message.method, id: message.id }
+  return {
+    forward: raw,
+    method: message.method,
+    id: message.id,
+    delayMs: override?.delayMs ?? 0
+  }
 }
 
 /** A backend reply with `method`'s patch merged in (only a successful one). */

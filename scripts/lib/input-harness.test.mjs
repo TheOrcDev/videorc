@@ -158,10 +158,9 @@ function fakeUi(answers = {}) {
   return {
     calls,
     ui: Object.fromEntries(
-      ['press', 'tree', 'focus', 'click', 'waitFor', 'drag', 'hover'].map((name) => [
-        name,
-        record(name)
-      ])
+      ['press', 'tree', 'focus', 'click', 'waitFor', 'drag', 'hover', 'holdModifiers'].map(
+        (name) => [name, record(name)]
+      )
     )
   }
 }
@@ -205,6 +204,31 @@ test('the harness sends chords, right clicks, drags and hovers through the UI dr
   const tip = await harness.hoverTooltip({ name: 'Health', role: 'button' })
   assert.equal(tip.shown, true)
   assert.equal(tip.text, 'Open Health')
+})
+
+test('holding lets the modifiers go even when the body throws', async () => {
+  const { ui, calls } = fakeUi()
+  const harness = createInputHarness({ ui })
+  assert.equal(await harness.holding(['control'], async () => 'chips', { settleMs: 0 }), 'chips')
+  await assert.rejects(
+    harness.holding(
+      ['shift'],
+      async () => {
+        throw new Error('boom')
+      },
+      { settleMs: 0 }
+    ),
+    /boom/
+  )
+  assert.deepEqual(
+    calls.map((call) => call.slice(0, 2)),
+    [
+      ['holdModifiers', ['control']],
+      ['holdModifiers', []],
+      ['holdModifiers', ['shift']],
+      ['holdModifiers', []]
+    ]
+  )
 })
 
 test('a tooltip that never shows answers shown: false, not an error', async () => {

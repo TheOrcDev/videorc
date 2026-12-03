@@ -6,6 +6,8 @@
  * session, and it never touches the desktop's real keyboard or pointer.
  *
  * - `chord`: a key with modifiers into the focused element (`ui-key`).
+ * - `holding`: modifiers held on their own while a body runs (`ui-modifiers`),
+ *   as holding Ctrl shows the sidebar's key chips.
  * - `tabWalk`: Tab from the focus until it cycles, then Shift-Tab back;
  *   answers the walk, the reverse walk and the stops it missed.
  * - `contextMenu`: a right click (`ui-click button: right`) and the menu's
@@ -169,6 +171,20 @@ export function createInputHarness({ ui, command = null, mitm = null, window = n
     return { pressed: answer?.pressed ?? key, handled: answer?.handled ?? null }
   }
 
+  /**
+   * Holds `modifiers` (no key) while `body` runs, then lets go: what a
+   * window sees while Ctrl is held on its own. Answers `body`'s answer.
+   */
+  async function holding(modifiers, body, { settleMs = 200 } = {}) {
+    await ui.holdModifiers(modifiers, { ...win })
+    try {
+      await sleep(settleMs)
+      return await body()
+    } finally {
+      await ui.holdModifiers([], { ...win })
+    }
+  }
+
   async function walkTabs(options = {}) {
     return tabWalk({
       readTree,
@@ -241,5 +257,14 @@ export function createInputHarness({ ui, command = null, mitm = null, window = n
     return answers
   }
 
-  return { readTree, chord, tabWalk: walkTabs, contextMenu, dragBetween, hoverTooltip, force }
+  return {
+    readTree,
+    chord,
+    holding,
+    tabWalk: walkTabs,
+    contextMenu,
+    dragBetween,
+    hoverTooltip,
+    force
+  }
 }

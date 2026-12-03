@@ -34,6 +34,8 @@
 //!   into the focused element or the one named (no selector → whatever has
 //!   the focus). `meta` is ⌘ on macOS and the Windows or Super key elsewhere,
 //!   as GPUI's `platform` modifier is.
+//! - `ui-modifiers {held}`: the modifier keys now held with no key pressed
+//!   (`["control"]` holds Ctrl, `[]` lets go), as a window hears Ctrl alone.
 //! - `ui-scroll {…selector?, dx?, dy?}`: a wheel scroll at the element's
 //!   centre (or the window's); positive `dy` reveals what is below, as a DOM
 //!   `deltaY` does.
@@ -59,9 +61,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point, px,
-    size,
+    App, Capslock, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchPhase, Window, point, px, size,
 };
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
@@ -87,6 +89,7 @@ pub const UI_DRIVER_WINDOW_COMMANDS: &[&str] = &[
     "ui-focus",
     "ui-hover",
     "ui-key",
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -175,6 +178,7 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
         | UiDriverRequest::Focus { window, .. }
         | UiDriverRequest::Type { window, .. }
         | UiDriverRequest::Key { window, .. }
+        | UiDriverRequest::Modifiers { window, .. }
         | UiDriverRequest::Scroll { window, .. }
         | UiDriverRequest::SetValue { window, .. } => *window,
         UiDriverRequest::Appearance(_) | UiDriverRequest::Toast(_) => UiWindow::Main,
@@ -189,6 +193,7 @@ fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
         UiDriverRequest::Click { point: Some(_), .. }
             | UiDriverRequest::Hover { point: Some(_), .. }
             | UiDriverRequest::Drag { .. }
+            | UiDriverRequest::Modifiers { .. }
             | UiDriverRequest::Key { selector: None, .. }
     )
 }
@@ -240,6 +245,19 @@ fn dispatch_without_tree(
                 "toX": to.0,
                 "toY": to.1,
                 "steps": steps,
+            }))
+        }
+        UiDriverRequest::Modifiers { held, .. } => {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: modifiers_of(held),
+                    capslock: Capslock::default(),
+                }),
+                cx,
+            );
+            window.refresh();
+            Some(json!({
+                "held": held.iter().map(|modifier| modifier.as_str()).collect::<Vec<_>>(),
             }))
         }
         UiDriverRequest::Key {
@@ -408,8 +426,8 @@ fn look(
                 }
             }
         }
-        UiDriverRequest::Drag { .. } => {
-            unreachable!("coordinate drags are dispatched before the tree guard")
+        UiDriverRequest::Drag { .. } | UiDriverRequest::Modifiers { .. } => {
+            unreachable!("coordinate drags and held modifiers are dispatched before the tree guard")
         }
         UiDriverRequest::Hover { selector, .. } => {
             let selector = selector.as_ref().expect("validated: selector or point");
@@ -1060,6 +1078,12 @@ mod tests {
         )
         .unwrap();
         assert!(needs_accessibility_tree(&hover_selector));
+        let held = validate_ui_driver_request(
+            "ui-modifiers",
+            json!({ "held": ["control"] }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&held));
 
         let click_selector = validate_ui_driver_request(
             "ui-click",

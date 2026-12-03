@@ -65,10 +65,12 @@ desktop's keyboard, pointer or input source.
 
 - `ui-hover {…selector}` or `ui-hover {x, y}` leaves the pointer over an
   element with no button held; GPUI's hover delay then shows its tooltip, a
-  `tooltip` node in the tree. `ui-click` takes `button: "right"` for context
-  menus; `ui-key` takes any chord; `ui-drag` takes window points.
+  `tooltip` node in the tree. `ui-modifiers {held}` holds modifiers with no
+  key (`["control"]`, then `[]` to let go), as holding Ctrl shows the
+  sidebar's key chips. `ui-click` takes `button: "right"` for context menus;
+  `ui-key` takes any chord; `ui-drag` takes window points.
 - `scripts/lib/input-harness.mjs` builds the verbs on the JS driver:
-  `chord`, `tabWalk` (Tab until the focus cycles, Shift-Tab back, the stops it
+  `chord`, `holding` (modifiers held while a check runs), `tabWalk` (Tab until the focus cycles, Shift-Tab back, the stops it
   missed), `contextMenu` (the menu items read back), `dragBetween` (one
   element's centre to another's, from `ui-find` bounds), `hoverTooltip` (the
   tooltip's words) and `force` (a smoke command, a backend reply override or a
@@ -76,7 +78,9 @@ desktop's keyboard, pointer or input source.
 - `scripts/backend-mitm.mjs` is the backend proxy `force` talks to: the app is
   launched with `--backend scripts/backend-mitm.mjs`, the proxy starts the real
   backend and forwards everything except the RPC replies and events a scenario
-  overrides (`scripts/lib/backend-mitm.mjs`). Fake data only.
+  overrides (`scripts/lib/backend-mitm.mjs`): a whole reply or error, a patch
+  merged into the real reply, or a `delayMs` that holds a request so a
+  loading state stays up. Fake data only.
 - `pnpm proof:linux-input -- --scenarios <file.mjs> --out <dir> [--mitm]` runs a
   scenario file's states and writes, per state, the tree, dark, light and
   Increase Contrast shots and `results.json` + `summary.md` with one verdict

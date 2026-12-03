@@ -26,8 +26,12 @@ test('an override is a reply, an error or a patch, and names a method', () => {
   assert.throws(() => validateOverride('', { ok: true }), /RPC method/)
   assert.throws(() => validateOverride('a b', { ok: true }), /RPC method/)
   assert.throws(() => validateOverride('m', null), /override is/)
-  assert.throws(() => validateOverride('m', {}), /either a reply/)
-  assert.throws(() => validateOverride('m', { ok: true, patch: {} }), /either a reply/)
+  assert.ok(validateOverride('scheduled.list', { delayMs: 5000 }))
+  assert.ok(validateOverride('scheduled.list', { delayMs: 5000, patch: { items: [] } }))
+  assert.throws(() => validateOverride('m', {}), /a reply \(ok\), a patch or a delay/)
+  assert.throws(() => validateOverride('m', { ok: true, patch: {} }), /not a reply and a patch/)
+  assert.throws(() => validateOverride('m', { delayMs: -1 }), /delayMs/)
+  assert.throws(() => validateOverride('m', { delayMs: 1.5 }), /delayMs/)
   assert.throws(() => validateOverride('m', { ok: 'yes' }), /true or false/)
 })
 
@@ -52,6 +56,14 @@ test('an app frame is answered by its reply override, else forwarded', () => {
   assert.equal(patched.reply, undefined, 'a patch goes to the backend first')
   assert.equal(patched.method, 'studio.state')
   assert.equal(patched.id, 'id-studio.state')
+  assert.equal(patched.delayMs, 0)
+
+  const held = routeAppFrame(
+    frame('scheduled.list'),
+    new Map([['scheduled.list', { delayMs: 900 }]])
+  )
+  assert.equal(held.reply, undefined, 'a delay still goes to the backend')
+  assert.equal(held.delayMs, 900)
 
   assert.deepEqual(routeAppFrame('not json', overrides), { forward: 'not json', method: null })
   const event = JSON.stringify({ event: 'x' })

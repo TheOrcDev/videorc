@@ -90,8 +90,12 @@ function proxySocket(appSocket, target, path) {
       return
     }
     if (route.id) pending.set(route.id, route.method)
-    if (upstream.readyState === WebSocket.OPEN) upstream.send(route.forward)
-    else queued.push(route.forward)
+    const send = () => {
+      if (upstream.readyState === WebSocket.OPEN) upstream.send(route.forward)
+      else queued.push(route.forward)
+    }
+    if (route.delayMs > 0) setTimeout(send, route.delayMs)
+    else send()
   })
   const close = () => {
     appSockets.delete(appSocket)

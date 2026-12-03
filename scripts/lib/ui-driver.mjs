@@ -422,6 +422,17 @@ export function createUiDriver(
   }
 
   /**
+   * The modifier keys now held, no key pressed with them (`['control']`
+   * holds Ctrl, `[]` lets go). GPUI only (`ui-modifiers`).
+   */
+  async function holdModifiers(held, options = {}) {
+    if (!gpui) throw new Error("holdModifiers() is the GPUI driver's (ui-modifiers).")
+    const params = { held }
+    if (options.window) params.window = options.window
+    return send('ui-modifiers', params)
+  }
+
+  /**
    * A mouse wheel over the element (or the window's centre without one):
    * positive `dy` reveals what is below, as a DOM `deltaY`. GPUI only
    * (`ui-scroll`); an Electron smoke scrolls its page with eval-js.
@@ -628,6 +639,7 @@ export function createUiDriver(
     drag,
     focus,
     hover,
+    holdModifiers,
     type,
     readText,
     isChecked,

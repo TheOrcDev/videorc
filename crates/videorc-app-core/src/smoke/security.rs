@@ -466,6 +466,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // held, so a hover tooltip shows (`scripts/lib/input-harness.mjs`).
     "ui-hover",
     "ui-key",
+    // The Linux input harness: modifiers held (or released) with no key, as
+    // holding Ctrl shows the sidebar's key chips.
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -482,6 +485,7 @@ pub const UI_DRIVER_COMMAND_NAMES: &[&str] = &[
     "ui-focus",
     "ui-hover",
     "ui-key",
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -1082,6 +1086,12 @@ pub enum UiDriverRequest {
         modifiers: Vec<UiModifier>,
         timeout_ms: u64,
     },
+    /// The modifier keys now held, none pressed with them (`ui-modifiers`):
+    /// what a window hears when Ctrl goes down or up on its own.
+    Modifiers {
+        window: UiWindow,
+        held: Vec<UiModifier>,
+    },
     Scroll {
         window: UiWindow,
         selector: Option<super::ui_tree::UiSelector>,
@@ -1112,7 +1122,7 @@ impl UiDriverRequest {
             | Self::Key { timeout_ms, .. }
             | Self::Scroll { timeout_ms, .. }
             | Self::SetValue { timeout_ms, .. } => *timeout_ms,
-            Self::Tree { .. } | Self::Appearance(_) | Self::Toast(_) => 0,
+            Self::Tree { .. } | Self::Modifiers { .. } | Self::Appearance(_) | Self::Toast(_) => 0,
         }
     }
 }
@@ -1426,6 +1436,25 @@ pub fn validate_ui_driver_request(
                 modifiers,
                 timeout_ms: timeout()?,
             })
+        }
+        "ui-modifiers" => {
+            allow(&["held"], false)?;
+            let held = match params.get("held") {
+                Some(Value::Array(held)) if held.len() <= 4 => held
+                    .iter()
+                    .map(|modifier| modifier.as_str().and_then(UiModifier::parse))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("ui-modifiers' held are shift, control, alt and meta.")?,
+                _ => {
+                    return Err(
+                        "ui-modifiers needs held: the modifiers now down ([] lets them go).".into(),
+                    );
+                }
+            };
+            let mut held = held;
+            held.sort();
+            held.dedup();
+            Ok(UiDriverRequest::Modifiers { window, held })
         }
         "ui-scroll" => {
             allow(&["timeoutMs", "dx", "dy"], true)?;
@@ -2092,6 +2121,26 @@ mod tests {
             }
         ));
         assert!(refused("ui-hover", json!({})).contains("needs a label"));
+        assert_eq!(
+            ok(
+                "ui-modifiers",
+                json!({"held": ["ctrl", "shift", "control"]})
+            ),
+            UiDriverRequest::Modifiers {
+                window: UiWindow::Main,
+                held: vec![UiModifier::Shift, UiModifier::Control],
+            }
+        );
+        assert_eq!(
+            ok("ui-modifiers", json!({"held": []})),
+            UiDriverRequest::Modifiers {
+                window: UiWindow::Main,
+                held: vec![],
+            }
+        );
+        assert!(refused("ui-modifiers", json!({})).contains("needs held"));
+        assert!(refused("ui-modifiers", json!({"held": ["hyper"]})).contains("held are"));
+        assert!(refused("ui-modifiers", json!({"held": [], "label": "x"})).contains("label"));
         assert!(
             refused("ui-hover", json!({"label": "x", "x": 1, "y": 2})).contains("selector or x/y")
         );
