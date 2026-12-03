@@ -44,6 +44,10 @@ const ELECTRON_ONLY = [
     'drives the packaged Electron app (smoke:packaged:bundled has no GPUI form)'
   ],
   [
+    /^protected physical Windows RTMP matrix \((?:forced D3D11\/MF|automatic default)\)$/,
+    'requires an installed, signed Electron NSIS candidate for --gate (VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE)'
+  ],
+  [
     /^strict Windows support-bundle verification$/,
     'verifies the support bundle the Electron smokes write'
   ]
