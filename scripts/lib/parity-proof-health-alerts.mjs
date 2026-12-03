@@ -75,6 +75,7 @@ export const SCENARIOS = [
       /, still open$/
     ],
     close: [
+      { scroll: { dy: -2000 }, wait: 400 },
       { scroll: { dy: 600 }, wait: 400 },
       ALERTS,
       { scroll: { dy: -2000 }, wait: 400 },
