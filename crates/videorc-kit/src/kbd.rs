@@ -3,7 +3,7 @@
 //! goes through `ShortcutKeys`, which prints it per platform into this chip.
 
 use gpui::{
-    AnyElement, App, ColorSpace, ElementId, FontWeight, IntoElement, SharedString, Window, div,
+    App, ColorSpace, ElementId, FontWeight, IntoElement, SharedString, Window, div,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
 
@@ -111,11 +111,10 @@ impl RenderOnce for Kbd {
                 ])
                 .text_color(hsla(t.muted_foreground)),
         };
-        let chip: AnyElement = match self.id {
+        match self.id {
             Some(id) => chip.id(id).into_any_element(),
             None => chip.into_any_element(),
-        };
-        chip
+        }
     }
 }
 
