@@ -56,7 +56,7 @@ export const SCENARIOS = [
     // The row's hint: the alert, then where the row goes.
     id: 'c-session-sidekick-hint',
     open: STUDIO,
-    steps: [LIVE_ON, ALERTED, { cmd: ['ui-hover', { label: 'Sidekick' }], wait: 1500 }],
+    steps: [LIVE_ON, ALERTED, { cmd: ['ui-hover', { id: 'sidekick' }], wait: 1500 }],
     expect: [/Open Stream Manager/],
     close: [],
     finally: [COHOST_CLEAR, LIVE_OFF]
@@ -65,7 +65,7 @@ export const SCENARIOS = [
     // Its effect: the click opens the Stream Manager window.
     id: 'c-session-sidekick-opens-sm',
     open: STUDIO,
-    steps: [LIVE_ON, LISTENING, { click: { name: 'Sidekick' }, wait: 2000 }],
+    steps: [LIVE_ON, LISTENING, { click: { id: 'sidekick' }, wait: 2000 }],
     window: 'stream-manager',
     windowSteps: [],
     close: [CLOSE_SM],
