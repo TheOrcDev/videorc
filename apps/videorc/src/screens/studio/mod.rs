@@ -1327,11 +1327,11 @@ impl Render for StudioPage {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_record))
-            .capture_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == SPACE {
                     page.space_held = event.is_held;
                 }
-                let _ = soundboard::handle_key_down(&page.soundboard, event, cx);
+                let _ = soundboard::handle_key_down(&page.soundboard, event, window, cx);
             }))
             .capture_key_up(cx.listener(|page, event: &KeyUpEvent, _, cx| {
                 let _ = soundboard::handle_key_up(&page.soundboard, event, cx);
