@@ -89,49 +89,56 @@ impl DestinationsPanel {
 
         let mut list = GroupedList::new();
         for row in &view.rows {
-            list = list.item(if row.state == RowState::Nav {
+            list = if row.state == RowState::Nav {
                 // `NavigableRow` (FFmpeg · Missing): the row is the button
-                // that goes where FFmpeg is fixed, Health (D-24).
+                // that goes where FFmpeg is fixed, Health (D-24). A grouped
+                // row, flush in the list as Captions' rows are.
                 let entity = entity.clone();
-                NavigableRow::new(
-                    ready_row_id(&row.label),
-                    row.label.clone(),
-                    row.detail.clone(),
+                list.row(
+                    NavigableRow::new(
+                        ready_row_id(&row.label),
+                        row.label.clone(),
+                        row.detail.clone(),
+                    )
+                    .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+                    .on_navigate(move |_, _, cx| {
+                        entity.update(cx, |_, cx| cx.emit(OpenPage(PageId::Diagnostics)))
+                    }),
                 )
-                .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
-                .on_navigate(move |_, _, cx| {
-                    entity.update(cx, |_, cx| cx.emit(OpenPage(PageId::Diagnostics)))
-                })
-                .into_any_element()
             } else {
-                ready_row(row, t).into_any_element()
-            });
+                list.item(ready_row(row, t))
+            };
         }
         for (target_id, line) in &view.not_ready {
             let id = target_id.clone();
             let entity = entity.clone();
             list = list.item(
-                ListRow::new(format!("ready-nav-{target_id}"), line.clone()).child(
-                    Button::new(format!("ready-open-{target_id}"))
-                        .label("Open")
-                        .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.open_destination(id.clone(), cx))
-                        }),
-                ),
+                // Indented under Destinations (`pl-6`), past the glyph column.
+                ListRow::new(format!("ready-nav-{target_id}"), line.clone())
+                    .icon(div().size(px(16.)))
+                    .child(
+                        Button::new(format!("ready-open-{target_id}"))
+                            .label("Open")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.open_destination(id.clone(), cx))
+                            }),
+                    ),
             );
         }
         if view.retry {
             let entity = entity.clone();
             list = list.item(
-                ListRow::new("ready-retry", "Output check failed").child(
-                    Button::new("ready-retry-check")
-                        .label("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, _| this.retry_output_check())
-                        }),
-                ),
+                ListRow::new("ready-retry", "Output check failed")
+                    .icon(div().size(px(16.)))
+                    .child(
+                        Button::new("ready-retry-check")
+                            .label("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, _| this.retry_output_check())
+                            }),
+                    ),
             );
         }
 
@@ -192,20 +199,20 @@ fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement
             row.detail.clone()
         },
     );
+    // `ChecklistRow`: every row leads with its state glyph, the check when
+    // it's done and the alert when it isn't (no "Checking…" that isn't
+    // happening); an `InfoRow` keeps the same 16 px lead so the labels line up.
     list_row = match row.state {
-        RowState::Ok => list_row.child(Badge::new("Ready").variant(BadgeVariant::Success)),
-        // `ChecklistRow` with `ok={false}`: a muted alert glyph and the
-        // row's own words, never a "Checking…" that isn't happening (a
-        // captions rule, a check not run yet).
+        RowState::Ok => list_row.icon(icon(IconName::CheckCircleFill, 16., hsla(t.primary))),
         RowState::Pending => {
             list_row.icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
         }
-        RowState::Info => {
-            list_row.child(Badge::new(row.detail.clone()).variant(BadgeVariant::Outline))
-        }
-        RowState::Nav => {
-            list_row.child(Badge::new("Needs attention").variant(BadgeVariant::Warning))
-        }
+        RowState::Info => list_row
+            .icon(div().size(px(16.)))
+            .child(Badge::new(row.detail.clone()).variant(BadgeVariant::Outline)),
+        RowState::Nav => list_row
+            .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+            .child(Badge::new("Needs attention").variant(BadgeVariant::Warning)),
     };
     let mut block = div()
         .id(SharedString::from(format!("{id}/group")))
