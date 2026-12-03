@@ -48,8 +48,9 @@
 //!   copies the CPU ring's frames into a one-frame mailbox GPUI paints from
 //!   as an image in the docked and the floating Preview. No native surface
 //!   and no GPUI patch: the backing is named `gpui-image`. The module is
-//!   pure std and compiles (and is tested) everywhere; only Windows' element
-//!   feeds it.
+//!   pure std and compiles (and is tested) everywhere. Windows' element
+//!   feeds it; so does Linux's when the window system takes no child
+//!   (plan 260 P143, `PreviewElement::attach_image`).
 
 pub mod bounds;
 pub mod chrome;
@@ -75,13 +76,31 @@ pub use macos::{
     ClockAnchor, ImportOutcome, LayerPresent, PresentReport, Presenter, PresenterClient, VideoLayer,
 };
 
-/// The presenter the CPU ring's reader hands frames to: Linux's child
-/// surface, or GPUI's image everywhere else (Windows' route; macOS builds it
-/// only for the tests, its feed leases IOSurfaces instead).
+/// The presenter the CPU ring's reader hands frames to: on Linux the child
+/// surface, or GPUI's image where the window system took no child (plan 260
+/// P143); GPUI's image everywhere else (Windows' route; macOS builds it only
+/// for the tests, its feed leases IOSurfaces instead).
 #[cfg(target_os = "linux")]
-pub type CpuPresenterClient = linux::PresenterClient;
+#[derive(Clone)]
+pub enum CpuPresenterClient {
+    /// The presenter's child surface (S2.3c).
+    Child(linux::PresenterClient),
+    /// GPUI's image, as on Windows (route (d)).
+    Image(gpui_image::PresenterClient),
+}
 #[cfg(not(target_os = "linux"))]
 pub type CpuPresenterClient = gpui_image::PresenterClient;
+
+#[cfg(target_os = "linux")]
+impl CpuPresenterClient {
+    /// The surface status's name for what shows the frames.
+    pub fn protocol_backing(&self) -> videorc_protocol::PreviewSurfaceBacking {
+        match self {
+            Self::Child(client) => client.backing().protocol(),
+            Self::Image(client) => client.backing().protocol(),
+        }
+    }
+}
 
 /// A layer rect in the window's content coordinates: top-left origin, points
 /// (logical pixels), the way every UI framework reports an element's rect.

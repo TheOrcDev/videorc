@@ -490,7 +490,7 @@ impl PlaybackElement {
             });
         }
         let sinks = CpuSinks {
-            presenter: Some(presenter.client()),
+            presenter: Some(crate::CpuPresenterClient::Child(presenter.client())),
             ..CpuSinks::default()
         };
         self.presenter = Some(presenter);

@@ -42,7 +42,7 @@ use crate::first_frame::{
     self, Assessment, Budgets, HealingAction, Ledger, Presenting, PresentingWatch,
     PresentingWatchBudgets, Snapshot,
 };
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(target_os = "macos"))]
 use crate::gpui_image;
 #[cfg(target_os = "linux")]
 use crate::linux::{NativeHost, Placement, Presenter as LinuxPresenter};
@@ -263,20 +263,31 @@ struct Native {
 }
 
 /// Linux: the presenter exists from `attach` on (it is the child of one
-/// host window); `presents` is what the feed was last told.
+/// host window); `presents` is what the feed was last told. Where the
+/// window system takes no child, the host moves the element onto GPUI's
+/// image instead (plan 260 P143, [`PreviewElement::attach_image`]), as on
+/// Windows.
 #[cfg(target_os = "linux")]
 struct Native {
     presenter: Option<LinuxPresenter>,
     /// Plan 260 S2.3c: where the next attach puts the child.
     stacking: crate::linux::Stacking,
+    /// P143: GPUI's image, the CPU route without a child.
+    image: ImageNative,
+    /// The frames go to `image`, not to a child.
+    on_image: bool,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 /// Windows (route (d)): the presenter is a one-frame mailbox the UI paints
 /// as a GPUI image (`gpui_image`). It exists from `start` on, hidden and
 /// unplaced, so the UI can give it its waker before the first frame; the
-/// same presenter serves the docked slot and the floating window.
-struct Native {
+/// same presenter serves the docked slot and the floating window. Linux
+/// uses it where the window system takes no child (P143).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+type Native = ImageNative;
+
+#[cfg(not(target_os = "macos"))]
+struct ImageNative {
     presenter: gpui_image::Presenter,
     /// `attach`ed: the layer route presents into the presenter.
     attached: bool,
@@ -360,20 +371,33 @@ impl Native {
         Ok(Self {
             presenter: None,
             stacking: crate::linux::Stacking::default(),
+            image: ImageNative::start()?,
+            on_image: false,
         })
     }
 
-    fn client(&self) -> Option<crate::linux::PresenterClient> {
-        self.presenter.as_ref().map(LinuxPresenter::client)
+    fn client(&self) -> Option<crate::CpuPresenterClient> {
+        if self.on_image {
+            return self.image.client().map(crate::CpuPresenterClient::Image);
+        }
+        self.presenter
+            .as_ref()
+            .map(|presenter| crate::CpuPresenterClient::Child(presenter.client()))
     }
 
     fn has_layer(&self) -> bool {
+        if self.on_image {
+            return self.image.has_layer();
+        }
         self.presenter.is_some()
     }
 
     /// The child follows the slot: logical points, and the window's scale
     /// for the X11 child (device pixels).
     fn set_frame(&mut self, rect: LayerRect, geometry: &WindowGeometry) -> bool {
+        if self.on_image {
+            return self.image.set_frame(rect, geometry);
+        }
         match self.presenter.as_mut() {
             Some(presenter) => presenter.set_placement(Placement {
                 rect,
@@ -384,18 +408,29 @@ impl Native {
     }
 
     fn is_hidden(&self) -> bool {
+        if self.on_image {
+            return self.image.presenter.hidden();
+        }
         self.presenter
             .as_ref()
             .is_some_and(LinuxPresenter::is_hidden)
     }
 
     fn set_hidden(&mut self, hidden: bool) {
+        if self.on_image {
+            self.image.set_hidden(hidden);
+            return;
+        }
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.set_hidden(hidden);
         }
     }
 
     fn reapply_frame(&mut self) {
+        if self.on_image {
+            self.image.reapply_frame();
+            return;
+        }
         if let Some(presenter) = self.presenter.as_ref() {
             presenter.reapply_placement();
         }
@@ -403,6 +438,9 @@ impl Native {
 
     /// The child's size in device pixels, and the scale.
     fn drawable(&self) -> Option<((f64, f64), f64)> {
+        if self.on_image {
+            return self.image.drawable();
+        }
         let placement = self.presenter.as_ref()?.placement()?;
         Some((
             (
@@ -414,6 +452,9 @@ impl Native {
     }
 
     fn frame(&self) -> Option<LayerRect> {
+        if self.on_image {
+            return self.image.frame();
+        }
         Some(self.presenter.as_ref()?.placement()?.rect)
     }
 
@@ -439,8 +480,10 @@ impl Native {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-impl Native {
+// Linux's `Native` answers the rest itself.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+impl ImageNative {
     fn start() -> Result<Self, String> {
         Ok(Self {
             presenter: gpui_image::Presenter::start(),
@@ -827,6 +870,8 @@ impl PreviewElement {
     #[cfg(target_os = "linux")]
     pub fn attach(&mut self, window: &dyn NativeHost) -> Result<(), String> {
         self.native.presenter = None;
+        self.native.on_image = false;
+        self.native.image.attached = false;
         let mut presenter = LinuxPresenter::attach_with(window, self.native.stacking)?;
         presenter.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
         self.logger.log(
@@ -870,10 +915,58 @@ impl PreviewElement {
         Ok(())
     }
 
-    /// Windows: the presenter the UI paints (its waker, its latest frame).
+    /// Route (d)'s attach by one name on Windows and Linux: Windows'
+    /// [`attach`](Self::attach).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn attach_image(&mut self) -> Result<(), String> {
+        self.attach()
+    }
+
+    /// Plan 260 P143, Linux without a child (the window system refused
+    /// one): the frames go to GPUI's image from now on, as on Windows
+    /// (route (d)), placed on the rect given so far. A child the element had
+    /// goes first.
+    #[cfg(target_os = "linux")]
+    pub fn attach_image(&mut self) -> Result<(), String> {
+        let first = !self.native.on_image;
+        self.native.presenter = None;
+        self.native.on_image = true;
+        self.native.image.attached = true;
+        self.native
+            .set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        if first {
+            self.logger.log(
+                Level::Info,
+                &format!(
+                    "[preview] CPU presenter attached: {} (never a native surface)",
+                    self.native.image.backing().as_str()
+                ),
+            );
+        }
+        if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
+            self.place(rect, geometry);
+        }
+        self.apply_sinks();
+        Ok(())
+    }
+
+    /// The presenter the UI paints (its waker, its latest frame): Windows',
+    /// and Linux's GPUI image (used once [`attach_image`](Self::attach_image)
+    /// ran).
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn image_presenter(&self) -> &gpui_image::Presenter {
         &self.native.presenter
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn image_presenter(&self) -> &gpui_image::Presenter {
+        &self.native.image.presenter
+    }
+
+    /// Linux: the frames go to GPUI's image (P143), not to a child.
+    #[cfg(target_os = "linux")]
+    pub fn on_image(&self) -> bool {
+        self.native.on_image
     }
 
     /// Plan 260 S2.3c (spike S0.3): where the Linux child sits against the
@@ -952,6 +1045,10 @@ impl PreviewElement {
         #[cfg(target_os = "linux")]
         {
             self.native.presenter = None;
+            // GPUI's image, if on it, stays (the UI holds its waker) but
+            // takes no frames until the next attach.
+            self.native.image.attached = false;
+            self.native.image.set_hidden(true);
             if let Some(feed) = &self.feed {
                 feed.send(FeedCommand::CpuPresenter(None));
             }
@@ -1142,6 +1239,29 @@ impl PreviewElement {
             feed.send(FeedCommand::RecreateSurface);
         }
         self.attach()
+    }
+
+    /// Route (d)'s reset by one name on Windows and Linux: Windows'
+    /// [`reset_native_path`](Self::reset_native_path).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn reset_image_path(&mut self) -> Result<(), String> {
+        self.reset_native_path()
+    }
+
+    /// `reset-native-path` on Linux's GPUI image (P143), as Windows': the
+    /// feed gets a fresh surface (the CPU ring reader its next ring) and
+    /// the image presenter is handed over again.
+    #[cfg(target_os = "linux")]
+    pub fn reset_image_path(&mut self) -> Result<(), String> {
+        self.logger.log(
+            Level::Warn,
+            "[preview] reset-native-path: the surface is recreated and the presenter re-attached",
+        );
+        if let Some(feed) = &self.feed {
+            feed.send(FeedCommand::CpuPresenter(None));
+            feed.send(FeedCommand::RecreateSurface);
+        }
+        self.attach_image()
     }
 
     /// The frame the UI last set.
