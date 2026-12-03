@@ -137,3 +137,11 @@ pub fn go_live_heavy_advice(holds: &str) -> String {
         "Going live takes about twice the work of a recording on this computer, and its performance check found no room for that. Viewers may see a stuttering picture. {holds} holds steady."
     )
 }
+/// GPUI's own (P833): the CPU encoder can't hold the stream. Electron steps
+/// that stream down ("Streaming at …"); GPUI's start keeps the saved output,
+/// so it warns in the same voice instead.
+pub fn encoder_heavy_advice(output: &str, holds: &str) -> String {
+    format!(
+        "This computer can't encode {output} in real time, and its performance check found no room for it. Viewers may see a stuttering picture. {holds} holds steady."
+    )
+}

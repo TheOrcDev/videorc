@@ -2004,14 +2004,32 @@ impl SmokeCommandHandler for StudioSmoke {
                             self.studio.seed_go_live_for_smoke(
                                 preflight,
                                 params.get("outputCheck").cloned().filter(|v| !v.is_null()),
+                                params
+                                    .get("overlayLayout")
+                                    .cloned()
+                                    .filter(|v| !v.is_null()),
+                                params.get("banners").filter(|v| !v.is_null()),
+                                match params.get("performance").filter(|v| !v.is_null()) {
+                                    Some(state) => Some(
+                                        serde_json::from_value(state.clone()).map_err(|error| {
+                                            format!(
+                                                "studio-go-live seed performance did not read: {error}"
+                                            )
+                                        })?,
+                                    ),
+                                    None => None,
+                                },
                             );
                         }
                         "state" => {}
                         _ => {
-                            return Err(
-                                "studio-go-live action must be open, confirm, cancel, seed or state."
-                                    .into(),
-                            );
+                            // `seed` is a debug build's only.
+                            let actions = if cfg!(debug_assertions) {
+                                "open, confirm, cancel, seed or state"
+                            } else {
+                                "open, confirm, cancel or state"
+                            };
+                            return Err(format!("studio-go-live action must be {actions}."));
                         }
                     }
                     let state = self.studio.go_live_now();
