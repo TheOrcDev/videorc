@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -82,3 +82,29 @@ test(
     assert.equal(r.code, 3, r.out)
   }
 )
+
+// The lab hides the host's X sockets, but an abstract one (@/tmp/.X11-unix/X0)
+// would be reachable through the shared network namespace: no harness file
+// may hand the app a DISPLAY (2026-12-03 incident, #2842).
+const HARNESS_FILES = [
+  'scripts/linux-headless-lab.sh',
+  'scripts/proof-linux-input.mjs',
+  'scripts/backend-mitm.mjs',
+  'scripts/lib/input-harness.mjs',
+  'scripts/lib/input-proof.mjs',
+  'scripts/lib/backend-mitm.mjs'
+]
+
+test('no harness file sets DISPLAY', () => {
+  const root = resolve(dirname(script), '..')
+  const fixtures = readdirSync(join(root, 'scripts/fixtures/linux-input'))
+    .filter((name) => name.endsWith('.mjs'))
+    .map((name) => `scripts/fixtures/linux-input/${name}`)
+  for (const file of [...HARNESS_FILES, ...fixtures]) {
+    const text = readFileSync(join(root, file), 'utf8')
+    const sets = file.endsWith('.sh')
+      ? /(?<![A-Z_{])DISPLAY=|export\s+DISPLAY\b/
+      : /(?<![A-Z_])DISPLAY\s*[:=](?!=)|env\.DISPLAY\s*=(?!=)|\[['"]DISPLAY['"]\]\s*=(?!=)/
+    assert.doesNotMatch(text, sets, `${file} sets DISPLAY`)
+  }
+})
