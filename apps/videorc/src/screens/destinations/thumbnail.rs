@@ -322,7 +322,7 @@ pub(super) type Field = ThumbnailField;
 
 /// Scales `(width, height)` to fit inside `(max_w, max_h)` while preserving
 /// the image's natural aspect ratio (so non-16:9 thumbnails letterbox cleanly).
-fn fit_preview_box(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+pub(super) fn fit_preview_box(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
     if width == 0 || height == 0 {
         return (max_w, max_h);
     }

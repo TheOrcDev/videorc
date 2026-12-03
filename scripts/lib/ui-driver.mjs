@@ -38,6 +38,8 @@ import { UiDriverSelectorError, gpuiSelectorFor } from './ui-driver-map.mjs'
 export const UI_DRIVER_DEFAULT_WAIT_MS = 8000
 /** How much longer than its wait a command's request may take. */
 const REQUEST_SLACK_MS = 15_000
+// The GPUI driver's answer when the main window drew no frame to build its tree.
+const MAIN_TREE_MISSING = /The main window's accessibility tree did not arrive/
 const GONE_POLL_MS = 100
 
 /**
@@ -212,8 +214,23 @@ export function createUiDriver(
 ) {
   if (app !== 'gpui' && app !== 'electron') throw new Error(`Not a smoke app: ${app}`)
   const gpui = app === 'gpui'
-  const send = (command, params, waitMs = 0) =>
+  const sendOnce = (command, params, waitMs = 0) =>
     request(smoke, command, params, { timeoutMs: waitMs + REQUEST_SLACK_MS })
+  // GPUI builds the tree only in a drawn frame, and macOS draws no frame for
+  // a main window another app's windows cover (the shared Mac: the owner
+  // working in front). Bring it forward once and ask again.
+  const send = async (command, params, waitMs = 0) => {
+    try {
+      return await sendOnce(command, params, waitMs)
+    } catch (error) {
+      if (!gpui || !MAIN_TREE_MISSING.test(error?.message ?? '')) throw error
+      console.warn(
+        `[ui-driver] ${command}: the main window drew no tree; brought it forward, asking again`
+      )
+      await sendOnce('main-window-focus', {})
+      return sendOnce(command, params, waitMs)
+    }
+  }
   const page = async (code, params = {}, waitMs = 0) => {
     const answer = await send(
       'eval-js',
@@ -275,8 +292,12 @@ export function createUiDriver(
     if (gpui) {
       const params = { ...gpuiSelector(selector), timeoutMs: ms }
       if (options.via) params.via = options.via
+      if (options.button) params.button = options.button
       if (options.modifiers) params.modifiers = options.modifiers
       return send('ui-click', params, ms)
+    }
+    if (options.button === 'right') {
+      throw new Error("A right click is the GPUI driver's (ui-click button: 'right').")
     }
     return page(
       `const el = await __ui.wait(params.spec, params.ms);
@@ -326,6 +347,7 @@ export function createUiDriver(
     if (gpui) {
       const params = { fromX, fromY, toX, toY, steps, timeoutMs: ms }
       if (options.modifiers) params.modifiers = options.modifiers
+      if (options.window) params.window = options.window
       return send('ui-drag', params, ms)
     }
     return page(
@@ -374,6 +396,40 @@ export function createUiDriver(
       { spec: electronSelector(selector), ms },
       ms
     )
+  }
+
+  /**
+   * The pointer over the element (or at `{ x, y }` window points) with no
+   * button held, left there so its hover tooltip shows. GPUI only
+   * (`ui-hover`); read the tooltip with `waitFor({ role: 'tooltip' })`.
+   */
+  async function hover(selector, options = {}) {
+    if (!gpui) throw new Error("hover() is the GPUI driver's (ui-hover).")
+    const ms = waitMs(options)
+    const params = { timeoutMs: ms }
+    if (options.window) params.window = options.window
+    if (
+      selector &&
+      typeof selector === 'object' &&
+      Number.isFinite(selector.x) &&
+      Number.isFinite(selector.y)
+    ) {
+      Object.assign(params, { x: selector.x, y: selector.y })
+    } else {
+      Object.assign(params, gpuiSelector(selector))
+    }
+    return send('ui-hover', params, ms)
+  }
+
+  /**
+   * The modifier keys now held, no key pressed with them (`['control']`
+   * holds Ctrl, `[]` lets go). GPUI only (`ui-modifiers`).
+   */
+  async function holdModifiers(held, options = {}) {
+    if (!gpui) throw new Error("holdModifiers() is the GPUI driver's (ui-modifiers).")
+    const params = { held }
+    if (options.window) params.window = options.window
+    return send('ui-modifiers', params)
   }
 
   /**
@@ -444,6 +500,7 @@ export function createUiDriver(
     const modifiers = options.modifiers ?? []
     if (gpui) {
       const params = { key, modifiers }
+      if (options.window) params.window = options.window
       let ms = 0
       if (options.selector !== undefined) {
         ms = waitMs(options)
@@ -581,6 +638,8 @@ export function createUiDriver(
     clickAt,
     drag,
     focus,
+    hover,
+    holdModifiers,
     type,
     readText,
     isChecked,

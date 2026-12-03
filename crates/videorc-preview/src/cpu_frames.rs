@@ -475,6 +475,11 @@ impl Reader {
         if let Ok(mut t) = self.telemetry.lock() {
             t.cpu_ring_open = open;
             t.cpu_ring_generation = generation;
+            if !open {
+                t.cpu_last_source_sequence = None;
+                t.cpu_source_live = None;
+                t.presented_scene_revision = None;
+            }
             // The frame target the contracts ask for: the ring, here.
             t.metal_target_present = open;
         }
@@ -484,6 +489,7 @@ impl Reader {
     /// or the stop, and says which.
     fn present_from(&mut self, reader: &RingReader, order: u64) -> PresentExit {
         let mut last_id = 0_u64;
+        let mut last_shown_id = None;
         loop {
             if self.stopped() {
                 return PresentExit::Stopped;
@@ -530,6 +536,7 @@ impl Reader {
             let captured_at_micros = leased.captured_at_micros;
             let source_sequence = leased.source_sequence;
             let scene_revision = leased.scene_revision;
+            let source_live = leased.source_live;
             // S4.2c: the presenter first (it only needs the slot's index and
             // answers when the server has read it), then the upload.
             #[cfg(target_os = "linux")]
@@ -644,31 +651,29 @@ impl Reader {
                 let age_ms = videorc_preview_ring::now_micros().saturating_sub(captured_at_micros)
                     as f64
                     / 1000.0;
-                t.presented += 1;
-                // The compositor's own sequence, not the ring's frame id: a
-                // new ring (a new size) restarts its ids at 1, and the
-                // contracts' "advancing" and the backend's stale-report
-                // rule both need one monotonic count across rings.
-                t.presented_frame_id = source_sequence;
+                t.note_cpu_frame(
+                    source_sequence,
+                    scene_revision,
+                    source_live,
+                    last_shown_id != Some(leased_id),
+                );
+                last_shown_id = Some(leased_id);
                 t.frame_width = width;
                 t.frame_height = height;
                 let committed_at = commit_at.unwrap_or_else(Instant::now);
                 t.note_commit(committed_at);
                 t.note_latency(age_ms);
-                t.cpu_last_source_sequence = Some(source_sequence);
-                // The scene the frame was drawn from, as the macOS feed
-                // records it: `presentedSceneRevision`, and the
-                // layout-intent proof that a committed scene is on screen.
-                if let Some(revision) = scene_revision {
-                    t.presented_scene_revision = Some(revision);
-                    if let Some(commit) = t.last_scene_commit.as_mut()
-                        && commit.on_screen_at.is_none()
-                        && revision >= commit.revision
-                    {
-                        commit.on_screen_at = Some(committed_at);
-                        if let Some(ms) = commit.latency_ms() {
-                            scene_proof = Some((commit.revision, ms));
-                        }
+                // Only a frame with live (or unreported) sources can prove
+                // the layout reached the screen.
+                if source_live != Some(false)
+                    && let Some(revision) = scene_revision
+                    && let Some(commit) = t.last_scene_commit.as_mut()
+                    && commit.on_screen_at.is_none()
+                    && revision >= commit.revision
+                {
+                    commit.on_screen_at = Some(committed_at);
+                    if let Some(ms) = commit.latency_ms() {
+                        scene_proof = Some((commit.revision, ms));
                     }
                 }
             }

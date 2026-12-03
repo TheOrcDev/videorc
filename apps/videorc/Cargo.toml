@@ -62,6 +62,10 @@ raw-window-handle = "0.6"
 # `async-io`, not `tokio`: gpui-pre-linux asks for ashpd with `async-io`, and
 # ashpd refuses both at once (a compile_error). zbus then runs its own
 # executor thread, so awaiting it on the app's tokio runtime still works.
+[dev-dependencies]
+# Headless GPUI rendering for component regression tests.
+gpui = { workspace = true, features = ["test-support"] }
+
 [build-dependencies]
 # build.rs reads the release version from apps/desktop/package.json.
 serde_json = "1.0"
@@ -112,6 +116,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_System_Power",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",

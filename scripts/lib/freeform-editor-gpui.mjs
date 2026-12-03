@@ -138,8 +138,12 @@ export async function runGpuiFreeformEditor({
     }
   }
   const measureCanvas = async (expectedOrientation) => {
+    // The last measurement, so a failure says whether the canvas was the wrong
+    // shape, taller than the viewport, or never scrolled.
+    let last = null
     for (let attempt = 0; attempt < 8; attempt++) {
       const box = await readCanvas()
+      last = { box }
       if (expectedOrientation === 'portrait' && !(box.height > box.width)) {
         await sleep(150)
         continue
@@ -151,6 +155,8 @@ export async function runGpuiFreeformEditor({
       const bounds = (await command('main-window-id')).bounds
       const viewport = bounds && { y: 40, height: bounds.height - 80 }
       assert.ok(viewport, 'Scene viewport has no bounds')
+      last.viewport = viewport
+      last.window = bounds
       if (box.y >= viewport.y + 20 && box.y + box.height <= viewport.y + viewport.height - 20) {
         return box
       }
@@ -159,7 +165,9 @@ export async function runGpuiFreeformEditor({
       })
       await sleep(150)
     }
-    throw new Error('Freeform canvas did not scroll fully into the Scene viewport')
+    throw new Error(
+      `Freeform canvas did not scroll fully into the Scene viewport (${expectedOrientation}; last ${JSON.stringify(last)})`
+    )
   }
   let canvas = await measureCanvas('landscape')
   assert.ok(canvas.width > 40 && canvas.height > 40, `canvas too small: ${JSON.stringify(canvas)}`)

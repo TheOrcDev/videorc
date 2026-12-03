@@ -169,23 +169,33 @@ fn main() -> Result<()> {
     };
     let mut instance = match acquired {
         Ok(Acquired::Primary(primary)) => Some(primary),
-        Ok(Acquired::Secondary(second)) => match second.hand_off(&args.links, HANDOFF_WAIT) {
-            Ok(pid) => {
-                eprintln!(
-                    "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
-                    paths.user_data_dir.display(),
-                    args.links.len()
-                );
-                std::process::exit(0);
+        Ok(Acquired::Secondary(second)) => {
+            #[cfg(target_os = "windows")]
+            let handoff = second.hand_off_before_send(
+                &args.links,
+                HANDOFF_WAIT,
+                platform::windows::allow_handoff_focus,
+            );
+            #[cfg(not(target_os = "windows"))]
+            let handoff = second.hand_off(&args.links, HANDOFF_WAIT);
+            match handoff {
+                Ok(pid) => {
+                    eprintln!(
+                        "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
+                        paths.user_data_dir.display(),
+                        args.links.len()
+                    );
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
+                        paths.user_data_dir.display()
+                    );
+                    std::process::exit(1);
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
-                    paths.user_data_dir.display()
-                );
-                std::process::exit(1);
-            }
-        },
+        }
         Err(error) => {
             eprintln!(
                 "[videorc-app] the single-instance lock is unavailable ({error}); running without it"
@@ -881,28 +891,42 @@ fn main() -> Result<()> {
                         preview.sync_cover_probe(cx);
                     });
                 }
-                // Windows: when the preview element didn't start, nothing
-                // commits the scene or starts its captures; the follower
-                // does, and holds the captures while first-run setup shows
-                // (Electron's `refreshPreview` skips them then). A started
-                // element (B1, route (d)) does it itself.
+                // On Windows a started element commits the scene and the
+                // launch task starts its captures. If the element failed,
+                // the follower does both. Captures wait for the workspace.
                 #[cfg(target_os = "windows")]
-                if preview::scene_committer(preview::PreviewLife::at_start(
-                    preview.read(cx).element_started(),
-                )) == Some(preview::SceneCommitter::Follower)
                 {
-                    let (setup_tx, setup_rx) =
-                        tokio::sync::watch::channel(first_run.read(cx).is_open());
+                    let (first_run_tx, first_run_rx) =
+                        tokio::sync::watch::channel(first_run.read(cx).shell_surface());
                     cx.observe(&first_run, move |first_run, cx| {
-                        setup_tx.send_replace(first_run.read(cx).is_open());
+                        first_run_tx.send_if_modified(|surface| {
+                            let next = first_run.read(cx).shell_surface();
+                            let changed = *surface != next;
+                            *surface = next;
+                            changed
+                        });
                     })
                     .detach();
-                    preview::follow_scene_without_preview(
-                        &studio,
-                        &preview_runtime,
-                        preview_logger.clone(),
-                        setup_rx,
-                    );
+                    match preview::scene_committer(preview::PreviewLife::at_start(
+                        preview.read(cx).element_started(),
+                    )) {
+                        Some(preview::SceneCommitter::Follower) => {
+                            preview::follow_scene_without_preview(
+                                &studio,
+                                &preview_runtime,
+                                preview_logger.clone(),
+                                first_run_rx,
+                            );
+                        }
+                        Some(preview::SceneCommitter::Element) => {
+                            preview::start_scene_captures_at_launch(
+                                &studio,
+                                &preview_runtime,
+                                first_run_rx,
+                            );
+                        }
+                        None => {}
+                    }
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
                 let session = cx.new(|cx| {

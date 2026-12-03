@@ -167,7 +167,7 @@ pub enum Phase {
     Disconnected,
     /// The first-frame contract is pending.
     Starting,
-    /// The chain agrees and advances.
+    /// The program is visible and advancing.
     Presenting,
     /// A healing action is running.
     Healing,
@@ -1389,23 +1389,45 @@ async fn watchdog(
                 ledger: Ledger::default(),
             };
         }
-        let frames_advancing = t.frames_rendered > 0
-            && last_frames_rendered.is_none_or(|last| t.frames_rendered > last);
         let presentation_advancing = t.presented_frame_id > 0
             && last_presented.is_none_or(|last| t.presented_frame_id > last);
+        let ring_advancing = t.cpu_ring_open && presentation_advancing;
+        let source_live = if t.cpu_ring_open {
+            t.cpu_source_live
+        } else {
+            None
+        };
+        let readback = source_live.is_some();
+        let frames_advancing = ring_advancing
+            || (!readback
+                && t.frames_rendered > 0
+                && last_frames_rendered.is_none_or(|last| t.frames_rendered > last));
+        let (compositor_scene_revision, compositor_frame_scene_revision) = program_scene_revisions(
+            t.compositor_scene_revision,
+            t.compositor_frame_scene_revision,
+            readback || (ring_advancing && t.presented_scene_revision.is_some()),
+            t.presented_scene_revision,
+        );
         last_frames_rendered = Some(t.frames_rendered);
         last_presented = Some(t.presented_frame_id);
         let snapshot = Snapshot {
             elapsed_ms: 0,
             surface_live: t.surface_live,
             native_presenting: t.presenter_attached,
+            source_live,
             frames_advancing,
             presentation_advancing,
             renderer_scene_revision: t.renderer_scene_revision,
-            compositor_scene_revision: t.compositor_scene_revision,
-            compositor_frame_scene_revision: t.compositor_frame_scene_revision,
+            compositor_scene_revision,
+            compositor_frame_scene_revision,
             metal_target_present: t.metal_target_present,
         };
+        let missing_sources = first_frame::presenting_without_live_sources(&snapshot);
+        if missing_sources && matches!(&mode, Mode::FirstFrame { .. }) {
+            mode = Mode::Presenting {
+                watch: PresentingWatch::default(),
+            };
+        }
         let mut next_mode = None;
         let next = match &mut mode {
             Mode::FirstFrame { started_at, ledger } => {
@@ -1452,6 +1474,9 @@ async fn watchdog(
                 *watch = next_watch;
                 match presenting {
                     Presenting::Presenting => base(Phase::Presenting, None),
+                    Presenting::Observing { reason } if missing_sources => {
+                        base(Phase::Presenting, Some(reason))
+                    }
                     // Below the threshold: silent, the status stays.
                     Presenting::Observing { .. } => {
                         let mut status = base(current.phase, current.reason.clone());
@@ -1472,6 +1497,21 @@ async fn watchdog(
             mode = next_mode;
         }
         publish(next, &mut current);
+    }
+}
+
+/// A read-back frame carries its own scene evidence, including when its
+/// scene is unknown. The suspended compositor cannot vouch for that frame.
+fn program_scene_revisions(
+    compositor: Option<u64>,
+    compositor_frame: Option<u64>,
+    use_ring: bool,
+    ring_revision: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if use_ring {
+        (ring_revision, ring_revision)
+    } else {
+        (compositor, compositor_frame)
     }
 }
 
@@ -1585,6 +1625,23 @@ mod tests {
             presenting,
             Mode::Presenting { ref watch } if *watch == PresentingWatch::default()
         ));
+    }
+
+    #[test]
+    fn the_rings_current_frame_owns_its_scene_evidence() {
+        assert_eq!(
+            program_scene_revisions(Some(5), Some(4), true, Some(7)),
+            (Some(7), Some(7))
+        );
+        assert_eq!(
+            program_scene_revisions(Some(7), Some(7), true, None),
+            (None, None),
+            "an untagged frame cannot inherit the last reported scene"
+        );
+        assert_eq!(
+            program_scene_revisions(Some(5), Some(4), false, None),
+            (Some(5), Some(4))
+        );
     }
 
     #[test]

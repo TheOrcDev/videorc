@@ -3383,9 +3383,11 @@ mod runtime {
             }
             let configured_preview_generation = preview_generation.load(Ordering::Acquire);
             // Plan 260 S0.2b: a process holding the preview hand-over needs
-            // the preview composed even with no presenter configured.
-            let preview_wanted =
-                configured_preview_generation != 0 || client.preview_handover_active();
+            // the preview composed even with no presenter configured; so
+            // does the CPU preview ring (D17/R2), which reads it back.
+            let preview_wanted = configured_preview_generation != 0
+                || client.preview_handover_active()
+                || crate::preview_cpu_readback::readback().wanted();
             let consumers = WindowsD3d11CompositionConsumers {
                 preview: preview_wanted
                     .then_some(WindowsD3d11MediaRole::Preview)

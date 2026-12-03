@@ -161,6 +161,8 @@ test('the GPUI driver speaks the ui-* commands, each request outliving its wait'
     }),
     'ui-click': { clicked: true },
     'ui-drag': { dragged: true },
+    'ui-hover': { hovered: true },
+    'ui-modifiers': { held: ['control'] },
     'ui-type': { typed: 3 },
     'ui-key': { pressed: 'Escape' },
     'capture-page': { file: '/tmp/videorc-ui-shot.png' },
@@ -188,6 +190,31 @@ test('the GPUI driver speaks the ui-* commands, each request outliving its wait'
     toY: 40,
     steps: 4,
     modifiers: ['alt'],
+    timeoutMs: 8000
+  })
+
+  await ui.click({ name: 'Scene 1', role: 'list-item' }, { button: 'right' })
+  assert.deepEqual(fake.calls.at(-1).params, {
+    label: 'Scene 1',
+    role: 'list-item',
+    timeoutMs: 8000,
+    button: 'right'
+  })
+  await ui.hover({ name: 'Open Health', role: 'button' }, { timeoutMs: 1000 })
+  assert.deepEqual(fake.calls.at(-1).command, 'ui-hover')
+  assert.deepEqual(fake.calls.at(-1).params, {
+    label: 'Open Health',
+    role: 'button',
+    timeoutMs: 1000
+  })
+  assert.deepEqual(await ui.holdModifiers(['control']), { held: ['control'] })
+  assert.deepEqual(fake.calls.at(-1).command, 'ui-modifiers')
+  assert.deepEqual(fake.calls.at(-1).params, { held: ['control'] })
+  await ui.hover({ x: 40, y: 12 }, { window: 'stream-manager' })
+  assert.deepEqual(fake.calls.at(-1).params, {
+    x: 40,
+    y: 12,
+    window: 'stream-manager',
     timeoutMs: 8000
   })
 
@@ -329,3 +356,51 @@ test(
     assert.ok(sent.has('ui-find') && sent.has('ui-click') && sent.has('ui-type'))
   }
 )
+
+test('GPUI: a main window with no tree is brought forward once, then asked again', async () => {
+  let finds = 0
+  const fake = fakeRequest({
+    'ui-find': () => {
+      finds += 1
+      if (finds === 1) throw new Error("The main window's accessibility tree did not arrive.")
+      return { element: { id: 'scene-stage' } }
+    }
+  })
+  const ui = createUiDriver(SMOKE, { app: 'gpui', request: fake.request })
+  assert.deepEqual(await ui.waitFor({ id: 'scene-stage' }), { id: 'scene-stage' })
+  assert.deepEqual(
+    fake.calls.map((call) => call.command),
+    ['ui-find', 'main-window-focus', 'ui-find']
+  )
+
+  // A second miss is the answer: no loop of window raises.
+  const stuck = fakeRequest({
+    'ui-find': () => {
+      throw new Error("The main window's accessibility tree did not arrive.")
+    }
+  })
+  const stuckUi = createUiDriver(SMOKE, { app: 'gpui', request: stuck.request })
+  await assert.rejects(stuckUi.waitFor({ id: 'scene-stage' }), /tree did not arrive/)
+  assert.deepEqual(
+    stuck.calls.map((call) => call.command),
+    ['ui-find', 'main-window-focus', 'ui-find']
+  )
+
+  // Any other failure, or another window's tree, is not retried.
+  for (const message of [
+    'Timed out waiting for #x.',
+    "The preview window's accessibility tree did not arrive."
+  ]) {
+    const other = fakeRequest({
+      'ui-find': () => {
+        throw new Error(message)
+      }
+    })
+    const otherUi = createUiDriver(SMOKE, { app: 'gpui', request: other.request })
+    await assert.rejects(otherUi.waitFor({ id: 'x' }))
+    assert.deepEqual(
+      other.calls.map((call) => call.command),
+      ['ui-find']
+    )
+  }
+})
