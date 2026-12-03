@@ -241,4 +241,8 @@ pub struct DetailsState {
     /// reads, Basic with Livestreaming off, so P684's lock can be proven.
     #[cfg(debug_assertions)]
     pub smoke_entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
+    /// A fake sign-in page `start_platform_sign_in` answers without the
+    /// backend (first run's browser wait, P1484): no provider is asked.
+    #[cfg(debug_assertions)]
+    pub smoke_oauth_url: Option<String>,
 }

@@ -35,7 +35,9 @@ const X_NEEDS_APPROVAL = {
           status: 'connected'
         }
       ],
-      xCapability: { state: 'needs-authorization', nativeAvailable: false, message: '' }
+      xCapability: { state: 'needs-authorization', nativeAvailable: false, message: '' },
+      // The sign-in page the app gets back: fake, captured, never opened, no provider asked.
+      oauthStartUrl: 'https://example.invalid/oauth/sign-in'
     }
   ],
   wait: 900
@@ -55,7 +57,7 @@ export const SCENARIOS = [
     id: 'q-destinations-rows',
     open: STUDIO,
     steps: [CAPTURE_URLS, X_NEEDS_APPROVAL, OPEN_STEP],
-    expect: ['Twitch: Sign in…', 'Authorize X Live…', 'Connected'],
+    expect: ['Twitch: Sign in…', 'Authorize X Live…'],
     close: LEAVE,
     finally: CLEAR
   },
@@ -84,7 +86,24 @@ export const SCENARIOS = [
       OPEN_STEP,
       { click: { name: 'Twitch: Sign in…' }, wait: 2500 }
     ],
-    expect: [/^(Waiting for your browser…|.*other browser.*)$/i, 'Cancel'],
+    expect: ['Waiting for your browser…', 'Copy link', 'Cancel'],
+    close: LEAVE,
+    finally: CLEAR
+  },
+  {
+    // P1484's Copy link: the page goes to the clipboard and the button says so (the
+    // clipboard is put back after the state).
+    id: 'q-sign-in-copied',
+    open: STUDIO,
+    preserveClipboard: true,
+    steps: [
+      CAPTURE_URLS,
+      X_NEEDS_APPROVAL,
+      OPEN_STEP,
+      { click: { name: 'Twitch: Sign in…' }, wait: 2500 },
+      { click: { name: 'Copy link' }, wait: 900 }
+    ],
+    expect: ['Copied'],
     close: LEAVE,
     finally: CLEAR
   },

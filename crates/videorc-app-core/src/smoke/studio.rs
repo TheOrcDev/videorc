@@ -1416,6 +1416,9 @@ impl StudioSmoke {
             }
         }
 
+        if let Some(value) = params.get("oauthStartUrl") {
+            seed.oauth_start_url = Some(value.as_str().map(str::to_string));
+        }
         if let Some(value) = params.get("xCapability") {
             seed.x_capability = Some(if value.is_null() {
                 None

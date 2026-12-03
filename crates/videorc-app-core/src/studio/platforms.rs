@@ -324,6 +324,11 @@ impl<B: StudioBackend> Studio<B> {
             self.post(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
+        // A debug parity seed's fake page: no provider is asked.
+        #[cfg(debug_assertions)]
+        if let Some(url) = self.details_now().smoke_oauth_url {
+            return Some(url);
+        }
         let mut params = json!({ "platform": platform });
         if !optional_scopes.is_empty() {
             params["optionalScopes"] = json!(optional_scopes);
