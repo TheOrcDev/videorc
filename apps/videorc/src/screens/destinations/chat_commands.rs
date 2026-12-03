@@ -364,8 +364,12 @@ impl DestinationsPanel {
     }
 
     fn close_command_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // While Deleting… runs, the two answers are off (`cancelDisabled`).
+        // While Deleting… runs there is no way out (`cancelDisabled`): the
+        // kit's Escape or backdrop close is answered by opening it again.
         if self.command_delete_pending {
+            if !self.command_delete_confirm.is_open() {
+                self.command_delete_confirm.open(window, cx);
+            }
             return;
         }
         self.command_delete = None;
