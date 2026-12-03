@@ -1171,6 +1171,11 @@ impl DestinationsPanel {
         let mut card = div()
             .id(card_id.clone())
             .relative()
+            // The reveal's focus lands here (Electron moves it to the card's
+            // row button; the kit row keeps its focus to itself), so the
+            // focused node is named by the destination.
+            .role(gpui::Role::Group)
+            .aria_label(dest.label.clone())
             .track_focus(&focus)
             .child(self.reveal_probe(card_id.to_string(), focus))
             .child(
@@ -1836,6 +1841,9 @@ impl Render for DestinationsPanel {
                         div()
                             .id("destinations-chat-commands-reveal")
                             .relative()
+                            // `role="group" aria-label="Chat commands"`.
+                            .role(gpui::Role::Group)
+                            .aria_label("Chat commands")
                             .track_focus(&self.chat_commands_focus)
                             .child(self.chat_commands_section(
                                 &self.chat_commands.clone(),
