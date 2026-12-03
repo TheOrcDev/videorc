@@ -4216,7 +4216,16 @@ pub(crate) async fn test_publish_camera_pixels(
         )
     };
     let admitted = Instant::now();
-    let bytes = pixel.repeat((width * height) as usize);
+    // The frame's buffer comes from the store's recycled ones and is filled
+    // outside the lock, as the native callback does. A fresh 8.3 MB
+    // allocation every 10 ms once stalled this fixture 66 ms on a busy Mac,
+    // which read as an A/V miss in the separate-source runtime (S2.5).
+    let mut bytes = shared
+        .lock()
+        .unwrap()
+        .frame_store
+        .checkout_overwrite_buffer((width * height) as usize * pixel.len());
+    crate::frame_store::fill_with_pixel(&mut bytes, &pixel);
     // Native callbacks own this generation's shared store and never retain
     // the admission authority while publishing. A replaced generation may
     // finish its callback, but cannot publish into the replacement's store.

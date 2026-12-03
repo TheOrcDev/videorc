@@ -898,9 +898,75 @@ impl<P, M> FrameStore<P, M> {
     }
 }
 
+/// Test fixtures: fill a whole frame with one repeated pixel, in place, so a
+/// fixture frame reuses a recycled store buffer instead of a fresh allocation.
+/// It writes the pixel once and then doubles the filled prefix with
+/// `copy_within` (memcpy speed, as `<[u8]>::repeat` fills).
+#[cfg(test)]
+pub(crate) fn fill_with_pixel(bytes: &mut [u8], pixel: &[u8]) {
+    let whole = bytes.len() - bytes.len() % pixel.len();
+    if whole == 0 {
+        return;
+    }
+    bytes[..pixel.len()].copy_from_slice(pixel);
+    let mut filled = pixel.len();
+    while filled < whole {
+        let next = (filled * 2).min(whole);
+        bytes.copy_within(0..next - filled, filled);
+        filled = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_with_pixel_covers_every_whole_pixel() {
+        for len in [0_usize, 3, 4, 8, 12, 4 * 1000 + 3, 1920 * 1080 * 4] {
+            let mut bytes = vec![7_u8; len];
+            fill_with_pixel(&mut bytes, &[1, 2, 3, 4]);
+            let whole = len - len % 4;
+            assert!(
+                bytes[..whole]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|chunk| *chunk == [1, 2, 3, 4]),
+                "{len}"
+            );
+            assert!(
+                bytes[whole..].iter().all(|byte| *byte == 7),
+                "{len}: tail untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_frames_reuse_the_recycled_buffer() {
+        // The fixture publishers' path: overwrite checkout, fill, publish.
+        // Once a replaced frame returned its buffer, no frame allocates again.
+        let mut store: FrameStore<TestPixelFormat> = FrameStore::new(1);
+        let frame_len = 16 * 16 * 4;
+        for sequence in 1..=6_u64 {
+            let mut bytes = store.checkout_overwrite_buffer(frame_len);
+            let pixel = [sequence as u8, 2, 3, 255];
+            fill_with_pixel(&mut bytes, &pixel);
+            assert_eq!(bytes.len(), frame_len);
+            assert!(bytes.as_chunks::<4>().0.iter().all(|chunk| *chunk == pixel));
+            store.publish(
+                sequence,
+                16,
+                16,
+                TestPixelFormat::Rgba,
+                Instant::now(),
+                bytes,
+            );
+        }
+        // Frame 1 and frame 2 allocate (frame 1 is still the latest while 2
+        // is filled); from frame 3 on, every frame takes the one recycled spare.
+        assert_eq!(store.stats().buffer_allocations, 2);
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TestPixelFormat {
