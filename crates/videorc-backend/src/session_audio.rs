@@ -2664,10 +2664,12 @@ impl AudioSwitchHandle {
     /// on its own thread a little later. A further switch in that window
     /// (A to B, then straight on to C) found both slots taken and failed with
     /// "still opening or closing" although only this session's own retired
-    /// microphone was closing. When the pool is full and this session has
-    /// such a microphone, wait for its completion receipt (the owner frees
-    /// its slot before it reports Closed) and open once more. Any other busy
-    /// pool (a quarantined owner, another session) still fails at once.
+    /// microphone was closing. When the pool is full, wait for the completion
+    /// receipts of this session's retired microphones still closing (the
+    /// owner frees its slot before it reports Closed) and always open once
+    /// more: a retired owner may have closed between the busy open and the
+    /// receipt check, leaving nothing to wait for but a free slot. A second
+    /// busy open (a quarantined owner, another session) fails as is.
     async fn open_after_retired_close<F, Fut>(
         &self,
         request: &crate::live_source_switch::SourceSwitchParams,
@@ -2683,9 +2685,6 @@ impl AudioSwitchHandle {
         match open(id.clone()).await {
             Err(error) if error.is::<ProducerPoolBusy>() => {
                 let closing = self.closing_retired_microphones();
-                if closing.is_empty() {
-                    return Err(error);
-                }
                 self.wait_for_retired_close(request, coordinator, cancelled, closing)
                     .await?;
                 open(id).await
