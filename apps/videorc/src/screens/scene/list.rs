@@ -32,6 +32,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
 use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::spinner::Spinner;
@@ -128,7 +129,7 @@ impl ScenePage {
                     .id("scene-library-error")
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(error),
+                    .child(static_text_with_id("message", error)),
             );
         }
 

@@ -19,6 +19,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::field::{Field, FieldGroup};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::popover::Popover;
@@ -862,7 +863,7 @@ fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        .child(static_text(line))
 }
 
 #[cfg(test)]

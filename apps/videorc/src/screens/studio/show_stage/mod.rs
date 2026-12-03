@@ -54,6 +54,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::KebabMenuItem;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::section_label::SectionLabel;
@@ -777,7 +778,13 @@ impl ShowStage {
                     .justify_center()
                     .type_scale(text::META)
                     .text_color(muted_fg)
-                    .child(waiting),
+                    .child(static_text_with_id(
+                        SharedString::from(format!(
+                            "tile-waiting-{}-{:?}",
+                            tile.identity, tile.kind
+                        )),
+                        waiting,
+                    )),
             );
         }
         if away && tile.kind == StageTileKind::Person {
@@ -792,7 +799,10 @@ impl ShowStage {
                     .type_scale(text::META)
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(fg)
-                    .child(BACK_IN_A_MOMENT),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("tile-away-{}", tile.identity)),
+                        BACK_IN_A_MOMENT,
+                    )),
             );
         }
 
@@ -1560,7 +1570,7 @@ impl ShowStage {
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(NOTHING_TO_SHARE),
+                    .child(static_text_with_id("no-screens-to-share", NOTHING_TO_SHARE)),
             );
         } else {
             for (id, name) in picks {

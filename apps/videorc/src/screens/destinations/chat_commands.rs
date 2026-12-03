@@ -185,7 +185,10 @@ impl DestinationsPanel {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child("Loading chat commands…"),
+                        .child(static_text_with_id(
+                            "chat-commands-loading",
+                            "Loading chat commands…",
+                        )),
                 );
             }
             return section.into_any_element();
