@@ -157,6 +157,16 @@ impl ShowStage {
         {
             cx.notify();
         }
+        // The gallery seed hands its content directly (the backend answers
+        // only while it holds a real room).
+        if let Some(content) = self.studio.cloud_now().gallery_room_graphics {
+            if self.graphics.content.as_ref() != Some(&content) {
+                self.graphics.content = Some(content);
+                self.graphics.failed = false;
+                self.relayer_program_graphics(cx);
+            }
+            return;
+        }
         if self.graphics.in_flight {
             return;
         }
@@ -190,13 +200,13 @@ impl ShowStage {
                         stage.graphics.failed = false;
                         stage.relayer_program_graphics(cx);
                     }
+                    // `failGraphics`: nothing is drawn, and the next answer
+                    // comes whole. Only a picture that won't draw says
+                    // "Graphics preview failed" (Electron's `accept` failing).
                     None => {
-                        // Whatever went wrong, the next answer comes whole.
                         stage.graphics.known = None;
-                        if !stage.graphics.failed {
-                            stage.graphics.failed = true;
-                            cx.notify();
-                        }
+                        stage.graphics.content = None;
+                        stage.relayer_program_graphics(cx);
                     }
                 }
             })

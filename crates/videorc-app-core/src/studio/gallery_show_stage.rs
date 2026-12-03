@@ -9,6 +9,7 @@ use crate::guests::presentation::{KeyedStage, stage_key};
 use crate::guests::program::MANAGED_NODE_ID;
 use crate::guests::wire::Stage;
 use crate::livestream::cloud_status::{CloudShow, CloudStatus};
+use crate::studio::program_graphics::GraphicsContent;
 use crate::studio::room_media::{RoomMedia, RoomPerson, RoomScreen};
 use crate::studio::room_presentation::{RoomPresentation, presentation_topics};
 
@@ -477,6 +478,42 @@ pub fn gallery_portrait_frame() -> (u32, u32, Vec<u8>) {
     (w, h, pixels)
 }
 
+/// The `program` seed's fake graphics (a 480×80 lower-third banner and a
+/// 480×48 caption, generated PNGs), as `cloud.graphics.snapshot`'s content
+/// would carry them: the backend answers that only while it holds a real
+/// room, so the gallery hands the Show stage its content directly.
+const GALLERY_BANNER_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAeAAAABQCAYAAADBaaZUAAAEaElEQVR42u3VQ54QABgH0DlJdpNdM9k2J9u2bdu26xLdpUu0/f++Zeu3eGd4Da2a/vxNrUOb0Da0C+2LDqFj6BQ6hy5F19AtdA+NoUfRM/QKvUOf0LfoF/qHAWFgGFQMDkPC0DAsNBXNYXgYEUaGUcXoMCaMDePC+GJCmBgmhclhSjE1TAvTw4wws5gVZoc5YW6YV8wPC8LCsCgsLpaElrA0LAvLixVhZVgVVoc1xdqwLqwPG8LGYlPYHLaErWFbsT3sCDvDrrC72BP2hn1hfzhQHAyHwuFwJBwtjoXj4UQ4GU4Vp8OZcDacC+eLC+FiuBQuhyvF1XAtXA83ws3iVrgd7oS74V5xPzwID8Oj8Lh4Ep6GZ+F5eFG8DK/C6/AmvC3ehffhQ/gYPhWfw5fwNXwL34sf4Wf4FX6HBgELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAIWsIAFLGABC1jAAhawgAUsYAELWMACFrCABSxgAQtYwAL+v4D/Ad1nRtKOcILMAAAAAElFTkSuQmCC";
+const GALLERY_BANNER_HASH: &str =
+    "8bd724edb81745ef14a2f5dcf3525a2b5d49da7e0eca5025dde69c1b5a33da03";
+const GALLERY_CAPTION_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAeAAAAAwCAYAAADJnakOAAAAtElEQVR42u3VMQEAAAjDsImYfz3IwgUPOWKgT9N2AIBbEQEADBgADBgAMGAAMGAAwIABwIABAAMGAAMGAAwYAAwYAAwYADBgADBgAMCAAcCAAQADBgADBgAMGAAMGAAMGAAwYAAwYADAgAHAgAEAAwYAAwYADBgADBgADBgAMGAAMGAAwIABwIABAAMGAAMGAAwYAAwYAAwYADBgADBgAMCAAcCAAQADBgADBgAMGAAMGAA+WvyYbVZTOYSbAAAAAElFTkSuQmCC";
+const GALLERY_CAPTION_HASH: &str =
+    "af42856d7737b7b9ebf990e98753dc0c60820b2889e5859f2890fedad8ba51ee";
+
+pub fn gallery_room_graphics(kind: GalleryShowStage) -> Option<GraphicsContent> {
+    if kind != GalleryShowStage::Program {
+        return None;
+    }
+    serde_json::from_value(json!({
+        "h": [
+            {
+                "id": "banner:gallery-lower-third", "kind": "banner",
+                "rect": { "x": 0.05, "y": 0.72, "w": 0.5, "h": 0.0833 },
+                "asset": { "png": GALLERY_BANNER_PNG, "hash": GALLERY_BANNER_HASH, "width": 480, "height": 80 },
+                "opacity": 1, "fade": null, "expiresAt": null, "stream": true, "recording": true
+            },
+            {
+                "id": "caption", "kind": "caption",
+                "rect": { "x": 0.25, "y": 0.86, "w": 0.5, "h": 0.05 },
+                "asset": { "png": GALLERY_CAPTION_PNG, "hash": GALLERY_CAPTION_HASH, "width": 480, "height": 48 },
+                "opacity": 1, "fade": null, "expiresAt": 9.0e15, "stream": true, "recording": true
+            }
+        ],
+        "v": [],
+        "unsupported": []
+    }))
+    .ok()
+}
+
 fn person(identity: &str, name: &str, camera: bool, screen: bool, camera_off: bool) -> RoomPerson {
     RoomPerson {
         identity: identity.into(),
@@ -570,6 +607,15 @@ mod tests {
             [ProgramLineKind::AvatarReason, ProgramLineKind::SceneStatus]
         );
         assert!(gallery_room_presentation(GalleryShowStage::Open).is_none());
+        let graphics = gallery_room_graphics(GalleryShowStage::Program).expect("graphics");
+        let layers = crate::studio::program_graphics::preview_layers(Some(&graphics)).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(
+            layers
+                .iter()
+                .all(|layer| crate::studio::program_graphics::layer_png(layer).is_some())
+        );
+        assert!(gallery_room_graphics(GalleryShowStage::Open).is_none());
         assert!(gallery_room_media(GalleryShowStage::Program).is_some());
     }
 
