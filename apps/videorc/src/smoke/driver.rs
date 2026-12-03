@@ -1006,6 +1006,48 @@ mod tests {
         }
     }
 
+    struct ReadOnlyRows;
+
+    impl Render for ReadOnlyRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::div()
+                .child(videorc_kit::navigable_row::NavigableRow::new(
+                    "captions-allowance",
+                    "Allowance",
+                    "1,234 min left this month",
+                ))
+                .child(
+                    videorc_kit::navigable_row::NavigableRow::with_control(
+                        "livestream",
+                        "Livestream",
+                        gpui::div().child("On air"),
+                    )
+                    .spoken_value("On air"),
+                )
+        }
+    }
+
+    /// P638: a NavigableRow with no `on_navigate` (read-only) still has a
+    /// node a screen reader reads, with the words the navigable row's
+    /// button says.
+    #[gpui::test]
+    fn a_read_only_navigable_row_is_named(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| ReadOnlyRows);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let tree = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&tree).unwrap();
+        let allowance = UiSelector::label("Allowance, 1,234 min left this month")
+            .find(&tree)
+            .expect("the read-only row is named with its words");
+        assert_eq!(allowance.role, "label");
+        let toned = UiSelector::label("Livestream, On air")
+            .find(&tree)
+            .expect("a composed value says its words after the label");
+        assert_eq!(toned.role, "group");
+    }
+
     #[gpui::test]
     fn a_kit_tooltip_is_named_in_both_themes(cx: &mut TestAppContext) {
         cx.update(videorc_kit::init);
