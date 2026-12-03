@@ -1304,6 +1304,7 @@ fn the_session_section_lists_the_facts_and_their_pages() {
         sidekick: Some(SidekickFact {
             value: "Reading chat".to_string(),
             tone: "good",
+            hint: Vec::new(),
         }),
         ..SessionInputs::default()
     };
@@ -1430,4 +1431,77 @@ fn the_cloud_show_carrying_this_session_feeds_the_stream_reading() {
         cloud_stream_reading(Some(&show)).as_deref(),
         Some("Cloud resuming")
     );
+}
+
+/// P164 (`CohostSessionRow`): Sidekick's row reads as the Stream Manager's
+/// pane does: an alert first, then the presence; its hint ends with where
+/// the row goes.
+#[test]
+fn the_sidekick_row_leads_with_a_viewers_alert_else_the_presence() {
+    let state = |value: serde_json::Value| {
+        serde_json::from_value::<crate::stream_manager::buddy::CohostState>(value).unwrap()
+    };
+    // No state yet: Sidekick's off presence, a neutral dot.
+    let off = SidekickFact::of(None, now());
+    assert_eq!((off.value.as_str(), off.tone), ("Off", "neutral"));
+    assert_eq!(
+        off.hint.last().map(String::as_str),
+        Some("Open Stream Manager")
+    );
+
+    // Reading chat: the live dot.
+    let listening = SidekickFact::of(Some(&state(json!({"status": "listening"}))), now());
+    assert_eq!(
+        (listening.value.as_str(), listening.tone),
+        ("Reading chat", "live")
+    );
+
+    // Two open questions say so.
+    let asked = SidekickFact::of(
+        Some(&state(json!({
+            "status": "listening",
+            "questions": [{"id": "q1"}, {"id": "q2"}],
+        }))),
+        now(),
+    );
+    assert_eq!(asked.value, "2 questions");
+
+    // A viewers' alert seen 30 s ago leads, in the warning tone, and is
+    // the first hint line.
+    let alerted = SidekickFact::of(
+        Some(&state(json!({
+            "status": "listening",
+            "alerts": [{
+                "kind": "audio", "viewers": 3, "active": true,
+                "lastSeenAt": "2026-11-10T11:59:30Z",
+            }],
+        }))),
+        now(),
+    );
+    assert_eq!(
+        (alerted.value.as_str(), alerted.tone),
+        ("Chat says: no audio · 3 viewers", "warn")
+    );
+    assert_eq!(alerted.hint[0], "Chat says: no audio · 3 viewers");
+    assert_eq!(
+        alerted.hint.last().map(String::as_str),
+        Some("Open Stream Manager")
+    );
+
+    // An alert past its expiry no longer leads.
+    let stale = SidekickFact::of(
+        Some(&state(json!({
+            "status": "listening",
+            "alerts": [{
+                "kind": "audio", "viewers": 3, "active": true,
+                "lastSeenAt": "2026-11-10T11:57:00Z",
+            }],
+        }))),
+        now(),
+    );
+    assert_eq!(stale.tone, "live");
+
+    // A stopped Sidekick: the destructive dot as the error tone.
+    let stopped = SidekickFact::of(Some(&state(json!({"status": "error"}))), now());
+    assert_eq!((stopped.value.as_str(), stopped.tone), ("Stopped", "error"));
 }
