@@ -929,8 +929,10 @@ mod tests {
             let whole = len - len % 4;
             assert!(
                 bytes[..whole]
-                    .chunks_exact(4)
-                    .all(|chunk| chunk == [1, 2, 3, 4]),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|chunk| *chunk == [1, 2, 3, 4]),
                 "{len}"
             );
             assert!(
@@ -951,7 +953,7 @@ mod tests {
             let pixel = [sequence as u8, 2, 3, 255];
             fill_with_pixel(&mut bytes, &pixel);
             assert_eq!(bytes.len(), frame_len);
-            assert!(bytes.chunks_exact(4).all(|chunk| chunk == pixel));
+            assert!(bytes.as_chunks::<4>().0.iter().all(|chunk| *chunk == pixel));
             store.publish(
                 sequence,
                 16,
