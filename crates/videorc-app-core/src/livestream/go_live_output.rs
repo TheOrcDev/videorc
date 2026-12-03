@@ -84,7 +84,7 @@ fn pixel_rate(video: &VideoSettings) -> f64 {
 }
 
 fn preset_name(video: &VideoSettings) -> String {
-    serde_json::to_value(video.preset)
+    serde_json::to_value(&video.preset)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default()
