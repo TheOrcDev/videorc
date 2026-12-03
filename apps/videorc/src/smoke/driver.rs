@@ -994,8 +994,36 @@ fn resize_main(width: f64, height: f64, cx: &mut App) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, IntoElement, Render, TestAppContext, WindowAppearance};
     use videorc_app_core::smoke::APP_WINDOW_COMMANDS;
     use videorc_app_core::smoke::security::UI_DRIVER_COMMAND_NAMES;
+
+    struct HealthTooltip;
+
+    impl Render for HealthTooltip {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            videorc_kit::tooltip("Open Health")(window, cx)
+        }
+    }
+
+    #[gpui::test]
+    fn a_kit_tooltip_is_named_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.update(|cx| {
+                cx.set_global(videorc_kit::theme::AppearanceOverride(Some(appearance)));
+            });
+            let (_, window) = cx.add_window_view(|_, _| HealthTooltip);
+            window.update(|window, _| window.activate_a11y_in_process());
+            window.run_until_parked();
+            let tree = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let tree = parse_gpui_tree(&tree).unwrap();
+            let tooltip = UiSelector::label("Open Health")
+                .find(&tree)
+                .expect("the visible text names the tooltip");
+            assert_eq!(tooltip.role, "tooltip");
+        }
+    }
 
     #[test]
     fn the_driver_takes_every_ui_command_and_only_window_commands() {
