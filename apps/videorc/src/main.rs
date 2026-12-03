@@ -401,6 +401,11 @@ fn main() -> Result<()> {
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.
             withhold_device_defaults: smoke_run,
+            // A Windows display needs no OS grant, unlike macOS Screen
+            // Recording or a Linux portal share. A smoke run still takes the
+            // first display: the D3D11 session draws the committed scene,
+            // and a screenless one records black (#2786).
+            allow_default_screen: cfg!(target_os = "windows"),
             ..StudioConfig::default()
         },
     ));

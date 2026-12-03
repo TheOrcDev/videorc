@@ -369,6 +369,11 @@ pub struct StudioConfig {
     /// a harness never opens a real device on its own; the app turns it off
     /// except under the smoke command server.
     pub withhold_device_defaults: bool,
+    /// #2786: with defaults withheld, the reconcile still picks the first
+    /// display ([`source_selection::ReconcileOptions::allow_default_screen`]).
+    /// Off by default; the app turns it on where a display needs no OS
+    /// grant (Windows).
+    pub allow_default_screen: bool,
 }
 
 impl Default for StudioConfig {
@@ -380,6 +385,7 @@ impl Default for StudioConfig {
             clock: now_iso,
             app_version: None,
             withhold_device_defaults: true,
+            allow_default_screen: false,
         }
     }
 }
@@ -1550,6 +1556,8 @@ impl<B: StudioBackend> Studio<B> {
                         pid: connection.pid,
                     };
                     inner.bootstrapped = false;
+                    // #2786: this backend's bootstrap reconciles again.
+                    inner.sources.working_sources_reconciled = false;
                     inner.bootstrap_generation += 1;
                     inner.bootstrap_generation
                 };
@@ -2095,6 +2103,16 @@ impl<B: StudioBackend> Studio<B> {
         // S1.6b part 5a: the working sources against the first device list.
         if self.lock().bootstrap_generation == generation {
             self.reconcile_working_sources().await;
+            // #2786: the Preview commits the Studio's scene from here on. A
+            // reconcile that changed nothing (or was held) still ends the wait.
+            {
+                let mut inner = self.lock();
+                if inner.bootstrap_generation != generation {
+                    return;
+                }
+                inner.sources.working_sources_reconciled = true;
+            }
+            self.publish();
         }
     }
 

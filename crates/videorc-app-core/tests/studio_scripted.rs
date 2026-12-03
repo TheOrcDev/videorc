@@ -852,6 +852,8 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     assert!(after.bootstrapped);
     assert_eq!(after.session.phase, SessionPhase::Idle);
     assert!(after.sources.devices_known);
+    // #2786: the bootstrap's last step reconciled the working sources.
+    assert!(after.sources.working_sources_reconciled);
     assert_eq!(after.sources.devices.devices.len(), 2);
     assert!(after.sources.scene.is_some());
     assert_eq!(after.health.tone(), HealthTone::Ok);
@@ -892,6 +894,7 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     );
     assert!(!closed.bootstrapped);
     assert!(!closed.sources.devices_known);
+    assert!(!closed.sources.working_sources_reconciled);
     assert_eq!(closed.health.tone(), HealthTone::Unknown);
 }
 
