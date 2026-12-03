@@ -13,7 +13,9 @@
 // - a tinted toast: a toast's type colours its icon only.
 //
 // Comments never count, and neither does a `#[cfg(test)] mod`, where tests
-// plant the very things these guards forbid.
+// plant the very things these guards forbid: an inline one's body, or a test
+// module in a file of its own (`tests.rs`, `*_tests.rs`, declared from its
+// parent with `#[cfg(test)] mod …;`).
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
@@ -388,6 +390,16 @@ function byLine(a, b) {
   return pathA === pathB ? Number(lineA) - Number(lineB) : pathA.localeCompare(pathB)
 }
 
+/**
+ * A test module in a file of its own (`tests.rs`, `foo_tests.rs`): declared
+ * from its parent as `#[cfg(test)] mod foo_tests;` (or by `#[path]`), so the
+ * guards read it as they read an inline `#[cfg(test)] mod` body: not at all.
+ */
+export function isRustTestFile(path) {
+  const name = path.split('/').pop() ?? ''
+  return name === 'tests.rs' || name.endsWith('_tests.rs')
+}
+
 /** Every `.rs` file under the roots that exist, as repository paths. */
 export function gpuiSources(repoRoot, roots = GPUI_ROOTS) {
   const files = []
@@ -419,6 +431,8 @@ export const GUARDS = {
 export function scanGpuiSources(repoRoot, roots = GPUI_ROOTS) {
   const result = Object.fromEntries(Object.keys(GUARDS).map((name) => [name, []]))
   for (const path of gpuiSources(repoRoot, roots)) {
+    // Test code plants what the guards forbid (a "⌘K" chip to prove a fix).
+    if (isRustTestFile(path)) continue
     const source = readFileSync(join(repoRoot, path), 'utf8')
     if (path === TOKENS_FILE) {
       result.smallText.push(...tokenTextOffenders(path, source))
