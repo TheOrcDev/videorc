@@ -188,7 +188,7 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P036 | Session state ("Ready", "Recording", "On air", "· Rec", clock) | Session words and elapsed time; click opens Health | `renderer/components/status-bar-session.tsx:53` | [x] | [ ] | [x] |
-| P037 | Tooltip "Open Health" | Tooltip on the state button | `renderer/components/status-bar-session.tsx:71` | [x] | [ ] | [ ] |
+| P037 | Tooltip "Open Health" | Tooltip on the state button | `renderer/components/status-bar-session.tsx:71` | [x] | [ ] | [x] |
 | P038 | "Search" hint (⌘K) | Opens command palette | `renderer/components/app-shell.tsx:736` | [x] | [ ] | [x] |
 | P039 | "Preview" hint (⌘P), pressed when open | Toggles Preview window | `renderer/components/app-shell.tsx:741` | [x] | [ ] | [x] |
 | P040 | "Notes" hint (⇧⌘N), pressed when open | Toggles Notes window; hidden if VIDEORC_NOTES_WINDOW=0 | `renderer/components/app-shell.tsx:750` | [x] | [ ] | [x] |
@@ -718,11 +718,11 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P426 | "Audio" section description | After gain; or room-mic processing text | `renderer/components/sources/sources-audio-mixer.tsx:235` | [x] | [ ] | [x] |
 | P427 | "Room microphone" alert | Processing detail for room mic | `renderer/components/sources/sources-audio-mixer.tsx:242` | [x] | [ ] | [x] |
-| P429 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/sources/sources-audio-mixer.tsx:148` | [x] | [ ] | [ ] |
+| P429 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/sources/sources-audio-mixer.tsx:148` | [x] | [ ] | [x] |
 | P430 | "Microphone" status chip | Muted/silent/takeover/switching state | `renderer/components/sources/sources-audio-mixer.tsx:312` | [x] | [ ] | [x] |
 | P431 | "Mute microphone" toggle | Mutes mic; shortcut tooltip | `renderer/components/sources/sources-audio-mixer.tsx:445` | [x] | [ ] | [x] |
 | P432 | Microphone picker ("Off") | Switches microphone live | `renderer/components/sources/sources-audio-mixer.tsx:289` | [x] | [ ] | [x] |
-| P433 | "No microphone selected." | Empty mic fact | `renderer/components/sources/sources-audio-mixer.tsx:515` | [x] | [ ] | [ ] |
+| P433 | "No microphone selected." | Empty mic fact | `renderer/components/sources/sources-audio-mixer.tsx:515` | [x] | [ ] | [x] |
 | P434 | "Microphone level" meter | Live mic level | `renderer/components/sources/sources-audio-mixer.tsx:518` | [x] | [ ] | [ ] |
 | P435 | Mic "Gain" fader | −24…+24 dB, reset 0 | `renderer/components/audio/gain-faders.tsx:42` | [x] | [ ] | [x] |
 | P436 | Level unavailable lines | Why mic level missing | `renderer/components/sources/sources-audio-mixer.tsx:521` | [x] | [ ] | [ ] |
@@ -1002,7 +1002,7 @@ until the runtime, visual and accessibility checks above can run.
 | P642 | Live strip ("Listening…" / lines) | Recent partial and final captions | `renderer/components/captions/captions-controls.tsx:410-431` | [x] | [ ] | [ ] |
 | P643 | "Open/Close Captions reader" (⌘⇧C / Ctrl+Shift+C) | Toggles the reader window | `renderer/components/captions/captions-controls.tsx:438-452; renderer/lib/shortcuts.ts:96-99` | [x] | [ ] | [x] |
 | P644 | "Host transcript" + "Refresh transcript" + list | Loads the saved host transcript | `renderer/components/captions/host-transcript.tsx:8-61` | [x] | [ ] | [x] |
-| P645 | Alert "The host transcript is unavailable for this room." | Transcript load failed | `renderer/components/captions/host-transcript.tsx:44-48` | [x] | [ ] | [ ] |
+| P645 | Alert "The host transcript is unavailable for this room." | Transcript load failed | `renderer/components/captions/host-transcript.tsx:44-48` | [x] | [ ] | [x] |
 
 ### Captions reader window (components/captions-reader.tsx)
 
@@ -1141,7 +1141,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P734 | "Stream details" status badge | Unsaved / validation status | `renderer/components/tabs/streaming-tab.tsx:623` | [x] | [ ] | [x] |
 | P735 | "Save" / "Saving…" | Saves stream metadata draft | `renderer/components/tabs/streaming-tab.tsx:628` | [x] | [ ] | [x] |
-| P736 | "Loading stream details…" | Draft loading state | `renderer/components/tabs/streaming-tab.tsx:645` | [x] | [ ] | [ ] |
+| P736 | "Loading stream details…" | Draft loading state | `renderer/components/tabs/streaming-tab.tsx:645` | [x] | [ ] | [x] |
 | P737 | Thumbnail (only with YouTube on) | YouTube thumbnail; disabled unless YouTube signed in | `renderer/components/tabs/streaming-tab.tsx:655` | [x] | [ ] | [x] |
 | P738 | Per-destination accordion ("Details for each destination") | Rows per native destination with summary, "Needs attention" icon | `renderer/components/tabs/streaming-tab.tsx:684` | [x] | [ ] | [x] |
 | P739 | "Turn on YouTube, Twitch, Kick or X…" empty line | No native destinations on | `renderer/components/tabs/streaming-tab.tsx:731` | [x] | [ ] | [x] |
@@ -1254,7 +1254,7 @@ until the runtime, visual and accessibility checks above can run.
 | P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [ ] | [x] |
 | P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [ ] | [x] |
 | P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [ ] | [ ] | [x] |
-| P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [ ] |
+| P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
 | P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [ ] | [ ] | [ ] |
@@ -1387,10 +1387,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P902 | "Avatar" switch ("Avatar on the program") | Avatar on managed-show program | `renderer/components/guests/guests-tab.tsx:290` | [x] | [ ] | [ ] |
+| P902 | "Avatar" switch ("Avatar on the program") | Avatar on managed-show program | `renderer/components/guests/guests-tab.tsx:290` | [x] | [ ] | [x] |
 | P903 | "Show the avatar to guests" switch | Guests see avatar | `renderer/components/guests/guests-tab.tsx:305` | [x] | [ ] | [ ] |
-| P904 | "Graphics" switch ("Graphics on the program") | Graphics on program | `renderer/components/guests/guests-tab.tsx:318` | [x] | [ ] | [ ] |
-| P905 | "Open the room first." reason | Disabled reason before open | `renderer/components/guests/guests-tab.tsx:236` | [x] | [ ] | [ ] |
+| P904 | "Graphics" switch ("Graphics on the program") | Graphics on program | `renderer/components/guests/guests-tab.tsx:318` | [x] | [ ] | [x] |
+| P905 | "Open the room first." reason | Disabled reason before open | `renderer/components/guests/guests-tab.tsx:236` | [x] | [ ] | [x] |
 
 ### Guests — Invite link (guests-tab.tsx)
 
