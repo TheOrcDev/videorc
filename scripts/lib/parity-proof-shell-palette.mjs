@@ -15,13 +15,13 @@ const STUDIO = { tab: 'studio' }
 const SETTINGS = { tab: 'settings' }
 const PALETTE = { key: 'k', mods: ['Meta'], wait: 1200 }
 const ESC = { key: 'Escape', wait: 300 }
-// The search field has the focus when ⌘K opens but no accessibility node, so the query goes in
-// as key presses (a space is the key "space"), bringing a row into the list's view.
+// The search field has the focus when ⌘K opens but no accessibility node, so a row's whole
+// label goes in as key presses and Enter runs the top match, as a streamer would.
 const SEARCH = (text) => ({
-  group: [...text].map((char) => ({ key: char === ' ' ? 'space' : char, wait: 60 }))
+  group: [...text].map((char) => ({ key: char === ' ' ? 'Space' : char, wait: 40 }))
 })
-const RUN = (name) => ({ click: { name }, wait: 1500 })
-const UNDO = (text, name) => [ESC, PALETTE, SEARCH(text), { click: { name }, opt: true }, ESC]
+const RUN = (label) => ({ group: [SEARCH(label), { key: 'Enter', wait: 1500 }] })
+const UNDO = (label) => [ESC, PALETTE, RUN(label), ESC]
 const LIVE_ON = { cmd: ['os-integration-parity-seed', { liveSessionStopTest: true }], wait: 1500 }
 const LIVE_OFF = { cmd: ['os-integration-parity-seed', { clear: true }], optional: true }
 const CLOCK = /^\d+:\d{2}(:\d{2})?$/
@@ -73,28 +73,28 @@ export const SCENARIOS = [
     // P100's effect: the row hides the (closed) Stream Manager from stream, then says Show.
     id: 'a-palette-sm-hidden',
     open: STUDIO,
-    steps: [ESC, PALETTE, SEARCH('manager'), RUN('Hide Stream Manager from stream'), PALETTE],
+    steps: [ESC, PALETTE, RUN('Hide Stream Manager from stream'), PALETTE],
     expect: ['Show Stream Manager on stream'],
     close: [ESC],
-    finally: UNDO('manager', 'Show Stream Manager on stream')
+    finally: UNDO('Show Stream Manager on stream')
   },
   {
     // P102's effect: ⌘K hides one banner, and its row then says Show.
     id: 'a-palette-banner-hidden',
     open: STUDIO,
-    steps: [ESC, PALETTE, SEARCH('logo'), RUN('Hide banner: banner-logo'), PALETTE],
+    steps: [ESC, PALETTE, RUN('Hide banner: banner-logo'), PALETTE],
     expect: ['Show banner: banner-logo', 'Hide banner: banner-lower-third', 'Hide all banners'],
     close: [ESC],
-    finally: UNDO('logo', 'Show banner: banner-logo')
+    finally: UNDO('Show banner: banner-logo')
   },
   {
     // P090's effect: Turn on green screen keys the camera, then the row turns it off.
     id: 'a-palette-green-on',
     open: STUDIO,
-    steps: [ESC, PICK_CAMERA, PALETTE, SEARCH('green'), RUN('Turn on green screen'), PALETTE],
+    steps: [ESC, PICK_CAMERA, PALETTE, RUN('Turn on green screen'), PALETTE],
     expect: ['Turn off green screen'],
     close: [ESC],
-    finally: UNDO('green', 'Turn off green screen')
+    finally: UNDO('Turn off green screen')
   },
   {
     // P094: Stop agents shows while Agents is on.
@@ -108,7 +108,7 @@ export const SCENARIOS = [
     // P094's effect: after Stop agents, ⌘K no longer offers it (Agents is off).
     id: 'a-palette-agents-stopped',
     open: SETTINGS,
-    steps: [ESC, PALETTE, SEARCH('agents'), RUN('Stop agents'), PALETTE],
+    steps: [ESC, PALETTE, RUN('Stop agents'), PALETTE],
     expect: ['Start recording'],
     close: [ESC]
   }
