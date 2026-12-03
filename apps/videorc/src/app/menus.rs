@@ -594,18 +594,17 @@ mod tests {
         // A closed trigger ("Sign in", a ⋯ menu): gpui-base keys it
         // `Popover` whether or not it is open. Its chords must still fire.
         assert!(page_chord_fires(&["TabRoot", "Popover"]));
-        // A closed select (gpui-base keys it `Select` open or not).
-        assert!(page_chord_fires(&["TabRoot", "Select"]));
-        // An open popover, an open select (its list or its search field), a
-        // dialog or a menu holds them.
+        // The open popover's content (and a field inside it), a dialog, a
+        // select or a menu holds them. A closed select holds them too until
+        // the synced kit Select gives its open list a context of its own.
         assert!(!page_chord_fires(&["TabRoot", "Popover", "PopoverContent"]));
-        assert!(!page_chord_fires(&["TabRoot", "Select", "SelectContent"]));
         assert!(!page_chord_fires(&[
             "TabRoot",
-            "Select",
-            "SelectContent",
+            "Popover",
+            "PopoverContent",
             "Input"
         ]));
+        assert!(!page_chord_fires(&["TabRoot", "Select"]));
         assert!(!page_chord_fires(&["TabRoot", "Dialog"]));
         assert!(!page_chord_fires(&["TabRoot", "Menu"]));
     }
