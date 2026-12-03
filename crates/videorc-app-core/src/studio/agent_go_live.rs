@@ -474,11 +474,14 @@ impl<B: StudioBackend> Studio<B> {
             };
             return AgentIntentOutcome::refused(msg);
         }
-        if let Some(reason) = self.settle_output_check(&sent).await {
+        // P833: what this session records and streams at (a shared encode, a
+        // step-down), settled before anything is prepared on a platform.
+        let (output, _) = self.settle_go_live_session_output(&sent).await;
+        if let Some(reason) = output.reason.clone() {
             return AgentIntentOutcome::refused(reason);
         }
 
-        let setup = match self.prepare_targets(&fresh, &excluded).await {
+        let setup = match self.prepare_targets(&fresh, &excluded, Some(&output)).await {
             Ok(setup) => setup,
             Err(message) => return AgentIntentOutcome::refused(message),
         };
@@ -520,6 +523,7 @@ impl<B: StudioBackend> Studio<B> {
 
         let record = self.snapshot().settings.capture.record_enabled;
         let run = self.platform.run();
+        self.note_session_output(&output);
         self.edit_go_live_state(|state| {
             *state = GoLiveState::default();
         });
@@ -530,6 +534,7 @@ impl<B: StudioBackend> Studio<B> {
                 super::StartVia {
                     rpc: super::StartRpc::SessionStart,
                     owner: Some(streaming.clone()),
+                    output_video: crate::livestream::session_output::settings(&output.video),
                 },
             )
             .await;

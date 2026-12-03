@@ -137,11 +137,49 @@ pub fn go_live_heavy_advice(holds: &str) -> String {
         "Going live takes about twice the work of a recording on this computer, and its performance check found no room for that. Viewers may see a stuttering picture. {holds} holds steady."
     )
 }
-/// GPUI's own (P833): the CPU encoder can't hold the stream. Electron steps
-/// that stream down ("Streaming at …"); GPUI's start keeps the saved output,
-/// so it warns in the same voice instead.
-pub fn encoder_heavy_advice(output: &str, holds: &str) -> String {
+
+/// P833 (plan 090 D2, plan 088 S6): the step-down and the shared encode a
+/// Go Live session takes, in the dialog (`GoLiveOutputAdvice`) and in its
+/// notice (`goLiveSessionOutputNotice`).
+pub fn streaming_at(output: &str) -> String {
+    format!("Streaming at {output}")
+}
+/// `goLiveStepDownDescription`, headroom: the CPU compositor has no room.
+pub fn headroom_step_down(video: &str, requested: &str) -> String {
     format!(
-        "This computer can't encode {output} in real time, and its performance check found no room for it. Viewers may see a stuttering picture. {holds} holds steady."
+        "Going live takes about twice the work of a recording on this computer, so this session streams at {video}. Pick {requested} in Destinations → Output quality to stream at it anyway."
+    )
+}
+/// `goLiveStepDownDescription`, encoder: the CPU encoder can't keep up.
+pub fn encoder_step_down(requested: &str) -> String {
+    format!(
+        "This computer can't encode {requested} in real time, so this session uses the largest output that held steady in its performance check."
+    )
+}
+/// The dialog's encoder step-down: `record` adds the recording.
+pub fn encoder_step_down_dialog(requested: &str, record: bool) -> String {
+    format!(
+        "This computer can't encode {requested} in real time, so this session uses the largest output that held steady in its performance check{}. Your saved settings stay as they are.",
+        if record {
+            ", for the recording too"
+        } else {
+            ""
+        }
+    )
+}
+/// The dialog's headroom step-down sentence's tail while recording.
+pub const RECORDING_USES_IT_TOO: &str = " The recording uses it too.";
+/// The dialog's shared-encode Alert.
+pub const RECORDING_MATCHES_STREAM: &str = "Recording will match the stream";
+pub fn shared_encode_dialog(quality: &str) -> String {
+    format!(
+        "This computer can't encode a separate recording while streaming, so both use {quality} for this session."
+    )
+}
+/// The session's notice (`goLiveSessionOutputNotice`).
+pub const RECORDING_MATCHES_STREAM_NOTICE: &str = "Recording will match the stream.";
+pub fn shared_encode_notice(quality: &str) -> String {
+    format!(
+        "This computer can't encode a separate recording while streaming, so both use {quality}."
     )
 }

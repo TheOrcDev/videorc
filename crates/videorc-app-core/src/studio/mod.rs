@@ -679,6 +679,10 @@ pub(crate) struct StartVia {
     /// waiting stop run (`platformLifecycleOwnerRef.current = { sessionId,
     /// streaming }` in `runStartSession`).
     pub(crate) owner: Option<Value>,
+    /// The recording profile Go Live settled for this session (P833, plan
+    /// 090): the stream's one shared encode, or the stepped-down profile.
+    /// `None` records at the saved Output (`sessionCaptureConfig.video`).
+    pub(crate) output_video: Option<VideoSettings>,
 }
 
 /// "Go live without captions this time": for the next start, then for the
@@ -1128,6 +1132,9 @@ pub struct Studio<B: StudioBackend> {
     scheduled_tx: watch::Sender<scheduled::ScheduledState>,
     /// S1.6c: the Go Live dialog, apart from the snapshot.
     go_live_tx: watch::Sender<go_live::GoLiveState>,
+    /// P833: the split requests this backend rejected and the session-only
+    /// output checks (`rejectedStreamOutputSplitKeys`, `sessionResults`).
+    go_live_output: std::sync::Mutex<go_live::OutputMemory>,
     /// S1.6c: who owns the livestream's platform cleanup; the stop ends
     /// and completes it.
     platform: platform_lifecycle::PlatformLifecycle,
@@ -1325,6 +1332,7 @@ impl<B: StudioBackend> Studio<B> {
             chat_commands_tx,
             scheduled_tx,
             go_live_tx,
+            go_live_output: std::sync::Mutex::default(),
             platform: platform_lifecycle::PlatformLifecycle::default(),
             cloud_tx,
             watchdog_tx,
@@ -2400,8 +2408,15 @@ impl<B: StudioBackend> Studio<B> {
                 StartRpc::CloudShowResume,
             ),
         };
-        self.start_via(failure.intent, streaming, StartVia { rpc, owner: None })
-            .await
+        self.start_via(
+            failure.intent,
+            streaming,
+            StartVia {
+                rpc,
+                ..StartVia::default()
+            },
+        )
+        .await
     }
 
     /// `runStartSession` (`use-studio.tsx`): the optimistic
@@ -2579,6 +2594,7 @@ impl<B: StudioBackend> Studio<B> {
             };
         }
         let resuming = via.rpc == StartRpc::CloudShowResume;
+        let output_video = via.output_video.clone();
         let (params, attempted, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2661,6 +2677,11 @@ impl<B: StudioBackend> Studio<B> {
             (
                 build_start_params(&view.capture, &view.studio, intent, streaming).map(
                     |mut params| {
+                        // Go Live's settled output: the recording rides the
+                        // stream's one encode, or the stepped-down profile.
+                        if let Some(video) = output_video {
+                            params.output.video = video;
+                        }
                         params.requested_at_ms = Some(requested_at_ms);
                         params.scene = scene;
                         params.simulcast = simulcast;

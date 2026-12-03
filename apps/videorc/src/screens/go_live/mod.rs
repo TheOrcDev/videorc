@@ -249,6 +249,9 @@ impl GoLiveDialog {
         // orientations stream, a proven stream leg, else one shared encode.
         let record_enabled = snapshot.settings.capture.record_enabled;
         let simulcast = videorc_app_core::studio::capture_config::simulcast_armed(&sent_capture);
+        // The step-down and the shared encode are what the settled session
+        // takes (`session_output`), so the dialog says what the start does.
+        let session = state.session_output.as_ref();
         let output_alert = go_live_output::go_live_alert(
             go_live_output::go_live_advice(
                 state.output_check.as_ref(),
@@ -257,6 +260,9 @@ impl GoLiveDialog {
                 snapshot.performance.state.as_ref(),
             )
             .as_ref(),
+            session.and_then(|output| output.stepped_down.as_ref()),
+            session.and_then(|output| output.shared_fallback.as_ref()),
+            record_enabled,
         );
         let overlay_notices = start_notices::start_notices(
             start_notices::go_live_shape(record_enabled, simulcast, state.output_check.as_ref()),

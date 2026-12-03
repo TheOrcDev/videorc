@@ -10,12 +10,8 @@
 //! composes on the CPU is advised; a hardware encoder's profile is the
 //! streamer's call.
 //!
-//! GPUI's start sends the saved stream as is: it neither steps a stream
-//! down nor shares one encode with the recording (Electron's
-//! `settleGoLiveSessionOutput`). So [`go_live_alert`] never says "Streaming
-//! at …" or "Recording will match the stream", which would describe a start
-//! that doesn't happen here: where Electron would step down, it warns that
-//! the saved output may stutter and names what holds steady.
+//! What the start does about it (the step-down, the shared encode) is
+//! `session_output`'s settle; [`go_live_alert`] says it in the dialog.
 
 use serde_json::{Value, json};
 use videorc_protocol::{
@@ -253,42 +249,64 @@ pub struct OutputAlert {
     pub description: String,
 }
 
-/// `GoLiveOutputAdvice` as GPUI's start honours it (see the module note):
-/// "This computer may not keep up" when nothing held; "{output} may stutter
-/// while live" when the stream goes out heavier than what held steady. A
-/// headroom step-down Electron would take is that same warning here (its
-/// words are exactly true of a start that keeps the stream); an encoder
-/// step-down gets the encoder's version of it.
-pub fn go_live_alert(advice: Option<&OutputAdvice>) -> Option<OutputAlert> {
-    match advice? {
-        OutputAdvice::BelowFloor { floor } => Some(OutputAlert {
-            warning: true,
-            title: go_live_copy::MAY_NOT_KEEP_UP.to_string(),
-            description: go_live_copy::below_floor_advice(&output_label(floor)),
-        }),
-        OutputAdvice::GoLiveHeavy { requested, video }
-        | OutputAdvice::StepDown {
-            reason: StepDownReason::GoLiveHeadroom,
-            requested,
-            video,
-        } => Some(OutputAlert {
-            warning: true,
-            title: go_live_copy::may_stutter_live(&output_label(requested)),
-            description: go_live_copy::go_live_heavy_advice(&output_label(video)),
-        }),
-        OutputAdvice::StepDown {
-            reason: StepDownReason::Encoder,
-            requested,
-            video,
-        } => Some(OutputAlert {
-            warning: true,
-            title: go_live_copy::may_stutter_live(&output_label(requested)),
-            description: go_live_copy::encoder_heavy_advice(
-                &output_label(requested),
-                &output_label(video),
-            ),
-        }),
+/// `GoLiveOutputAdvice`: what this computer changes about the stream before
+/// it starts. A warning when nothing held ("This computer may not keep up")
+/// or a picked quality has no room ("… may stutter while live"); the
+/// step-down the session takes ("Streaming at …"); or the recording riding
+/// the stream's one encode ("Recording will match the stream"). Quiet when
+/// the saved settings go out as is. `stepped` and `shared` are the settled
+/// session's (`session_output`); `record` is whether this Go Live records.
+pub fn go_live_alert(
+    advice: Option<&OutputAdvice>,
+    stepped: Option<&super::session_output::SteppedDown>,
+    shared: Option<&super::plan::Video>,
+    record: bool,
+) -> Option<OutputAlert> {
+    match advice {
+        Some(OutputAdvice::BelowFloor { floor }) => {
+            return Some(OutputAlert {
+                warning: true,
+                title: go_live_copy::MAY_NOT_KEEP_UP.to_string(),
+                description: go_live_copy::below_floor_advice(&output_label(floor)),
+            });
+        }
+        Some(OutputAdvice::GoLiveHeavy { requested, video }) => {
+            return Some(OutputAlert {
+                warning: true,
+                title: go_live_copy::may_stutter_live(&output_label(requested)),
+                description: go_live_copy::go_live_heavy_advice(&output_label(video)),
+            });
+        }
+        _ => {}
     }
+    let label =
+        |video: &super::plan::Video| format_video_quality(video.width, video.height, video.fps);
+    if let Some(stepped) = stepped {
+        let description = match stepped.reason {
+            StepDownReason::GoLiveHeadroom => format!(
+                "{}{}",
+                super::session_output::step_down_description(stepped),
+                if record {
+                    go_live_copy::RECORDING_USES_IT_TOO
+                } else {
+                    ""
+                }
+            ),
+            StepDownReason::Encoder => {
+                go_live_copy::encoder_step_down_dialog(&label(&stepped.requested), record)
+            }
+        };
+        return Some(OutputAlert {
+            warning: false,
+            title: go_live_copy::streaming_at(&label(&stepped.video)),
+            description,
+        });
+    }
+    shared.filter(|_| record).map(|shared| OutputAlert {
+        warning: false,
+        title: go_live_copy::RECORDING_MATCHES_STREAM.to_string(),
+        description: go_live_copy::shared_encode_dialog(&shared.quality()),
+    })
 }
 
 #[cfg(test)]
@@ -350,12 +368,27 @@ mod tests {
                 ..
             })
         ));
+        // The advice alone says nothing: the settled session's step-down does.
+        assert_eq!(go_live_alert(advice.as_ref(), None, None, true), None);
+        let Some(OutputAdvice::StepDown {
+            requested,
+            video: held,
+            ..
+        }) = &advice
+        else {
+            unreachable!()
+        };
+        let stepped = super::super::session_output::SteppedDown {
+            reason: StepDownReason::Encoder,
+            requested: super::super::session_output::video(requested),
+            video: super::super::session_output::video(held),
+        };
         assert_eq!(
-            go_live_alert(advice.as_ref()),
+            go_live_alert(advice.as_ref(), Some(&stepped), None, true),
             Some(OutputAlert {
-                warning: true,
-                title: "1080p · 30 fps may stutter while live".into(),
-                description: "This computer can't encode 1080p · 30 fps in real time, and its performance check found no room for it. Viewers may see a stuttering picture. 720p · 30 fps holds steady.".into(),
+                warning: false,
+                title: "Streaming at 720p · 30 fps".into(),
+                description: "This computer can't encode 1080p · 30 fps in real time, so this session uses the largest output that held steady in its performance check, for the recording too. Your saved settings stay as they are.".into(),
             })
         );
         // A hardware encoder's stream is the streamer's call.
@@ -370,7 +403,7 @@ mod tests {
             vec![rung("tutorial-540p30", Failed, false)],
         );
         let advice = software_stream_advice(&stream, Some("software-open-h264"), Some(&floor));
-        let alert = go_live_alert(advice.as_ref()).unwrap();
+        let alert = go_live_alert(advice.as_ref(), None, None, true).unwrap();
         assert_eq!(alert.title, "This computer may not keep up");
         assert_eq!(
             alert.description,
@@ -379,8 +412,7 @@ mod tests {
     }
 
     /// P833: a CPU compositor without headroom: a picked quality is warned
-    /// about, and the untouched default gets the same warning in GPUI (its
-    /// start keeps the stream; Electron's would step down).
+    /// about; the untouched default steps down ("Streaming at …").
     #[test]
     fn a_cpu_compositor_without_headroom_warns_it_may_stutter() {
         use PerformanceCheckRungVerdict::Passed;
@@ -393,7 +425,7 @@ mod tests {
         let picked = json!({ "defaultOutputPreset": "stream-safe-1080p30", "targets": [] });
         let advice = cpu_compositor_stream_advice(&stream, &picked, Some(&measured));
         assert!(matches!(advice, Some(OutputAdvice::GoLiveHeavy { .. })));
-        let alert = go_live_alert(advice.as_ref()).unwrap();
+        let alert = go_live_alert(advice.as_ref(), None, None, true).unwrap();
         assert_eq!(alert.title, "1080p · 30 fps may stutter while live");
         assert_eq!(
             alert.description,
@@ -413,7 +445,17 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(go_live_alert(advice.as_ref()), Some(alert));
+        let stepped = super::super::session_output::SteppedDown {
+            reason: StepDownReason::GoLiveHeadroom,
+            requested: super::super::session_output::video(&stream),
+            video: super::super::session_output::video(&video("tutorial-720p30")),
+        };
+        let alert = go_live_alert(advice.as_ref(), Some(&stepped), None, true).unwrap();
+        assert_eq!(alert.title, "Streaming at 720p · 30 fps");
+        assert_eq!(
+            alert.description,
+            "Going live takes about twice the work of a recording on this computer, so this session streams at 720p · 30 fps. Pick 1080p · 30 fps in Destinations → Output quality to stream at it anyway. The recording uses it too."
+        );
 
         // A GPU compositor, or a rung with the headroom, says nothing.
         let gpu = state(
@@ -458,6 +500,17 @@ mod tests {
         );
         assert_eq!(go_live_advice(None, false, &picked, Some(&measured)), None);
         assert_eq!(go_live_advice(Some(&check), false, &picked, None), None);
-        assert_eq!(go_live_alert(None), None);
+        assert_eq!(go_live_alert(None, None, None, true), None);
+        // The recording rides the stream's one encode (only while it records).
+        let shared = super::super::plan::Video::preset("stream-safe-1080p30").unwrap();
+        assert_eq!(
+            go_live_alert(None, None, Some(&shared), true),
+            Some(OutputAlert {
+                warning: false,
+                title: "Recording will match the stream".into(),
+                description: "This computer can't encode a separate recording while streaming, so both use 1080p · 30 fps · 6 Mbps for this session.".into(),
+            })
+        );
+        assert_eq!(go_live_alert(None, None, Some(&shared), false), None);
     }
 }

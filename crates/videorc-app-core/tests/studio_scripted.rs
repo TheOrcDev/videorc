@@ -6772,3 +6772,99 @@ async fn a_captions_skip_lasts_the_session_it_started_and_ends_with_it() {
     studio.cancel_go_live().await;
     assert!(!studio.snapshot().captions_suppressed_for_session);
 }
+
+/// P833 (plan 088 S6): a host that can't encode the recording and the stream
+/// apart goes live on one shared encode instead of refusing. The rejected
+/// split is planned again at the destinations' profile, the recording
+/// follows it for this session (saved Output untouched), and `session.start`
+/// carries that profile.
+#[tokio::test]
+async fn a_rejected_split_goes_live_on_one_shared_encode_at_the_streams_profile() {
+    let mut config = capture_config_with_twitch();
+    config["streamEnabled"] = json!(true);
+    config["sources"] = capture_config_with_camera()["sources"].clone();
+    config["streaming"]["defaultOutputPreset"] = json!("stream-safe-1080p30");
+    config["video"] = json!({
+        "preset": "tutorial-1440p30", "width": 2560, "height": 1440, "fps": 30, "bitrateKbps": 8000
+    });
+    let (backend, studio) = scenes_studio(config).await;
+    let preflight = json!({
+        "valid": true,
+        "destinations": [{
+            "targetId": "twitch", "platform": "twitch", "label": "Twitch",
+            "authMode": "manual-rtmp", "ready": true, "message": "",
+            "chatRead": "unavailable", "chatWrite": "unavailable", "chatMessage": "",
+        }],
+        "issues": [],
+    });
+    let video = |w: u32, h: u32, kbps: u32, preset: &str| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    backend.with(|script| {
+        let probes = script
+            .livestream
+            .entry("stream.output.topology.probe".to_string())
+            .or_default();
+        // The split the plan asks for first: the raw-frame bridge has no
+        // second encoder.
+        probes.push_back(Ok(json!({
+            "streamProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "recordingProfile": video(2560, 1440, 8000, "tutorial-1440p30"),
+            "outputRoles": ["recording", "stream"],
+            "effectiveBridgeOutput": "raw-yuv420p",
+            "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "passed",
+        })));
+        // One shared encode at the stream's profile holds.
+        probes.push_back(Ok(json!({
+            "streamProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "recordingProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "outputRoles": ["shared"],
+            "effectiveBridgeOutput": "raw-yuv420p",
+            "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "passed",
+        })));
+        let validate = script
+            .livestream
+            .entry("streamTargets.confirmation.validate".to_string())
+            .or_default();
+        validate.push_back(Ok(preflight.clone()));
+        validate.push_back(Ok(preflight.clone()));
+    });
+
+    studio.open_go_live().await;
+    let state = studio.go_live_now();
+    assert!(
+        state.open,
+        "the dialog opens instead of refusing: {state:?}"
+    );
+    let output = state.session_output.clone().expect("a settled output");
+    assert_eq!(output.reason, None);
+    let shared = output
+        .shared_fallback
+        .clone()
+        .expect("the recording follows");
+    assert_eq!(
+        (shared.width, shared.height, shared.bitrate_kbps),
+        (1920, 1080, 6000)
+    );
+
+    studio.confirm_go_live().await;
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 1, "one start");
+    let recording = &started[0].output.video;
+    assert_eq!(
+        (recording.width, recording.height, recording.bitrate_kbps),
+        (1920, 1080, 6000),
+        "the recording rides the stream's one encode"
+    );
+    // Asked twice in all: the split, then the shared plan (remembered for
+    // the confirm's settle).
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "stream.output.topology.probe")
+            .count(),
+        2
+    );
+    // The saved Output is untouched.
+    assert_eq!(studio.snapshot().settings.capture.video.height, 1440);
+}
