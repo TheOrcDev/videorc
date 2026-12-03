@@ -38,6 +38,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::{
     theme::{self, hsla, with_alpha},
+    toast::{ToastData, ToastKind},
     tokens::{Shadow, Theme, radius, size as token_size},
     window,
     window_frame::{WindowFrame, WindowHeader},
@@ -782,6 +783,15 @@ impl StreamManager {
                 let ids = ids.clone();
                 self.chat
                     .update(cx, |chat, cx| chat.set_question_messages(ids, cx));
+            }
+            SidekickEvent::Toasts(toasts) => {
+                // Plain, never tinted; keyed, so a newer one replaces the
+                // one shown (`toast(text, { id })`).
+                let toaster = self.notices.read(cx).toasts();
+                for toast in toasts {
+                    let data = ToastData::new(ToastKind::Plain, toast.message.clone());
+                    toaster.update(cx, |toaster, cx| toaster.show(toast.id, data, window, cx));
+                }
             }
         }
         cx.notify();
