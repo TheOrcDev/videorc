@@ -19,7 +19,8 @@
 //! - the Windows presenter (plan 260 B1, `crate::gpui_image`): the reader
 //!   copies the leased slot into the presenter's one-frame mailbox itself
 //!   and the answer comes back at once, so the lease goes as soon as the
-//!   copy is done; GPUI paints the mailbox's frame as an image.
+//!   copy is done; GPUI paints the mailbox's frame as an image. Linux uses
+//!   it too where the window system took no child (plan 260 P143).
 //!
 //! Either way a frame that was shown counts as presented in the feed's
 //! telemetry, which the first-frame and presenting contracts read
@@ -150,6 +151,9 @@ impl CpuSinks {
     /// surface when one shows, else the UI's image.
     fn backing(&self) -> PreviewSurfaceBacking {
         if let Some(presenter) = &self.presenter {
+            #[cfg(target_os = "linux")]
+            return presenter.protocol_backing();
+            #[cfg(not(target_os = "linux"))]
             return presenter.backing().protocol();
         }
         PreviewSurfaceBacking::GpuiImage
@@ -326,8 +330,9 @@ impl Reader {
     /// duplicate of the memory file's descriptor (the backend may retire
     /// and close its own any time; the duplicate keeps the file).
     fn tell_presenter_ring(&self) {
+        // GPUI's image copies each frame as it comes: no ring to map.
         #[cfg(target_os = "linux")]
-        if let Some(presenter) = &self.sinks.presenter {
+        if let Some(crate::CpuPresenterClient::Child(presenter)) = &self.sinks.presenter {
             let mapping = self
                 .current_ring
                 .as_ref()
@@ -539,14 +544,20 @@ impl Reader {
             let source_live = leased.source_live;
             // S4.2c: the presenter first (it only needs the slot's index and
             // answers when the server has read it), then the upload.
+            // B1: GPUI's image presenter (Windows', and Linux's without a
+            // child, P143) copies the slot here, on this thread, and answers
+            // at once.
             #[cfg(target_os = "linux")]
-            let native = self
-                .sinks
-                .presenter
-                .as_ref()
-                .map(|presenter| presenter.present(leased.slot(), leased_id));
-            // B1: the Windows presenter copies the slot here, on this
-            // thread, and answers at once.
+            let (native, image) = match self.sinks.presenter.as_ref() {
+                Some(crate::CpuPresenterClient::Child(presenter)) => {
+                    (Some(presenter.present(leased.slot(), leased_id)), None)
+                }
+                Some(crate::CpuPresenterClient::Image(presenter)) => (
+                    None,
+                    Some(presenter.present(leased.pixels(), width, height, stride, leased_id)),
+                ),
+                None => (None, None),
+            };
             #[cfg(not(target_os = "linux"))]
             let image = self.sinks.presenter.as_ref().map(|presenter| {
                 presenter.present(leased.pixels(), width, height, stride, leased_id)
@@ -636,7 +647,6 @@ impl Reader {
                     }
                 }
             }
-            #[cfg(not(target_os = "linux"))]
             if let Some(report) = image
                 && let Some(at) = self.note_report(report, leased_id)
             {
@@ -799,10 +809,11 @@ mod tests {
     use super::*;
 
     /// B1 (route (d)): a real ring (posix-shm on macOS, a file mapping on
-    /// Windows) read into the GPUI image presenter: a shown slot gets each
-    /// frame whole and counts it presented; a hidden slot's frame is
-    /// acknowledged, not presented, and kept until the slot shows again.
-    #[cfg(not(target_os = "linux"))]
+    /// Windows, a memfd on Linux, whose Preview takes this route when the
+    /// window system takes no child, P143) read into the GPUI image
+    /// presenter: a shown slot gets each frame whole and counts it presented;
+    /// a hidden slot's frame is acknowledged, not presented, and kept until
+    /// the slot shows again.
     #[test]
     fn the_image_presenter_gets_each_ring_frame_and_a_hidden_slot_keeps_its_last() {
         use videorc_preview_ring::RingWriter;
@@ -838,10 +849,14 @@ mod tests {
         presenter.set_hidden(false);
         let telemetry = Arc::new(Mutex::new(Telemetry::default()));
         let (requests, _requests_rx) = mpsc::unbounded_channel();
+        #[cfg(target_os = "linux")]
+        let client = crate::CpuPresenterClient::Image(presenter.client());
+        #[cfg(not(target_os = "linux"))]
+        let client = presenter.client();
         let source = CpuFrameSource::start(
             CpuSinks {
                 texture: None,
-                presenter: Some(presenter.client()),
+                presenter: Some(client),
             },
             telemetry.clone(),
             Logger::new(None, false),

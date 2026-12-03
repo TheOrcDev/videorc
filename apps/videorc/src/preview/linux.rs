@@ -27,6 +27,18 @@
 //! the Studio slot's next layout. Wayland lets no app keep a window on top
 //! or out of capture (`platform::linux`), so the floating window is a
 //! normal one there.
+//!
+//! No child (plan 260 P143, owner decision R2): when the window system
+//! refuses the child at start, the same element goes on the CPU route
+//! Windows uses (`windows.rs`, route (d)): its frames copied to a mailbox and
+//! painted by GPUI as an image, docked or in its own window. The log names
+//! the fallback and the child's refusal, the surface's status carries the
+//! reason, and the Studio says "Preview runs on the CPU"
+//! ([`Preview::runs_on_cpu`]). Only a refused element start still leaves
+//! "Preview failed".
+//!
+//! `VIDEORC_LINUX_PREVIEW_FORCE_CPU=1` (debug builds only) skips the child,
+//! so a lab can prove the CPU route on a window system that would take one.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,7 +60,7 @@ use videorc_preview::linux::Stacking;
 use videorc_protocol::PreviewSurfaceSource;
 
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
-use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, words_card};
+use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, windows, words_card};
 
 /// Where the child is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +158,37 @@ fn failed(logger: Logger) -> Preview {
         scrolled_away: false,
         smoke_slots: [None, None],
         output: (1920, 1080),
+        cpu: None,
+    }
+}
+
+/// Debug builds: skip the child and take the CPU route (P143), so a lab can
+/// prove it where the window system would take a child.
+const FORCE_CPU_ENV: &str = "VIDEORC_LINUX_PREVIEW_FORCE_CPU";
+
+/// `VIDEORC_LINUX_PREVIEW_FORCE_CPU=1` asks for the CPU route.
+fn force_cpu_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
+/// Where the preview's frames go from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartRoute {
+    /// The presenter's child, above the window's drawing (S2.3c).
+    Child,
+    /// GPUI's image over the CPU ring, as on Windows (P143), and why.
+    Cpu(String),
+}
+
+/// The child first; its refusal, or a debug build's force, takes the CPU
+/// route. A forced start never asks the window system for a child.
+fn start_route(forced: bool, attach_child: impl FnOnce() -> Result<(), String>) -> StartRoute {
+    if forced {
+        return StartRoute::Cpu(format!("{FORCE_CPU_ENV}=1 skipped the child (debug build)"));
+    }
+    match attach_child() {
+        Ok(()) => StartRoute::Child,
+        Err(refusal) => StartRoute::Cpu(refusal),
     }
 }
 
@@ -195,14 +238,22 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
         }
     };
     element.set_linux_stacking(STACKING);
-    if let Err(error) = element.attach(&*window) {
-        // The element names the fallback in its status; the slot says the
-        // preview failed until a reset attaches a child.
+    let forced =
+        cfg!(debug_assertions) && force_cpu_asked(std::env::var(FORCE_CPU_ENV).ok().as_deref());
+    if let StartRoute::Cpu(reason) = start_route(forced, || element.attach(&*window)) {
+        // Never a silent downgrade: the log names the fallback and why, and
+        // the surface's status carries the reason.
         logger.log(
-            Level::Error,
-            &format!("[preview] the Linux presenter could not join the window: {error}"),
+            Level::Warn,
+            &format!(
+                "[preview] the Linux presenter could not join the window ({reason}): the preview \
+                 runs on the CPU, drawn by GPUI as an image"
+            ),
         );
-    } else if !element.chrome_supported() {
+        element.set_native_fallback_reason(Some(reason));
+        return cpu_route(element, requests_rx, logger, studio, cx);
+    }
+    if !element.chrome_supported() {
         // The named fallback: the Scene canvas is a schematic here.
         logger.log(
             Level::Info,
@@ -210,33 +261,10 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
         );
     }
     let phase = element.status().phase;
-    let mut snapshots = studio.watch();
+    let snapshots = studio.watch();
     let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
-        // A performance check holds the picture: the watchdog stands down.
-        // The floating window follows the output's aspect
-        // (`setPreviewWindowAspectRatio`): a vertical preset makes it portrait.
-        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
-            while snapshots.changed().await.is_ok() {
-                let (held, next) = {
-                    let snapshot = snapshots.borrow_and_update();
-                    (
-                        super::check_holds_preview(&snapshot),
-                        super::output_size(&snapshot),
-                    )
-                };
-                if this
-                    .update(cx, |preview, cx| {
-                        preview.set_check_hold(held);
-                        preview.set_output_linux(next, cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        follow_settings(snapshots, cx);
         // The watchdog's requests for the UI thread (including status phase
         // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
@@ -271,8 +299,72 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             scrolled_away: false,
             smoke_slots: [None, None],
             output,
+            cpu: None,
         }
     })
+}
+
+/// P143: the element on GPUI's image, as on Windows (`windows.rs`): the
+/// watchdog's requests and the reader's wakes go to that route's half.
+fn cpu_route(
+    mut element: PreviewElement,
+    requests_rx: tokio::sync::mpsc::UnboundedReceiver<UiRequest>,
+    logger: Logger,
+    studio: Arc<videorc_app_core::Studio<videorc_app_core::BackendClient>>,
+    cx: &mut App,
+) -> Entity<Preview> {
+    let wakes = windows::attach_image(&mut element, &logger);
+    let phase = element.status().phase;
+    let snapshots = studio.watch();
+    let output = super::output_size(&snapshots.borrow());
+    cx.new(|cx: &mut Context<Preview>| {
+        follow_settings(snapshots, cx);
+        Preview {
+            phase,
+            mode: WindowMode::Docked,
+            docked_shown: true,
+            logger,
+            native: None,
+            frame: None,
+            closed: false,
+            closed_from: WindowMode::Docked,
+            studio: Some(studio),
+            scrolled_away: false,
+            smoke_slots: [None, None],
+            output,
+            cpu: Some(windows::cpu_half(element, wakes, requests_rx, cx)),
+        }
+    })
+}
+
+/// A performance check holds the picture: the watchdog stands down. The
+/// floating window follows the output's aspect
+/// (`setPreviewWindowAspectRatio`): a vertical preset makes it portrait.
+fn follow_settings(
+    mut snapshots: tokio::sync::watch::Receiver<videorc_app_core::StudioSnapshot>,
+    cx: &mut Context<Preview>,
+) {
+    cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+        while snapshots.changed().await.is_ok() {
+            let (held, next) = {
+                let snapshot = snapshots.borrow_and_update();
+                (
+                    super::check_holds_preview(&snapshot),
+                    super::output_size(&snapshot),
+                )
+            };
+            if this
+                .update(cx, |preview, cx| {
+                    preview.set_check_hold(held);
+                    preview.set_output_linux(next, cx);
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// The slot lies fully inside the clip its scroll view sets (half a point
@@ -465,6 +557,11 @@ impl Preview {
     }
 
     pub(super) fn apply_linux_visibility(&mut self) {
+        // P143: the CPU route shows GPUI's image (no child to hide).
+        if self.cpu.is_some() {
+            self.apply_windows_visibility();
+            return;
+        }
         let covered = self
             .native
             .as_ref()
@@ -487,6 +584,10 @@ impl Preview {
     /// Pop out: the window opens once this update has ended (its first draw
     /// places through this entity), and the child moves in at that draw.
     pub(super) fn float_linux(&mut self, cx: &mut Context<Self>) {
+        if self.cpu.is_some() {
+            self.float_windows(cx);
+            return;
+        }
         let Some(native) = self.native.as_mut() else {
             return;
         };
@@ -545,9 +646,10 @@ impl Preview {
     /// display's height taken and the width derived (a vertical preset makes
     /// a portrait window). GPUI resizes the window itself, on X11 and on
     /// Wayland; a compositor may still answer with its own size.
-    fn conform_floating_linux(&self, cx: &mut Context<Self>) {
+    pub(super) fn conform_floating_linux(&self, cx: &mut Context<Self>) {
         use videorc_app_core::desktop::window_frames::conform_content_to_aspect;
-        let Some(handle) = self.native.as_ref().and_then(|native| native.floating) else {
+        // The child's window, or the CPU route's (P143).
+        let Some(handle) = self.floating_window() else {
             return;
         };
         let (width, height) = self.output;
@@ -587,6 +689,10 @@ impl Preview {
 
     /// Docks the preview back and closes its window (the Studio's button).
     pub(super) fn dock_linux(&mut self, cx: &mut Context<Self>) {
+        if self.cpu.is_some() {
+            self.dock_windows(cx);
+            return;
+        }
         self.return_to_dock_linux();
         if let Some(handle) = self
             .native
@@ -605,6 +711,10 @@ impl Preview {
     /// Preview is closed (P131), as on macOS; it opens in its own window
     /// again.
     pub(super) fn floating_closed_linux(&mut self, cx: &mut Context<Self>) {
+        if self.cpu.is_some() {
+            self.floating_closed_windows(cx);
+            return;
+        }
         if let Some(native) = self.native.as_mut() {
             native.floating = None;
         }
@@ -622,6 +732,10 @@ impl Preview {
 
     /// The child is due in the Studio slot at its next layout.
     pub(super) fn return_to_dock_linux(&mut self) {
+        if self.cpu.is_some() {
+            self.return_to_dock_windows();
+            return;
+        }
         if self.mode == WindowMode::Docked {
             return;
         }
@@ -660,6 +774,8 @@ impl Preview {
     /// Stops the feed, the watchdog and the presenter, and closes the
     /// floating window, before the backend stops.
     pub(super) fn stop_linux(&mut self, cx: &mut Context<Self>) {
+        // P143: the CPU route's half, if it runs.
+        self.stop_windows(cx);
         if let Some(mut native) = self.native.take() {
             if let Some(handle) = native.floating.take() {
                 if let Some(frame) = &self.frame {
@@ -819,6 +935,36 @@ mod tests {
         assert!(!child_visible(false, false, true, true, false));
         assert!(!child_visible(false, false, false, false, false));
         assert!(!child_visible(true, true, true, false, false));
+    }
+
+    /// P143: a refused child takes the CPU route with its refusal as the
+    /// reason; a taken one stays the child.
+    #[test]
+    fn a_refused_child_takes_the_cpu_route_and_names_why() {
+        assert_eq!(start_route(false, || Ok(())), StartRoute::Child);
+        assert_eq!(
+            start_route(false, || Err("no wl_subcompositor".to_string())),
+            StartRoute::Cpu("no wl_subcompositor".to_string())
+        );
+    }
+
+    #[test]
+    fn a_forced_start_never_asks_for_a_child() {
+        let route = start_route(true, || panic!("the child was asked for"));
+        let StartRoute::Cpu(reason) = route else {
+            panic!("a forced start stays on the child: {route:?}");
+        };
+        assert!(reason.contains(FORCE_CPU_ENV), "{reason}");
+    }
+
+    #[test]
+    fn only_a_one_forces_the_cpu_route() {
+        assert!(force_cpu_asked(Some("1")));
+        assert!(force_cpu_asked(Some(" 1\n")));
+        assert!(!force_cpu_asked(None));
+        assert!(!force_cpu_asked(Some("")));
+        assert!(!force_cpu_asked(Some("0")));
+        assert!(!force_cpu_asked(Some("true")));
     }
 
     #[test]

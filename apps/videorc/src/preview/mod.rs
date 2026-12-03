@@ -15,6 +15,9 @@
 //! presenter's child above GPUI's drawing, docked or in its own window).
 //! Windows has its own since S2.3b (`windows.rs`, route (d)): the CPU ring's
 //! frames painted by GPUI itself as an image, docked or in its own window.
+//! Linux takes that route too where the window system refuses the child
+//! (P143): the Preview's `cpu` half, and the Studio says "Preview runs on
+//! the CPU" ([`Preview::runs_on_cpu`]).
 
 #[cfg(target_os = "macos")]
 pub(crate) mod floating;
@@ -26,7 +29,7 @@ pub(crate) mod macos;
 mod scene;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 mod scene_follower;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(target_os = "macos"))]
 mod windows;
 
 #[cfg(target_os = "macos")]
@@ -147,6 +150,10 @@ pub struct Preview {
     native: Option<linux::Native>,
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     native: Option<windows::Native>,
+    /// Linux without a child (P143): the CPU route Windows uses, GPUI's
+    /// image over the CPU ring (`windows.rs`), docked or in its own window.
+    #[cfg(target_os = "linux")]
+    cpu: Option<windows::Native>,
     #[cfg(target_os = "macos")]
     floating: Option<WindowHandle<floating::FloatingPreview>>,
     /// Pop out was pressed and the window is opening (`Preview::float`).
@@ -582,6 +589,9 @@ impl Preview {
         }
         #[cfg(target_os = "linux")]
         {
+            if self.cpu.is_some() {
+                return self.retry_cpu(cx);
+            }
             let Some(native) = self.native.as_mut() else {
                 return false;
             };
@@ -592,15 +602,10 @@ impl Preview {
             cx.notify();
             true
         }
+        // No window to wait for: the path is rebuilt now.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let Some(native) = self.native.as_mut() else {
-                return false;
-            };
-            native.element.rearm();
-            // No window to wait for: the path is rebuilt now.
-            self.reset_windows(cx);
-            true
+            self.retry_cpu(cx)
         }
     }
 
@@ -674,11 +679,72 @@ impl Preview {
     /// start, the Windows scene follower handles both.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn element_started(&self) -> bool {
-        self.native.is_some()
+        self.native_ready()
     }
 
     fn native_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.cpu.is_some() {
+            return true;
+        }
         self.native.is_some()
+    }
+
+    /// Linux's Preview runs on the CPU route (P143): the window system took
+    /// no child, so GPUI draws the video, and the Studio says so. False
+    /// everywhere else: Windows' CPU route is its normal one.
+    pub fn runs_on_cpu(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.cpu.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Route (d)'s half (`windows.rs`): Windows' only one, Linux's without
+    /// a child (P143).
+    #[cfg(not(target_os = "macos"))]
+    fn cpu_native(&self) -> Option<&windows::Native> {
+        #[cfg(target_os = "linux")]
+        {
+            self.cpu.as_ref()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.native.as_ref()
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn cpu_slot(&mut self) -> &mut Option<windows::Native> {
+        #[cfg(target_os = "linux")]
+        {
+            &mut self.cpu
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            &mut self.native
+        }
+    }
+
+    /// The running element, on whichever route.
+    fn element(&self) -> Option<&videorc_preview::element::PreviewElement> {
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = self.cpu.as_ref() {
+            return Some(&cpu.element);
+        }
+        self.native.as_ref().map(|native| &native.element)
+    }
+
+    fn element_mut(&mut self) -> Option<&mut videorc_preview::element::PreviewElement> {
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = self.cpu.as_mut() {
+            return Some(&mut cpu.element);
+        }
+        self.native.as_mut().map(|native| &mut native.element)
     }
 
     /// The smoke driver's view of the preview (`inspect-native-preview-runtime`,
@@ -697,13 +763,10 @@ impl Preview {
         #[cfg(target_os = "macos")]
         let floating_open = self.floating.is_some();
         #[cfg(not(target_os = "macos"))]
-        let floating_open = self
-            .native
-            .as_ref()
-            .is_some_and(|native| native.floating.is_some());
+        let floating_open = self.floating_window().is_some();
         // Electron's `nativeOwnsPlacement`: the native surface is placed by
         // the app itself, in the layout pass, never from a renderer's report.
-        let native_owns_placement = self.native.is_some();
+        let native_owns_placement = self.native_ready();
         serde_json::json!({
             "mode": self.mode.as_str(),
             "nativeOwnsPlacement": native_owns_placement,
@@ -736,8 +799,8 @@ impl Preview {
     pub fn smoke_canvas(&self) -> Option<(u32, u32)> {
         // The frames' own size when one has drawn; the Studio's video
         // settings before that.
-        if let Some(native) = self.native.as_ref() {
-            let telemetry = native.element.telemetry();
+        if let Some(element) = self.element() {
+            let telemetry = element.telemetry();
             if telemetry.frame_width > 0 && telemetry.frame_height > 0 {
                 return Some((telemetry.frame_width, telemetry.frame_height));
             }
@@ -756,9 +819,8 @@ impl Preview {
         &self,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<serde_json::Value>, String>>, String>
     {
-        self.native
-            .as_ref()
-            .map(|native| native.element.drain_host_commands())
+        self.element()
+            .map(|element| element.drain_host_commands())
             .ok_or_else(|| "The GPUI native preview is not running.".to_string())
     }
 
@@ -767,13 +829,12 @@ impl Preview {
     /// log reads refreshes only every 750 ms). `presentedFrameId` advances
     /// with every frame the layer shows.
     pub fn smoke_surface_status(&self) -> serde_json::Value {
-        if let Some(native) = self.native.as_ref() {
-            let telemetry = native.element.telemetry();
-            let status = native.element.status();
+        if let Some(element) = self.element() {
+            let telemetry = element.telemetry();
+            let status = element.status();
             // The surface bounds last sent the backend: where it is on the
             // screen (top-left points), its scale, and whether it shows.
-            let sent = native
-                .element
+            let sent = element
                 .last_bounds()
                 .and_then(|bounds| serde_json::to_value(bounds).ok());
             let on_screen = |key: &str| sent.as_ref().and_then(|sent| sent.get(key)).cloned();
@@ -789,11 +850,9 @@ impl Preview {
             // the presenter's own before the reader names it.
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let backing = serde_json::json!(
-                telemetry.cpu_backing.unwrap_or_else(|| native
-                    .element
-                    .image_presenter()
-                    .backing()
-                    .protocol())
+                telemetry
+                    .cpu_backing
+                    .unwrap_or_else(|| element.image_presenter().backing().protocol())
             );
             return serde_json::json!({
                 "transport": transport,
@@ -835,14 +894,14 @@ impl Preview {
                 "refused": telemetry.refused,
                 "dropped": telemetry.dropped,
                 // The surface bounds the element last sent the backend.
-                "lastBounds": native.element.last_bounds()
+                "lastBounds": element.last_bounds()
                     .and_then(|bounds| serde_json::to_value(bounds).ok()),
                 "message": status.reason.or(telemetry.surface_message),
                 // The window probe's geometry oracle: the rect the app set on
                 // the layer, the one Core Animation displays, and the slot it
                 // was laid out in (window points).
-                "layerFrame": native.element.frame().map(rect_json),
-                "displayedFrame": native.element.displayed_frame().map(rect_json),
+                "layerFrame": element.frame().map(rect_json),
+                "displayedFrame": element.displayed_frame().map(rect_json),
                 "slot": self.smoke_slot().map(|slot| {
                     serde_json::json!({
                         "x": f32::from(slot.origin.x),
@@ -865,6 +924,10 @@ impl Preview {
     pub fn floating_window(&self) -> Option<gpui::AnyWindowHandle> {
         #[cfg(target_os = "macos")]
         return self.floating.map(Into::into);
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = self.cpu.as_ref() {
+            return cpu.floating.map(Into::into);
+        }
         #[cfg(not(target_os = "macos"))]
         return self
             .native
@@ -904,6 +967,11 @@ impl Preview {
             .as_mut()
             .and_then(|native| native.floating.take())
         {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        // P143: the CPU route's own window.
+        #[cfg(target_os = "linux")]
+        if let Some(handle) = self.cpu.as_mut().and_then(|cpu| cpu.floating.take()) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         #[cfg(target_os = "linux")]
@@ -979,7 +1047,7 @@ impl Preview {
     /// Bring to front off macOS: the Preview window comes up.
     #[cfg(not(target_os = "macos"))]
     pub fn bring_to_front(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.native.as_ref().and_then(|native| native.floating) {
+        if let Some(handle) = self.floating_window() {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
     }
@@ -1093,7 +1161,7 @@ impl Preview {
         #[cfg(target_os = "macos")]
         let handle = self.floating;
         #[cfg(not(target_os = "macos"))]
-        let handle = self.native.as_ref().and_then(|native| native.floating);
+        let handle = self.floating_window();
         if let Some(handle) = handle {
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::platform::current().set_keep_on_top(window, on) {
@@ -1119,8 +1187,8 @@ impl Preview {
     /// watchdog stands down (Electron's first-frame contract skips judging
     /// under `previewHold`), so the held picture is never "healed".
     pub(super) fn set_check_hold(&mut self, held: bool) {
-        if let Some(native) = self.native.as_mut() {
-            native.element.set_held_by_check(held);
+        if let Some(element) = self.element_mut() {
+            element.set_held_by_check(held);
         }
     }
 
@@ -1217,10 +1285,11 @@ impl Preview {
                 .size_full(),
             );
         }
-        // Windows: the slot's canvas places the element where the image is
-        // painted (no window handle, no reset to wait for).
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        if preview.mode == WindowMode::Docked && preview.native.is_some() {
+        // Windows, and Linux's CPU route (P143): the slot's canvas places the
+        // element where the image is painted (no window handle, no reset to
+        // wait for).
+        #[cfg(not(target_os = "macos"))]
+        if preview.mode == WindowMode::Docked && preview.cpu_native().is_some() {
             let weak = entity.downgrade();
             slot = slot.child(
                 canvas(
@@ -1241,13 +1310,13 @@ impl Preview {
         if let Some(words) = preview.docked_words() {
             slot = slot.child(words_card(words));
         }
-        // Windows: the image over the words, so they show only while no
-        // frame does (as Linux's child above them). GPUI draws dialogs over
-        // it and its scroll view clips it.
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        // Windows, and Linux's CPU route: the image over the words, so they
+        // show only while no frame does (as Linux's child above them). GPUI
+        // draws dialogs over it and its scroll view clips it.
+        #[cfg(not(target_os = "macos"))]
         if preview.mode == WindowMode::Docked
             && !preview.closed
-            && let Some(native) = preview.native.as_ref()
+            && let Some(native) = preview.cpu_native()
         {
             slot = slot.child(native.image.clone());
         }

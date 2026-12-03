@@ -54,8 +54,9 @@ use videorc_app_core::studio::preview_startup::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use videorc_app_core::studio::screen_views::KEEP_ON_TOP_LABEL;
 use videorc_app_core::studio::screen_views::{
-    BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PreviewAction, PreviewMode,
-    PreviewStageView, PreviewWindowState, RETRY_PREVIEW_LABEL, SHOW_HERE_LABEL, preview_stage,
+    BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PREVIEW_RUNS_ON_CPU_DETAIL,
+    PREVIEW_RUNS_ON_CPU_TITLE, PreviewAction, PreviewMode, PreviewStageView, PreviewWindowState,
+    RETRY_PREVIEW_LABEL, SHOW_HERE_LABEL, preview_stage,
 };
 use videorc_kit::ShortcutKeys;
 use videorc_kit::icon::{IconName, icon};
@@ -961,6 +962,21 @@ impl StudioPage {
                     )
                     .child(div().min_w_0().truncate().child(label))
             });
+        // P143: Linux draws this Preview on the CPU (no child surface took
+        // it): Electron's Linux words at the row's start, the detail for
+        // screen readers (its "Open Preview" is the closed card's advice).
+        let on_cpu = (checking.is_none() && preview.runs_on_cpu()).then(|| {
+            div()
+                .id("preview-runs-on-cpu")
+                .role(Role::Status)
+                .aria_label(PREVIEW_RUNS_ON_CPU_TITLE)
+                .aria_description(PREVIEW_RUNS_ON_CPU_DETAIL)
+                .flex_1()
+                .min_w_0()
+                .type_scale(text::META)
+                .text_color(muted)
+                .child(div().min_w_0().truncate().child(PREVIEW_RUNS_ON_CPU_TITLE))
+        });
         // P146: the open Preview failed ("Preview failed" in the slot) and
         // its native path can be re-armed: Retry preview, outlined as the
         // card's (`preview-stage.tsx:660-663`).
@@ -996,7 +1012,8 @@ impl StudioPage {
             .justify_end()
             .items_center()
             .gap(px(8.))
-            .children(checking);
+            .children(checking)
+            .children(on_cpu);
         let row = if floating {
             // `preview-stage.tsx`'s floating card: Show here, Bring to front
             // (P130), Close Preview (P131), the fix; then "Keep on top of
