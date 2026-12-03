@@ -140,6 +140,14 @@ const CLEAR_X = [
   DISABLE_X_TARGET
 ]
 
+// Stream details → Details for each destination (P738): X's row starts closed and
+// builds its category picker only once open. Its name carries the summary, so by id.
+const OPEN_X_DETAILS = {
+  cmd: ['ui-click', { id: 'stream-details-x', role: 'button' }],
+  wait: 400
+}
+const CLOSE_X_DETAILS = { ...OPEN_X_DETAILS, optional: true }
+
 export const SCENARIOS = [
   // Group A: Studio Room sounds & room audio routing (P347, P348, P350-P356)
   {
@@ -488,8 +496,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
@@ -511,8 +522,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
@@ -533,8 +547,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
