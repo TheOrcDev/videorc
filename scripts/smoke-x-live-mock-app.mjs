@@ -319,6 +319,11 @@ try {
           `const trigger=[...document.querySelectorAll('[data-slot="accordion-trigger"]')].find(item=>/^X\\b/.test(item.textContent.trim())); trigger.scrollIntoView({block:'center'}); trigger.click(); return true`
         ))
   }
+  if (gpui) {
+    // The open row's category sits at the window's bottom edge: bring it up so
+    // its list opens on screen.
+    await native.ui().scroll(null, { dy: 360 })
+  }
   await waitFor(
     () =>
       gpui
