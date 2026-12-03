@@ -75,13 +75,12 @@ actions!(
 );
 
 /// P061: shell chords do nothing while a dialog, popover, select or menu is open.
-/// An open popover is `PopoverContent`: gpui-base keys every popover trigger
-/// `Popover` whether open or not, and a negated name fails anywhere in the
-/// context stack, so `!Popover` also silenced the page chords while a closed
-/// trigger ("Sign in", a ⋯ menu) held the focus. A closed select still does
-/// (gpui-base keys it `Select` open or not); its list needs its own context
-/// in the synced kit Select (videorc-ui) first.
-pub const SHELL_GATE: &str = "!Dialog && !PopoverContent && !Select && !Menu";
+/// An open popover is `PopoverContent` and an open select's list
+/// `SelectContent` (the kit's): gpui-base keys every popover trigger `Popover`
+/// and every select `Select` whether open or not, and a negated name fails
+/// anywhere in the context stack, so gating on those silenced the page chords
+/// while a closed trigger or select held the focus.
+pub const SHELL_GATE: &str = "!Dialog && !PopoverContent && !SelectContent && !Menu";
 
 /// The app's name in its menus.
 pub const APP_NAME: &str = "Videorc";
@@ -588,15 +587,16 @@ mod tests {
     }
 
     #[test]
-    fn page_chords_fire_from_a_closed_popover_trigger_but_not_an_open_popover() {
+    fn page_chords_fire_from_a_closed_trigger_or_select_but_not_an_open_one() {
         // The window root (`tab_root`), then a focused plain control.
         assert!(page_chord_fires(&["TabRoot", "Button"]));
         // A closed trigger ("Sign in", a ⋯ menu): gpui-base keys it
         // `Popover` whether or not it is open. Its chords must still fire.
         assert!(page_chord_fires(&["TabRoot", "Popover"]));
-        // The open popover's content (and a field inside it), a dialog, a
-        // select or a menu holds them. A closed select holds them too until
-        // the synced kit Select gives its open list a context of its own.
+        // A closed select: gpui-base keys it `Select` open or not.
+        assert!(page_chord_fires(&["TabRoot", "Select"]));
+        // An open popover, an open select's list (or the field in either), a
+        // dialog or a menu holds them.
         assert!(!page_chord_fires(&["TabRoot", "Popover", "PopoverContent"]));
         assert!(!page_chord_fires(&[
             "TabRoot",
@@ -604,7 +604,13 @@ mod tests {
             "PopoverContent",
             "Input"
         ]));
-        assert!(!page_chord_fires(&["TabRoot", "Select"]));
+        assert!(!page_chord_fires(&["TabRoot", "Select", "SelectContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Select",
+            "SelectContent",
+            "Input"
+        ]));
         assert!(!page_chord_fires(&["TabRoot", "Dialog"]));
         assert!(!page_chord_fires(&["TabRoot", "Menu"]));
     }

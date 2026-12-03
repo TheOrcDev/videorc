@@ -2138,7 +2138,7 @@ impl Render for OutputPanel {
                             t.muted_foreground
                         }))
                         .children(mark)
-                        .child(line.text.clone()),
+                        .child(static_text_with_id("text", line.text.clone())),
                 );
             }
             if let Some(command) = model.camera.command.clone() {
@@ -2162,7 +2162,7 @@ impl Render for OutputPanel {
                                 .font_family(theme::FONT_MONO)
                                 .type_scale(text::META)
                                 .text_color(hsla(t.foreground))
-                                .child(command),
+                                .child(static_text_with_id("text", command)),
                         )
                         .child({
                             let copy_label = if self.command_copied {

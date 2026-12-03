@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{FontWeight, SharedString, div, prelude::*, px};
+use gpui::{FontWeight, Role, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
     noise::{NoiseCleanupAction, latest_job_for_session},
@@ -349,6 +349,15 @@ impl LibraryScreen {
 impl Render for LibraryScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
+        let root = div()
+            .id("library-page")
+            .role(Role::Group)
+            .aria_label("Library")
+            .size_full()
+            .flex()
+            .flex_col()
+            .type_scale(text::LABEL)
+            .text_color(hsla(t.foreground));
         // The title is the shell's toolbar band (#2206), not the page's.
         if self.cloud_shown {
             let cloud = self.cloud_body(t, cx);
@@ -361,14 +370,7 @@ impl Render for LibraryScreen {
                     .p(px(size::GUTTER))
                     .child(cloud),
             );
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .type_scale(text::LABEL)
-                .text_color(hsla(t.foreground))
-                .child(tabs)
-                .child(self.markers_dialog_view(cx));
+            return root.child(tabs).child(self.markers_dialog_view(cx));
         }
         let view = self.view();
         self.posters(&view.rows, cx);
@@ -651,7 +653,12 @@ impl Render for LibraryScreen {
                 ));
             let focused = self.focus.is_focused(window);
             let last = view.rows.len() - 1;
-            let mut rows = div().flex().flex_col();
+            let mut rows = div()
+                .id("library-recording-list")
+                .role(Role::List)
+                .aria_label("Recordings")
+                .flex()
+                .flex_col();
             for (index, row) in view.rows.iter().enumerate() {
                 rows = rows.child(self.row(
                     row,
@@ -697,14 +704,9 @@ impl Render for LibraryScreen {
             );
         }
 
-        let mut root = div()
-            .size_full()
-            .flex()
-            .flex_col()
+        let mut root = root
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
-            .type_scale(text::LABEL)
-            .text_color(ink)
             .child(self.tabs(cx).child(panel));
         if let Some(rename) = view.rename {
             root = root.child(
@@ -967,6 +969,10 @@ impl LibraryScreen {
         let ring = row.active && focused && self.keyboard_focus;
         let line = div()
             .id(SharedString::from(format!("session-{id}")))
+            .role(Role::ListItem)
+            .aria_label(row.title.clone())
+            .aria_selected(row.selected)
+            .when(row.active && focused, |line| line.aria_active_descendant())
             .w_full()
             .py(px(8.))
             .when(!last, |line| line.border_b_1().border_color(hsla(t.border)))

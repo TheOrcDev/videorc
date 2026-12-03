@@ -114,6 +114,8 @@ A second read, of G05ul's sweep-ready Linux lines, found six more macOS ticks fr
 it), P365 (the host circle is drawn, but there is no portrait blurred fill) and P1483 (first run has no "Authorize X
 Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) were read too, and all 12 are built. A third read, of the rows #2408, #2414 and #2416 ticked, unticked P1484 (first run's sign-in pending state can't show: its "Sign in…" has no click handler); their other rows are built or proven on Linux line by line.
 
+**P944 is re-ticked on macOS (slice M, #2838).** The Stream Manager toasts Sidekick's question (Sidekick pane out of view, one a minute), promise reminder and dead-air nudge as plain keyed toasts on each `cohost.state`, only with a live session. Proven on the merged code's build: a fake state pushed through the pane's real `receive_state` shows all three toasts in the Stream Manager's accessibility tree, dark, light and Increase Contrast (`evidence/not-built-slices/M/proof/parity/`).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -306,7 +308,7 @@ until the runtime, visual and accessibility checks above can run.
 | P129 | "Show here" (floating) | Moves floating Preview into Studio (dock) | `renderer/components/preview-stage.tsx:589` | [x] | [ ] | [x] |
 | P130 | "Bring to front" | Raises the floating Preview window | `renderer/components/preview-stage.tsx:593` | [x] | [ ] | [x] |
 | P131 | "Close Preview" | Closes the floating Preview window | `renderer/components/preview-stage.tsx:596` | [x] | [ ] | [x] |
-| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [ ] | [ ] |
+| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [ ] | [x] |
 | P133 | Permission fix button ("Allow…"/"Reopen Videorc"/"Open System Settings…"/"Open Permissions") | Fixes missing camera/screen grant blocking preview *(wording per OS (apps/desktop/src/renderer/src/lib/system-access-view.ts))* | `renderer/components/preview-stage.tsx:599` | [x] | [ ] | [x] |
 | P134 | Docked surface slot | Native preview glued over slot, true canvas aspect *(macOS CAMetalLayer in-window; child window elsewhere (preview-stage.tsx:287))* | `renderer/components/preview-stage.tsx:362` | [x] | [ ] | [x] |
 | P135 | Docked startup card ("Step n of N", "Open Sources") | Shows startup step until first frame; opens Sources | `renderer/components/preview-startup-card.tsx:22` | [x] | [ ] | [x] |
@@ -317,7 +319,7 @@ until the runtime, visual and accessibility checks above can run.
 | P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [ ] | [x] |
 | P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [ ] |
 | P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* | `renderer/components/preview-stage.tsx:818` | [x] | [ ] | n/a |
-| P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [ ] |
+| P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
 | P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* | `renderer/components/preview-stage.tsx:253` | [x] | [ ] | n/a |
 | P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [ ] | [x] |
 | P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [ ] |
@@ -1271,26 +1273,26 @@ until the runtime, visual and accessibility checks above can run.
 | P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [ ] | [x] |
 | P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [x] |
 | P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [x] |
-| P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [ ] | [ ] | [ ] |
+| P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [ ] | [ ] |
 | P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
 | P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [ ] | [x] |
 | P824 | Excluded row "Left out" + "Add back" | Re-includes excluded destination | `renderer/components/go-live-dialog.tsx:875,879` | [x] | [ ] | [x] |
 | P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [ ] | [x] |
 | P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [ ] | [x] |
 | P827 | "Go live without captions" | Skips captions for this livestream *(Linux: n/a, readiness answers skipped before blocked there (captions-preflight.ts:162), so the button never shows)* | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | n/a |
-| P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [ ] | [ ] | [ ] |
+| P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [ ] | [ ] |
 | P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [x] |
 | P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [ ] | [x] |
-| P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [ ] | [ ] | [ ] |
-| P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [ ] | [ ] | [ ] |
-| P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice | `renderer/components/go-live-dialog.tsx:597` | [ ] | [ ] | [ ] |
-| P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [ ] | [ ] | [ ] |
+| P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [x] | [ ] | [ ] |
+| P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [ ] | [ ] |
+| P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice. GPUI: the two warnings are built (#2840); "Streaming at …" and "Recording will match the stream" are pending P833 port (slice L2: the start-side step-down and shared-encode fallback) | `renderer/components/go-live-dialog.tsx:597` | [ ] | [ ] | [ ] |
+| P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [x] | [ ] | [ ] |
 | P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [ ] | [x] |
 | P836 | "Cancel" | Closes dialog | `renderer/components/go-live-dialog.tsx:500` | [x] | [ ] | [x] |
 | P837 | Primary "Go live" / "Go live on N destinations" / "Go live on {ready}" + key chip | Starts livestream; pending label names phase | `renderer/components/go-live-dialog.tsx:510,534` | [x] | [ ] | [x] |
 | P838 | Disabled reason "Fix the items above, then go live." | Hover/focus reason when blocked | `renderer/components/go-live-dialog.tsx:533` | [x] | [ ] | [ ] |
 | P839 | ⌘↵ / Ctrl+↵ | Triggers primary anywhere in dialog | `renderer/components/go-live-dialog.tsx:243` | [x] | [ ] | [x] |
-| P840 | Privacy confirm "Go live unlisted?" ("Go live unlisted"/"Change privacy"/"Go back") | Confirms non-public YouTube | `renderer/components/go-live-dialog.tsx:561` | [ ] | [ ] | [ ] |
+| P840 | Privacy confirm "Go live unlisted?" ("Go live unlisted"/"Change privacy"/"Go back") | Confirms non-public YouTube | `renderer/components/go-live-dialog.tsx:561` | [x] | [ ] | [ ] |
 
 ### Upcoming view (scheduled-streams.tsx)
 
@@ -1454,7 +1456,7 @@ until the runtime, visual and accessibility checks above can run.
 | P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [ ] |
 | P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [ ] | [x] |
 | P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [ ] | [x] |
-| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [ ] | [ ] | [ ] |
+| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [ ] | [ ] |
 
 ### Stream Manager — stats bar (stats-bar.tsx)
 

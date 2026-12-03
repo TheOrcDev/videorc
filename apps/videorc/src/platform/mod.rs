@@ -157,6 +157,12 @@ pub trait Platform: Send + Sync {
     /// Keep on top: the window above other apps' windows, or back to normal.
     fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()>;
 
+    /// Why Keep on top can't work in this session (P132's switch says so
+    /// and stays off), or `None` where [`Self::set_keep_on_top`] works.
+    fn keep_on_top_unavailable(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The display sleep guard's start: keeps the display awake and answers
     /// the blocker the OS handed out (`desktop::sleep_guard`).
     fn keep_display_awake(&self, reason: &str) -> OsResult<u32>;

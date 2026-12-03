@@ -34,7 +34,7 @@ use videorc_app_core::protocol::DeviceKind;
 use videorc_app_core::scenes::thumb::{ThumbCorner, ThumbPart, ThumbSize, card_frame, thumb_areas};
 use videorc_app_core::scenes::v2::LAYOUT_PRESET_LABELS;
 use videorc_app_core::studio::audio_mixer::{
-    MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, format_db,
+    MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
@@ -1775,7 +1775,7 @@ fn permissions_body(
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(segmented_meter(screen.mic_view, false, t))
+                    .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
                     .child(meta_line(
                         "Say something. The bar moves when Videorc hears you.",
                         t,
@@ -2472,7 +2472,7 @@ fn sound_body(
                     .child(format_db(gain)),
             );
         microphone = microphone
-            .child(segmented_meter(screen.mic_view, false, t))
+            .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
             .child(gain_row)
             .child(
                 div()

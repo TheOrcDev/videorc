@@ -563,6 +563,12 @@ pub const OPEN_PREVIEW_LABEL: &str = "Open preview";
 pub const RETRY_PREVIEW_LABEL: &str = "Retry preview";
 pub const KEEP_ON_TOP_LABEL: &str = "Keep on top of other apps";
 pub const PREVIEW_SECTION_TITLE: &str = "Preview";
+/// `previewDisabledCopy`'s Linux words (`preview-stage.tsx`): the Studio's
+/// line while the Linux Preview runs on the CPU route, GPUI's image where
+/// the window system took no child (plan 260 P143).
+pub const PREVIEW_RUNS_ON_CPU_TITLE: &str = "Preview runs on the CPU";
+pub const PREVIEW_RUNS_ON_CPU_DETAIL: &str =
+    "Open Preview to watch your scene. Linux draws it on the CPU, so it can lag.";
 /// `PREVIEW_REPLACED_BY_SHOW_STAGE` (`preview-stage.tsx`): the Show stage's
 /// card while the talk-show room is open (P122 / P147).
 pub const PREVIEW_REPLACED_BY_SHOW_STAGE: &str =

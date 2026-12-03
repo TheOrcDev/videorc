@@ -241,7 +241,8 @@ pub fn connect_provider(
         let page = job.await.ok().flatten();
         cx.update(|cx| {
             if let Some(page) = &page {
-                cx.open_url(page);
+                // A smoke that armed URL interception records it instead.
+                crate::app::menus::open_url_or_capture(page, cx);
                 if !shows_browser_step {
                     shared
                         .studio

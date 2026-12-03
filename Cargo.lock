@@ -8290,6 +8290,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "getrandom 0.4.2",
+ "image",
  "jiff",
  "libc",
  "regex",

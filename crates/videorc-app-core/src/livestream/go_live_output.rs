@@ -1,0 +1,463 @@
+//! Plan 090's word on the stream before Go Live (P833): Electron's
+//! `lib/go-live-output.ts` (`softwareStreamAdvice`,
+//! `cpuCompositorStreamAdvice`, `streamPerformanceAdvice`,
+//! `streamQualityUntouched`, `goLiveStepDownDescription`) and the dialog's
+//! `GoLiveOutputAdvice` alert.
+//!
+//! The advice reads the output check this Go Live settled (its stream
+//! profile and encode backend, kept on `GoLiveState::output_check`) and the
+//! performance check's measurement. Only a stream this computer encodes or
+//! composes on the CPU is advised; a hardware encoder's profile is the
+//! streamer's call.
+//!
+//! GPUI's start sends the saved stream as is: it neither steps a stream
+//! down nor shares one encode with the recording (Electron's
+//! `settleGoLiveSessionOutput`). So [`go_live_alert`] never says "Streaming
+//! at …" or "Recording will match the stream", which would describe a start
+//! that doesn't happen here: where Electron would step down, it warns that
+//! the saved output may stutter and names what holds steady.
+
+use serde_json::{Value, json};
+use videorc_protocol::{
+    CompositorBackend, PerformanceCheckRungVerdict, PerformanceCheckState, VideoSettings,
+};
+
+use super::go_live_copy;
+use crate::studio::capture_config::VIDEO_PRESETS;
+use crate::studio::inspector::format_video_quality;
+use crate::studio::performance_check::{OutputVerdict, is_untrusted, output_verdict};
+
+/// `SOFTWARE_ENCODE_BACKENDS`.
+const SOFTWARE_ENCODE_BACKENDS: [&str; 3] = [
+    "software-open-h264",
+    "software-media-foundation",
+    "software-x264",
+];
+
+/// `GO_LIVE_CPU_COMPOSITOR_HEADROOM`: a stream size counts as held while
+/// live only when a rung of at least this much more work passed.
+pub const GO_LIVE_CPU_COMPOSITOR_HEADROOM: f64 = 1.5;
+/// `GO_LIVE_CPU_COMPOSITOR_DEFAULT`.
+const GO_LIVE_CPU_COMPOSITOR_DEFAULT: &str = "tutorial-720p30";
+/// A stream never goes out above the provider-safe rate.
+const PROVIDER_SAFE_KBPS: u32 = 6000;
+
+/// Why a stream would step down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepDownReason {
+    /// The CPU encoder can't keep up.
+    Encoder,
+    /// The compositor runs on the CPU and the check found no room for the
+    /// stream beside the recording; the quality was never picked.
+    GoLiveHeadroom,
+}
+
+/// `SoftwareStreamAdvice`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputAdvice {
+    StepDown {
+        reason: StepDownReason,
+        requested: VideoSettings,
+        video: VideoSettings,
+    },
+    /// A stream size the streamer picked that the CPU compositor has no
+    /// measured headroom for while live: warn, never move it.
+    GoLiveHeavy {
+        requested: VideoSettings,
+        video: VideoSettings,
+    },
+    /// Nothing held steady, not even the floor.
+    BelowFloor { floor: VideoSettings },
+}
+
+/// `outputLabel`: "1080p · 30 fps".
+pub fn output_label(video: &VideoSettings) -> String {
+    format_video_quality(video.width, video.height, video.fps)
+}
+
+fn pixels(video: &VideoSettings) -> u64 {
+    u64::from(video.width) * u64::from(video.height)
+}
+
+fn pixel_rate(video: &VideoSettings) -> f64 {
+    pixels(video) as f64 * f64::from(video.fps)
+}
+
+fn preset_name(video: &VideoSettings) -> String {
+    serde_json::to_value(&video.preset)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// `videoPresets[name]`.
+fn preset_video(name: &str) -> Option<VideoSettings> {
+    let (_, width, height, fps, kbps) = VIDEO_PRESETS.iter().find(|preset| preset.0 == name)?;
+    serde_json::from_value(json!({
+        "preset": name,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "bitrateKbps": kbps,
+    }))
+    .ok()
+}
+
+fn provider_safe(video: VideoSettings) -> VideoSettings {
+    VideoSettings {
+        bitrate_kbps: video.bitrate_kbps.min(PROVIDER_SAFE_KBPS),
+        ..video
+    }
+}
+
+/// `softwareStreamAdvice` (plan 090 D2/B3): a stream the CPU encodes, when
+/// the trusted, fresh measurement says it can't hold it. Portrait streams
+/// are left alone; the ladder is landscape.
+pub fn software_stream_advice(
+    stream_video: &VideoSettings,
+    encode_backend: Option<&str>,
+    state: Option<&PerformanceCheckState>,
+) -> Option<OutputAdvice> {
+    let state = state?;
+    let result = state.result.as_ref()?;
+    if state.stale
+        || is_untrusted(result)
+        || !encode_backend.is_some_and(|backend| SOFTWARE_ENCODE_BACKENDS.contains(&backend))
+        || stream_video.width < stream_video.height
+    {
+        return None;
+    }
+    if result.below_floor {
+        return Some(OutputAdvice::BelowFloor {
+            floor: result.recommended.clone(),
+        });
+    }
+    let name = preset_name(&result.recommended);
+    let recommended = preset_video(&name).filter(|_| name != "custom")?;
+    if output_verdict(stream_video, Some(result)) != OutputVerdict::TooHeavy
+        || pixels(stream_video) < pixels(&recommended)
+        || stream_video.fps < recommended.fps
+        || (pixels(stream_video) == pixels(&recommended) && stream_video.fps == recommended.fps)
+    {
+        return None;
+    }
+    Some(OutputAdvice::StepDown {
+        reason: StepDownReason::Encoder,
+        requested: stream_video.clone(),
+        video: provider_safe(recommended),
+    })
+}
+
+/// `streamQualityUntouched`: the shipped default and no destination with
+/// its own quality.
+pub fn stream_quality_untouched(streaming: &Value) -> bool {
+    streaming["defaultOutputPreset"] == "tutorial-1080p30"
+        && streaming["targets"].as_array().is_none_or(|targets| {
+            targets.iter().all(|target| {
+                target["enabled"] != Value::Bool(true) || target["outputPreset"].is_null()
+            })
+        })
+}
+
+/// `cpuCompositorStreamAdvice`: Go Live on a CPU compositor (Linux,
+/// Windows' CPU fallback) without measured headroom for the stream.
+pub fn cpu_compositor_stream_advice(
+    stream_video: &VideoSettings,
+    streaming: &Value,
+    state: Option<&PerformanceCheckState>,
+) -> Option<OutputAdvice> {
+    let state = state?;
+    let result = state.result.as_ref()?;
+    let cpu = |rung: &videorc_protocol::PerformanceCheckRung| {
+        matches!(
+            rung.compositor_backend,
+            Some(CompositorBackend::Cpu | CompositorBackend::CpuFallback)
+        )
+    };
+    if state.stale
+        || is_untrusted(result)
+        || stream_video.width < stream_video.height
+        || !result.rungs.iter().any(cpu)
+        || result.rungs.iter().any(|rung| {
+            rung.verdict == PerformanceCheckRungVerdict::Passed
+                && pixel_rate(&rung.video)
+                    >= GO_LIVE_CPU_COMPOSITOR_HEADROOM * pixel_rate(stream_video)
+        })
+    {
+        return None;
+    }
+    let fallback = preset_video(GO_LIVE_CPU_COMPOSITOR_DEFAULT)?;
+    let name = preset_name(&result.recommended);
+    let target = preset_video(&name)
+        .filter(|recommended| name != "custom" && pixel_rate(recommended) < pixel_rate(&fallback))
+        .unwrap_or(fallback);
+    if pixel_rate(stream_video) <= pixel_rate(&target) {
+        return None;
+    }
+    let video = provider_safe(target);
+    Some(if stream_quality_untouched(streaming) {
+        OutputAdvice::StepDown {
+            reason: StepDownReason::GoLiveHeadroom,
+            requested: stream_video.clone(),
+            video,
+        }
+    } else {
+        OutputAdvice::GoLiveHeavy {
+            requested: stream_video.clone(),
+            video,
+        }
+    })
+}
+
+/// `streamPerformanceAdvice`.
+pub fn stream_performance_advice(
+    stream_video: &VideoSettings,
+    encode_backend: Option<&str>,
+    streaming: &Value,
+    state: Option<&PerformanceCheckState>,
+) -> Option<OutputAdvice> {
+    software_stream_advice(stream_video, encode_backend, state)
+        .or_else(|| cpu_compositor_stream_advice(stream_video, streaming, state))
+}
+
+/// The dialog's advice for this Go Live (`streamPerformanceAdvice` once the
+/// output check is ready, never while both orientations stream): the
+/// check's stream profile and encode backend, the sent streaming settings
+/// and the measurement.
+pub fn go_live_advice(
+    output_check: Option<&Value>,
+    simulcast: bool,
+    sent_streaming: &Value,
+    state: Option<&PerformanceCheckState>,
+) -> Option<OutputAdvice> {
+    if simulcast {
+        return None;
+    }
+    let check = output_check?;
+    let stream_video: VideoSettings =
+        serde_json::from_value(check["streamProfile"].clone()).ok()?;
+    stream_performance_advice(
+        &stream_video,
+        check["effectiveEncodeBackend"].as_str(),
+        sent_streaming,
+        state,
+    )
+}
+
+/// One `GoLiveOutputAdvice` alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputAlert {
+    /// `warning` (it may stutter) or the default (advice).
+    pub warning: bool,
+    pub title: String,
+    pub description: String,
+}
+
+/// `GoLiveOutputAdvice` as GPUI's start honours it (see the module note):
+/// "This computer may not keep up" when nothing held; "{output} may stutter
+/// while live" when the stream goes out heavier than what held steady. A
+/// headroom step-down Electron would take is that same warning here (its
+/// words are exactly true of a start that keeps the stream); an encoder
+/// step-down gets the encoder's version of it.
+pub fn go_live_alert(advice: Option<&OutputAdvice>) -> Option<OutputAlert> {
+    match advice? {
+        OutputAdvice::BelowFloor { floor } => Some(OutputAlert {
+            warning: true,
+            title: go_live_copy::MAY_NOT_KEEP_UP.to_string(),
+            description: go_live_copy::below_floor_advice(&output_label(floor)),
+        }),
+        OutputAdvice::GoLiveHeavy { requested, video }
+        | OutputAdvice::StepDown {
+            reason: StepDownReason::GoLiveHeadroom,
+            requested,
+            video,
+        } => Some(OutputAlert {
+            warning: true,
+            title: go_live_copy::may_stutter_live(&output_label(requested)),
+            description: go_live_copy::go_live_heavy_advice(&output_label(video)),
+        }),
+        OutputAdvice::StepDown {
+            reason: StepDownReason::Encoder,
+            requested,
+            video,
+        } => Some(OutputAlert {
+            warning: true,
+            title: go_live_copy::may_stutter_live(&output_label(requested)),
+            description: go_live_copy::encoder_heavy_advice(
+                &output_label(requested),
+                &output_label(video),
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videorc_protocol::{PerformanceCheckResult, PerformanceCheckRung};
+
+    fn video(preset: &str) -> VideoSettings {
+        preset_video(preset).unwrap()
+    }
+
+    fn rung(preset: &str, verdict: PerformanceCheckRungVerdict, cpu: bool) -> PerformanceCheckRung {
+        serde_json::from_value(json!({
+            "video": video(preset),
+            "verdict": verdict,
+            "compositorBackend": if cpu { "cpu" } else { "metal" },
+            "reasons": [],
+        }))
+        .unwrap()
+    }
+
+    fn state(
+        recommended: &str,
+        below_floor: bool,
+        rungs: Vec<PerformanceCheckRung>,
+    ) -> PerformanceCheckState {
+        let result: PerformanceCheckResult = serde_json::from_value(json!({
+            "capabilityKey": "performance-check-v2:test",
+            "checkedAt": "2026-12-03T00:00:00Z",
+            "appVersion": "0.0.0",
+            "durationMs": 1,
+            "recommended": video(recommended),
+            "belowFloor": below_floor,
+            "rungs": rungs,
+        }))
+        .unwrap();
+        serde_json::from_value(json!({ "running": false, "stale": false, "result": result }))
+            .unwrap()
+    }
+
+    /// P833: a CPU encoder that can't hold the stream; nothing held at all.
+    #[test]
+    fn a_software_encoder_that_cant_keep_up_warns() {
+        use PerformanceCheckRungVerdict::{Failed, Passed};
+        let measured = state(
+            "tutorial-720p30",
+            false,
+            vec![
+                rung("tutorial-1080p30", Failed, false),
+                rung("tutorial-720p30", Passed, false),
+            ],
+        );
+        let stream = video("stream-safe-1080p30");
+        let advice = software_stream_advice(&stream, Some("software-x264"), Some(&measured));
+        assert!(matches!(
+            advice,
+            Some(OutputAdvice::StepDown {
+                reason: StepDownReason::Encoder,
+                ..
+            })
+        ));
+        assert_eq!(
+            go_live_alert(advice.as_ref()),
+            Some(OutputAlert {
+                warning: true,
+                title: "1080p · 30 fps may stutter while live".into(),
+                description: "This computer can't encode 1080p · 30 fps in real time, and its performance check found no room for it. Viewers may see a stuttering picture. 720p · 30 fps holds steady.".into(),
+            })
+        );
+        // A hardware encoder's stream is the streamer's call.
+        assert_eq!(
+            software_stream_advice(&stream, Some("video-toolbox"), Some(&measured)),
+            None
+        );
+
+        let floor = state(
+            "tutorial-540p30",
+            true,
+            vec![rung("tutorial-540p30", Failed, false)],
+        );
+        let advice = software_stream_advice(&stream, Some("software-open-h264"), Some(&floor));
+        let alert = go_live_alert(advice.as_ref()).unwrap();
+        assert_eq!(alert.title, "This computer may not keep up");
+        assert_eq!(
+            alert.description,
+            "Nothing held steady in its performance check, not even 540p · 30 fps. Viewers will likely see a stuttering picture. Close other apps, or check again in Output."
+        );
+    }
+
+    /// P833: a CPU compositor without headroom: a picked quality is warned
+    /// about, and the untouched default gets the same warning in GPUI (its
+    /// start keeps the stream; Electron's would step down).
+    #[test]
+    fn a_cpu_compositor_without_headroom_warns_it_may_stutter() {
+        use PerformanceCheckRungVerdict::Passed;
+        let measured = state(
+            "tutorial-1080p30",
+            false,
+            vec![rung("tutorial-1080p30", Passed, true)],
+        );
+        let stream = video("stream-safe-1080p30");
+        let picked = json!({ "defaultOutputPreset": "stream-safe-1080p30", "targets": [] });
+        let advice = cpu_compositor_stream_advice(&stream, &picked, Some(&measured));
+        assert!(matches!(advice, Some(OutputAdvice::GoLiveHeavy { .. })));
+        let alert = go_live_alert(advice.as_ref()).unwrap();
+        assert_eq!(alert.title, "1080p · 30 fps may stutter while live");
+        assert_eq!(
+            alert.description,
+            "Going live takes about twice the work of a recording on this computer, and its performance check found no room for that. Viewers may see a stuttering picture. 720p · 30 fps holds steady."
+        );
+
+        let untouched = json!({
+            "defaultOutputPreset": "tutorial-1080p30",
+            "targets": [{ "enabled": true, "outputPreset": null }],
+        });
+        assert!(stream_quality_untouched(&untouched));
+        let advice = cpu_compositor_stream_advice(&stream, &untouched, Some(&measured));
+        assert!(matches!(
+            advice,
+            Some(OutputAdvice::StepDown {
+                reason: StepDownReason::GoLiveHeadroom,
+                ..
+            })
+        ));
+        assert_eq!(go_live_alert(advice.as_ref()), Some(alert));
+
+        // A GPU compositor, or a rung with the headroom, says nothing.
+        let gpu = state(
+            "tutorial-1080p30",
+            false,
+            vec![rung("tutorial-1080p30", Passed, false)],
+        );
+        assert_eq!(
+            cpu_compositor_stream_advice(&stream, &picked, Some(&gpu)),
+            None
+        );
+        let roomy = state(
+            "tutorial-1440p30",
+            false,
+            vec![rung("tutorial-1440p30", Passed, true)],
+        );
+        assert_eq!(
+            cpu_compositor_stream_advice(&stream, &picked, Some(&roomy)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_dialog_reads_the_kept_output_check_and_stays_quiet_otherwise() {
+        use PerformanceCheckRungVerdict::Passed;
+        let measured = state(
+            "tutorial-1080p30",
+            false,
+            vec![rung("tutorial-1080p30", Passed, true)],
+        );
+        let picked = json!({ "defaultOutputPreset": "stream-safe-1080p30", "targets": [] });
+        let check = json!({
+            "streamProfile": video("stream-safe-1080p30"),
+            "effectiveEncodeBackend": "software-x264",
+            "outputRoles": ["shared"],
+        });
+        assert!(go_live_advice(Some(&check), false, &picked, Some(&measured)).is_some());
+        // Both orientations, no check yet, or no measurement: nothing.
+        assert_eq!(
+            go_live_advice(Some(&check), true, &picked, Some(&measured)),
+            None
+        );
+        assert_eq!(go_live_advice(None, false, &picked, Some(&measured)), None);
+        assert_eq!(go_live_advice(Some(&check), false, &picked, None), None);
+        assert_eq!(go_live_alert(None), None);
+    }
+}

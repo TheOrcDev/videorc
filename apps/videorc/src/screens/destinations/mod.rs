@@ -53,6 +53,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::DialogHandle;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::page_tabs::PageTabs;
 use videorc_kit::panel_section::PanelSection;
@@ -991,11 +992,14 @@ impl DestinationsPanel {
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(if pending.has_url {
-                    page_copy::WAITING_FOR_BROWSER.to_string()
-                } else {
-                    pending.other_browser.clone()
-                }),
+                .child(static_text_with_id(
+                    format!("dest-sign-in-pending-{dest_id}"),
+                    if pending.has_url {
+                        page_copy::WAITING_FOR_BROWSER.to_string()
+                    } else {
+                        pending.other_browser.clone()
+                    },
+                )),
         );
         let mut actions = div().flex().items_center().gap(px(8.));
         if pending.has_url {
@@ -1358,7 +1362,10 @@ impl DestinationsPanel {
                                 div()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(line.clone()),
+                                    .child(static_text_with_id(
+                                        format!("dest-shared-line-{}", dest.id),
+                                        line.clone(),
+                                    )),
                             );
                         }
                         if let Some((message, action)) = &account.permissions {

@@ -130,6 +130,7 @@ fn opt_in(enabled: bool, state: Option<&str>, reason: Option<&str>) -> RoomProgr
         state: state.map(str::to_string),
         reason: reason.map(str::to_string),
         observed: BTreeMap::new(),
+        guests: None,
     }
 }
 
@@ -224,4 +225,60 @@ fn system_audio_starts_off_on_a_new_controller_and_on_a_lost_show() {
     );
     assert_eq!(system_controller_step(3, None, Some("hand-off")), (true, 3));
     assert_eq!(system_controller_step(3, None, None), (false, 3));
+}
+
+#[test]
+fn on_the_program_shows_only_on_a_managed_show() {
+    assert_eq!(room_program_opt_ins(false, true, false, None, None), None);
+    let view = room_program_opt_ins(true, true, false, None, None).expect("managed");
+    assert!(!view.avatar.checked && !view.graphics.checked);
+    assert_eq!(view.avatar.description, "Not on the stream.");
+    assert_eq!(
+        view.graphics.description,
+        "Banners, timers and the chat box. Not on the stream."
+    );
+    // Off needs no dot, and guests can't be shown an avatar that is off.
+    assert_eq!(view.avatar.tone, None);
+    assert_eq!(view.avatar_guests, None);
+    assert!(!view.disabled);
+    assert_eq!(view.disabled_reason, None);
+}
+
+#[test]
+fn on_the_program_waits_for_the_room_and_says_so_only_when_that_is_why() {
+    let shut = room_program_opt_ins(true, false, false, None, None).expect("managed");
+    assert!(shut.disabled);
+    assert_eq!(shut.disabled_reason, Some("Open the room first."));
+    // Offline or locked: disabled, and the page's own alert says why.
+    let locked = room_program_opt_ins(true, false, true, None, None).expect("managed");
+    assert!(locked.disabled);
+    assert_eq!(locked.disabled_reason, None);
+}
+
+#[test]
+fn on_the_program_reads_the_rooms_report() {
+    let mut avatar = opt_in(true, Some("applied"), None);
+    avatar.guests = Some(GuestGraphics {
+        enabled: true,
+        capable: 2,
+        applied: 2,
+    });
+    let graphics = opt_in(true, Some("waiting"), None);
+    let view =
+        room_program_opt_ins(true, true, false, Some(&avatar), Some(&graphics)).expect("managed");
+    assert!(view.avatar.checked && view.graphics.checked);
+    assert_eq!(view.avatar.tone, Some(Tone::Good));
+    assert_eq!(view.graphics.tone, Some(Tone::Warn));
+    assert_eq!(
+        view.graphics.description,
+        "Banners, timers and the chat box. On. Waiting for the stream to confirm."
+    );
+    let guests = view.avatar_guests.expect("the avatar is on");
+    assert!(guests.checked);
+    assert_eq!(guests.description, "Guests see the avatar");
+    // A refusal is the dot's error and the row's sentence.
+    let refused = opt_in(true, Some("failed"), Some("The avatar is too large."));
+    let view = room_program_opt_ins(true, true, false, Some(&refused), None).expect("managed");
+    assert_eq!(view.avatar.tone, Some(Tone::Error));
+    assert_eq!(view.avatar.description, "The avatar is too large.");
 }

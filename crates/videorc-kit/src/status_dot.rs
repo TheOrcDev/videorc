@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::{
     badge::dot,
+    label::static_text_with_id,
     theme::{Appearance, hsla, motion, resolve},
     tokens::{Color, Theme},
 };
@@ -144,7 +145,7 @@ impl RenderOnce for StatusDot {
                     .rounded_full()
                     .bg(hsla(tone))
                     .with_animation(
-                        self.id,
+                        "pulse",
                         Animation::new(PING).repeat().with_max_fps(60.0),
                         |element, delta| {
                             let (size, opacity) = ping(delta);
@@ -160,6 +161,7 @@ impl RenderOnce for StatusDot {
         }
         mark = mark.child(dot(tone, glow));
         div()
+            .id(self.id)
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -167,10 +169,12 @@ impl RenderOnce for StatusDot {
             .line_height(px(16.0))
             .text_color(hsla(t.muted_foreground))
             .child(mark)
-            .children(
-                self.label
-                    .map(|label| div().min_w(px(0.0)).truncate().child(label)),
-            )
+            .children(self.label.map(|label| {
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(static_text_with_id("label", label))
+            }))
     }
 }
 

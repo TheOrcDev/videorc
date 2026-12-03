@@ -120,8 +120,8 @@ pub struct AudioInputs {
     /// A takeover is on air (`activeScreen !== null`); app-core holds no
     /// takeovers yet, so the app says.
     pub takeover_active: bool,
-    /// A room is open (`cloudStatus.room.phase === 'open'`); rooms don't
-    /// exist in app-core, so false.
+    /// A room is open (`cloudStatus.room.phase === 'open'`); the app reads
+    /// it from the cloud status (`screen_views::talk_show_room`).
     pub room_open: bool,
 }
 

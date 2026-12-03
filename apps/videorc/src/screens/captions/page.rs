@@ -24,6 +24,7 @@ use videorc_kit::{
     },
     field::{Field, FieldGroup},
     icon::{IconName, icon},
+    label::static_text_with_id,
     list_row::GroupedList,
     navigable_row::NavigableRow,
     page::{CAPTIONS_GRID, CONFIG_GRID_TWO_COLUMNS, ConfigColumn, ConfigGrid},
@@ -727,7 +728,7 @@ impl CaptionsPanel {
         );
 
         // The live strip: the last three lines, partials in the secondary
-        // tone; screen readers hear settled lines only.
+        // tone. Only settled lines go in the live announcement.
         if view.show_strip || !strip.is_empty() {
             let mut lines = div()
                 .id("captions-strip")
@@ -748,7 +749,7 @@ impl CaptionsPanel {
                         .text_size(px(14.))
                         .line_height(px(24.))
                         .text_color(muted)
-                        .child(c::LISTENING),
+                        .child(static_text_with_id("listening", c::LISTENING)),
                 );
             }
             for line in &strip {
@@ -762,13 +763,16 @@ impl CaptionsPanel {
                         } else {
                             t.foreground
                         }))
-                        .child(line.text.clone()),
+                        .child(static_text_with_id("text", line.text.clone())),
                 );
             }
             fields.push(lines.into_any_element());
         }
         if let Some(final_text) = announcement {
-            fields.push(live_region(final_text).into_any_element());
+            fields.push(
+                super::caption_announcement("captions-final-announcement", final_text)
+                    .into_any_element(),
+            );
         }
 
         let reader_label = if reader_open {
@@ -861,8 +865,7 @@ impl CaptionsPanel {
                     })),
             );
         if self.transcript_failed {
-            section = section
-                .child(Alert::new("host-transcript-failed").description(c::TRANSCRIPT_FAILED));
+            section = section.child(host_transcript_failure_alert());
         }
         // A plain list, newest first, at most 256 px tall
         // (`max-h-64 overflow-auto text-sm`).
@@ -893,6 +896,15 @@ impl CaptionsPanel {
         }
         Some(section.child(list).into_any_element())
     }
+}
+
+fn host_transcript_failure_alert() -> Alert {
+    Alert::new("host-transcript-failed")
+        .role(Role::Alert)
+        .description(static_text_with_id(
+            "host-transcript-failed-text",
+            c::TRANSCRIPT_FAILED,
+        ))
 }
 
 /// One Style chip's body (`StyleSwatch` and its words): the bar's shape on
@@ -1012,18 +1024,6 @@ fn status_tone(tone: Tone) -> StatusTone {
     }
 }
 
-/// The settled line for screen readers (`aria-live="polite"`), drawn
-/// nowhere.
-fn live_region(text: String) -> impl IntoElement {
-    div()
-        .id("captions-final-announcement")
-        .absolute()
-        .w(px(1.))
-        .h(px(1.))
-        .overflow_hidden()
-        .child(text)
-}
-
 impl Render for CaptionsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
@@ -1082,5 +1082,40 @@ impl Render for CaptionsPanel {
             .text_color(hsla(t.foreground))
             .child(measure)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    struct FailedHostTranscript;
+
+    impl Render for FailedHostTranscript {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            host_transcript_failure_alert()
+        }
+    }
+
+    #[gpui::test]
+    fn the_host_transcript_alert_exposes_its_description(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| FailedHostTranscript);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let alert = UiSelector {
+            id: Some("host-transcript-failed".into()),
+            ..Default::default()
+        }
+        .find(&tree)
+        .unwrap();
+        assert_eq!(alert.role, "alert");
+        assert!(alert.label.is_empty());
+        let words = UiSelector::label(c::TRANSCRIPT_FAILED).find(alert).unwrap();
+        assert_eq!(words.role, "label");
     }
 }

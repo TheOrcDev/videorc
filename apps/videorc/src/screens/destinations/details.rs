@@ -1,6 +1,6 @@
 //! Stream details basics on Setup (`MetadataEditor` title/description/privacy/save).
 
-use gpui::{AnyElement, Context, Entity, Focusable, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, Role, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details;
@@ -126,6 +126,9 @@ impl DestinationsPanel {
                 .title(page_copy::STREAM_DETAILS)
                 .child(
                     div()
+                        .id("stream-details-loading")
+                        .role(Role::Status)
+                        .aria_label(page_copy::LOADING_DETAILS)
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
                         .child(page_copy::LOADING_DETAILS),

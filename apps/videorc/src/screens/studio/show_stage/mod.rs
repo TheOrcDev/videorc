@@ -9,6 +9,7 @@ mod camera_off;
 mod cards;
 mod moderation;
 mod privacy;
+mod program;
 mod room_person;
 
 use std::rc::Rc;
@@ -54,6 +55,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::KebabMenuItem;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::section_label::SectionLabel;
@@ -69,6 +71,8 @@ use crate::app::bridge::Mirror;
 use camera_off::{CAMERA_OFF_LABEL, camera_off_avatar};
 use cards::{StageCard, card_columns, reasons_line, screen_thumb, stage_layout_thumb};
 use moderation::GuestModeration;
+/// The person thumb and row height, for the Guests page's rows (P917).
+pub(crate) use room_person::{PERSON_ROW_PX, person_thumb};
 use room_person::{PersonRowParts, count_label, person_row, request_row};
 use videorc_protocol::ScreenPrivacy;
 
@@ -249,6 +253,10 @@ pub struct ShowStage {
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
     privacy: ScreenPrivacy,
     privacy_revision: u64,
+    /// A takeover is on air (`screens.active`): the managed Program's
+    /// "Muted for takeover" badge.
+    takeover_on_air: bool,
+    takeover_revision: u64,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -297,6 +305,8 @@ impl ShowStage {
         let mut stage = Self {
             privacy: ScreenPrivacy::default(),
             privacy_revision: 0,
+            takeover_on_air: false,
+            takeover_revision: 0,
             moderation,
             studio,
             runtime,
@@ -311,6 +321,7 @@ impl ShowStage {
             close_confirm: DialogHandle::new(false),
         };
         stage.watch_privacy(cx);
+        stage.watch_takeover(cx);
         stage
     }
 
@@ -677,6 +688,7 @@ impl ShowStage {
                     .type_scale(text::META)
                     .text_color(fg)
                     .role(Role::Status)
+                    .aria_label(words)
                     .child(Spinner::new("show-stage-joining"))
                     .child(words),
             );
@@ -777,7 +789,13 @@ impl ShowStage {
                     .justify_center()
                     .type_scale(text::META)
                     .text_color(muted_fg)
-                    .child(waiting),
+                    .child(static_text_with_id(
+                        SharedString::from(format!(
+                            "tile-waiting-{}-{:?}",
+                            tile.identity, tile.kind
+                        )),
+                        waiting,
+                    )),
             );
         }
         if away && tile.kind == StageTileKind::Person {
@@ -792,7 +810,10 @@ impl ShowStage {
                     .type_scale(text::META)
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(fg)
-                    .child(BACK_IN_A_MOMENT),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("tile-away-{}", tile.identity)),
+                        BACK_IN_A_MOMENT,
+                    )),
             );
         }
 
@@ -1484,6 +1505,7 @@ impl ShowStage {
             .gap(px(6.))
             .px(px(4.))
             .child(SectionLabel::new(title))
+            .children(self.program_muted_badge(view))
             .child(div().flex_1());
 
         if matches!(view, ProgramMonitorView::Return) && self.room_host.is_some() {
@@ -1539,6 +1561,7 @@ impl ShowStage {
                     .overflow_hidden()
                     .child(body),
             )
+            .children(self.program_footer(view, t, cx))
             .into_any_element()
     }
 
@@ -1560,7 +1583,7 @@ impl ShowStage {
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(NOTHING_TO_SHARE),
+                    .child(static_text_with_id("no-screens-to-share", NOTHING_TO_SHARE)),
             );
         } else {
             for (id, name) in picks {

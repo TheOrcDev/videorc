@@ -1,0 +1,278 @@
+//! The Program card's state around its picture (`show-stage.tsx`
+//! ProgramMonitor; P387, P392, P393): the takeover's "Muted for takeover"
+//! badge beside the title, and under the frame the lines that keep news in
+//! words (the avatar's and the graphics' refusals, the scene's line) and
+//! the room's opt-in chips, which take the host to Guests (their one home).
+//!
+//! A node show's return draws none of these: its picture is the encoded
+//! program, which already carries the takeover, the avatar and the graphics.
+
+use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
+use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
+use videorc_app_core::BackendEvent;
+use videorc_app_core::guests::program::{
+    OptInChip, ProgramMonitorView, StageMonitorState, room_program_chips, room_program_summary,
+};
+use videorc_app_core::studio::StudioBackend;
+use videorc_app_core::studio::room_presentation::{RoomPresentation, program_lines};
+use videorc_app_core::studio::takeover_microphone::{
+    TAKEOVER_MUTED_LABEL, TakeoverMicrophoneHold, takeover_muted_hint,
+};
+use videorc_app_core::studio::takeover_mute::ACTIVE_CHANGED_EVENT;
+use videorc_kit::badge::{Badge, BadgeVariant};
+use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::icon::IconName;
+use videorc_kit::theme::{TypeScale, hsla};
+use videorc_kit::tokens::{Theme, text};
+use videorc_kit::tooltip::tooltip;
+
+use super::ShowStage;
+
+/// `show-stage-program-muted`: the badge's ui-driver id.
+pub(super) const PROGRAM_MUTED_ID: &str = "show-stage-program-muted";
+/// `show-stage-program-opt-ins`: the chips' ui-driver id.
+pub(super) const PROGRAM_OPT_INS_ID: &str = "show-stage-program-opt-ins";
+
+/// The takeover covers the managed program and silences every voice (the
+/// program page's rule), so the badge shows while the stage is drawn and a
+/// takeover is on air. A node show's return already carries it.
+pub(super) fn takeover_mutes_program(view: ProgramMonitorView, takeover_on_air: bool) -> bool {
+    takeover_on_air && view == ProgramMonitorView::Stage(StageMonitorState::Shown)
+}
+
+/// The managed program's words and chips show whatever its state (Electron
+/// `view.source === 'stage'`); a node show's return shows none.
+pub(super) fn program_reports(view: ProgramMonitorView) -> bool {
+    matches!(view, ProgramMonitorView::Stage(_))
+}
+
+/// The chips' accessible name: the summary, then where the button goes
+/// (`${roomProgramSummary(avatar, graphics)}. Open Guests`).
+pub(super) fn opt_ins_label(presentation: &RoomPresentation) -> String {
+    format!(
+        "{}. Open Guests",
+        room_program_summary(presentation.avatar.as_ref(), presentation.graphics.as_ref())
+    )
+}
+
+impl ShowStage {
+    /// The takeover on air, read now and on every connection, heard on every
+    /// change (`screens.active`, `screens.active.changed`): the Studio's
+    /// `activeScreen`.
+    pub(super) fn watch_takeover(&mut self, cx: &mut Context<Self>) {
+        let mut events = self.studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => Some(event),
+                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Closed) => break,
+                };
+                let alive = this.update(cx, |stage, cx| match event {
+                    None
+                    | Some(BackendEvent::Ready(_))
+                    | Some(BackendEvent::EventsLagged(_))
+                    | Some(BackendEvent::ClientLagged { .. }) => stage.read_takeover(cx),
+                    Some(BackendEvent::Untyped { event, payload })
+                        if event == ACTIVE_CHANGED_EVENT =>
+                    {
+                        // A change heard wins over a read still on its way.
+                        stage.takeover_revision += 1;
+                        stage.set_takeover_on_air(on_air(&payload), cx);
+                    }
+                    Some(_) => {}
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.read_takeover(cx);
+    }
+
+    fn read_takeover(&mut self, cx: &mut Context<Self>) {
+        self.takeover_revision += 1;
+        let expected = self.takeover_revision;
+        let backend = self.studio.backend().clone();
+        let job = self
+            .runtime
+            .spawn(async move { backend.screens_active().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(active)) = job.await else {
+                return;
+            };
+            this.update(cx, |stage, cx| {
+                if stage.takeover_revision == expected {
+                    stage.set_takeover_on_air(active.is_some(), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_takeover_on_air(&mut self, on_air: bool, cx: &mut Context<Self>) {
+        if self.takeover_on_air != on_air {
+            self.takeover_on_air = on_air;
+            cx.notify();
+        }
+    }
+
+    /// `show-stage-program-muted` (P387): one word with the microphone rows,
+    /// the sentence on hover. A room is open, so the hold is the stream's.
+    pub(super) fn program_muted_badge(&self, view: ProgramMonitorView) -> Option<AnyElement> {
+        if !takeover_mutes_program(view, self.takeover_on_air) {
+            return None;
+        }
+        let hint = takeover_muted_hint(TakeoverMicrophoneHold::Stream);
+        Some(
+            div()
+                .id(PROGRAM_MUTED_ID)
+                .role(Role::Status)
+                .aria_label(SharedString::from(format!(
+                    "{TAKEOVER_MUTED_LABEL}. {hint}"
+                )))
+                .flex_shrink_0()
+                .child(Badge::new(TAKEOVER_MUTED_LABEL).variant(BadgeVariant::Outline))
+                .tooltip(tooltip(hint))
+                .into_any_element(),
+        )
+    }
+
+    /// Under the frame (P392, P393): the lines, then the chips.
+    pub(super) fn program_footer(
+        &self,
+        view: ProgramMonitorView,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if !program_reports(view) {
+            return Vec::new();
+        }
+        let presentation = self
+            .room_host
+            .as_ref()
+            .map(|host| host.read(cx).room_presentation().clone())
+            .unwrap_or_default();
+        let subtle = hsla(t.subtle);
+        let mut footer: Vec<AnyElement> = program_lines(&presentation)
+            .into_iter()
+            .map(|(kind, line)| {
+                // `text-label text-subtle`: news in words, read as status.
+                div()
+                    .id(kind.id())
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(line.clone()))
+                    .type_scale(text::LABEL)
+                    .text_color(subtle)
+                    .child(line)
+                    .into_any_element()
+            })
+            .collect();
+        footer.push(self.program_opt_ins(&presentation, cx));
+        footer
+    }
+
+    /// `show-stage-program-opt-ins`: the room's opt-ins as chips; their one
+    /// home is Guests → Room, so the button takes the host there.
+    fn program_opt_ins(
+        &self,
+        presentation: &RoomPresentation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let chips =
+            room_program_chips(presentation.avatar.as_ref(), presentation.graphics.as_ref());
+        let mut button = Button::new(PROGRAM_OPT_INS_ID)
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Ghost)
+            .dense(true)
+            .accessibility_label(opt_ins_label(presentation))
+            .icon_end(IconName::CaretRight)
+            .on_click(move |_, _, cx| entity.update(cx, |stage, cx| stage.open_guests(cx)));
+        for (chip, label, on) in chips {
+            let id = match chip {
+                OptInChip::Avatar => "show-stage-program-opt-in-avatar",
+                OptInChip::Graphics => "show-stage-program-opt-in-graphics",
+            };
+            button = button.child(
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .child(Badge::new(label).variant(if on {
+                        BadgeVariant::Success
+                    } else {
+                        BadgeVariant::Neutral
+                    })),
+            );
+        }
+        // `self-start gap-1`: the chips sit at the start, not stretched.
+        div().flex().gap(px(4.)).child(button).into_any_element()
+    }
+}
+
+/// The `screens.active.changed` payload: a takeover, or `null` when it ends.
+fn on_air(payload: &Value) -> bool {
+    !payload.is_null()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videorc_app_core::studio::room_presentation::presentation_topics;
+
+    const SHOWN: ProgramMonitorView = ProgramMonitorView::Stage(StageMonitorState::Shown);
+
+    #[test]
+    fn the_muted_badge_shows_only_over_a_drawn_managed_stage_with_a_takeover_on_air() {
+        assert!(takeover_mutes_program(SHOWN, true));
+        assert!(!takeover_mutes_program(SHOWN, false));
+        // Waiting or empty: there is no program picture to cover yet.
+        assert!(!takeover_mutes_program(
+            ProgramMonitorView::Stage(StageMonitorState::Waiting),
+            true
+        ));
+        assert!(!takeover_mutes_program(
+            ProgramMonitorView::Stage(StageMonitorState::Empty),
+            true
+        ));
+        // A node show's return already carries the takeover.
+        assert!(!takeover_mutes_program(ProgramMonitorView::Return, true));
+    }
+
+    #[test]
+    fn a_node_shows_return_draws_no_lines_or_chips() {
+        assert!(!program_reports(ProgramMonitorView::Return));
+        assert!(program_reports(ProgramMonitorView::Stage(
+            StageMonitorState::Empty
+        )));
+        assert!(program_reports(SHOWN));
+    }
+
+    #[test]
+    fn the_chips_are_named_by_their_summary_and_where_they_go() {
+        assert_eq!(
+            opt_ins_label(&RoomPresentation::default()),
+            "Avatar off · Graphics off. Open Guests"
+        );
+        let (_, presentation) = presentation_topics(&serde_json::json!({
+            "showId": "sh_1",
+            "graphics": { "enabled": true, "state": "applied", "reason": null, "revision": 1, "observed": {} },
+            // On here, off by its own switch: the chip says off.
+            "avatar": { "enabled": true, "state": "off", "reason": null, "revision": 1, "observed": {} }
+        }))
+        .expect("topics");
+        assert_eq!(
+            opt_ins_label(&presentation),
+            "Avatar off · Graphics on. Open Guests"
+        );
+    }
+
+    #[test]
+    fn a_takeover_payload_is_on_air_until_null() {
+        assert!(on_air(&serde_json::json!({ "id": "t1" })));
+        assert!(!on_air(&Value::Null));
+    }
+}

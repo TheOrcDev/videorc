@@ -22,6 +22,8 @@
 //!   in `aria`, should it appear, is honoured).
 //! - **Author ids.** `accessibility_id` is not printed; the element id
 //!   (debug builds) is the id a selector matches.
+//! - **Static text.** AccessKit stores a Label's displayed words in its value.
+//!   The driver also exposes those words as its name when it has no label.
 
 use std::collections::HashSet;
 
@@ -106,6 +108,11 @@ impl Reader<'_> {
         };
         let debug_role = text("role").unwrap_or_else(|| "Unknown".to_string());
         let role = kebab_role(&debug_role);
+        let value = text("value");
+        let mut label = text("label").unwrap_or_default();
+        if role == "label" && label.is_empty() {
+            label = value.clone().unwrap_or_default();
+        }
         let password = role == "password-input";
         let checked = text("toggled").and_then(|toggled| match toggled.as_str() {
             "True" => Some(true),
@@ -152,8 +159,8 @@ impl Reader<'_> {
             .unwrap_or_default();
         Some(UiNode {
             role,
-            label: text("label").unwrap_or_default(),
-            value: text("value"),
+            label,
+            value,
             description: text("description"),
             placeholder: text("placeholder"),
             checked,
@@ -295,6 +302,32 @@ mod tests {
         let empty = json!({"root": null, "nodes": {}}).to_string();
         assert!(parse_gpui_tree(&empty).unwrap_err().contains("not active"));
         assert!(parse_gpui_tree("nope").is_err());
+    }
+
+    #[test]
+    fn static_text_is_findable_by_its_words_without_changing_control_values() {
+        let words = "No destination is on. Turn one on in Destinations → Setup.";
+        let dump = json!({
+            "root": "a",
+            "nodes": {
+                "a": {"children": ["b", "c", "d"], "aria": {"role": "Window"}},
+                "b": {"aria": {"role": "Label", "value": words}},
+                "c": {"aria": {"role": "Label", "label": "Named", "value": "shown"}},
+                "d": {"aria": {"role": "TextInput", "value": "typed"}}
+            }
+        });
+        let tree = parse_gpui_tree(&dump.to_string()).unwrap();
+        assert_eq!(
+            UiSelector::label(words)
+                .find(&tree)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some(words)
+        );
+        assert_eq!(tree.children[1].label, "Named");
+        assert!(tree.children[2].label.is_empty());
+        assert_eq!(tree.children[2].value.as_deref(), Some("typed"));
     }
 
     #[test]

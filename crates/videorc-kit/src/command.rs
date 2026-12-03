@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, IntoElement, ParentElement, ScrollHandle,
     SharedString, Window, div, prelude::*, px,
 };
-use gpui_base::input::InputEditorStyle;
+use gpui_base::input::{InputAccessibility, InputEditorStyle};
 pub use gpui_base::input::{InputEvent, InputState};
 
 pub fn command_dialog(id: impl Into<ElementId>, handle: &DialogHandle) -> Dialog {
@@ -34,6 +34,10 @@ impl RenderOnce for CommandInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = current(window, cx).theme();
         self.state.update(cx, |state, _cx| {
+            state.set_accessibility(
+                InputAccessibility::new(Some(gpui::Role::TextInput))
+                    .with_label(Some("Search".into())),
+            );
             state.set_editor_style(InputEditorStyle {
                 foreground: hsla(t.foreground),
                 muted_foreground: hsla(t.muted_foreground),
