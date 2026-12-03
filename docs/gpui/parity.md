@@ -126,6 +126,8 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 **P774 and P776 are re-ticked on macOS (slice J, #2845).** Ready to go live has a Captions row while captions are on: "On", or the rule a captioned livestream breaks ("Need 30 fps or less"), with the rule's sentence under it. It also has a FFmpeg · Missing row once health says FFmpeg is missing, and that row opens Health. Proven per line on the merged code's build, with the backend's FFmpeg pointed at a missing path and captions seeded on: the group "Captions, Need 30 fps or less" and its sentence, "Captions, On", and button "FFmpeg, Missing" are in the tree, and its click opens window "Health – Videorc", in dark, light and Increase Contrast (`evidence/not-built-slices/J/proof/`, PASS 5/5).
 
+**P684, P691 and P807 are re-ticked on macOS (slices O and P, #2849).** Destinations reads the plan the caption feed reads, so the Livestreaming lock alert shows on a plan without Livestreaming. Ready to go live's Open expands the destination's card, scrolls it into view and focuses it. The Stream Manager's Chat commands… scrolls the section into view and focuses it. On the way, the reveals' frame request was fixed: `refresh()` is a no-op mid-draw, so they now call a one-shot `request_animation_frame()`. Proven per line on the PR's build with fake destinations and a debug-only plan seed, with no extra input after the click: status "Livestreaming isn't included in your plan.", group "Kick destination" focused at the top of the view, and group "Chat commands" in view, in dark, light and Increase Contrast (`evidence/not-built-slices/OP/proof/`, PASS 4/4). The app sits at 0.0–0.1 % CPU for 10 s after each reveal.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1076,14 +1078,14 @@ until the runtime, visual and accessibility checks above can run.
 | P681 | "Setup" / "Upcoming" / "Discord" view strip | Switches Destinations view; reopens the last one used | `renderer/components/tabs/streaming-tab.tsx:125 (labels renderer/lib/livestream-tabs.ts:16)` | [x] | [ ] | [x] |
 | P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [x] |
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
-| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [ ] | [ ] | [ ] |
+| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [ ] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
 | P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [ ] | [ ] | [ ] |
 | P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
 | P690 | "Destinations" section + cap notice alert | Lists destination cards; explains destination cap | `renderer/components/tabs/streaming-tab.tsx:353,358` | [x] | [ ] | [x] |
-| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [ ] | [ ] | [ ] |
+| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [x] | [ ] | [ ] |
 
 ### Destination card (destination-card.tsx)
 
@@ -1259,7 +1261,7 @@ until the runtime, visual and accessibility checks above can run.
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
-| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [ ] | [ ] | [ ] |
+| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [ ] | [ ] |
 
 ### Chat command dialog (chat-command-dialog.tsx)
 
