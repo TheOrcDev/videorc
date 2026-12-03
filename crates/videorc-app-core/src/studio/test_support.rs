@@ -247,6 +247,7 @@ pub(crate) fn ready_snapshot() -> StudioSnapshot {
     snapshot.bootstrapped = true;
     snapshot.health = health(true);
     snapshot.settings.hydrated = true;
+    snapshot.sources.working_sources_reconciled = true;
     snapshot.settings.capture.video = VideoSettings {
         preset: VideoPreset::Tutorial1080p30,
         width: 1920,
