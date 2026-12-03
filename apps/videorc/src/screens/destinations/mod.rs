@@ -1681,11 +1681,16 @@ impl DestinationsPanel {
                             }),
                     ));
                     if let Some(issue) = &manual.server_issue {
+                        // `FieldError`: its words are a node of their own, so a
+                        // screen reader reads them.
                         detail = detail.child(
                             div()
                                 .type_scale(text::META)
                                 .text_color(hsla(t.destructive))
-                                .child(issue.clone()),
+                                .child(videorc_kit::label::static_text_with_id(
+                                    SharedString::from(format!("dest-server-issue-{}", dest.id)),
+                                    issue.clone(),
+                                )),
                         );
                     }
                 }
