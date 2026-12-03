@@ -7,7 +7,10 @@
 //                              [--bridge FILE] [--ffmpeg DIR]
 //
 // --binaries  the folder with `Videorc` and `videorc-backend` (default
-//             target/release; a sentinel build's folder works as is)
+//             target/release; a sentinel build's folder works as is). For
+//             a release bundle, build it with `pnpm build:gpui:macos:release`
+//             (precompiled GPUI shaders: the app without its default
+//             `runtime-shaders` feature, and the Videorc Camera extension)
 // --out       where `Videorc.app` goes (default target/gpui-package/macos)
 // --version   the bundle's version (default apps/desktop/package.json's)
 // --bridge    Connect an agent's `videorc-mcp` (default: beside the
