@@ -61,6 +61,8 @@ struct Script {
     /// S1.6b: the device ids `devices.list` answers (the default: a camera
     /// and a display).
     device_ids: Option<Vec<String>>,
+    /// The bootstrap's `preview.camera.status` answer, when scripted.
+    preview_camera_status: Option<Value>,
     /// S1.6b part 3b: every scene commit (`scene.layout.apply_*`), with its
     /// params, and the revision the backend's scene is on.
     layout_commits: Vec<(String, Value)>,
@@ -206,6 +208,15 @@ impl StudioBackend for Scripted {
         self.note("recording.status");
         let next = self.script.lock().unwrap().status_answers.pop_front();
         Ok(next.unwrap_or_else(|| status(RecordingState::Idle, None)))
+    }
+
+    async fn telemetry_read(&self, method: &'static str) -> Result<Value, RpcError> {
+        if method == "preview.camera.status"
+            && let Some(status) = self.script.lock().unwrap().preview_camera_status.clone()
+        {
+            return Ok(status);
+        }
+        Err(RpcError::not_connected(method))
     }
 
     async fn scene(&self) -> Result<Scene, RpcError> {
@@ -852,7 +863,6 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     assert!(after.bootstrapped);
     assert_eq!(after.session.phase, SessionPhase::Idle);
     assert!(after.sources.devices_known);
-    // #2786: the bootstrap's last step reconciled the working sources.
     assert!(after.sources.working_sources_reconciled);
     assert_eq!(after.sources.devices.devices.len(), 2);
     assert!(after.sources.scene.is_some());
@@ -896,6 +906,61 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     assert!(!closed.sources.devices_known);
     assert!(!closed.sources.working_sources_reconciled);
     assert_eq!(closed.health.tone(), HealthTone::Unknown);
+}
+
+#[tokio::test]
+async fn bootstrap_reconciles_working_sources_while_platform_accounts_are_pending() {
+    let backend = Scripted::new();
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("platformAccounts.list".to_string(), gate.clone()));
+    });
+    let studio = new_studio(&backend);
+    let bootstrap = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.handle_event(ready()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !backend.script.lock().unwrap().held_reached {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bootstrap reaches the unanswered platform accounts read");
+
+    let while_pending = studio.snapshot();
+    gate.add_permits(1);
+    bootstrap.await.expect("bootstrap finishes");
+    assert!(
+        while_pending.sources.working_sources_reconciled,
+        "Preview can commit a scene while platform accounts are still pending"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_keeps_the_selected_disconnected_camera() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:2".to_string(),
+            "screen:screencapturekit:1".to_string(),
+        ]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+        script.preview_camera_status =
+            Some(json!({"state": "disconnected", "cameraId": "camera:1"}));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let after = studio.snapshot();
+    assert!(after.sources.working_sources_reconciled);
+    assert_eq!(
+        after.settings.capture_doc["sources"]["cameraId"],
+        "camera:1"
+    );
 }
 
 #[tokio::test]

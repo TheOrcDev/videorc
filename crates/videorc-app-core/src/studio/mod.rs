@@ -2067,6 +2067,28 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
         // Health's reads, as the renderer's bootstrap makes them.
         self.read_telemetry(generation).await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        // Land journaled writes and the camera background migration before
+        // allowing Preview to commit the first scene. The reconcile needs
+        // camera telemetry to retain a disconnected pick, but must be ready
+        // before account reads that can wait on the network.
+        let _ = self.flush_settings().await;
+        self.settle_camera_background_migration().await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        self.reconcile_working_sources().await;
+        {
+            let mut inner = self.lock();
+            if inner.bootstrap_generation != generation {
+                return;
+            }
+            // A reconcile that changed nothing (or was held) ends the wait.
+            inner.sources.working_sources_reconciled = true;
+        }
+        self.publish();
         // S1.6b part 5b: the caption service's status, for the Captions row.
         self.read_captions_status(generation).await;
         // The plan, for Record's and Go Live's entitlement gates.
@@ -2093,27 +2115,8 @@ impl<B: StudioBackend> Studio<B> {
         self.read_live_chat().await;
         // The other areas' first reads (the agents line, takeovers and the
         // soundboard, Sidekick, destinations, chat commands, scheduled
-        // streams, the performance check, Hide screen, captions, the working
-        // sources) land with them (S1.6b to S1.6e).
-        // The writes made while the engine was away (or journaled by a
-        // previous run) land now, after the snapshot.
-        let _ = self.flush_settings().await;
-        // S1.6b part 4: plan 258's D4 migration, once the scenes are read.
-        self.settle_camera_background_migration().await;
-        // S1.6b part 5a: the working sources against the first device list.
-        if self.lock().bootstrap_generation == generation {
-            self.reconcile_working_sources().await;
-            // #2786: the Preview commits the Studio's scene from here on. A
-            // reconcile that changed nothing (or was held) still ends the wait.
-            {
-                let mut inner = self.lock();
-                if inner.bootstrap_generation != generation {
-                    return;
-                }
-                inner.sources.working_sources_reconciled = true;
-            }
-            self.publish();
-        }
+        // streams, the performance check, Hide screen and captions) land
+        // with them (S1.6b to S1.6e).
     }
 
     /// S3.0g: `diagnostics.stats` and the four `preview.*.status` reads of
