@@ -900,16 +900,45 @@ impl<P, M> FrameStore<P, M> {
 
 /// Test fixtures: fill a whole frame with one repeated pixel, in place, so a
 /// fixture frame reuses a recycled store buffer instead of a fresh allocation.
+/// It writes the pixel once and then doubles the filled prefix with
+/// `copy_within` (memcpy speed, as `<[u8]>::repeat` fills).
 #[cfg(test)]
 pub(crate) fn fill_with_pixel(bytes: &mut [u8], pixel: &[u8]) {
-    for chunk in bytes.chunks_exact_mut(pixel.len()) {
-        chunk.copy_from_slice(pixel);
+    let whole = bytes.len() - bytes.len() % pixel.len();
+    if whole == 0 {
+        return;
+    }
+    bytes[..pixel.len()].copy_from_slice(pixel);
+    let mut filled = pixel.len();
+    while filled < whole {
+        let next = (filled * 2).min(whole);
+        bytes.copy_within(0..next - filled, filled);
+        filled = next;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_with_pixel_covers_every_whole_pixel() {
+        for len in [0_usize, 3, 4, 8, 12, 4 * 1000 + 3, 1920 * 1080 * 4] {
+            let mut bytes = vec![7_u8; len];
+            fill_with_pixel(&mut bytes, &[1, 2, 3, 4]);
+            let whole = len - len % 4;
+            assert!(
+                bytes[..whole]
+                    .chunks_exact(4)
+                    .all(|chunk| chunk == [1, 2, 3, 4]),
+                "{len}"
+            );
+            assert!(
+                bytes[whole..].iter().all(|byte| *byte == 7),
+                "{len}: tail untouched"
+            );
+        }
+    }
 
     #[test]
     fn fixture_frames_reuse_the_recycled_buffer() {
