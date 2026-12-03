@@ -400,6 +400,45 @@ pub fn producer_steps(targets: &[Target]) -> Vec<&'static str> {
     .collect()
 }
 
+/// The dialog's LockAlert (P828): `goLiveEntitlementGate`'s reason, and
+/// View Premium's page only when the reason sells Premium (a destination cap
+/// locks with its reason alone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntitlementLock {
+    pub reason: String,
+    pub upgrade_url: Option<&'static str>,
+}
+
+/// `goLiveEntitlementGate({ entitlements, streaming: captureConfig.streaming })`:
+/// livestreaming, then the cap over the saved destinations that are on.
+pub fn entitlement_lock(
+    entitlements: Option<&videorc_protocol::EntitlementsSnapshot>,
+    streaming: &serde_json::Value,
+) -> Option<EntitlementLock> {
+    use crate::account::entitlements::{EntitlementGate, go_live_entitlement_gate};
+    let enabled_ids: Vec<String> = streaming
+        .get("enabledTargetIds")
+        .and_then(serde_json::Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    match go_live_entitlement_gate(entitlements, &enabled_ids) {
+        EntitlementGate::Allowed => None,
+        EntitlementGate::Locked {
+            reason,
+            upgrade_url,
+            ..
+        } => Some(EntitlementLock {
+            reason,
+            upgrade_url,
+        }),
+    }
+}
+
 /// What a press of the Go Live primary (or ⌘↵) does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryPress {
@@ -718,6 +757,41 @@ mod tests {
             ..youtube
         };
         assert_eq!(sign_in_fix(&facebook, true), None);
+    }
+
+    /// P828: more destinations on than the plan's cap locks Go Live with the
+    /// cap's reason (no Premium prompt); within it, nothing locks.
+    #[test]
+    fn the_entitlement_lock_holds_the_primary_over_the_cap() {
+        use crate::account::entitlements::default_basic_entitlements;
+        let basic = default_basic_entitlements();
+        let six = serde_json::json!({ "enabledTargetIds": ["a", "b", "c", "d", "e", "f"] });
+        let lock = entitlement_lock(Some(&basic), &six).expect("six destinations are over the cap");
+        assert!(lock.reason.contains('5'), "{}", lock.reason);
+        assert_eq!(lock.upgrade_url, None);
+        let one = serde_json::json!({ "enabledTargetIds": ["a"] });
+        assert_eq!(entitlement_lock(Some(&basic), &one), None);
+
+        let preflight = Preflight {
+            valid: true,
+            destinations: vec![destination("yt", true, "")],
+            issues: Vec::new(),
+        };
+        let draft = MetadataDraft {
+            title: "Show".into(),
+            ..MetadataDraft::default()
+        };
+        let targets = [sent("yt", "youtube", None)];
+        let gate = confirm_gate(
+            Some(&preflight),
+            Some(&draft),
+            &targets,
+            false,
+            Some(lock.reason.clone()),
+            false,
+        );
+        assert!(gate.blocked);
+        assert_eq!(gate.entitlement, Some(lock.reason));
     }
 
     /// P840: Go live asks once more while a YouTube destination isn't Public;

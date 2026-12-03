@@ -71,6 +71,8 @@ pub struct GoLiveDialog {
     title_issue: Option<String>,
     description_issue: Option<String>,
     entitlement: Option<String>,
+    /// View Premium's page, only when the lock's reason sells Premium.
+    entitlement_upgrade: Option<&'static str>,
     captions: CaptionsStatus,
     /// Stream details' title and description, editing the Studio's draft.
     inputs: Option<(Entity<InputState>, Entity<TextareaState>)>,
@@ -143,6 +145,7 @@ impl GoLiveDialog {
             title_issue: None,
             description_issue: None,
             entitlement: None,
+            entitlement_upgrade: None,
             captions: CaptionsStatus::Hidden,
             inputs: None,
             seeded: false,
@@ -217,12 +220,15 @@ impl GoLiveDialog {
         sent_capture["streaming"] =
             streaming_without_targets(&capture["streaming"], &state.excluded);
         let advice = golive::advice(&sent_capture, state.output_check.as_ref());
+        // The plan's lock over the saved destinations (P828).
+        let lock = golive::entitlement_lock(snapshot.entitlements.as_ref(), &capture["streaming"]);
+        let entitlement_upgrade = lock.as_ref().and_then(|lock| lock.upgrade_url);
         let gate = golive::confirm_gate(
             state.preflight.as_ref(),
             details.draft.as_ref(),
             &sent,
             readiness.blocks_start,
-            None,
+            lock.map(|lock| lock.reason),
             advice.vertical_leg_unsupported,
         );
         let privacy_step = go_live_privacy::confirm_step(&gate.non_public_youtube);
@@ -304,6 +310,7 @@ impl GoLiveDialog {
             || self.title_issue != gate.title_issue
             || self.description_issue != gate.description_issue
             || self.entitlement != gate.entitlement
+            || self.entitlement_upgrade != entitlement_upgrade
             || self.captions != captions
             || self.advice != advice
             || self.privacy_step != privacy_step;
@@ -320,6 +327,7 @@ impl GoLiveDialog {
         self.title_issue = gate.title_issue;
         self.description_issue = gate.description_issue;
         self.entitlement = gate.entitlement;
+        self.entitlement_upgrade = entitlement_upgrade;
         self.captions = captions;
         self.instant_youtube = instant_youtube;
         self.instant_x = instant_x;
@@ -905,18 +913,21 @@ impl Render for GoLiveDialog {
         // Sections 20 px apart (`gap-5`).
         let mut body = div().flex().flex_col().gap(px(20.));
 
+        // `LockAlert` (P828): the plan's reason; View Premium only when the
+        // gate sells Premium (a destination cap locks with its reason alone).
         if let Some(entitlement) = &self.entitlement {
-            body = body.child(
-                Alert::new("go-live-entitlement")
-                    .variant(AlertVariant::Locked)
-                    .title(entitlement.clone())
-                    .action(
-                        Button::new("go-live-view-premium")
-                            .label(dest_copy::VIEW_PREMIUM)
-                            .variant(ButtonVariant::Outline)
-                            .on_click(|_, _, cx| cx.open_url("https://videorc.com/premium")),
-                    ),
-            );
+            let mut alert = Alert::new("go-live-entitlement")
+                .variant(AlertVariant::Locked)
+                .title(entitlement.clone());
+            if let Some(url) = self.entitlement_upgrade {
+                alert = alert.action(
+                    Button::new("go-live-view-premium")
+                        .label(dest_copy::VIEW_PREMIUM)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(move |_, _, cx| crate::app::menus::open_url_or_capture(url, cx)),
+                );
+            }
+            body = body.child(alert);
         }
 
         if self.has_scheduled {
