@@ -1,8 +1,9 @@
 //! First-run setup's pictures, shipped in the binary as Electron's renderer
 //! ships them: the app icon beside the Welcome title, the Liquid Chrome
 //! poster behind the card (`welcome-backdrop.tsx`), and each live
-//! background's first-look thumbnail for Your look's tiles
-//! (`liveBackgroundThumbnail(id, LIVE_BACKGROUND_DEFAULT_LOOKS[id])`).
+//! background's thumbnails: first run's tiles show the first look
+//! (`liveBackgroundThumbnail(id, LIVE_BACKGROUND_DEFAULT_LOOKS[id])`), the
+//! Images page's tiles the look each one is set to.
 
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
@@ -18,50 +19,57 @@ const POSTER: &[u8] = include_bytes!(
     "../../../../desktop/src/renderer/src/assets/backgrounds/live-liquid-chrome-polished.webp"
 );
 
-const SILK: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-silk-satin.webp"
-);
-const SIDE_RAYS: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-side-rays-sunbeam.webp"
-);
-const PLASMA_WAVE: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-plasma-wave-plasma.webp"
-);
-const LIQUID_CHROME: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-liquid-chrome-polished.webp"
-);
-const LINE_WAVES: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-line-waves-silk.webp"
-);
-const BEAMS: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-beams-studio.webp"
-);
-const COLOR_BENDS: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-color-bends-default.webp"
-);
-const DITHER: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-dither-classic.webp"
-);
-const FERROFLUID: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-ferrofluid-studio.webp"
-);
-const GHOST_FIBERS: &[u8] = include_bytes!(
-    "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-ghost-fibers-violet.webp"
-);
+/// One look's thumbnail (`live-thumbs/live-<id>-<look>.webp`, the poster
+/// scaled down: the first frame a click shows).
+macro_rules! thumb {
+    ($id:literal, $look:literal) => {
+        (
+            $id,
+            $look,
+            include_bytes!(concat!(
+                "../../../../desktop/src/renderer/src/assets/backgrounds/live-thumbs/live-",
+                $id,
+                "-",
+                $look,
+                ".webp"
+            )) as &[u8],
+        )
+    };
+}
 
-/// The live backgrounds in `LIVE_BACKGROUND_IDS` order, each with its
-/// first look's thumbnail.
-const THUMBS: [(&str, &[u8]); 10] = [
-    ("silk", SILK),
-    ("side-rays", SIDE_RAYS),
-    ("plasma-wave", PLASMA_WAVE),
-    ("liquid-chrome", LIQUID_CHROME),
-    ("line-waves", LINE_WAVES),
-    ("beams", BEAMS),
-    ("color-bends", COLOR_BENDS),
-    ("dither", DITHER),
-    ("ferrofluid", FERROFLUID),
-    ("ghost-fibers", GHOST_FIBERS),
+/// Every live background's every look (`LIVE_BACKGROUND_THUMBNAILS`), in
+/// `LIVE_BACKGROUND_IDS` order with each id's looks in catalogue order.
+const THUMBS: [(&str, &str, &[u8]); 30] = [
+    thumb!("silk", "satin"),
+    thumb!("silk", "champagne"),
+    thumb!("silk", "midnight"),
+    thumb!("side-rays", "sunbeam"),
+    thumb!("side-rays", "moonlight"),
+    thumb!("side-rays", "spotlight"),
+    thumb!("plasma-wave", "plasma"),
+    thumb!("plasma-wave", "ember"),
+    thumb!("plasma-wave", "glacier"),
+    thumb!("liquid-chrome", "polished"),
+    thumb!("liquid-chrome", "gold"),
+    thumb!("liquid-chrome", "mercury"),
+    thumb!("line-waves", "silk"),
+    thumb!("line-waves", "gold"),
+    thumb!("line-waves", "aurora"),
+    thumb!("beams", "studio"),
+    thumb!("beams", "chrome"),
+    thumb!("beams", "ember"),
+    thumb!("color-bends", "default"),
+    thumb!("color-bends", "ember"),
+    thumb!("color-bends", "ocean"),
+    thumb!("dither", "classic"),
+    thumb!("dither", "amber"),
+    thumb!("dither", "blueprint"),
+    thumb!("ferrofluid", "studio"),
+    thumb!("ferrofluid", "ember"),
+    thumb!("ferrofluid", "frost"),
+    thumb!("ghost-fibers", "violet"),
+    thumb!("ghost-fibers", "fiber"),
+    thumb!("ghost-fibers", "ember"),
 ];
 
 /// The app icon (`assets/videorc-logo.png`).
@@ -103,22 +111,64 @@ pub fn inverted_poster_png() -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A live background's thumbnail in its first look, decoded once per id.
+/// A live background's thumbnail in its first look (first run's tiles).
 pub fn live_thumb(id: &str) -> Option<Arc<Image>> {
-    static IMAGES: OnceLock<Vec<(&'static str, Arc<Image>)>> = OnceLock::new();
+    live_look_thumb(id, "")
+}
+
+/// `liveBackgroundThumbnail(id, look)`: the thumbnail of the look a live
+/// background shows, its first look when `look` isn't one of its own.
+/// Each is decoded once.
+pub fn live_look_thumb(id: &str, look: &str) -> Option<Arc<Image>> {
+    static IMAGES: OnceLock<Vec<(&'static str, &'static str, Arc<Image>)>> = OnceLock::new();
     let images = IMAGES.get_or_init(|| {
         THUMBS
             .iter()
-            .map(|(id, bytes)| {
+            .map(|(id, look, bytes)| {
                 (
                     *id,
+                    *look,
                     Arc::new(Image::from_bytes(ImageFormat::Webp, bytes.to_vec())),
                 )
             })
             .collect()
     });
+    let shown = videorc_app_core::assets::live_background_shown_look(id, look)?;
     images
         .iter()
-        .find(|(known, _)| *known == id)
-        .map(|(_, image)| image.clone())
+        .find(|(known, known_look, _)| *known == id && *known_look == shown)
+        .map(|(_, _, image)| image.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videorc_app_core::assets::{live_background_looks, live_backgrounds_offered};
+
+    #[test]
+    fn every_catalogue_look_has_its_own_thumbnail() {
+        for id in live_backgrounds_offered() {
+            for (look, _) in live_background_looks(id) {
+                assert!(
+                    THUMBS.iter().any(|(i, l, _)| i == id && l == look),
+                    "{id} {look}"
+                );
+            }
+        }
+        assert_eq!(THUMBS.len(), 30);
+    }
+
+    #[test]
+    fn a_tile_shows_its_chosen_look_and_falls_back_to_the_first() {
+        let midnight = live_look_thumb("silk", "midnight").expect("a thumb");
+        let satin = live_look_thumb("silk", "satin").expect("a thumb");
+        assert_ne!(midnight.bytes(), satin.bytes());
+        // An unknown look shows the first look, as Electron's liveBackgroundLook.
+        assert_eq!(
+            live_look_thumb("silk", "gone").unwrap().bytes(),
+            satin.bytes()
+        );
+        assert_eq!(live_thumb("silk").unwrap().bytes(), satin.bytes());
+        assert!(live_look_thumb("nope", "x").is_none());
+    }
 }
