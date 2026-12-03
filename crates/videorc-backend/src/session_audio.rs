@@ -6460,9 +6460,11 @@ fn run_bus_owned(
                 HandoffAction::Cancel => {
                     let mut handoff = pending.take().expect("pending handoff");
                     ramp_in = handoff.old_ramped_down;
-                    if draining.load(Ordering::Acquire)
-                        && let Some(owner) = handoff.command.candidate.take()
-                    {
+                    // A cancelled candidate closes on its own thread like a
+                    // replaced microphone, holding its pool slot until then.
+                    // Its receipt goes to `retiring` so the next switch waits
+                    // for it instead of failing "still opening or closing".
+                    if let Some(owner) = handoff.command.candidate.take() {
                         let id = owner.device_id.clone();
                         let completion = owner.retire();
                         shared
@@ -6499,6 +6501,17 @@ fn run_bus_owned(
                         });
                     if let Err(error) = validated {
                         ramp_in = handoff.old_ramped_down;
+                        // A superseded candidate closes like a cancelled one.
+                        if let Some(owner) = handoff.command.candidate.take() {
+                            let id = owner.device_id.clone();
+                            let completion = owner.retire();
+                            shared
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .retiring
+                                .push((id, completion.state.clone()));
+                            retired.push(completion);
+                        }
                         let _ = handoff
                             .command
                             .acknowledgement
@@ -14498,6 +14511,40 @@ mod mix_tests {
         }
     }
 
+    /// A live microphone whose owner, once it closes, keeps its pool slot
+    /// until the test sends on `release`; `started` fires when it begins.
+    async fn open_held_close_microphone(
+        id: String,
+        count: Arc<AtomicU64>,
+        started: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+        level: f32,
+    ) -> anyhow::Result<ManagedProducer> {
+        prepare_producer_with(
+            move || {
+                let mut source = timed_source(
+                    &id,
+                    signal_packets(Instant::now(), 0, 480_000, 480, move |_| (level, level)),
+                    None,
+                );
+                let inner: Box<dyn Send> =
+                    std::mem::replace(&mut source._owner, Box::new(()) as Box<dyn Send>);
+                source._owner = Box::new(HeldClose {
+                    started: Some(started),
+                    release,
+                    _source: inner,
+                });
+                Ok(source)
+            },
+            Arc::new(AtomicBool::new(false)),
+            count,
+            spawn_owner,
+            |_| {},
+            true,
+        )
+        .await
+    }
+
     /// A live bus on which microphone A was replaced by B and A's owner is
     /// still closing (holding its pool slot) until `release` is sent. The pool
     /// is full: closing A and live B.
@@ -14524,28 +14571,7 @@ mod mix_tests {
         handle
             .replace_with(request, coordinator, cancelled, move |id| {
                 let (started, release) = held.lock().unwrap().take().expect("A opens once");
-                prepare_producer_with(
-                    move || {
-                        let mut source = timed_source(
-                            &id,
-                            signal_packets(Instant::now(), 0, 480_000, 480, |_| (0.1, 0.1)),
-                            None,
-                        );
-                        let inner: Box<dyn Send> =
-                            std::mem::replace(&mut source._owner, Box::new(()) as Box<dyn Send>);
-                        source._owner = Box::new(HeldClose {
-                            started: Some(started),
-                            release,
-                            _source: inner,
-                        });
-                        Ok(source)
-                    },
-                    Arc::new(AtomicBool::new(false)),
-                    open_count.clone(),
-                    spawn_owner,
-                    |_| {},
-                    true,
-                )
+                open_held_close_microphone(id, open_count.clone(), started, release, 0.1)
             })
             .await
             .expect("A commits");
@@ -14669,6 +14695,83 @@ mod mix_tests {
             "B stays on air"
         );
         release_a.send(()).unwrap();
+        drop(handle);
+        let _ = bus.finish();
+    }
+
+    /// A cancelled switch's candidate closes on its own thread and holds its
+    /// pool slot until then, like a replaced microphone. The next switch to a
+    /// third microphone waits for its completion receipt instead of failing
+    /// with "still opening or closing".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_right_after_a_cancelled_switch_waits_for_the_cancelled_microphone_to_close() {
+        let bus = start_bus(
+            Instant::now(),
+            None,
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                ..SessionAudioOptions::default()
+            },
+        )
+        .await;
+        bus.wait_for_frames(4_800).await;
+        let handle = bus.session.switch_handle();
+        let count = bus.session.handle.producer_count.clone();
+
+        let (request, coordinator, cancelled) = microphone_switch("a", "microphone:coreaudio:7");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                open_live_microphone(id, open_count.clone(), 0.1)
+            })
+            .await
+            .expect("A commits");
+
+        // X is prepared, then cancelled once the old route has ramped down.
+        let (close_started_tx, close_started) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Mutex::new(Some((close_started_tx, release_rx)));
+        let (request, coordinator, cancelled) = microphone_switch("x", "microphone:coreaudio:8");
+        let cancel = cancelled.clone();
+        bus.session.handle.shared.lock().unwrap().after_ramp = Some(Arc::new(move |_| {
+            cancel.store(true, Ordering::Release);
+        }));
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                let (started, release) = held.lock().unwrap().take().expect("X opens once");
+                open_held_close_microphone(id, open_count.clone(), started, release, 0.2)
+            })
+            .await
+            .expect_err("X is cancelled before its cutover");
+        bus.session.handle.shared.lock().unwrap().after_ramp = None;
+        // X's owner is now closing and holds its slot beside live A.
+        tokio::time::timeout(Duration::from_secs(5), close_started)
+            .await
+            .expect("X's owner started closing")
+            .unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2, "live A and closing X");
+        assert_eq!(
+            handle.shared.lock().unwrap().status.device_id.as_deref(),
+            Some("microphone:coreaudio:7"),
+            "A stays on air"
+        );
+
+        let (switch_c, mut attempts) = spawn_switch_to_c(&handle, count.clone());
+        let first_busy = tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("C tried to open")
+            .unwrap();
+        assert!(first_busy, "C's first open finds the pool full");
+        release_tx.send(()).unwrap();
+        let receipt = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("C finished")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("C failed instead of waiting for X: {error}"));
+        assert_eq!(receipt.device_id.as_deref(), Some("microphone:coreaudio:9"));
+        assert_eq!(attempts.recv().await, Some(false), "C opened once X closed");
         drop(handle);
         let _ = bus.finish();
     }
