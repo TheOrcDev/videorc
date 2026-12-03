@@ -293,7 +293,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P111 | Space key | Records when idle; stops a recording; asks to end a livestream | `renderer/components/tabs/studio-tab.tsx:137` | [x] | [ ] | [ ] |
+| P111 | Space key | Records when idle; stops a recording; asks to end a livestream | `renderer/components/tabs/studio-tab.tsx:137` | [x] | [ ] | [x] |
 | P112 | Space yields | Ignored while a dialog, menu, focused control or repeat owns it | `renderer/lib/studio-space-shortcut.ts:1` | [x] | [ ] | [x] |
 | P113 | Responsive layout | Inspector sits beside preview from 720 px; narrower, transport leads | `renderer/components/tabs/studio-tab.tsx:185` | [x] | [ ] | [x] |
 | P114 | "Session inspector" aside | Holds cloud notice, Session, Chat, Audio, Sources, Takeover | `renderer/components/tabs/studio-tab.tsx:225` | [x] | [ ] | [x] |
@@ -302,7 +302,7 @@ until the runtime, visual and accessibility checks above can run.
 | P118 | "Open Health" (preview alert) | Opens Health page | `renderer/components/tabs/studio-tab.tsx:449` | [x] | [ ] | [x] |
 | P119 | Blocked jump "Open Destinations" | Go Live blocked: entitlement or destination not set up | `renderer/components/tabs/studio-tab.tsx:516` | [x] | [ ] | [x] |
 | P120 | Blocked jump "Open Health" | Recorder (ffmpeg) unavailable blocks Record | `renderer/components/tabs/studio-tab.tsx:506` | [x] | [ ] | [x] |
-| P121 | Loading skeletons | Scenes, Chat, Audio placeholders while chunks load | `renderer/components/tabs/studio-tab.tsx:352` | [x] | [ ] | [ ] |
+| P121 | Loading skeletons | Scenes, Chat, Audio placeholders while chunks load | `renderer/components/tabs/studio-tab.tsx:352` | [x] | [ ] | [x] |
 | P122 | Show stage swap | Show stage replaces Preview while talk-show room is open | `renderer/components/tabs/studio-tab.tsx:402` | [x] | [ ] | [x] |
 | P123 | Talk-show outputs on transport | Room open: Record/Go Live drive cloud recording/live | `renderer/components/tabs/studio-tab.tsx:278` | [x] | [ ] | [x] |
 
@@ -510,7 +510,7 @@ until the runtime, visual and accessibility checks above can run.
 | P284 | Scene switch status line | Slow switch: what it waits for | `renderer/components/scene/scene-switch-status.tsx:32` | [x] | [ ] | [ ] |
 | P285 | Gallery reason + "Open Sources" | Why some scenes can't go on | `renderer/components/scene-presets.tsx:248` | [x] | [ ] | [x] |
 | P286 | Scene still pictures | Card thumbnails show screen still *(macOS only; not while recording/live)* | `renderer/components/scene-presets.tsx:67` | [x] | n/a | n/a |
-| P287 | Loading fallback | "Scenes" skeleton | `renderer/components/studio/scenes-gallery.tsx:53` | [x] | [ ] | [ ] |
+| P287 | Loading fallback | "Scenes" skeleton | `renderer/components/studio/scenes-gallery.tsx:53` | [x] | [ ] | [x] |
 
 ### Scene card (scene-card.tsx)
 
@@ -595,7 +595,7 @@ until the runtime, visual and accessibility checks above can run.
 | P340 | "Soundboard" header description | Who hears sounds (session/monitor) | `renderer/lib/sounds.ts:127` | [x] | [ ] | [x] |
 | P341 | "Stop all" | Stops every playing sound | `renderer/components/stop-all-sounds-button.tsx:48` | [x] | [ ] | [x] |
 | P342 | Sound pads (6 columns) | "Play X"/"Stop X"; ring and progress | `renderer/components/sound-pad-board.tsx:112` | [x] | [ ] | [x] |
-| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [x] | [ ] | [ ] |
+| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [x] | [ ] | [x] |
 | P344 | Disconnected line | Sounds play once connected | `renderer/components/studio/soundboard-section.tsx:61` | [x] | [ ] | [x] |
 | P345 | Loading state | "Loading sounds…" / offline | `renderer/components/studio/soundboard-section.tsx:69` | [x] | [ ] | [x] |
 | P346 | Empty "No sounds yet." + "Add in Sounds" | Opens Sounds page | `renderer/components/studio/soundboard-section.tsx:75` | [x] | [ ] | [x] |
@@ -622,7 +622,7 @@ until the runtime, visual and accessibility checks above can run.
 | P357 | "Show stage" section + description | Replaces Preview while room open | `renderer/components/studio/show-stage.tsx:186` | [x] | [ ] | [x] |
 | P358 | "Close the room" + confirm "Close the room?" | Closes room; guests leave, recording finalizes | `renderer/components/guests/close-room-button.tsx:45` | [x] | [ ] | [x] |
 | P359 | "Room view" well | Room tracks at room latency, program geometry | `renderer/components/studio/show-stage.tsx:228` | [x] | [ ] | [x] |
-| P360 | "Nobody is on stage." | Empty stage | `renderer/components/studio/show-stage.tsx:246` | [x] | [ ] | [ ] |
+| P360 | "Nobody is on stage." | Empty stage | `renderer/components/studio/show-stage.tsx:246` | [x] | [ ] | [x] |
 | P361 | "Room" label tooltip | Explains room view vs Program | `renderer/components/studio/show-stage.tsx:248` | [x] | [ ] | [x] |
 | P362 | "Joining the room…"/"Reconnecting…" | Connection status pill | `renderer/components/studio/show-stage.tsx:259` | [x] | [ ] | [ ] |
 | P363 | Tile states | "Waiting for the screen", "No picture yet", "Back in a moment" | `renderer/components/studio/show-stage.tsx:371` | [x] | [ ] | [ ] |
@@ -719,7 +719,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P426 | "Audio" section description | After gain; or room-mic processing text | `renderer/components/sources/sources-audio-mixer.tsx:235` | [x] | [ ] | [x] |
-| P427 | "Room microphone" alert | Processing detail for room mic | `renderer/components/sources/sources-audio-mixer.tsx:242` | [x] | [ ] | [ ] |
+| P427 | "Room microphone" alert | Processing detail for room mic | `renderer/components/sources/sources-audio-mixer.tsx:242` | [x] | [ ] | [x] |
 | P429 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/sources/sources-audio-mixer.tsx:148` | [x] | [ ] | [ ] |
 | P430 | "Microphone" status chip | Muted/silent/takeover/switching state | `renderer/components/sources/sources-audio-mixer.tsx:312` | [x] | [ ] | [x] |
 | P431 | "Mute microphone" toggle | Mutes mic; shortcut tooltip | `renderer/components/sources/sources-audio-mixer.tsx:445` | [x] | [ ] | [x] |
@@ -1109,7 +1109,7 @@ until the runtime, visual and accessibility checks above can run.
 | P709 | "Stream key" password field (Enter saves) | Paste key; "Saved securely · ends ••••" hint | `renderer/components/streaming/destination-card.tsx:635` | [x] | [ ] | [x] |
 | P710 | "Save key" | Saves key (confirms replace or platform mismatch) | `renderer/components/streaming/destination-card.tsx:658` | [x] | [ ] | [x] |
 | P711 | "Restore previous {stream key/RTMP URL}" | Restores last replaced credential | `renderer/components/streaming/destination-card.tsx:684` | [x] | [ ] | [x] |
-| P712 | Dialog "Replace the … ?" / "Save this … to …?" | Confirms key save; warns on mismatched platform | `renderer/components/streaming/destination-card.tsx:698` | [x] | [ ] | [ ] |
+| P712 | Dialog "Replace the … ?" / "Save this … to …?" | Confirms key save; warns on mismatched platform | `renderer/components/streaming/destination-card.tsx:698` | [x] | [ ] | [x] |
 | P713 | Dialog "Remove the {label} {credential}?" | Confirms clearing credential (kept as previous) | `renderer/components/streaming/destination-card.tsx:729` | [x] | [ ] | [x] |
 | P714 | "Connect {platform}" | Starts OAuth (YouTube opens consent first) | `renderer/components/streaming/destination-card.tsx:1130` | [x] | [ ] | [x] |
 | P715 | "Environment override" badge | OAuth client from env var *(dev builds only)* | `renderer/components/streaming/destination-card.tsx:1146` | dev | dev | dev |
@@ -1145,15 +1145,15 @@ until the runtime, visual and accessibility checks above can run.
 | P735 | "Save" / "Saving…" | Saves stream metadata draft | `renderer/components/tabs/streaming-tab.tsx:628` | [x] | [ ] | [x] |
 | P736 | "Loading stream details…" | Draft loading state | `renderer/components/tabs/streaming-tab.tsx:645` | [x] | [ ] | [ ] |
 | P737 | Thumbnail (only with YouTube on) | YouTube thumbnail; disabled unless YouTube signed in | `renderer/components/tabs/streaming-tab.tsx:655` | [x] | [ ] | [x] |
-| P738 | Per-destination accordion ("Details for each destination") | Rows per native destination with summary, "Needs attention" icon | `renderer/components/tabs/streaming-tab.tsx:684` | [x] | [ ] | [ ] |
-| P739 | "Turn on YouTube, Twitch, Kick or X…" empty line | No native destinations on | `renderer/components/tabs/streaming-tab.tsx:731` | [x] | [ ] | [ ] |
-| P740 | "Custom title and description" switch | Per-destination text override | `renderer/components/tabs/streaming-tab.tsx:786` | [x] | [ ] | [ ] |
+| P738 | Per-destination accordion ("Details for each destination") | Rows per native destination with summary, "Needs attention" icon | `renderer/components/tabs/streaming-tab.tsx:684` | [x] | [ ] | [x] |
+| P739 | "Turn on YouTube, Twitch, Kick or X…" empty line | No native destinations on | `renderer/components/tabs/streaming-tab.tsx:731` | [x] | [ ] | [x] |
+| P740 | "Custom title and description" switch | Per-destination text override | `renderer/components/tabs/streaming-tab.tsx:786` | [x] | [ ] | [x] |
 | P741 | Override "Title" | Destination title; Twitch/X notes beneath | `renderer/components/tabs/streaming-tab.tsx:805` | [x] | [ ] | [x] |
 | P742 | Override "Description" | YouTube-only description override | `renderer/components/tabs/streaming-tab.tsx:828` | [x] | [ ] | [x] |
 | P743 | Override "Privacy" ("Private"/"Unlisted"/"Public") | YouTube-only privacy override | `renderer/components/tabs/streaming-tab.tsx:839` | [x] | [ ] | [x] |
-| P744 | "Made for kids" switch | YouTube audience flag | `renderer/components/tabs/streaming-tab.tsx:856` | [x] | [ ] | [ ] |
+| P744 | "Made for kids" switch | YouTube audience flag | `renderer/components/tabs/streaming-tab.tsx:856` | [x] | [ ] | [x] |
 | P745 | Twitch "Category" combobox | Picks Twitch category | `renderer/components/tabs/streaming-tab.tsx:869` | [x] | [ ] | [x] |
-| P746 | Twitch "Language" select | Picks stream language | `renderer/components/tabs/streaming-tab.tsx:891` | [x] | [ ] | [ ] |
+| P746 | Twitch "Language" select | Picks stream language | `renderer/components/tabs/streaming-tab.tsx:891` | [x] | [ ] | [x] |
 | P747 | Kick "Category" combobox | Picks required Kick category | `renderer/components/tabs/streaming-tab.tsx:917` | [x] | [ ] | [x] |
 | P748 | "Announce on X timeline" switch | Off skips the announcement post | `renderer/components/tabs/streaming-tab.tsx:950` | [x] | [ ] | [x] |
 
@@ -1208,7 +1208,7 @@ until the runtime, visual and accessibility checks above can run.
 | P773 | "Quality" row (+ per-destination lines) | Summarises output quality / "Varies by destination" | `renderer/components/streaming/go-live-panel.tsx:346` | [x] | [ ] | [x] |
 | P774 | "Captions" row | Caption output rule blocker | `renderer/components/streaming/go-live-panel.tsx:354` | [x] | [ ] | [ ] |
 | P775 | "Recording" / "Upload needed" / "Disk" info rows | Recording quality, Mbps, GB per hour | `renderer/components/streaming/go-live-panel.tsx:367,375,378` | [x] | [ ] | [x] |
-| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [x] | [ ] | [ ] |
+| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [x] | [ ] | [x] |
 
 ### Videorc Cloud section (cloud-section.tsx)
 
@@ -1249,7 +1249,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P797 | Offline alert | Videorc reconnecting; section disabled | `renderer/components/streaming/chat-commands-section.tsx:90` | [x] | [ ] | [ ] |
+| P797 | Offline alert | Videorc reconnecting; section disabled | `renderer/components/streaming/chat-commands-section.tsx:90` | [x] | [ ] | [x] |
 | P798 | "Answer !commands" switch | Lists commands in chat | `renderer/components/streaming/chat-commands-section.tsx:94` | [x] | [ ] | [x] |
 | P799 | Command row "!name" (click/Enter) | Opens editor | `renderer/components/streaming/chat-commands-section.tsx:207` | [x] | [ ] | [x] |
 | P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [ ] | [x] |
@@ -1258,7 +1258,7 @@ until the runtime, visual and accessibility checks above can run.
 | P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [ ] | [ ] | [x] |
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [ ] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
-| P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [ ] |
+| P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
 | P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [ ] | [ ] | [ ] |
 
 ### Chat command dialog (chat-command-dialog.tsx)
@@ -1941,7 +1941,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1283 | Section "Backgrounds" + "Import image…" | Imports a background image | `renderer/components/tabs/assets-tab.tsx:212` | [x] | [ ] | [x] |
 | P1284 | Current-scene background row: style control + "Use no background" | Tunes or removes the current background | `renderer/components/tabs/assets-tab.tsx:222` | [x] | [ ] | [x] |
 | P1285 | Live backgrounds tiles (click applies or removes) | Animated backgrounds | `renderer/components/live-backgrounds-group.tsx:122` | [x] | [ ] | [x] |
-| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [ ] | [ ] |
+| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [ ] | [x] |
 | P1287 | Image tiles (click applies, removes or imports; double-click renames) | Toggles a background on the scene | `renderer/components/tabs/assets-tab.tsx:400` | [x] | [ ] | [x] |
 | P1288 | Status badges (Empty / Ready / In use / File missing / Unsupported) | Tile status | `renderer/components/tabs/assets-tab.tsx:77` | [x] | [ ] | [x] |
 | P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [ ] | [x] |

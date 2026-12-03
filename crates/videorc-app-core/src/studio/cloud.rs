@@ -79,6 +79,9 @@ pub struct CloudState {
     /// graphics, the scene) for the `program` seed's Program lines and
     /// chips. Never set from a real `cloud.room.presentation`.
     pub gallery_room_presentation: Option<crate::studio::room_presentation::RoomPresentation>,
+    /// Gallery/smoke only (`kind=portrait`): the identity whose camera the
+    /// host draws from a synthetic upright picture. Never set by a real room.
+    pub gallery_portrait: Option<String>,
     /// `heldRoomRef`: the show whose room this app has open, and the
     /// connection (the bootstrap generation) that held it.
     held_room: Option<(String, u64)>,
@@ -741,11 +744,15 @@ impl<B: StudioBackend> Studio<B> {
         let status = crate::studio::gallery_show_stage::gallery_cloud_status(kind);
         let media = crate::studio::gallery_show_stage::gallery_room_media(kind);
         let presentation = crate::studio::gallery_show_stage::gallery_room_presentation(kind);
+        let portrait =
+            crate::studio::gallery_show_stage::gallery_portrait_identity(kind).map(str::to_string);
         self.edit_cloud(|state| {
             let changed = state.gallery_room_media != media
-                || state.gallery_room_presentation != presentation;
+                || state.gallery_room_presentation != presentation
+                || state.gallery_portrait != portrait;
             state.gallery_room_media = media;
             state.gallery_room_presentation = presentation;
+            state.gallery_portrait = portrait;
             changed
         });
         self.commit_cloud(status).await;

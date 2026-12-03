@@ -1672,16 +1672,21 @@ impl Render for ImagesPanel {
         // over its gallery (`flex flex-col gap-2`).
         let mut live_grid = Gallery::new("images-gallery-live").rows_of_five(true);
         for id in assets::live_backgrounds_offered() {
-            // The default look's thumbnail (`liveBackgroundThumbnail`), the
-            // same embedded still first-run shows.
-            live_grid = live_grid.child(self.live_background_tile(
-                id,
-                SharedString::from(assets::live_background_name(id)),
-                crate::screens::first_run::pictures::live_thumb(id).map(ImageSource::from),
-                t,
-                window,
-                cx,
-            ));
+            // The thumbnail of the look it is set to
+            // (`liveBackgroundThumbnail(id, shown.id)`): the poster's first
+            // frame, so a tile shows what a click puts on the scene.
+            let look = self.registry.live_settings(id).look;
+            live_grid = live_grid.child(
+                self.live_background_tile(
+                    id,
+                    SharedString::from(assets::live_background_name(id)),
+                    crate::screens::first_run::pictures::live_look_thumb(id, &look)
+                        .map(ImageSource::from),
+                    t,
+                    window,
+                    cx,
+                ),
+            );
         }
         let mut background_feedback = div().flex().flex_col().gap(px(8.));
         if let Some(refusal) = &self.background_refusal {
