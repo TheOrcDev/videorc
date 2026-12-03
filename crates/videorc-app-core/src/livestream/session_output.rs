@@ -242,21 +242,33 @@ pub enum Step {
 const RECORDING_4K_STEP_DOWN: &str = "This computer can't preserve the selected 4K recording while streaming. Choose 1080p recording or turn off streaming.";
 const VERTICAL_NEEDS_MATCHING: &str = "The recording and horizontal stream must use matching quality when also streaming vertically. Use one stream orientation or match their quality.";
 
+/// What stays the same across one settle's attempts.
+#[derive(Debug, Clone, Copy)]
+pub struct Settle<'a> {
+    /// The saved capture config, with the sent streaming.
+    pub saved: &'a Value,
+    pub suppress_captions: bool,
+    /// The split keys known rejected.
+    pub rejected: &'a BTreeSet<String>,
+    pub performance: Option<&'a PerformanceCheckState>,
+}
+
 /// The settle loop's body (`settleGoLiveSessionOutput` from the probe's
-/// answer on): `saved` is the saved capture config (with the sent
-/// streaming), `config` this attempt's (stepped video and streaming once a
-/// step-down was taken), `stepped` the step-down taken, `rejected` the split
-/// keys known rejected.
+/// answer on): `config` is this attempt's capture config (stepped video and
+/// streaming once a step-down was taken), `stepped` the step-down taken.
 pub fn decide(
-    saved: &Value,
+    settle: &Settle<'_>,
     config: &Value,
     request: &TopologyRequest,
     result: &Value,
-    suppress_captions: bool,
-    rejected: &BTreeSet<String>,
-    performance: Option<&PerformanceCheckState>,
     stepped: Option<&SteppedDown>,
 ) -> Step {
+    let Settle {
+        saved,
+        suppress_captions,
+        rejected,
+        performance,
+    } = *settle;
     if split_rejected(result) {
         let key = super::ready::probe_key(&request.params);
         let mut next = rejected.clone();
@@ -509,7 +521,16 @@ mod tests {
         assert_eq!(request.shared_fallback, None);
         let rejected = ready(&request.params, "raw-yuv420p", "software-x264");
         let step = decide(
-            &saved, &saved, &request, &rejected, false, &none, None, None,
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &none,
+                performance: None,
+            },
+            &saved,
+            &request,
+            &rejected,
+            None,
         );
         let Step::SplitRejected(key) = step else {
             panic!("the split is rejected, got {step:?}");
@@ -520,8 +541,18 @@ mod tests {
         assert_eq!(shared.params["streamProfile"]["height"], json!(1080));
         assert_eq!(shared.params["recordingProfile"]["height"], json!(1080));
         let answer = ready(&shared.params, "raw-yuv420p", "software-x264");
-        let Step::Done(output) = decide(&saved, &saved, &shared, &answer, false, &keys, None, None)
-        else {
+        let Step::Done(output) = decide(
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &keys,
+                performance: None,
+            },
+            &saved,
+            &shared,
+            &answer,
+            None,
+        ) else {
             panic!("the shared plan goes");
         };
         assert_eq!(output.reason, None);
@@ -560,7 +591,16 @@ mod tests {
         let request = topology_request(&saved, false, &none).unwrap();
         let rejected = ready(&request.params, "raw-yuv420p", "software-x264");
         match decide(
-            &saved, &saved, &request, &rejected, false, &none, None, None,
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &none,
+                performance: None,
+            },
+            &saved,
+            &request,
+            &rejected,
+            None,
         ) {
             Step::Done(output) => assert_eq!(output.reason.as_deref(), Some(SPLIT_UNAVAILABLE)),
             step => panic!("expected the refusal, got {step:?}"),
@@ -604,13 +644,15 @@ mod tests {
         let request = topology_request(&saved, false, &none).unwrap();
         let answer = ready(&request.params, "nv12", "software-x264");
         let Step::StepDown { config, stepped } = decide(
-            &saved,
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &none,
+                performance: Some(&perf),
+            },
             &saved,
             &request,
             &answer,
-            false,
-            &none,
-            Some(&perf),
             None,
         ) else {
             panic!("a step-down");
@@ -627,13 +669,15 @@ mod tests {
         assert_eq!(again.params["streamProfile"]["height"], json!(720));
         let answer = ready(&again.params, "nv12", "software-x264");
         let Step::Done(output) = decide(
-            &saved,
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &none,
+                performance: Some(&perf),
+            },
             &config,
             &again,
             &answer,
-            false,
-            &none,
-            Some(&perf),
             Some(&stepped),
         ) else {
             panic!("done");
@@ -661,13 +705,15 @@ mod tests {
         let request = topology_request(&four_k, false, &none).unwrap();
         let answer = ready(&request.params, "nv12", "software-x264");
         match decide(
-            &four_k,
+            &Settle {
+                saved: &four_k,
+                suppress_captions: false,
+                rejected: &none,
+                performance: Some(&perf),
+            },
             &four_k,
             &request,
             &answer,
-            false,
-            &none,
-            Some(&perf),
             None,
         ) {
             Step::Done(output) => {
@@ -689,13 +735,15 @@ mod tests {
         let request = topology_request(&saved, false, &none).unwrap();
         let answer = ready(&request.params, "nv12", "video-toolbox");
         let Step::Done(output) = decide(
-            &saved,
+            &Settle {
+                saved: &saved,
+                suppress_captions: false,
+                rejected: &none,
+                performance: Some(&perf),
+            },
             &saved,
             &request,
             &answer,
-            false,
-            &none,
-            Some(&perf),
             None,
         ) else {
             panic!("done");

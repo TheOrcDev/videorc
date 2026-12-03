@@ -286,13 +286,15 @@ impl<B: StudioBackend> Studio<B> {
                 }
             };
             match session_output::decide(
-                &saved,
+                &session_output::Settle {
+                    saved: &saved,
+                    suppress_captions,
+                    rejected: &rejected,
+                    performance: performance.as_ref(),
+                },
                 &config,
                 &request,
                 &result,
-                suppress_captions,
-                &rejected,
-                performance.as_ref(),
                 stepped.as_ref(),
             ) {
                 session_output::Step::SplitRejected(key) => {
