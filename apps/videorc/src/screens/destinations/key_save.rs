@@ -18,6 +18,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::Dialog;
 use videorc_kit::input::InputState;
+use videorc_kit::label::static_text_with_id;
 
 use super::DestinationsPanel;
 use crate::screens::dialogs::after_open_change;
@@ -249,9 +250,12 @@ impl DestinationsPanel {
                 }
             })
             .children(words.warning.map(|warning| {
+                // The warning's words are a node of their own (as the
+                // compatibility alert's, #2828), so a screen reader reads them.
                 Alert::new("dest-key-save-warning")
                     .variant(AlertVariant::Warning)
-                    .description(warning)
+                    .role(gpui::Role::Alert)
+                    .description(static_text_with_id("dest-key-save-warning-text", warning))
             }))
             .footer(
                 Button::new("dest-key-save-cancel")
