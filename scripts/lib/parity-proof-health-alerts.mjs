@@ -52,7 +52,8 @@ export const SCENARIOS = [
     open: HEALTH,
     steps: [SEED, DETAILS],
     expect: ['Alerts, Friday show'],
-    close: [],
+    // The steps run once per look; each look closes what it opened.
+    close: [DETAILS],
     finally: [CLEAR]
   },
   {
@@ -67,7 +68,7 @@ export const SCENARIOS = [
       /\(0:52\)$/,
       /, still open$/
     ],
-    close: [],
+    close: [{ scroll: { dy: -600 }, wait: 400 }, ALERTS, DETAILS],
     finally: [CLEAR]
   },
   {
@@ -75,7 +76,7 @@ export const SCENARIOS = [
     id: 'b-health-alerts-none',
     open: HEALTH,
     steps: [CLEAR, DETAILS],
-    close: []
+    close: [DETAILS]
   }
 ]
 
