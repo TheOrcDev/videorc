@@ -1173,9 +1173,10 @@ impl DestinationsPanel {
             .relative()
             // The reveal's focus lands here (Electron moves it to the card's
             // row button; the kit row keeps its focus to itself), so the
-            // focused node is named by the destination.
+            // focused node is named by the destination ("Kick destination",
+            // never the row's own name, which clicks find by).
             .role(gpui::Role::Group)
-            .aria_label(dest.label.clone())
+            .aria_label(format!("{} destination", dest.label))
             .track_focus(&focus)
             .child(self.reveal_probe(card_id.to_string(), focus))
             .child(
