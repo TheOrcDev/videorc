@@ -433,6 +433,8 @@ impl Preview {
             // A closed Preview presents nothing and the backend renders no
             // preview frames (Electron destroys its host on close).
             native.element.park(closed);
+            // No Preview on screen: the feed rests after a short hold.
+            native.element.rest(!visible);
         }
     }
 

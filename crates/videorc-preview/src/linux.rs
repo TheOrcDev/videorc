@@ -178,7 +178,106 @@ enum Command {
     /// canvas falls back to the schematic there, by name). `None` takes it
     /// down.
     Chrome(Option<crate::chrome::ChromeScene>),
+    /// Where to say whether the compositor still shows the child
+    /// ([`Occlusion`]): Wayland only; X11 ignores it.
+    Occlusion(tokio::sync::watch::Sender<bool>),
     Quit,
+}
+
+/// How often a presented frame asks the compositor for a frame callback:
+/// a probe, not every frame (the display is winit's, and each event wakes
+/// its loop too).
+const OCCLUSION_PROBE_EVERY: Duration = Duration::from_millis(250);
+
+/// How long a probe may go unanswered before the child counts as hidden:
+/// the compositor stopped showing it (another workspace, minimized, fully
+/// covered). The element's feed then rests; the probe's answer, when the
+/// child shows again, brings it back.
+const OCCLUDED_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether the compositor still shows the child, from frame callbacks
+/// (Wayland). Pure bookkeeping: the thread asks [`Self::probe`] before each
+/// commit of a frame, hands [`Self::answered`] the callbacks that come
+/// back, calls [`Self::check`] as it goes round, and [`Self::reset`] when
+/// the child is unmapped (an unmapped surface's callback never comes).
+#[derive(Default)]
+struct Occlusion {
+    /// The element's flag; `None` while nobody listens.
+    tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// The probe in flight's number: a callback of an older one is stale.
+    seq: u64,
+    pending_since: Option<Instant>,
+    last_probe: Option<Instant>,
+    /// A probe came back since the child was last mapped: callbacks work
+    /// here, so a silence means something. Never judged before.
+    confirmed: bool,
+    occluded: bool,
+}
+
+impl Occlusion {
+    fn listen(&mut self, tx: tokio::sync::watch::Sender<bool>) {
+        tx.send_replace(self.occluded);
+        self.tx = Some(tx);
+    }
+
+    fn publish(&mut self, occluded: bool) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occluded = occluded;
+        if let Some(tx) = self.tx.as_ref() {
+            tx.send_replace(occluded);
+        }
+    }
+
+    /// A frame is about to be committed: the number of the callback to ask
+    /// for with it, or none (one is in flight, or the last went out lately).
+    fn probe(&mut self, now: Instant) -> Option<u64> {
+        if self.pending_since.is_some()
+            || self
+                .last_probe
+                .is_some_and(|at| now.saturating_duration_since(at) < OCCLUSION_PROBE_EVERY)
+        {
+            return None;
+        }
+        self.seq += 1;
+        self.pending_since = Some(now);
+        self.last_probe = Some(now);
+        Some(self.seq)
+    }
+
+    /// The compositor answered probe `seq`: it shows the child.
+    fn answered(&mut self, seq: u64) {
+        if seq != self.seq {
+            return;
+        }
+        self.pending_since = None;
+        self.confirmed = true;
+        self.publish(false);
+    }
+
+    /// A probe unanswered for [`OCCLUDED_AFTER`] hides the child.
+    fn check(&mut self, now: Instant) {
+        if self.confirmed
+            && self
+                .pending_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= OCCLUDED_AFTER)
+        {
+            self.publish(true);
+        }
+    }
+
+    /// The child was unmapped (or its buffer taken down): no callback comes
+    /// for it, so the probe in flight is forgotten and nothing is judged
+    /// until one comes back again. Not hidden by the compositor: the host's
+    /// own hide (or the ring's change) says why nothing shows.
+    fn reset(&mut self) {
+        self.seq += 1;
+        self.pending_since = None;
+        self.last_probe = None;
+        self.confirmed = false;
+        self.publish(false);
+    }
 }
 
 /// A pipe the client rings so the thread's poll wakes for a command.
@@ -491,6 +590,12 @@ impl Presenter {
         self.hidden
     }
 
+    /// Says on `tx` whether the compositor still shows the child (Wayland's
+    /// frame callbacks, [`Occlusion`]); X11 never says it is hidden.
+    pub fn watch_occlusion(&self, tx: tokio::sync::watch::Sender<bool>) {
+        self.client.send(Command::Occlusion(tx));
+    }
+
     /// Whether this backing can show the Scene editor's chrome over the
     /// video: Wayland's subsurfaces can; an X11 child window is opaque and
     /// on top, with no transparent sibling to draw in.
@@ -676,6 +781,7 @@ mod wayland {
     use wayland_client::backend::{Backend, ObjectId};
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+    use wayland_client::protocol::wl_callback::{self, WlCallback};
     use wayland_client::protocol::wl_compositor::WlCompositor;
     use wayland_client::protocol::wl_region::WlRegion;
     use wayland_client::protocol::wl_registry::WlRegistry;
@@ -695,9 +801,9 @@ mod wayland {
     use videorc_preview_ring::RingSlotPins;
 
     use super::{
-        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Placement,
-        RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory, poll_readable,
-        report,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Occlusion,
+        Placement, RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory,
+        poll_readable, report,
     };
     use crate::chrome::ChromeScene;
 
@@ -710,6 +816,26 @@ mod wayland {
         pins: Option<Arc<RingSlotPins>>,
         /// The chrome's own buffers, likewise.
         chrome_released: Vec<bool>,
+        /// The last occlusion probe the compositor answered ([`Occlusion`]).
+        probe_answered: Option<u64>,
+    }
+
+    /// An occlusion probe's number ([`Occlusion::probe`]).
+    struct Probe(u64);
+
+    impl Dispatch<WlCallback, Probe> for State {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            probe: &Probe,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.probe_answered = Some(probe.0);
+            }
+        }
     }
 
     /// A video buffer's ring generation and slot index so a late release from a
@@ -866,6 +992,8 @@ mod wayland {
         viewporter: WpViewporter,
         parent: WlSurface,
         chrome: Option<ChromeLayer>,
+        /// Whether the compositor still shows the child (frame callbacks).
+        occlusion: Occlusion,
     }
 
     impl Child {
@@ -919,6 +1047,7 @@ mod wayland {
                     released: Vec::new(),
                     pins: None,
                     chrome_released: Vec::new(),
+                    probe_answered: None,
                 },
                 shm,
                 child,
@@ -933,7 +1062,17 @@ mod wayland {
                 viewporter,
                 parent,
                 chrome: None,
+                occlusion: Occlusion::default(),
             })
+        }
+
+        /// Takes the probes the compositor answered and judges the one in
+        /// flight ([`Occlusion`]).
+        fn watch_occlusion(&mut self) {
+            if let Some(seq) = self.state.probe_answered.take() {
+                self.occlusion.answered(seq);
+            }
+            self.occlusion.check(Instant::now());
         }
 
         /// Dispatches this queue's events for up to `timeout`, waking early
@@ -980,6 +1119,7 @@ mod wayland {
             self.attached = None;
             self.child.attach(None, 0, 0);
             self.child.commit();
+            self.occlusion.reset();
             let Some(ring) = ring else {
                 self.state.ring_generation = 0;
                 self.state.released.clear();
@@ -1066,6 +1206,7 @@ mod wayland {
             self.viewport.set_destination(-1, -1);
             self.child.commit();
             let _ = self.queue.flush();
+            self.occlusion.reset();
         }
 
         fn apply_visible_placement(&self, placement: Placement) {
@@ -1122,8 +1263,12 @@ mod wayland {
             self.child.attach(Some(buffer), 0, 0);
             self.child
                 .damage_buffer(0, 0, info.width as i32, info.height as i32);
-            // No frame callback: the release is the one event per frame
-            // (every event on the shared display wakes winit's loop too).
+            // The release is the one event per frame (every event on the
+            // shared display wakes winit's loop too); a frame callback goes
+            // with a frame only as an occlusion probe, a few times a second.
+            if let Some(seq) = self.occlusion.probe(Instant::now()) {
+                self.child.frame(&self.queue.handle(), Probe(seq));
+            }
             self.child.commit();
             true
         }
@@ -1175,6 +1320,7 @@ mod wayland {
                             }
                         }
                         Command::Chrome(scene) => self.set_chrome(scene),
+                        Command::Occlusion(tx) => self.occlusion.listen(tx),
                         Command::Present {
                             slot,
                             frame_id,
@@ -1285,6 +1431,8 @@ mod wayland {
                     eprintln!("[preview] wayland presenter: {error}; the subsurface stops");
                     break;
                 }
+                // IDLE_POLL (250 ms) bounds how late a silence is judged.
+                self.watch_occlusion();
             }
             self.close();
         }
@@ -2092,6 +2240,8 @@ mod x11 {
                         // X11: no transparent child for the chrome; the Scene
                         // canvas names its fallback to the schematic.
                         Command::Chrome(_) => {}
+                        // No frame callbacks to judge by: never hidden.
+                        Command::Occlusion(_) => {}
                         Command::Quit => quit = true,
                     }
                 }
@@ -2115,6 +2265,91 @@ mod x11 {
             let _ = self.conn.destroy_window(self.child);
             let _ = self.conn.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod occlusion_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{OCCLUDED_AFTER, OCCLUSION_PROBE_EVERY, Occlusion};
+
+    fn listening() -> (Occlusion, tokio::sync::watch::Receiver<bool>) {
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let mut occlusion = Occlusion::default();
+        occlusion.listen(tx);
+        (occlusion, rx)
+    }
+
+    #[test]
+    fn a_probe_goes_out_at_most_every_probe_interval_and_one_at_a_time() {
+        let (mut occlusion, rx) = listening();
+        assert!(!*rx.borrow(), "listening says the current state");
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).expect("the first frame probes");
+        assert_eq!(
+            occlusion.probe(t0 + Duration::from_millis(40)),
+            None,
+            "one in flight"
+        );
+        occlusion.answered(first);
+        assert_eq!(
+            occlusion.probe(t0 + OCCLUSION_PROBE_EVERY - Duration::from_millis(1)),
+            None,
+            "not before the interval"
+        );
+        assert!(occlusion.probe(t0 + OCCLUSION_PROBE_EVERY).is_some());
+    }
+
+    #[test]
+    fn an_unanswered_probe_hides_the_child_and_its_answer_shows_it() {
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).unwrap();
+        occlusion.answered(first);
+        let t1 = t0 + OCCLUSION_PROBE_EVERY;
+        let second = occlusion.probe(t1).unwrap();
+        occlusion.check(t1 + OCCLUDED_AFTER - Duration::from_millis(1));
+        assert!(!*rx.borrow(), "not yet");
+        occlusion.check(t1 + OCCLUDED_AFTER);
+        assert!(*rx.borrow(), "the compositor stopped showing it");
+        occlusion.answered(second);
+        assert!(!*rx.borrow(), "shown again");
+    }
+
+    #[test]
+    fn silence_means_nothing_before_any_probe_came_back() {
+        // A compositor that never answers a subsurface's callbacks must
+        // not rest a Preview that is on screen.
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        occlusion.probe(t0).unwrap();
+        occlusion.check(t0 + OCCLUDED_AFTER * 10);
+        assert!(!*rx.borrow());
+    }
+
+    #[test]
+    fn an_unmap_forgets_the_probe_in_flight_and_its_late_answer() {
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).unwrap();
+        occlusion.answered(first);
+        let t1 = t0 + OCCLUSION_PROBE_EVERY;
+        let second = occlusion.probe(t1).unwrap();
+        occlusion.check(t1 + OCCLUDED_AFTER);
+        assert!(*rx.borrow());
+        // The host hid the child (or its ring changed): no callback comes
+        // for an unmapped surface, and the host's hide says why.
+        occlusion.reset();
+        assert!(!*rx.borrow());
+        occlusion.check(t1 + OCCLUDED_AFTER * 4);
+        assert!(!*rx.borrow(), "nothing judged until a probe comes back");
+        // The stale answer of the forgotten probe confirms nothing.
+        occlusion.answered(second);
+        let t2 = t1 + OCCLUDED_AFTER * 4;
+        occlusion.probe(t2).unwrap();
+        occlusion.check(t2 + OCCLUDED_AFTER);
+        assert!(!*rx.borrow());
     }
 }
 

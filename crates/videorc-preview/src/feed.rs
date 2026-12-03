@@ -341,6 +341,15 @@ pub enum FeedCommand {
     /// (false) creates the surface again and the first-frame contract starts
     /// from the top.
     Park(bool),
+    /// No Preview is on screen (true): the docked slot's page is away and no
+    /// Preview window is open. The surface goes down as for a park, so the
+    /// backend renders no preview frames for nobody (idle CPU, plan 260);
+    /// recording and streaming have their own legs and never depend on it.
+    /// Unlike a park, the element's phase stays (the watchdog treats it as
+    /// a hidden page): a Preview that shows again says nothing while its
+    /// first frame comes back. The element sends it after a hold, so a
+    /// quick page flip never stops the feed.
+    Rest(bool),
     /// S3.1b: take the backend's native host commands
     /// (`preview.surface.take_native_host_commands`): the element places
     /// its own layer, so they are read, logged and dropped.
@@ -458,6 +467,10 @@ pub struct Telemetry {
     /// The Preview is closed: the surface is down until it opens
     /// ([`FeedCommand::Park`]).
     pub parked: bool,
+    /// No Preview is on screen: the surface is down until one shows
+    /// ([`FeedCommand::Rest`]). The watchdog stands down, as for
+    /// [`Self::hidden_by_host`].
+    pub resting: bool,
     /// The host hid the video on purpose (its page is away, or a dialog is
     /// over the slot): the watchdog doesn't judge it until it shows again.
     /// The surface stays up, unlike [`Self::parked`].
@@ -942,6 +955,8 @@ struct Carried {
     suspended: bool,
     /// A closed Preview's park outlives a reconnect too.
     parked: bool,
+    /// So does a rest (no Preview on screen).
+    resting: bool,
     #[cfg(target_os = "macos")]
     presenter: Option<PresenterClient>,
     /// S4.2c, B1: the presenter the CPU frames go to (Linux, Windows).
@@ -973,6 +988,7 @@ async fn run(
         bounds: None,
         suspended: false,
         parked: false,
+        resting: false,
         #[cfg(target_os = "macos")]
         presenter,
         cpu_presenter: None,
@@ -1133,17 +1149,22 @@ impl Carried {
         Ok(texture)
     }
 
-    /// The surface is held down: the smokes' suspend or a closed Preview.
+    /// The surface is held down: the smokes' suspend, a closed Preview, or
+    /// no Preview on screen.
     fn held(&self) -> bool {
-        self.suspended || self.parked
+        self.suspended || self.parked || self.resting
     }
 
     /// Why the surface is held down, for the log.
     fn held_why(&self) -> &'static str {
-        match (self.suspended, self.parked) {
-            (true, _) => "suspended",
-            (false, true) => "parked (the Preview is closed)",
-            (false, false) => "held",
+        if self.suspended {
+            "suspended"
+        } else if self.parked {
+            "parked (the Preview is closed)"
+        } else if self.resting {
+            "resting (no Preview is on screen)"
+        } else {
+            "held"
         }
     }
 
@@ -1152,7 +1173,8 @@ impl Carried {
         match (self.suspended, self.parked) {
             (true, true) => "the resume and the Preview opening",
             (true, false) => "the resume",
-            (false, _) => "the Preview opens",
+            (false, true) => "the Preview opens",
+            (false, false) => "a Preview shows",
         }
     }
 
@@ -1212,6 +1234,12 @@ impl Carried {
                 self.parked = on;
                 if let Ok(mut t) = telemetry.lock() {
                     t.parked = on;
+                }
+            }
+            FeedCommand::Rest(on) => {
+                self.resting = on;
+                if let Ok(mut t) = telemetry.lock() {
+                    t.resting = on;
                 }
             }
             FeedCommand::Stop => {}
@@ -1674,6 +1702,7 @@ async fn session(
         t.scene_commit_in_flight = false;
         t.suspended = carried.suspended;
         t.parked = carried.parked;
+        t.resting = carried.resting;
     }
     let mut lease = Lease {
         socket: lease_socket,
@@ -2221,10 +2250,10 @@ async fn session_body(
                     drain_if_pending(lease, config, telemetry).await;
                     last_presented = None;
                 }
-                Some(command @ (FeedCommand::Suspend(_) | FeedCommand::Park(_))) => {
-                    // The smokes' suspend and a closed Preview's park hold the
-                    // surface down for their own reasons: down while either
-                    // holds, back when neither does.
+                Some(command @ (FeedCommand::Suspend(_) | FeedCommand::Park(_) | FeedCommand::Rest(_))) => {
+                    // The smokes' suspend, a closed Preview's park and a rest
+                    // (no Preview on screen) hold the surface down for their
+                    // own reasons: down while any holds, back when none does.
                     let why = carried.held_why();
                     carried.idle_command(command, telemetry);
                     let held = carried.held();
