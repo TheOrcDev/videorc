@@ -13,7 +13,7 @@ use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
 use videorc_app_core::desktop::capture_protection::{self, HideMethod};
 use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
-use videorc_app_core::protocol::{Banner, SoundboardState, VirtualCameraStatus};
+use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::audio_section::bound_accelerator;
 use videorc_app_core::studio::camera_background_view::{self, ChoiceId};
@@ -112,19 +112,24 @@ pub struct PaletteBanner {
     pub shown: bool,
 }
 
-/// `banners.list`'s answer: the list itself or `{banners: [...]}`; an
-/// unreadable answer is no banners.
+/// `banners.list`'s answer: the list itself or `{banners: [...]}`, read for
+/// the three fields the rows need, so a banner from an older or newer backend
+/// still reads; an unreadable answer or row is left out.
 fn parse_banners(value: Value) -> Vec<PaletteBanner> {
     let list = value.get("banners").cloned().unwrap_or(value);
-    serde_json::from_value::<Vec<Banner>>(list)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|banner| PaletteBanner {
-            id: banner.id,
-            name: banner.name,
-            shown: banner.shown,
+    list.as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(PaletteBanner {
+                        id: row.get("id")?.as_str()?.to_string(),
+                        name: row.get("name")?.as_str()?.to_string(),
+                        shown: row.get("shown").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 /// `command-palette.tsx:654-686`: each banner by its verb now, then Hide all
