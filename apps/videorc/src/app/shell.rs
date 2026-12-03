@@ -192,6 +192,10 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
 
 pub struct Shell {
     _tab_focus: gpui::Subscription,
+    /// The window's own focus (the root element's): a page with no focus of
+    /// its own hands the focus here, so the shell's keys (page chords, ⌘K,
+    /// Tab) still find a key context after a page switch (P018).
+    root_focus: gpui::FocusHandle,
     page: PageId,
     backend: Entity<Mirror<StatusLine>>,
     connection: Entity<Mirror<String>>,
@@ -575,6 +579,7 @@ impl Shell {
         .detach();
         let shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
+            root_focus: cx.focus_handle(),
             page: PageId::Studio,
             backend,
             connection,
@@ -1975,6 +1980,7 @@ impl Shell {
             self.command_held = false;
         }
         if self.page != page {
+            let focused_before = window.focused(cx);
             self.settings
                 .update(cx, |settings, cx| settings.disarm_shortcut(cx));
             // The Scene page's stage lets go of its selection hold (review
@@ -2035,6 +2041,13 @@ impl Shell {
                 let focus = self.scene.read(cx).focus_handle();
                 window.focus(&focus, cx);
                 self.scene.update(cx, |scene, cx| scene.entered(cx));
+            }
+            // A page that took no focus of its own: the focus leaves the
+            // page that closed (its handle is no longer drawn, so no key
+            // would reach a binding) for the window's root, as a browser
+            // falls back to the body.
+            if window.focused(cx) == focused_before {
+                window.focus(&self.root_focus, cx);
             }
             cx.notify();
         }
@@ -2498,6 +2511,7 @@ impl Render for Shell {
         }
         let root = div()
             .size_full()
+            .track_focus(&self.root_focus)
             .tab_root(cx)
             .on_mouse_down(
                 gpui::MouseButton::Left,
