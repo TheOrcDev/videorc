@@ -290,6 +290,9 @@ impl StudioBackend for AgentFakeBackend {
         if method == "banners.list" {
             return Ok(json!([]));
         }
+        if method == "banners.hide" {
+            return Ok(json!([]));
+        }
         if method == "screen.hide" {
             return Ok(json!({ "hidden": true, "reason": "you" }));
         }
@@ -1008,4 +1011,23 @@ fn go_live_captions_read_the_preflights_capabilities_and_skip_only_when_blocked(
             );
         }
     }
+}
+
+/// ⌘K's Hide all banners (P102): `banners.hide` with no id, where one
+/// banner's Hide names it.
+#[tokio::test]
+async fn hide_all_banners_asks_banners_hide_with_no_id() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    assert!(studio.hide_all_banners().await);
+    assert!(studio.hide_banner("banner-logo").await);
+    let hides: Vec<Value> = backend
+        .lock()
+        .scene_calls
+        .iter()
+        .filter(|(method, _)| method == "banners.hide")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(hides, [json!({}), json!({ "id": "banner-logo" })]);
 }

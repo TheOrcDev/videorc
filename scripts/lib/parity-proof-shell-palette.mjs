@@ -30,6 +30,14 @@ const CLOCK = /^\d+:\d{2}(:\d{2})?$/
 const PICK_CAMERA = { cmd: ['select-camera-device', { settleMs: 400 }], optional: true, wait: 800 }
 
 // Agents on, through its own switch (Settings → Remote), so ⌘K offers Stop agents.
+// Agents off again if a state never stopped them (Stop agents only shows while they're on).
+const AGENTS_OFF = [
+  ESC,
+  PALETTE,
+  { group: [...'Stop agents'].map((char) => ({ key: char === ' ' ? 'Space' : char, wait: 40 })) },
+  { click: { name: 'Stop agents' }, opt: true },
+  ESC
+]
 const AGENTS_ON = [
   { click: { name: 'Remote' }, opt: true, wait: 900 },
   { click: { id: 'agents-switch' }, wait: 1500 }
@@ -51,6 +59,7 @@ export const SCENARIOS = [
     open: STUDIO,
     steps: [LIVE_OFF],
     expect: ['Studio'],
+    absent: [CLOCK],
     close: []
   },
   {
@@ -102,22 +111,26 @@ export const SCENARIOS = [
     open: SETTINGS,
     steps: [...AGENTS_ON, PALETTE],
     expect: ['Stop agents'],
-    close: [ESC]
+    // The steps run once per look and the switch toggles, so each look ends with Agents off.
+    close: AGENTS_OFF,
+    finally: AGENTS_OFF
   },
   {
     // P094's effect: after Stop agents, ⌘K no longer offers it (Agents is off).
     id: 'a-palette-agents-stopped',
     open: SETTINGS,
-    steps: [ESC, PALETTE, RUN('Stop agents'), PALETTE],
+    steps: [...AGENTS_ON, PALETTE, RUN('Stop agents'), PALETTE],
     expect: ['Start recording'],
-    close: [ESC]
+    absent: ['Stop agents'],
+    close: [ESC],
+    finally: AGENTS_OFF
   }
 ]
 
 export const ROWS = [
   {
     row: 'P004',
-    title: 'Studio row session clock (live dot + elapsed time)',
+    title: "Session clock (the slab's is aria-hidden; the status bar's carries the label)",
     kind: 'text',
     states: ['a-sidebar-clock-live'],
     label: CLOCK.source,

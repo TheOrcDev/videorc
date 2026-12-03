@@ -162,10 +162,11 @@ fn session_tone(tone: SessionTone) -> StatusTone {
 }
 
 /// The Studio slab's clock (`sidebar.tsx` `SessionClock`, P004): the live
-/// dot and the elapsed time at `text-xs font-medium`, in the slab's ink. The
-/// time is a label node (`sidebar-session-clock`) a smoke can read; it is
-/// no live region, so assistive technology never hears it tick (the status
-/// bar announces the state).
+/// dot and the elapsed time at `text-xs font-medium`, in the slab's ink. It
+/// is a repeat for the eye, hidden from assistive technology as Electron's
+/// `aria-hidden` one is: plain text has no AccessKit node, and the status
+/// bar's clock (`status-bar-session-clock`) is the one a reader and a smoke
+/// find.
 fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
@@ -181,10 +182,7 @@ fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div 
                 .tone(tone)
                 .pulse(true),
         )
-        .child(videorc_kit::label::static_text_with_id(
-            "sidebar-session-clock",
-            clock,
-        ))
+        .child(clock)
 }
 
 /// `NavRow` and the Studio slab set their words at `text-sm`: 14/20.
