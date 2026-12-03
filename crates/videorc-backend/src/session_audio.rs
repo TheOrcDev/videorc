@@ -14216,6 +14216,141 @@ mod mix_tests {
         }
     }
 
+    /// A switch acknowledges at its commit, before the microphone it replaced
+    /// has closed. A second switch to a third microphone in that window found
+    /// both pool slots taken (the closing one and the live one) and failed
+    /// with "still opening or closing" (CI run 47072393681). It now waits for
+    /// the retired owner's completion receipt and opens once more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_right_after_a_switch_waits_for_the_replaced_microphone_to_close() {
+        /// Holds the replaced microphone's owner open until the test releases it.
+        struct HeldClose {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            release: mpsc::Receiver<()>,
+            _source: Box<dyn Send>,
+        }
+        impl Drop for HeldClose {
+            fn drop(&mut self) {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                let _ = self.release.recv_timeout(Duration::from_secs(4));
+            }
+        }
+        let bus = start_bus(
+            Instant::now(),
+            None,
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                ..SessionAudioOptions::default()
+            },
+        )
+        .await;
+        bus.wait_for_frames(4_800).await;
+        let handle = bus.session.switch_handle();
+        let count = bus.session.handle.producer_count.clone();
+
+        let (close_started_tx, close_started) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Mutex::new(Some((close_started_tx, release_rx)));
+        let (request, coordinator, cancelled) = microphone_switch("a", "microphone:coreaudio:7");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                let (started, release) = held.lock().unwrap().take().expect("A opens once");
+                prepare_producer_with(
+                    move || {
+                        let mut source = timed_source(
+                            &id,
+                            signal_packets(Instant::now(), 0, 480_000, 480, |_| (0.1, 0.1)),
+                            None,
+                        );
+                        let inner: Box<dyn Send> =
+                            std::mem::replace(&mut source._owner, Box::new(()) as Box<dyn Send>);
+                        source._owner = Box::new(HeldClose {
+                            started: Some(started),
+                            release,
+                            _source: inner,
+                        });
+                        Ok(source)
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                    open_count.clone(),
+                    spawn_owner,
+                    |_| {},
+                    true,
+                )
+            })
+            .await
+            .expect("A commits");
+
+        let (request, coordinator, cancelled) = microphone_switch("b", "microphone:coreaudio:8");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                open_live_microphone(id, open_count.clone(), 0.2)
+            })
+            .await
+            .expect("B commits");
+        // B's commit retired A; A's owner is now closing and holds its slot.
+        tokio::time::timeout(Duration::from_secs(5), close_started)
+            .await
+            .expect("A's owner started closing")
+            .unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2, "closing A and live B");
+
+        let (attempt_tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (request, coordinator, cancelled) = microphone_switch("c", "microphone:coreaudio:9");
+        let open_count = count.clone();
+        let switch_c = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .replace_with(request, coordinator, cancelled, move |id| {
+                        let count = open_count.clone();
+                        let attempt_tx = attempt_tx.clone();
+                        async move {
+                            let opened = open_live_microphone(id, count, 0.3).await;
+                            let busy = opened
+                                .as_ref()
+                                .err()
+                                .is_some_and(|error| error.is::<ProducerPoolBusy>());
+                            let _ = attempt_tx.send(busy);
+                            opened
+                        }
+                    })
+                    .await
+            }
+        });
+        // C's first open ran while A still held its slot: the pool was full.
+        let first_busy = tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("C tried to open")
+            .unwrap();
+        assert!(first_busy, "C's first open finds the pool full");
+        release_tx.send(()).unwrap();
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("C finished")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("C failed instead of waiting for A: {error}"));
+        assert_eq!(receipt.device_id.as_deref(), Some("microphone:coreaudio:9"));
+        assert_eq!(attempts.recv().await, Some(false), "C opened once A closed");
+        let cutover = receipt.cutover_sample as usize;
+        bus.wait_for_frames(cutover + 9_600).await;
+        drop(handle);
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        assert!(
+            samples[(cutover + RAMP_FRAMES as usize) * 2..(cutover + 9_600) * 2]
+                .iter()
+                .all(|sample| (*sample - 0.3).abs() < 1.0e-6),
+            "C plays from its cutover"
+        );
+    }
+
     /// Finding 3: a system-audio start may take its 12 s start budget plus a
     /// 3 s stop, far past the microphone's 5 s open budget.
     /// macOS only: it is the one platform in this build that opens a system
