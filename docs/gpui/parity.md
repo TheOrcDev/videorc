@@ -317,7 +317,7 @@ until the runtime, visual and accessibility checks above can run.
 | P153 | Disabled-reason tooltips | Hover/focus tells why Record or Go Live is off | `renderer/components/studio/session-panel.tsx:167` | [x] | [ ] | [x] |
 | P154 | Stop note "Your recording stops too." | Explains End livestream also stops recording | `renderer/components/studio/session-panel.tsx:200` | [x] | [ ] | [x] |
 | P155 | Blocked reason line + jump link | One line why start is blocked, link to fix page | `renderer/components/studio/session-panel.tsx:233` | [x] | [ ] | [x] |
-| P156 | Alert "Stopping is taking longer than expected" | Explains Force stop when stop overruns | `renderer/components/studio/session-panel.tsx:210` | [x] | [ ] | [ ] |
+| P156 | Alert "Stopping is taking longer than expected" | Explains Force stop when stop overruns | `renderer/components/studio/session-panel.tsx:210` | [x] | [ ] | [x] |
 | P157 | "End livestream?" dialog (shell) | Confirms ending livestream; "Keep streaming"/hand-off options | `renderer/components/end-livestream-dialog.tsx:81` | [x] | [ ] | [x] |
 | P158 | Go Live confirmation dialog (shell) | Opened by Go Live; ⌘Enter confirms | `renderer/lib/shortcuts.ts:64` | [x] | [ ] | [x] |
 
@@ -328,14 +328,14 @@ until the runtime, visual and accessibility checks above can run.
 | P159 | "Livestream" row | Destinations summary; opens Destinations | `renderer/components/studio/session-panel.tsx:296` | [x] | [ ] | [x] |
 | P160 | "Output" row | Recording/encode summary; opens Recording settings panel | `renderer/components/studio/session-panel.tsx:302` | [x] | [ ] | [x] |
 | P161 | "Destinations" row (live) | "n of n on air" status dot; opens Destinations | `renderer/components/studio/session-panel.tsx:532` | [x] | [ ] | [x] |
-| P162 | Per-destination problem rows | One row per problem: the destination's name, then its word ("Ended", "Failed", "Reconnecting…", "Not receiving"); opens Destinations | `renderer/components/studio/session-panel.tsx:547` | [x] | [ ] | [ ] |
+| P162 | Per-destination problem rows | One row per problem: the destination's name, then its word ("Ended", "Failed", "Reconnecting…", "Not receiving"); opens Destinations | `renderer/components/studio/session-panel.tsx:547` | [x] | [ ] | [x] |
 | P163 | "Stream" health row (live) | Healthy or failing stage; opens Health | `renderer/components/studio/session-panel.tsx:597` | [x] | [ ] | [x] |
 | P164 | "Sidekick" (co-host) row (live) | Buddy presence/alerts; hint lines; opens Stream Manager | `renderer/components/studio/session-panel.tsx:639` | [x] | [ ] | [ ] |
 | P165 | "Guests" row (room open) | "Room open · n backstage"; opens Guests page | `renderer/components/studio/guests-session-row.tsx:22` | [x] | [ ] | [x] |
-| P166 | Agents row + "Stop" | "Claude Desktop connected"; Stop cuts all agents | `renderer/components/studio/agents-session-row.tsx:54` | [x] | [ ] | [ ] |
+| P166 | Agents row + "Stop" | "Claude Desktop connected"; Stop cuts all agents | `renderer/components/studio/agents-session-row.tsx:54` | [x] | [ ] | [x] |
 | P167 | Watchdog alert cards | One card per open watchdog problem | `renderer/components/studio/session-panel.tsx:401` | [x] | [ ] | [x] |
 | P168 | Alert "Couldn't start" + "Retry"/"Dismiss" | Persistent refused-start reason with retry | `renderer/components/studio/session-panel.tsx:417` | [x] | [ ] | [x] |
-| P169 | Alert "Camera opened twice" | Camera shared between capture paths warning | `renderer/components/studio/session-panel.tsx:445` | [x] | [ ] | [ ] |
+| P169 | Alert "Camera opened twice" | Camera shared between capture paths warning | `renderer/components/studio/session-panel.tsx:445` | [x] | [ ] | [x] |
 | P170 | Session runtime notice | Mid-session failure/degradation alert | `renderer/components/studio/session-panel.tsx:451` | [x] | [ ] | [x] |
 
 ### Session runtime alert (session-runtime-alert.tsx)
@@ -657,7 +657,7 @@ until the runtime, visual and accessibility checks above can run.
 | P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* | `renderer/lib/source-permissions.ts:63` | [x] | [ ] | [ ] |
 | P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [ ] | [ ] |
 | P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [ ] | [ ] |
-| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [ ] |
+| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [x] |
 
 ### Video column (video-sources.tsx)
 
@@ -1047,9 +1047,9 @@ until the runtime, visual and accessibility checks above can run.
 | P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [ ] |
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
 | P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [ ] |
-| P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [ ] |
+| P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
 | P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [ ] | [ ] | [ ] |
-| P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [ ] |
+| P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
 | P690 | "Destinations" section + cap notice alert | Lists destination cards; explains destination cap | `renderer/components/tabs/streaming-tab.tsx:353,358` | [x] | [ ] | [x] |
@@ -1062,7 +1062,7 @@ until the runtime, visual and accessibility checks above can run.
 | P692 | Row title button (destination label) | Click/Enter/Space expands or collapses the card | `renderer/components/streaming/destination-card.tsx:418` | [x] | [ ] | [x] |
 | P693 | Row context ("9:16 · account" / "Stream key") | Shows orientation and how it connects | `renderer/components/streaming/destination-card.tsx:329` | [x] | [ ] | [x] |
 | P694 | State badge ("Needs setup", "Prepared", "API paused", runtime state) | Shows idle/saved/live state of destination | `renderer/components/streaming/destination-card.tsx:423` | [x] | [ ] | [x] |
-| P695 | "Falling behind" badge + uplink line | Uplink overflowed; viewers skipped seconds | `renderer/components/streaming/destination-card.tsx:424,463` | [x] | [ ] | [ ] |
+| P695 | "Falling behind" badge + uplink line | Uplink overflowed; viewers skipped seconds | `renderer/components/streaming/destination-card.tsx:424,463` | [x] | [ ] | [x] |
 | P696 | Quality tag badge | Names a per-destination quality override | `renderer/components/streaming/destination-card.tsx:429` | [x] | [ ] | [x] |
 | P697 | "Enable {label}" switch | Turns destination on/off; held off by cap | `renderer/components/streaming/destination-card.tsx:439` | [x] | [ ] | [x] |
 | P698 | Chevron | Shows expanded state | `renderer/components/streaming/destination-card.tsx:447` | [x] | [ ] | [x] |
@@ -1072,7 +1072,7 @@ until the runtime, visual and accessibility checks above can run.
 | P702 | "Connect with" ("Sign in"/"Stream key"; X: "Sign in · Chat works"/"Stream key · No chat") | Picks OAuth or manual key | `renderer/components/streaming/destination-card.tsx:494` | [x] | [ ] | [x] |
 | P703 | Key-only note (Facebook / "{platform} uses a stream key.") | Explains sign-in unavailable | `renderer/components/streaming/destination-card.tsx:505` | [x] | [ ] | [x] |
 | P704 | Key guidance + external link (YouTube Studio, Twitch dashboard, Kick dashboard, Media Studio, TikTok LIVE Center, Live Producer) | Where to find the stream key | `renderer/components/streaming/destination-card.tsx:515,786` | [x] | [ ] | [x] |
-| P705 | YouTube quota paused alert + "Use stream key" + Studio link | Switch to key while API quota paused | `renderer/components/streaming/destination-card.tsx:529` | [x] | [ ] | [ ] |
+| P705 | YouTube quota paused alert + "Use stream key" + Studio link | Switch to key while API quota paused | `renderer/components/streaming/destination-card.tsx:529` | [x] | [ ] | [x] |
 | P706 | "Server URL" / "Full RTMP URL" field | Edits server URL; validated on blur; Enter saves full URL | `renderer/components/streaming/destination-card.tsx:570` | [x] | [ ] | [x] |
 | P707 | "Save URL" | Saves full RTMP URL securely | `renderer/components/streaming/destination-card.tsx:606` | [x] | [ ] | [x] |
 | P708 | "Clear" (URL/key) | Asks to remove saved credential | `renderer/components/streaming/destination-card.tsx:614,666` | [x] | [ ] | [x] |
@@ -1210,7 +1210,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P791 | Signed-out LockAlert (Sign in) | Reports need a Videorc account | `renderer/components/streaming/stream-report-email-section.tsx:113` | [x] | [ ] | [x] |
 | P792 | "Email me a report after each stream" switch | Toggle post-stream email report | `renderer/components/streaming/stream-report-email-section.tsx:123` | [x] | [ ] | [x] |
-| P793 | "Try again" | Re-reads settings after failed load | `renderer/components/streaming/stream-report-email-section.tsx:127` | [x] | [ ] | [ ] |
+| P793 | "Try again" | Re-reads settings after failed load | `renderer/components/streaming/stream-report-email-section.tsx:127` | [x] | [ ] | [x] |
 | P794 | "Save my streams on videorc.com" switch | Keep stream history online 90 days | `renderer/components/streaming/stream-report-email-section.tsx:141` | [x] | [ ] | [x] |
 | P795 | "Your streams" → "Open" | Opens videorc.com/live | `renderer/components/streaming/stream-report-email-section.tsx:154` | [x] | [ ] | [x] |
 | P796 | "Send the last one" → "Send"/"Sending…" | Emails last report; result line beneath | `renderer/components/streaming/stream-report-email-section.tsx:168` | [x] | [ ] | [x] |
@@ -1257,11 +1257,11 @@ until the runtime, visual and accessibility checks above can run.
 | P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
 | P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [ ] | [x] |
 | P824 | Excluded row "Left out" + "Add back" | Re-includes excluded destination | `renderer/components/go-live-dialog.tsx:875,879` | [x] | [ ] | [x] |
-| P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [ ] | [ ] |
+| P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [ ] | [x] |
 | P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [ ] | [x] |
 | P827 | "Go live without captions" | Skips captions for this livestream | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | [ ] |
 | P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [ ] | [ ] |
-| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [ ] |
+| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [x] |
 | P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [ ] | [x] |
 | P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [x] | [ ] | [ ] |
 | P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [ ] | [ ] |
@@ -1666,7 +1666,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1098 | "Zoom in on the bubble" button + "Bubble" dialog | Shows a larger bubble preview and picker | `renderer/components/buddy-persona-section.tsx:146` | [x] | [ ] | [x] |
 | P1099 | "Personality" textarea + example chips | Sets the personality text | `renderer/components/buddy-persona-section.tsx:319` | [x] | [ ] | [x] |
 | P1100 | "About you" textarea | Facts Sidekick uses to answer viewers | `renderer/components/buddy-persona-section.tsx:382` | [x] | [ ] | [x] |
-| P1101 | Save error alert | Shows a failed save | `renderer/components/buddy-persona-section.tsx:122` | [x] | [ ] | [ ] |
+| P1101 | Save error alert | Shows a failed save | `renderer/components/buddy-persona-section.tsx:122` | [x] | [ ] | [x] |
 
 ### Avatar → Profile: Look, Still/Alive and living preview (buddy-pet-settings.tsx, buddy-avatar-section.tsx, buddy-look-section.tsx, buddy-look-tiles.tsx, buddy-pet-preview.tsx, buddy-test-dialog.tsx)
 
@@ -1691,11 +1691,11 @@ until the runtime, visual and accessibility checks above can run.
 | P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [ ] | [x] |
 | P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [ ] | [x] |
 | P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [ ] | [x] |
-| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [ ] |
+| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [x] |
 | P1122 | "Create" | Opens the Alive creator | `renderer/components/buddy-avatar-section.tsx:441` | [x] | [ ] | [x] |
 | P1123 | "Import moves…" | Imports a page-pet folder | `renderer/components/buddy-avatar-section.tsx:453` | [x] | [ ] | [x] |
 | P1124 | "Remove" + confirm "Remove {pack}?" ("Keep it" / "Remove") | Deletes the worn move pack | `renderer/components/buddy-avatar-section.tsx:524` | [x] | [ ] | [x] |
-| P1125 | Errors "Couldn't list your moves" / "Couldn't import those moves" | Failure alerts | `renderer/components/buddy-avatar-section.tsx:475` | [x] | [ ] | [ ] |
+| P1125 | Errors "Couldn't list your moves" / "Couldn't import those moves" | Failure alerts | `renderer/components/buddy-avatar-section.tsx:475` | [x] | [ ] | [x] |
 | P1126 | Cloud AI consent dialog | Grants cloud AI before creating | `renderer/components/buddy-avatar-section.tsx:361` | [x] | [ ] | [x] |
 
 ### Avatar → Profile: Reactions and Motion (buddy-reactions-section.tsx, buddy-motion-section.tsx)
@@ -1831,7 +1831,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1218 | Section "Stream report" | Shows what happened on the stream | `renderer/components/buddy-report-card.tsx:106` | [x] | [ ] | [x] |
 | P1219 | "Markers" button | Opens the session's markers dialog | `renderer/components/buddy-report-card.tsx:111` | [x] | [ ] | [x] |
 | P1220 | "Stream" select | Switches which session's report shows | `renderer/components/buddy-report-card.tsx:211` | [x] | [ ] | [x] |
-| P1221 | Error alert + "Try again" | Reloads the report | `renderer/components/buddy-report-card.tsx:146` | [x] | [ ] | [ ] |
+| P1221 | Error alert + "Try again" | Reloads the report | `renderer/components/buddy-report-card.tsx:146` | [x] | [ ] | [x] |
 | P1222 | Loading line / empty state | Shown with no report | `renderer/components/buddy-report-card.tsx:178` | [x] | [ ] | [x] |
 | P1223 | Off note alert | Says Sidekick was off | `renderer/components/buddy-report-card.tsx:247` | [x] | [ ] | [x] |
 | P1224 | Chat platform chips (tooltip counts) | Messages per platform | `renderer/components/buddy-report-card.tsx:446` | [x] | [ ] | [x] |
@@ -1946,7 +1946,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1313 | "{name} key" select (None, 1–9) | Assigns a pad hotkey | `renderer/components/sounds-section.tsx:314` | [x] | [ ] | [x] |
 | P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [ ] | [x] |
 | P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [ ] | [x] |
-| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [ ] |
+| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [x] |
 | P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [x] |
 | P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [x] |
 
@@ -2040,7 +2040,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* | `renderer/components/settings/general-settings.tsx:107` | n/a | [ ] | n/a |
 | P1384 | "Chat" → "Show 7TV emotes in chat" switch | Shows 7TV emotes | `renderer/components/settings/seventv-emotes-field.tsx:97` | [x] | [ ] | [x] |
 | P1385 | "GIFs in Twitch chat" (Animated / Still / Off) | How Twitch GIFs render | `renderer/components/settings/seventv-emotes-field.tsx:133` | [x] | [ ] | [x] |
-| P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [ ] | [ ] |
+| P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [ ] | [x] |
 | P1387 | "Chat in Studio" switch | Shows chat in Studio while live | `renderer/components/settings/general-settings.tsx:146` | [x] | [ ] | [x] |
 | P1388 | "Open Stream Manager when you go live" switch | Auto-opens the comments window | `renderer/components/settings/general-settings.tsx:159` | [x] | [ ] | [x] |
 | P1389 | "Notifications" → "Quiet while recording or live" switch | Holds notifications back while on air | `renderer/components/settings/general-settings.tsx:181` | [x] | [ ] | [ ] |
@@ -2081,10 +2081,10 @@ until the runtime, visual and accessibility checks above can run.
 | P1409 | "New token" → "Regenerate" + confirm "Regenerate the pairing token?" | Rotates the token | `renderer/components/settings/remote-settings.tsx:147` | [x] | [ ] | [x] |
 | P1410 | Confirm "Turn off remote control?" | Shown when phones are paired | `renderer/components/settings/remote-settings.tsx:185` | [x] | [ ] | [x] |
 | P1411 | "Phone remote" switch "Enable phone remote" | Turns phone remote on or off | `renderer/components/phone-remote-section.tsx:298` | [x] | [ ] | [x] |
-| P1412 | Blocked warning alert | Why the phone remote can't run | `renderer/components/phone-remote-section.tsx:311` | [x] | [ ] | [ ] |
+| P1412 | Blocked warning alert | Why the phone remote can't run | `renderer/components/phone-remote-section.tsx:311` | [x] | [ ] | [x] |
 | P1413 | "Phones" → "Pair a phone…" | Opens the QR pairing dialog | `renderer/components/phone-remote-section.tsx:323` | [x] | [ ] | [x] |
 | P1414 | Dialog "Pair a phone": hidden QR (click to reveal), countdown, "New code" | QR pairing | `renderer/components/phone-remote-section.tsx:106` | [x] | [ ] | [x] |
-| P1415 | "Network" segmented (multi-NIC) | Picks the LAN address | `renderer/components/phone-remote-section.tsx:149` | [x] | [ ] | [ ] |
+| P1415 | "Network" segmented (multi-NIC) | Picks the LAN address | `renderer/components/phone-remote-section.tsx:149` | [x] | [ ] | [x] |
 | P1416 | "Copy link instead" / troubleshooting text | Alternative to the QR code | `renderer/components/phone-remote-section.tsx:164` | [x] | [ ] | [x] |
 | P1417 | "Paired phones" list + menu "Rename…" / "Remove…" | Manages phones | `renderer/components/phone-remote-section.tsx:335` | [x] | [ ] | [x] |
 | P1418 | Dialog "Rename phone" / confirm "Remove {phone}?" | Phone edits | `renderer/components/phone-remote-section.tsx:216` | [x] | [ ] | [x] |
