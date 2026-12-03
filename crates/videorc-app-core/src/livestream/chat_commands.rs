@@ -126,6 +126,39 @@ pub fn summary(state: &ChatCommandsState) -> ChatCommandsSummary {
     }
 }
 
+/// The section's offline Alert (`OfflineAlert`'s `OFFLINE_LOCK_REASON`):
+/// while Videorc reconnects nothing in the section acts.
+pub const OFFLINE_LOCK: &str = "Videorc is reconnecting. These controls come back in a moment.";
+/// `chatCommandAddBlockedReason` while the list hasn't been read.
+pub const STILL_LOADING: &str = "Your chat commands are still loading.";
+/// The Delete confirm's answer, and its words while it runs.
+pub const DELETE_COMMAND: &str = "Delete command";
+pub const DELETING: &str = "Deleting…";
+
+/// `chatCommandAddBlockedReason`: why Add command… is off, or `None` when
+/// it can open. Offline first, then a list not read yet (a new name is
+/// checked against it), then the cap.
+pub fn add_blocked_reason(offline: bool, loaded: bool, count: usize) -> Option<String> {
+    if offline {
+        return Some(crate::user_error::OFFLINE_REASON.to_string());
+    }
+    if !loaded {
+        return Some(STILL_LOADING.to_string());
+    }
+    (count >= MAX_COUNT)
+        .then(|| format!("You can have up to {MAX_COUNT} commands. Delete one to add another."))
+}
+
+/// The Delete confirm's title (P806): "Delete !go?".
+pub fn delete_title(name: &str) -> String {
+    format!("Delete !{name}?")
+}
+
+/// The Delete confirm's one sentence: what is lost.
+pub fn delete_description(name: &str) -> String {
+    format!("Its reply is deleted, and viewers who type !{name} get no answer.")
+}
+
 /// `nextChatCommandFailures`: one entry per chat and reason in a session; a
 /// new session starts over, and the newest [`FAILURES_MAX`] stay. `None` when
 /// nothing changed.
@@ -489,6 +522,30 @@ pub fn save_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P797/P806: Add command… is off while offline or loading, and Delete
+    /// asks in Electron's words.
+    #[test]
+    fn add_is_blocked_offline_then_loading_then_at_the_cap() {
+        assert_eq!(
+            add_blocked_reason(true, true, 1).as_deref(),
+            Some("Videorc is reconnecting. Try again in a moment.")
+        );
+        assert_eq!(
+            add_blocked_reason(false, false, 0).as_deref(),
+            Some(STILL_LOADING)
+        );
+        assert_eq!(
+            add_blocked_reason(false, true, MAX_COUNT).as_deref(),
+            Some("You can have up to 100 commands. Delete one to add another.")
+        );
+        assert_eq!(add_blocked_reason(false, true, 3), None);
+        assert_eq!(delete_title("go"), "Delete !go?");
+        assert_eq!(
+            delete_description("go"),
+            "Its reply is deleted, and viewers who type !go get no answer."
+        );
+    }
 
     fn command(name: &str, enabled: bool) -> ChatCommand {
         ChatCommand {
