@@ -106,7 +106,7 @@ export const ROWS = [
     title: 'Alerts row: the alert and its span',
     kind: 'text',
     states: ['b-health-alerts-open'],
-    label: '^Your microphone went quiet',
+    label: '^Your microphone went quiet, \\d',
     role: null
   }
 ]

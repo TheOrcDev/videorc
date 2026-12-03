@@ -278,13 +278,21 @@ impl HealthScreen {
         }
         // P082: the Alerts group's rows (`data-testid="watchdog-history-row"`):
         // the alert, then when it opened and cleared.
+        // A read-only kit row draws its words with no accessibility node, so
+        // each alert is a list item named by its words and its span.
         for (index, (title, span)) in group.history.iter().enumerate() {
             metrics = metrics.item(
-                ListRow::new(
-                    SharedString::from(format!("watchdog-history-{index}")),
-                    title.clone(),
-                )
-                .meta(span.clone()),
+                div()
+                    .id(SharedString::from(format!("watchdog-history-{index}")))
+                    .role(gpui::Role::ListItem)
+                    .aria_label(SharedString::from(format!("{title}, {span}")))
+                    .child(
+                        ListRow::new(
+                            SharedString::from(format!("watchdog-history-{index}-row")),
+                            title.clone(),
+                        )
+                        .meta(span.clone()),
+                    ),
             );
         }
         section = section.child(metrics);
