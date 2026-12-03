@@ -60,7 +60,13 @@ export const SCENARIOS = [
     // Opened by its toggle: each alert, then when it opened and cleared or that it is still open.
     id: 'b-health-alerts-open',
     open: HEALTH,
-    steps: [SEED, DETAILS, ALERTS, { scroll: { dy: 600 }, wait: 600 }],
+    steps: [
+      SEED,
+      DETAILS,
+      { scroll: { dy: 600 }, wait: 600 },
+      ALERTS,
+      { scroll: { dy: 600 }, wait: 600 }
+    ],
     expect: [
       'Alerts, Friday show',
       /^Your microphone went quiet/,
@@ -68,7 +74,12 @@ export const SCENARIOS = [
       /\(0:52\)$/,
       /, still open$/
     ],
-    close: [{ scroll: { dy: -600 }, wait: 400 }, ALERTS, DETAILS],
+    close: [
+      { scroll: { dy: 600 }, wait: 400 },
+      ALERTS,
+      { scroll: { dy: -2000 }, wait: 400 },
+      DETAILS
+    ],
     finally: [CLEAR]
   },
   {
@@ -87,7 +98,7 @@ export const ROWS = [
     kind: 'control',
     states: ['b-health-alerts-closed', 'b-health-alerts-open'],
     label: '^Alerts, Friday show$',
-    role: null
+    role: 'button'
   },
   {
     row: 'P082',
