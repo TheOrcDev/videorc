@@ -147,6 +147,9 @@ impl RenderOnce for SettingsRow {
             .when_some(self.error, |content, error| {
                 content.child(
                     div()
+                        .id("error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(error.clone())
                         .flex()
                         .items_start()
                         .gap(px(6.0))

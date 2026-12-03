@@ -274,10 +274,9 @@ fn toast_action_chip(
     handler: ActionHandler,
     t: &Theme,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
+    let ring = crate::chrome::focus_ring(t);
+    gpui_base::Button::new(id)
+        .accessibility_label(label.clone())
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
@@ -291,6 +290,7 @@ fn toast_action_chip(
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
+        .focus_visible(move |style| style.shadow(vec![ring]))
         .on_click(move |_, window, cx| handler(window, cx))
         .child(label)
         .into_any_element()
