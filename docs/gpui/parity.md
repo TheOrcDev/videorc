@@ -639,13 +639,13 @@ until the runtime, visual and accessibility checks above can run.
 | P384 | Backstage empty + "Invite link" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1475` | [x] | [ ] | [x] |
 | P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [ ] | [x] |
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [ ] | [x] |
-| P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [ ] | [ ] | [ ] |
+| P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [ ] | [ ] |
 | P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [ ] | [x] |
 | P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/show-stage.tsx:1043` | [x] | n/a | [ ] |
 | P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [ ] | [x] |
 | P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [ ] | [ ] | [ ] |
-| P392 | Reason/status lines | Avatar, animation, graphics, scene, Videorc Camera status | `renderer/components/studio/show-stage.tsx:1178` | [ ] | [ ] | [ ] |
-| P393 | Opt-in chips → Guests | Program opt-ins; opens Guests | `renderer/components/studio/show-stage.tsx:1212` | [ ] | [ ] | [ ] |
+| P392 | Reason/status lines | Avatar, animation, graphics, scene, Videorc Camera status | `renderer/components/studio/show-stage.tsx:1178` | [x] | [ ] | [ ] |
+| P393 | Opt-in chips → Guests | Program opt-ins; opens Guests | `renderer/components/studio/show-stage.tsx:1212` | [x] | [ ] | [ ] |
 | P394 | Output profile chips (tooltip) | What each cloud output sends | `renderer/components/studio/show-stage.tsx:1234` | [x] | [ ] | [ ] |
 
 ### Talk-show room host and camera-off avatar
@@ -1379,9 +1379,9 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P902 | "Avatar" switch ("Avatar on the program") | Avatar on managed-show program | `renderer/components/guests/guests-tab.tsx:290` | [ ] | [ ] | [ ] |
-| P903 | "Show the avatar to guests" switch | Guests see avatar | `renderer/components/guests/guests-tab.tsx:305` | [ ] | [ ] | [ ] |
-| P904 | "Graphics" switch ("Graphics on the program") | Graphics on program | `renderer/components/guests/guests-tab.tsx:318` | [ ] | [ ] | [ ] |
+| P902 | "Avatar" switch ("Avatar on the program") | Avatar on managed-show program | `renderer/components/guests/guests-tab.tsx:290` | [x] | [ ] | [ ] |
+| P903 | "Show the avatar to guests" switch | Guests see avatar | `renderer/components/guests/guests-tab.tsx:305` | [x] | [ ] | [ ] |
+| P904 | "Graphics" switch ("Graphics on the program") | Graphics on program | `renderer/components/guests/guests-tab.tsx:318` | [x] | [ ] | [ ] |
 | P905 | "Open the room first." reason | Disabled reason before open | `renderer/components/guests/guests-tab.tsx:236` | [x] | [ ] | [ ] |
 
 ### Guests — Invite link (guests-tab.tsx)
@@ -1404,7 +1404,7 @@ until the runtime, visual and accessibility checks above can run.
 | P914 | "Nobody has joined yet. Share the link." | Empty state (+ declined line) | `renderer/components/guests/guests-tab.tsx:493` | [x] | [ ] | [x] |
 | P915 | Groups "Wants to join" / "On stage" / "Backstage" with counts | People lists | `renderer/components/guests/guests-tab.tsx:521` | [x] | [ ] | [x] |
 | P916 | Request row (initial, device icon) + "Let in" / "Decline" | Admit or decline guest | `renderer/components/guests/room-person.tsx:255,293,301` | [x] | [ ] | [x] |
-| P917 | Person thumb (live camera, green rim when talking, camera-off letter) | Person picture | `renderer/components/guests/room-person.tsx:65` | [ ] | [ ] | [ ] |
+| P917 | Person thumb (live camera, green rim when talking, camera-off letter) | Person picture | `renderer/components/guests/room-person.tsx:65` | [x] | [ ] | [ ] |
 | P918 | Connection dot (tooltip) | Weak connection indicator | `renderer/components/guests/room-person.tsx:115` | [x] | [ ] | [ ] |
 | P919 | "Away" badge / mic-held or mic-off badge | State words beside icons | `renderer/components/guests/room-person.tsx:145,154` | [x] | [ ] | [x] |
 | P920 | Mic toggle ("Mute {name}"/"Let {name} unmute"; host self-mute) | Host mic hold / own mute | `renderer/components/guests/room-person.tsx:170,393` | [x] | [ ] | [x] |
