@@ -158,6 +158,26 @@ pub fn program_preview_copy(state: ProgramPreviewState) -> (Option<&'static str>
     }
 }
 
+/// P386: the Program preview's state badge beside its title
+/// (`show-stage.tsx` `show-stage-program-state`): the word, the sentence on
+/// hover, and whether it is the confirmed state (success) or a warning.
+/// Empty and Waiting have no badge: the frame itself says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramStateBadge {
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub confirmed: bool,
+}
+
+pub fn program_state_badge(state: ProgramPreviewState) -> Option<ProgramStateBadge> {
+    let (label, detail) = program_preview_copy(state);
+    label.map(|label| ProgramStateBadge {
+        label,
+        detail,
+        confirmed: state == ProgramPreviewState::Applied,
+    })
+}
+
 /// Which output a guest-facing state belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]

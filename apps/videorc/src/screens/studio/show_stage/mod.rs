@@ -24,7 +24,8 @@ use videorc_app_core::guests::layout::{
     StageCanvas, StageTile, StageTileKind, plan_stage, show_stage_input, stage_rect_fraction,
 };
 use videorc_app_core::guests::program::{
-    ProgramMonitorView, StageMonitorState, is_managed_show, managed_program_stage_input,
+    ProgramMonitorView, ProgramPreviewState, StageMonitorState, is_managed_show,
+    managed_program_stage_input,
 };
 use videorc_app_core::guests::session::PROGRAM_MONITOR_EMPTY;
 use videorc_app_core::guests::stage_screens::{
@@ -262,6 +263,8 @@ pub struct ShowStage {
     takeover_revision: u64,
     /// Each person's portrait state and blurred fill (plan 254 S2, P365).
     portraits: PortraitFills,
+    /// The Program state badge's last state the refresh saw (P386).
+    program_state_seen: Option<ProgramPreviewState>,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -313,6 +316,7 @@ impl ShowStage {
             takeover_on_air: false,
             takeover_revision: 0,
             portraits: PortraitFills::default(),
+            program_state_seen: None,
             moderation,
             studio,
             runtime,
@@ -328,6 +332,7 @@ impl ShowStage {
         };
         stage.watch_privacy(cx);
         stage.watch_takeover(cx);
+        stage.watch_program_state(cx);
         stage
     }
 
@@ -1548,6 +1553,9 @@ impl ShowStage {
             .gap(px(6.))
             .px(px(4.))
             .child(SectionLabel::new(title))
+            .children(
+                self.program_state_badge(self.program_state(view, talk.live || talk.recording)),
+            )
             .children(self.program_muted_badge(view))
             .child(div().flex_1());
 

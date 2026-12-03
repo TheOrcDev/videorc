@@ -1,6 +1,7 @@
 //! The Program card's state around its picture (`show-stage.tsx`
-//! ProgramMonitor; P387, P392, P393): the takeover's "Muted for takeover"
-//! badge beside the title, and under the frame the lines that keep news in
+//! ProgramMonitor; P386, P387, P392, P393): the program page's report on the
+//! stage it draws and the takeover's "Muted for takeover" badge beside the
+//! title, and under the frame the lines that keep news in
 //! words (the avatar's and the graphics' refusals, the scene's line) and
 //! the room's opt-in chips, which take the host to Guests (their one home).
 //!
@@ -11,8 +12,10 @@ use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::BackendEvent;
+use videorc_app_core::guests::presentation::managed_program_preview_of;
 use videorc_app_core::guests::program::{
-    OptInChip, ProgramMonitorView, StageMonitorState, room_program_chips, room_program_summary,
+    OptInChip, ProgramMonitorView, ProgramPreviewState, StageMonitorState, program_state_badge,
+    room_program_chips, room_program_summary,
 };
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::room_presentation::{RoomPresentation, program_lines};
@@ -29,6 +32,11 @@ use videorc_kit::tooltip::tooltip;
 
 use super::ShowStage;
 
+/// `show-stage-program-state`: the Program state badge's ui-driver id (P386).
+pub(super) const PROGRAM_STATE_ID: &str = "show-stage-program-state";
+/// Electron's `usePreviewClock`: how often a live managed Program re-reads
+/// its report's age, so "Out of date" shows without a new report.
+pub(super) const PROGRAM_STATE_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 /// `show-stage-program-muted`: the badge's ui-driver id.
 pub(super) const PROGRAM_MUTED_ID: &str = "show-stage-program-muted";
 /// `show-stage-program-opt-ins`: the chips' ui-driver id.
@@ -56,7 +64,84 @@ pub(super) fn opt_ins_label(presentation: &RoomPresentation) -> String {
     )
 }
 
+/// The wall clock in milliseconds, as the page dates its reports.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
 impl ShowStage {
+    /// What the program page reports about the managed stage (plan 249 S6),
+    /// or `None` for a node show's return, which has no report.
+    pub(super) fn program_state(
+        &self,
+        view: ProgramMonitorView,
+        running: bool,
+    ) -> Option<ProgramPreviewState> {
+        program_reports(view)
+            .then(|| managed_program_preview_of(self.room(), running, now_ms()).state)
+    }
+
+    /// `show-stage-program-state` (P386): the report's state as one word
+    /// beside the title, the sentence on hover. "Confirmed" is the success
+    /// tone; every other report a warning. Nothing before a report: the
+    /// frame says "Waiting for the program…" itself.
+    pub(super) fn program_state_badge(
+        &self,
+        state: Option<ProgramPreviewState>,
+    ) -> Option<AnyElement> {
+        let badge = program_state_badge(state?)?;
+        Some(
+            div()
+                .id(PROGRAM_STATE_ID)
+                .role(Role::Status)
+                .aria_label(SharedString::from(format!(
+                    "{}. {}",
+                    badge.label, badge.detail
+                )))
+                .flex_shrink_0()
+                .child(Badge::new(badge.label).variant(if badge.confirmed {
+                    BadgeVariant::Success
+                } else {
+                    BadgeVariant::Warning
+                }))
+                .tooltip(tooltip(badge.detail))
+                .into_any_element(),
+        )
+    }
+
+    /// Re-reads the report's age every [`PROGRAM_STATE_REFRESH`] and redraws
+    /// only when the badge's state changed (a report that ages past 25 s
+    /// turns "Out of date" with no new event).
+    pub(super) fn watch_program_state(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRAM_STATE_REFRESH).await;
+                let alive = this.update(cx, |stage, cx| {
+                    let talk = stage.talk_show.read(cx).value();
+                    let view = super::program_monitor_view_simple(
+                        talk.live,
+                        talk.recording,
+                        stage.show_node_id.as_deref(),
+                        stage.room(),
+                    );
+                    let state = stage.program_state(view, talk.live || talk.recording);
+                    if stage.program_state_seen != state {
+                        stage.program_state_seen = state;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The takeover on air, read now and on every connection, heard on every
     /// change (`screens.active`, `screens.active.changed`): the Studio's
     /// `activeScreen`.

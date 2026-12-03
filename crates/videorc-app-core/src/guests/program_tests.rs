@@ -282,3 +282,41 @@ fn on_the_program_reads_the_rooms_report() {
     assert_eq!(view.avatar.tone, Some(Tone::Error));
     assert_eq!(view.avatar.description, "The avatar is too large.");
 }
+
+/// P386: the Program preview's state badge says what Electron's did: no badge
+/// before a report, "Confirmed" as the only success, every other report a
+/// warning, each with its sentence for the tooltip.
+#[test]
+fn the_program_state_badge_matches_electrons_words_and_tones() {
+    assert_eq!(program_state_badge(ProgramPreviewState::Empty), None);
+    assert_eq!(program_state_badge(ProgramPreviewState::Waiting), None);
+    let badge = |state| program_state_badge(state).expect("a report has a badge");
+    let confirmed = badge(ProgramPreviewState::Applied);
+    assert_eq!(confirmed.label, "Confirmed");
+    assert!(confirmed.confirmed);
+    assert_eq!(
+        confirmed.detail,
+        "The program page reports drawing this stage. This preview is redrawn here."
+    );
+    for (state, label, detail) in [
+        (
+            ProgramPreviewState::Updating,
+            "Updating",
+            "The program page still draws an earlier stage. Your change is on its way.",
+        ),
+        (
+            ProgramPreviewState::Unconfirmed,
+            "Unconfirmed",
+            "The program page didn't say which stage it drew. This preview may differ.",
+        ),
+        (
+            ProgramPreviewState::Stale,
+            "Out of date",
+            "The program page has not reported for a while. This preview may be old.",
+        ),
+    ] {
+        let warning = badge(state);
+        assert_eq!((warning.label, warning.detail), (label, detail));
+        assert!(!warning.confirmed, "{label} is a warning");
+    }
+}
