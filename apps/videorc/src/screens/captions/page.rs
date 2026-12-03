@@ -901,7 +901,10 @@ impl CaptionsPanel {
 fn host_transcript_failure_alert() -> Alert {
     Alert::new("host-transcript-failed")
         .role(Role::Alert)
-        .title(c::TRANSCRIPT_FAILED)
+        .description(static_text_with_id(
+            "host-transcript-failed-text",
+            c::TRANSCRIPT_FAILED,
+        ))
 }
 
 /// One Style chip's body (`StyleSwatch` and its words): the bar's shape on
@@ -1097,14 +1100,22 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_host_transcript_failure_is_a_named_alert(cx: &mut TestAppContext) {
+    fn the_host_transcript_alert_exposes_its_description(cx: &mut TestAppContext) {
         cx.update(videorc_kit::init);
         let (_, window) = cx.add_window_view(|_, _| FailedHostTranscript);
         window.update(|window, _| window.activate_a11y_in_process());
         window.run_until_parked();
         let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
         let tree = parse_gpui_tree(&dump).unwrap();
-        let alert = UiSelector::label(c::TRANSCRIPT_FAILED).find(&tree).unwrap();
+        let alert = UiSelector {
+            id: Some("host-transcript-failed".into()),
+            ..Default::default()
+        }
+        .find(&tree)
+        .unwrap();
         assert_eq!(alert.role, "alert");
+        assert!(alert.label.is_empty());
+        let words = UiSelector::label(c::TRANSCRIPT_FAILED).find(alert).unwrap();
+        assert_eq!(words.role, "label");
     }
 }
