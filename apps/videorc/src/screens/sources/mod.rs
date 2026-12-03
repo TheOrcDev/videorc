@@ -1509,6 +1509,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-microphone")
+            .role(gpui::Role::Group)
+            .aria_label(audio_mixer::copy::MICROPHONE)
             .track_focus(&self.mic_focus)
             .tab_index(0)
             .child(
@@ -1675,6 +1677,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-system-audio")
+            .role(gpui::Role::Group)
+            .aria_label(audio_mixer::copy::SYSTEM_AUDIO)
             .track_focus(&self.sys_focus)
             .tab_index(0)
             .child(
@@ -1768,6 +1772,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-sounds")
+            .role(gpui::Role::Group)
+            .aria_label(audio_copy::SOUNDS)
             .track_focus(&self.sounds_focus)
             .tab_index(0)
             .child(div().flex().flex_col().child(item_header(row)).child(body))
