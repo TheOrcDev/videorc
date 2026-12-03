@@ -451,7 +451,11 @@ impl DestinationsPanel {
                 ) {
                     scroll.set_offset(point(offset.x, px(y)));
                 }
-                window.refresh();
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
             },
             |_, _, _, _| {},
         )
@@ -483,7 +487,11 @@ impl DestinationsPanel {
                 ) {
                     scroll.set_offset(point(offset.x, px(y)));
                 }
-                window.refresh();
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
             },
             |_, _, _, _| {},
         )
