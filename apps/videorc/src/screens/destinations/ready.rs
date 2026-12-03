@@ -177,39 +177,48 @@ fn ready_row_name(row: &ReadyRow) -> String {
 }
 
 fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
-    let badge = match row.state {
-        RowState::Ok => Badge::new("Ready").variant(BadgeVariant::Success),
-        RowState::Pending => Badge::new("Checking…").variant(BadgeVariant::Outline),
-        RowState::Info => Badge::new(row.detail.clone()).variant(BadgeVariant::Outline),
-        RowState::Nav => Badge::new("Needs attention").variant(BadgeVariant::Warning),
-    };
     let id = ready_row_id(&row.label);
+    let mut list_row = ListRow::new(id.clone(), row.label.clone()).context(
+        if matches!(row.state, RowState::Info) {
+            String::new()
+        } else {
+            row.detail.clone()
+        },
+    );
+    list_row = match row.state {
+        RowState::Ok => list_row.child(Badge::new("Ready").variant(BadgeVariant::Success)),
+        // `ChecklistRow` with `ok={false}`: a muted alert glyph and the
+        // row's own words, never a "Checking…" that isn't happening (a
+        // captions rule, a check not run yet).
+        RowState::Pending => {
+            list_row.icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+        }
+        RowState::Info => {
+            list_row.child(Badge::new(row.detail.clone()).variant(BadgeVariant::Outline))
+        }
+        RowState::Nav => {
+            list_row.child(Badge::new("Needs attention").variant(BadgeVariant::Warning))
+        }
+    };
     let mut block = div()
         .id(SharedString::from(format!("{id}/group")))
         .role(gpui::Role::Group)
         .aria_label(SharedString::from(ready_row_name(row)))
-        .child(
-            ListRow::new(id, row.label.clone())
-                .context(if matches!(row.state, RowState::Info) {
-                    String::new()
-                } else {
-                    row.detail.clone()
-                })
-                .child(badge),
-        );
+        .child(list_row);
     if !row.hint.is_empty() || !row.lines.is_empty() {
+        // `checklist-row-description`: each sentence is its own node, so a
+        // screen reader (and the ui-driver) reads it.
         let mut body = div().flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(8.));
-        if !row.hint.is_empty() {
+        for (index, line) in std::iter::once(&row.hint)
+            .filter(|hint| !hint.is_empty())
+            .chain(row.lines.iter())
+            .enumerate()
+        {
             body = body.child(
                 div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(row.hint.clone()),
-            );
-        }
-        for line in &row.lines {
-            body = body.child(
-                div()
+                    .id(SharedString::from(format!("{id}/line-{index}")))
+                    .role(gpui::Role::Label)
+                    .aria_label(SharedString::from(line.clone()))
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .child(line.clone()),
