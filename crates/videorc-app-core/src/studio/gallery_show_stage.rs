@@ -31,6 +31,9 @@ pub enum GalleryShowStage {
     /// avatar refused, the graphics applied and the scene drawn still, so
     /// every line and chip under it shows (P392, P393).
     Program,
+    /// Room open, Ada sending an upright phone camera (a synthetic 720×1280
+    /// picture): her tile draws it whole over its blurred fill (P365).
+    Portrait,
 }
 
 impl GalleryShowStage {
@@ -42,6 +45,7 @@ impl GalleryShowStage {
             "screens" => Some(Self::Screens),
             "host-camera-off" => Some(Self::HostCameraOff),
             "program" => Some(Self::Program),
+            "portrait" => Some(Self::Portrait),
             _ => None,
         }
     }
@@ -54,6 +58,7 @@ impl GalleryShowStage {
             Self::Screens => "screens",
             Self::HostCameraOff => "host-camera-off",
             Self::Program => "program",
+            Self::Portrait => "portrait",
         }
     }
 }
@@ -86,7 +91,7 @@ pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
     };
     status.room = Some(match kind {
         GalleryShowStage::None | GalleryShowStage::Closed => room_closed(),
-        GalleryShowStage::Open => room_open(),
+        GalleryShowStage::Open | GalleryShowStage::Portrait => room_open(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
         GalleryShowStage::Program => room_program(),
@@ -305,6 +310,7 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             monitor: None,
         }),
         GalleryShowStage::Program => gallery_room_media(GalleryShowStage::Open),
+        GalleryShowStage::Portrait => gallery_room_media(GalleryShowStage::Open),
         GalleryShowStage::HostCameraOff => Some(RoomMedia {
             camera: false,
             // The gallery profile has no microphone, so the room sends none
@@ -351,6 +357,37 @@ pub fn gallery_room_presentation(kind: GalleryShowStage) -> Option<RoomPresentat
         }
     });
     presentation_topics(&payload).map(|(_, presentation)| presentation)
+}
+
+/// The identity whose camera the `portrait` seed draws, if any.
+pub fn gallery_portrait_identity(kind: GalleryShowStage) -> Option<&'static str> {
+    (kind == GalleryShowStage::Portrait).then_some("g_ada")
+}
+
+/// The `portrait` seed's camera: a 720×1280 upright picture, BGRA, a face
+/// (a light disc on the upper third) on a blue-to-orange ground, so the
+/// fill's window and the whole picture can both be seen. Fake pixels only.
+pub fn gallery_portrait_frame() -> (u32, u32, Vec<u8>) {
+    let (w, h) = (720u32, 1280u32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    let (cx, cy, r) = (360.0f64, 1280.0 / 3.0, 170.0f64);
+    for y in 0..h {
+        let t = f64::from(y) / f64::from(h);
+        for x in 0..w {
+            let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
+            let (r8, g8, b8) = if dx * dx + dy * dy < r * r {
+                (236u8, 200u8, 170u8)
+            } else {
+                (
+                    (40.0 + 200.0 * t) as u8,
+                    (70.0 + 60.0 * t) as u8,
+                    (200.0 - 160.0 * t) as u8,
+                )
+            };
+            pixels.extend_from_slice(&[b8, g8, r8, 255]);
+        }
+    }
+    (w, h, pixels)
 }
 
 fn person(identity: &str, name: &str, camera: bool, screen: bool, camera_off: bool) -> RoomPerson {
@@ -447,6 +484,19 @@ mod tests {
         );
         assert!(gallery_room_presentation(GalleryShowStage::Open).is_none());
         assert!(gallery_room_media(GalleryShowStage::Program).is_some());
+    }
+
+    #[test]
+    fn portrait_gives_ada_an_upright_camera() {
+        assert_eq!(
+            gallery_portrait_identity(GalleryShowStage::Portrait),
+            Some("g_ada")
+        );
+        assert_eq!(gallery_portrait_identity(GalleryShowStage::Open), None);
+        let (w, h, pixels) = gallery_portrait_frame();
+        assert!(h > w);
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        assert!(gallery_room_media(GalleryShowStage::Portrait).is_some());
     }
 
     #[test]
