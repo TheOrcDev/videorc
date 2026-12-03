@@ -41,7 +41,7 @@ export const SCENARIOS = [
     id: 'c-session-sidekick-listening',
     open: STUDIO,
     steps: [LIVE_ON, LISTENING],
-    expect: ['Sidekick', '2 questions'],
+    expect: ['Sidekick, 2 questions'],
     close: [],
     finally: [COHOST_CLEAR, LIVE_OFF]
   },
@@ -49,7 +49,7 @@ export const SCENARIOS = [
     id: 'c-session-sidekick-alert',
     open: STUDIO,
     steps: [LIVE_ON, ALERTED],
-    expect: ['Sidekick', 'Chat says: no audio · 3 viewers'],
+    expect: ['Sidekick, Chat says: no audio · 3 viewers'],
     close: [],
     finally: [COHOST_CLEAR, LIVE_OFF]
   },
@@ -88,16 +88,17 @@ export const ROWS = [
     title: '"Sidekick" (co-host) row (live): presence',
     kind: 'control',
     states: ['c-session-sidekick-listening'],
-    label: '^Sidekick$',
+    label: '^Sidekick, 2 questions$',
     role: 'button',
     id: 'sidekick'
   },
   {
     row: 'P164',
     title: '"Sidekick" row: viewers\' alert',
-    kind: 'text',
+    kind: 'control',
     states: ['c-session-sidekick-alert'],
-    label: '^Chat says: no audio · 3 viewers$',
-    role: null
+    label: '^Sidekick, Chat says: no audio · 3 viewers$',
+    role: 'button',
+    id: 'sidekick'
   }
 ]
