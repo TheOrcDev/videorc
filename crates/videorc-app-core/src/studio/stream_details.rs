@@ -399,6 +399,7 @@ impl<B: StudioBackend> Studio<B> {
                 state.smoke_category_search = None;
                 state.smoke_thumbnail_error = None;
                 state.smoke_x_live = None;
+                state.smoke_entitlements = None;
                 if let Some(draft) = state.draft.as_mut() {
                     draft.thumbnail_asset_id = None;
                     if let Some(twitch) = draft
@@ -418,6 +419,19 @@ impl<B: StudioBackend> Studio<B> {
                         x.x_category_name = None;
                     }
                 }
+            }
+            if let Some(locked) = seed.livestreaming_locked.clone() {
+                state.smoke_entitlements = locked.map(|reason| {
+                    use videorc_protocol::{EntitlementState, FeatureId};
+                    let mut plan = crate::account::entitlements::default_basic_entitlements();
+                    for capability in &mut plan.capabilities {
+                        if capability.feature_id == FeatureId::Livestreaming {
+                            capability.state = EntitlementState::Disabled;
+                            capability.reason = Some(reason.clone());
+                        }
+                    }
+                    plan
+                });
             }
             if let Some(category_search) = seed.category_search {
                 state.category_results.clear();
@@ -940,6 +954,9 @@ pub struct SmokeDestinationsParitySeed {
     pub x_live: Option<Option<crate::livestream::SmokeXLiveParityOverride>>,
     pub thumbnail_asset_id: Option<Option<String>>,
     pub thumbnail_error: Option<Option<String>>,
+    /// `Some(Some(reason))`: Livestreaming off on the plan with that reason;
+    /// `Some(None)`: the real plan again.
+    pub livestreaming_locked: Option<Option<String>>,
 }
 
 /// Debug-only smoke seed payload for Destinations Discord parity scenarios

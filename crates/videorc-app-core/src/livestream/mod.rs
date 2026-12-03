@@ -237,4 +237,8 @@ pub struct DetailsState {
     pub smoke_discord: Option<SmokeDiscordParityOverride>,
     #[cfg(debug_assertions)]
     pub smoke_x_live: Option<SmokeXLiveParityOverride>,
+    /// Debug-only parity seed (`livestreamingLocked`): the plan Destinations
+    /// reads, Basic with Livestreaming off, so P684's lock can be proven.
+    #[cfg(debug_assertions)]
+    pub smoke_entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
 }

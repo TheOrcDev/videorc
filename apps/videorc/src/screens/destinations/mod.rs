@@ -23,7 +23,7 @@ mod x_details;
 mod x_live;
 mod youtube_consent;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -169,6 +169,9 @@ pub struct DestinationsPanel {
     connected: bool,
     /// P1493: keyring LinuxSetupAlert before sign-in (Linux only).
     keyring_issue: Option<videorc_app_core::studio::linux_desktop::LinuxSetupIssue>,
+    /// The plan as the caption feed last read it (P684's Livestreaming
+    /// lock, the destination cap); `None` until it is read.
+    entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     youtube_consent: DialogHandle,
     youtube_consent_accepted: bool,
     /// Disconnect confirm (P720); platform while the dialog is open.
@@ -203,6 +206,14 @@ pub struct DestinationsPanel {
     setup_scroll: ScrollHandle,
     cloud_focus: FocusHandle,
     reveal_cloud: Rc<Cell<bool>>,
+    /// What scrolls into view and takes focus on the next paint (P691,
+    /// P807): a destination card's id ([`destination_card_id`]) or
+    /// [`CHAT_COMMANDS_REVEAL`]. Its probe takes it once.
+    reveal: Rc<RefCell<Option<String>>>,
+    /// Each destination card's focus, for the reveal (`list-row-button`'s
+    /// focus in Electron).
+    card_focus: std::collections::BTreeMap<String, FocusHandle>,
+    chat_commands_focus: FocusHandle,
     #[cfg(debug_assertions)]
     smoke_upcoming: Option<SmokeUpcomingOverride>,
 }
@@ -260,7 +271,21 @@ impl DestinationsPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        let setup = Self::build_setup(&studio, &PageMemory::default());
+        // P684: the plan's entitlements, as the caption feed reads them on
+        // every connection (Output's lock reads the same).
+        let entitlements = crate::screens::captions::feed::feed(cx)
+            .and_then(|feed| feed.read(cx).entitlements().cloned());
+        if let Some(feed) = crate::screens::captions::feed::feed(cx) {
+            cx.observe(&feed, |panel: &mut Self, feed, cx| {
+                let next = feed.read(cx).entitlements().cloned();
+                if panel.entitlements != next {
+                    panel.entitlements = next;
+                    panel.rebuild(cx);
+                }
+            })
+            .detach();
+        }
+        let setup = Self::build_setup(&studio, &PageMemory::default(), entitlements.as_ref());
         let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
@@ -374,6 +399,7 @@ impl DestinationsPanel {
             connected: false,
             manual_url_drafts: std::collections::BTreeMap::new(),
             keyring_issue: None,
+            entitlements,
             youtube_consent: DialogHandle::new(false),
             youtube_consent_accepted: false,
             disconnect_confirm: DialogHandle::new(false),
@@ -400,6 +426,9 @@ impl DestinationsPanel {
             setup_scroll: ScrollHandle::new(),
             cloud_focus: cx.focus_handle(),
             reveal_cloud: Rc::new(Cell::new(false)),
+            reveal: Rc::new(RefCell::new(None)),
+            card_focus: std::collections::BTreeMap::new(),
+            chat_commands_focus: cx.focus_handle(),
             #[cfg(debug_assertions)]
             smoke_upcoming: None,
         };
@@ -448,7 +477,11 @@ impl DestinationsPanel {
                 ) {
                     scroll.set_offset(point(offset.x, px(y)));
                 }
-                window.refresh();
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
             },
             |_, _, _, _| {},
         )
@@ -458,7 +491,57 @@ impl DestinationsPanel {
         .size_full()
     }
 
-    fn build_setup(studio: &AppStudio, memory: &PageMemory) -> SetupView {
+    /// The reveal for a destination card or Chat commands (P691, P807),
+    /// as `cloud_reveal_probe`: on the paint after it is asked for, the
+    /// element scrolls into view (`block: 'nearest'`) and takes focus.
+    fn reveal_probe(&self, key: String, focus: FocusHandle) -> impl IntoElement {
+        let reveal = self.reveal.clone();
+        let scroll = self.setup_scroll.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if !take_reveal(&reveal, &key) {
+                    return;
+                }
+                window.focus(&focus, cx);
+                let view = scroll.bounds();
+                let offset = scroll.offset();
+                if let Some(y) = cloud_reveal_offset(
+                    (f32::from(view.top()), f32::from(view.bottom())),
+                    (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                    f32::from(offset.y),
+                    f32::from(scroll.max_offset().y),
+                ) {
+                    scroll.set_offset(point(offset.x, px(y)));
+                }
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The plan Setup gates on: the caption feed's, or a debug build's
+    /// parity seed (`livestreamingLocked`).
+    fn plan_entitlements(&self) -> Option<videorc_protocol::EntitlementsSnapshot> {
+        #[cfg(debug_assertions)]
+        if let Some(seeded) = self.studio.details_now().smoke_entitlements {
+            return Some(seeded);
+        }
+        self.entitlements.clone()
+    }
+
+    fn build_setup(
+        studio: &AppStudio,
+        memory: &PageMemory,
+        entitlements: Option<&videorc_protocol::EntitlementsSnapshot>,
+    ) -> SetupView {
         let snapshot = studio.snapshot();
         let platforms = studio.platforms_now();
         let telemetry = studio.telemetry_now();
@@ -469,7 +552,7 @@ impl DestinationsPanel {
                 capture: &snapshot.settings.capture_doc,
                 platforms: &platforms,
                 runtimes: &runtimes,
-                entitlements: None,
+                entitlements,
                 session_active: setup::session_locks_setup(&snapshot.session),
                 go_live_pending: go_live.open || go_live.pending,
                 development: cfg!(debug_assertions),
@@ -479,7 +562,8 @@ impl DestinationsPanel {
     }
 
     fn rebuild_from_studio(&mut self) {
-        self.setup = Self::build_setup(&self.studio, &self.memory);
+        let entitlements = self.plan_entitlements();
+        self.setup = Self::build_setup(&self.studio, &self.memory, entitlements.as_ref());
         let platforms = self.studio.platforms_now();
         self.x_live_categories = platforms.x_live_categories;
         self.x_live_categories_status = platforms.x_live_categories_status;
@@ -492,6 +576,12 @@ impl DestinationsPanel {
         self.details = self.studio.details_now();
         self.chat_commands = self.studio.chat_commands_now();
         self.connected = self.studio.is_connected();
+        // ⋯ Chat commands… (P807): the section scrolls into view and takes
+        // focus once it is on screen.
+        if self.chat_commands.reveal_pending {
+            *self.reveal.borrow_mut() = Some(CHAT_COMMANDS_REVEAL.to_string());
+            self.studio.chat_commands_reveal_handled();
+        }
         self.watchdog = self.studio.watchdog_settings_now();
         self.stream_report = self.studio.stream_report_now();
         self.scheduled = self.studio.scheduled_now();
@@ -531,6 +621,7 @@ impl DestinationsPanel {
 
     pub fn open_chat_commands(&mut self, cx: &mut Context<Self>) {
         self.set_tab(DestinationsTab::Setup, cx);
+        self.studio.request_chat_commands_reveal();
     }
 
     fn set_tab(&mut self, tab: DestinationsTab, cx: &mut Context<Self>) {
@@ -1103,6 +1194,11 @@ impl DestinationsPanel {
         if dest.expanded {
             self.ensure_manual_inputs(dest, window, cx);
         }
+        let focus = self
+            .card_focus
+            .entry(dest.id.clone())
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
         let id = dest.id.clone();
         let enabled = dest.enabled;
         let switch_enabled = dest.switch_enabled && !dest.disabled;
@@ -1149,20 +1245,32 @@ impl DestinationsPanel {
             ));
         trailing = trailing.child(controls);
 
-        let mut card = div().id(destination_card_id(&dest.id)).child(
-            ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
-                .icon(crate::screens::platform_glyph(&dest.platform))
-                .context(dest.context.clone())
-                .interactive(true)
-                .child(trailing)
-                .on_click({
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.toggle_expanded(id.clone(), cx))
-                    }
-                }),
-        );
+        let card_id = destination_card_id(&dest.id);
+        let mut card = div()
+            .id(card_id.clone())
+            .relative()
+            // The reveal's focus lands here (Electron moves it to the card's
+            // row button; the kit row keeps its focus to itself), so the
+            // focused node is named by the destination ("Kick destination",
+            // never the row's own name, which clicks find by).
+            .role(gpui::Role::Group)
+            .aria_label(format!("{} destination", dest.label))
+            .track_focus(&focus)
+            .child(self.reveal_probe(card_id.to_string(), focus))
+            .child(
+                ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
+                    .icon(crate::screens::platform_glyph(&dest.platform))
+                    .context(dest.context.clone())
+                    .interactive(true)
+                    .child(trailing)
+                    .on_click({
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.toggle_expanded(id.clone(), cx))
+                        }
+                    }),
+            );
 
         // Electron: `flex flex-col gap-3 px-3 pb-3` under the row.
         let mut detail = div().flex().flex_col().gap(px(12.)).px(px(12.)).pb(px(12.));
@@ -1823,7 +1931,24 @@ impl Render for DestinationsPanel {
                     // `XLiveEditSection` while X is live, above Stream details.
                     .children(self.x_live_section(window, cx))
                     .child(self.details_section(&details, setup.controls_disabled, window, cx))
-                    .child(self.chat_commands_section(&self.chat_commands.clone(), window, cx));
+                    .child(
+                        div()
+                            .id("destinations-chat-commands-reveal")
+                            .relative()
+                            // `role="group" aria-label="Chat commands"`.
+                            .role(gpui::Role::Group)
+                            .aria_label("Chat commands")
+                            .track_focus(&self.chat_commands_focus)
+                            .child(self.chat_commands_section(
+                                &self.chat_commands.clone(),
+                                window,
+                                cx,
+                            ))
+                            .child(self.reveal_probe(
+                                CHAT_COMMANDS_REVEAL.to_string(),
+                                self.chat_commands_focus.clone(),
+                            )),
+                    );
                 let mut trail = div()
                     .flex()
                     .flex_col()
@@ -1991,6 +2116,20 @@ fn cloud_reveal_offset(
     Some((offset_y + delta).clamp(-max_scroll, 0.0))
 }
 
+/// The Chat commands section's reveal key (`CHAT_COMMANDS_SECTION_ID`).
+const CHAT_COMMANDS_REVEAL: &str = "chat-commands-section";
+
+/// Takes a pending reveal when it names `key`, so it runs once.
+fn take_reveal(pending: &RefCell<Option<String>>, key: &str) -> bool {
+    let mut pending = pending.borrow_mut();
+    if pending.as_deref() == Some(key) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Per-destination wrapper element ID so sibling expanded detail nodes (such as
 /// repeated `Badge::new("Connected")` static text nodes across two expanded
 /// OAuth cards) receive distinct GPUI `GlobalElementId` / AccessKit node IDs.
@@ -2000,7 +2139,21 @@ fn destination_card_id(dest_id: &str) -> SharedString {
 
 #[cfg(test)]
 mod cloud_focus_tests {
-    use super::{cloud_reveal_offset, destination_card_id};
+    use super::{CHAT_COMMANDS_REVEAL, cloud_reveal_offset, destination_card_id, take_reveal};
+    use std::cell::RefCell;
+
+    /// P691/P807: a reveal runs once, and only for the element it names.
+    #[test]
+    fn a_reveal_is_taken_once_by_the_element_it_names() {
+        let pending = RefCell::new(Some(destination_card_id("twitch").to_string()));
+        assert!(!take_reveal(&pending, CHAT_COMMANDS_REVEAL));
+        assert!(!take_reveal(&pending, "dest-card-kick"));
+        assert!(take_reveal(&pending, "dest-card-twitch"));
+        assert!(!take_reveal(&pending, "dest-card-twitch"));
+        let pending = RefCell::new(Some(CHAT_COMMANDS_REVEAL.to_string()));
+        assert!(take_reveal(&pending, CHAT_COMMANDS_REVEAL));
+        assert_eq!(*pending.borrow(), None);
+    }
 
     #[test]
     fn destination_card_ids_scope_each_card_uniquely() {

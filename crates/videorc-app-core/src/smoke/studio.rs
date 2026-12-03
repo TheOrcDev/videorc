@@ -1544,6 +1544,19 @@ impl StudioSmoke {
             }
         }
 
+        if let Some(value) = params.get("livestreamingLocked") {
+            if value.is_null() {
+                seed.livestreaming_locked = Some(None);
+            } else if let Some(reason) = value.as_str() {
+                seed.livestreaming_locked = Some(Some(reason.to_string()));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed livestreamingLocked must be a string or null."
+                        .into(),
+                );
+            }
+        }
+
         let refresh_accounts = clear && seed.accounts.is_none() && seed.credentials.is_none();
         self.studio.seed_destinations_parity_for_smoke(seed);
 
