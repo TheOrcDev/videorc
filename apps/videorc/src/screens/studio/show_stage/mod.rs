@@ -795,6 +795,11 @@ impl ShowStage {
                             "show-stage-portrait-fill-{}",
                             tile.identity
                         )))
+                        // The picture says how it is drawn: whole, upright.
+                        .role(Role::Image)
+                        .aria_label(SharedString::from(format!(
+                            "{name}: upright camera, drawn whole"
+                        )))
                         .absolute()
                         .inset_0()
                         .child(img(fill).size_full().object_fit(ObjectFit::Fill)),
