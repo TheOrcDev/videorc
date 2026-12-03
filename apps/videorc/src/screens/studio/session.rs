@@ -660,6 +660,7 @@ mod tests {
         assert_eq!(row_icon("stream"), Some(IconName::WarningCircle));
         assert_eq!(row_icon("guests"), Some(IconName::UserCircle));
         assert_eq!(row_icon("destination"), None);
-        assert_eq!(row_icon("sidekick"), None);
+        // P164: `CohostSessionRow`'s BuddyPageIcon.
+        assert_eq!(row_icon("sidekick"), Some(IconName::UserSound));
     }
 }
