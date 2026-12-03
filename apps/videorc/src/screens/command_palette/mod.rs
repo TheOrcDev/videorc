@@ -112,6 +112,16 @@ pub struct PaletteBanner {
     pub shown: bool,
 }
 
+/// `screen.privacy.get`'s `hidden` for the Hide/Show screen row. A read that
+/// failed (or an answer without it) reads as shown, so the row still says
+/// "Hide screen" as it did before the read, rather than dropping out.
+fn screen_hidden_of(answer: Option<&Value>) -> bool {
+    answer
+        .and_then(|privacy| privacy.get("hidden"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// `banners.list`'s answer: the list itself or `{banners: [...]}`, read for
 /// the three fields the rows need, so a banner from an older or newer backend
 /// still reads; an unreadable answer or row is left out.
@@ -456,8 +466,9 @@ impl CommandPalette {
 
     /// What ⌘K reads from the backend each time Search opens, the three at
     /// once, each row following its own answer: `agents.status` (P094),
-    /// `banners.list` (P102) and `screen.privacy.get` (P088). A failed read
-    /// leaves its rows out for this opening.
+    /// `banners.list` (P102) and `screen.privacy.get` (P088). A failed
+    /// agents or banners read leaves its rows out for this opening; a failed
+    /// privacy read still shows "Hide screen", as before the read.
     fn load_states(&mut self, cx: &mut Context<Self>) {
         self.opening += 1;
         self.reads = OpenReads::default();
@@ -485,7 +496,8 @@ impl CommandPalette {
                 .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
                 .await
                 .ok()
-                .and_then(|privacy| privacy.get("hidden").and_then(Value::as_bool))
+                .map(|privacy| screen_hidden_of(Some(&privacy)))
+                .or(Some(screen_hidden_of(None)))
         });
         self.take_read(opening, agents, |reads, agents| reads.agents = agents, cx);
         self.take_read(
@@ -1736,6 +1748,20 @@ mod tests {
                 Some("This system cannot hide a window from screen capture.")
             )
         );
+    }
+
+    #[test]
+    fn a_failed_privacy_read_still_says_hide_screen() {
+        assert!(screen_hidden_of(Some(&json!({"hidden": true}))));
+        assert!(!screen_hidden_of(Some(&json!({"hidden": false}))));
+        // Failed, or no `hidden` in the answer: shown, so "Hide screen".
+        assert!(!screen_hidden_of(None));
+        assert!(!screen_hidden_of(Some(&json!({}))));
+        let failed = OpenReads {
+            screen_hidden: Some(screen_hidden_of(None)),
+            ..OpenReads::default()
+        };
+        assert_eq!(failed.screen_row(true), Some("Hide screen"));
     }
 
     #[test]
