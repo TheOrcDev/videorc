@@ -147,6 +147,13 @@ impl ActivityPane {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    // Only what `on_event` reads hops to the UI thread.
+                    if !crate::app::backend_events::wants(
+                        &event,
+                        &[driver::STATUS_EVENT, OVERLAY_LAYOUT_EVENT],
+                    ) {
+                        continue;
+                    }
                     if this
                         .update(cx, |pane, cx| pane.on_event(event, cx))
                         .is_err()

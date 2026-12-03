@@ -90,6 +90,16 @@ const UNDO: &str = "Undo";
 
 /// `overlays.layout`: the backend's placement as it changes.
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
+/// The untyped events `ChatPane::on_event` reads (with the connection's
+/// news): the loop hops to the UI thread for these only.
+const ON_EVENT_NAMES: [&str; 6] = [
+    driver::STATUS_EVENT,
+    OVERLAY_LAYOUT_EVENT,
+    "session.marker.created",
+    "cloud.marker.created",
+    "session.marker.changed",
+    "session.marker.voice.status",
+];
 
 /// The highlight card's corner (`CommentHighlightAnchor`), bottom left by
 /// default (the backend's and Electron's default).
@@ -439,6 +449,10 @@ impl ChatPane {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // Only what `on_event` reads hops to the UI thread.
+                if !crate::app::backend_events::wants(&event, &ON_EVENT_NAMES) {
+                    continue;
+                }
                 if this
                     .update(cx, |pane, cx| pane.on_event(event, cx))
                     .is_err()
