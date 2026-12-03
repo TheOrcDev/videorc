@@ -712,7 +712,10 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-scheduled-{id}")),
+                            line,
+                        )),
                 );
             }
             // A scheduled row already names its event's privacy above.
@@ -721,11 +724,17 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line.clone()),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-privacy-{id}")),
+                            line.clone(),
+                        )),
                 );
             }
             if let Some(problem) = row.problem.as_ref().filter(|_| !ready) {
-                body = body.child(div().type_scale(text::META).child(problem.clone()));
+                body = body.child(div().type_scale(text::META).child(static_text_with_id(
+                    SharedString::from(format!("go-live-problem-{id}")),
+                    problem.clone(),
+                )));
             }
             let (read_label, read_tone) = golive::read_label(&dest.chat_read);
             let (write_label, write_tone) = golive::write_label(&dest.chat_write);
@@ -752,7 +761,10 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(dest.chat_message.clone()),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-chat-{id}")),
+                            dest.chat_message.clone(),
+                        )),
                 );
             }
             if dest.chat_read == "needs-videorc-sign-in" {
