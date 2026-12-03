@@ -126,8 +126,8 @@ export const SCENARIOS = [
     finally: CLEAR
   },
   {
-    // P1483's effect: Authorize X Live… asks the backend for X's approval page (captured,
-    // never opened; with a fake account the backend refuses and says why in a toast).
+    // P1483's effect: Authorize X Live… gets X's approval page (the seed's fake one: X is not
+    // asked) and opens it (captured, never opened), saying so in a toast.
     id: 'q-authorize-x-live',
     open: STUDIO,
     steps: [
@@ -136,6 +136,8 @@ export const SCENARIOS = [
       OPEN_STEP,
       { click: { name: 'Authorize X Live…' }, wait: 2500 }
     ],
+    // The approval page (the seed's fake one, captured, never opened) and its toast.
+    expect: ['Approve X Live in your browser'],
     close: LEAVE,
     finally: CLEAR
   }
