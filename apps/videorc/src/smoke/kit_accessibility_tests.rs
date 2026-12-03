@@ -97,8 +97,8 @@ impl Render for RepeatedKeys {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("status-bar")
-            .child(Kbd::new("⌘K").id(("hint", 0)))
-            .child(Kbd::new("⌘K").id(("hint", 1)))
+            .child(Kbd::new("⌘K").id(("hint", 0usize)))
+            .child(Kbd::new("⌘K").id(("hint", 1usize)))
             .child(kbd_group([Kbd::new("⌘"), Kbd::new("⌘")]))
     }
 }
