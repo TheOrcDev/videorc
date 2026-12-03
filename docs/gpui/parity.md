@@ -308,7 +308,7 @@ until the runtime, visual and accessibility checks above can run.
 | P129 | "Show here" (floating) | Moves floating Preview into Studio (dock) | `renderer/components/preview-stage.tsx:589` | [x] | [ ] | [x] |
 | P130 | "Bring to front" | Raises the floating Preview window | `renderer/components/preview-stage.tsx:593` | [x] | [ ] | [x] |
 | P131 | "Close Preview" | Closes the floating Preview window | `renderer/components/preview-stage.tsx:596` | [x] | [ ] | [x] |
-| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [ ] | [ ] |
+| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [ ] | [x] |
 | P133 | Permission fix button ("Allow…"/"Reopen Videorc"/"Open System Settings…"/"Open Permissions") | Fixes missing camera/screen grant blocking preview *(wording per OS (apps/desktop/src/renderer/src/lib/system-access-view.ts))* | `renderer/components/preview-stage.tsx:599` | [x] | [ ] | [x] |
 | P134 | Docked surface slot | Native preview glued over slot, true canvas aspect *(macOS CAMetalLayer in-window; child window elsewhere (preview-stage.tsx:287))* | `renderer/components/preview-stage.tsx:362` | [x] | [ ] | [x] |
 | P135 | Docked startup card ("Step n of N", "Open Sources") | Shows startup step until first frame; opens Sources | `renderer/components/preview-startup-card.tsx:22` | [x] | [ ] | [x] |
@@ -319,7 +319,7 @@ until the runtime, visual and accessibility checks above can run.
 | P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [ ] | [x] |
 | P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [ ] |
 | P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* | `renderer/components/preview-stage.tsx:818` | [x] | [ ] | n/a |
-| P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [ ] |
+| P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
 | P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* | `renderer/components/preview-stage.tsx:253` | [x] | [ ] | n/a |
 | P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [ ] | [x] |
 | P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [ ] |
