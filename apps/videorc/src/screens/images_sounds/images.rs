@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    Context, DragMoveEvent, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent, ObjectFit,
-    PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px,
+    AnyElement, Context, DragMoveEvent, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent,
+    ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use serde::Deserialize;
@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use videorc_app_core::assets::{
     self, BackgroundAsset, BackgroundAssetRegistry, BackgroundFit, BackgroundImportTarget,
-    BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase, background_import_target,
-    create_imported_asset, default_background_style, remove_slot_needs_confirm, slot_asset,
+    BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase,
+    LiveBackgroundSettingsPatch, background_import_target, create_imported_asset,
+    default_background_style, live_background_still_for, remove_slot_needs_confirm, slot_asset,
     slot_name,
 };
 use videorc_app_core::nav::PageId;
@@ -54,8 +55,9 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
 use super::backgrounds::{
-    BackgroundStyleSliders, PendingBackgroundReplace, StyleTarget, background_slot_tile,
-    background_style_popover, remove_background_confirm_copy, replace_background_dialog,
+    BackgroundStyleSliders, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
+    background_slot_tile, background_style_popover, live_background_style_popover,
+    remove_background_confirm_copy, replace_background_dialog,
 };
 use crate::app::shell::Shell;
 
@@ -179,6 +181,13 @@ pub struct ImagesPanel {
     pub(super) replace_dialog: DialogHandle,
     pub(super) pending_replace: Option<PendingBackgroundReplace>,
     pub(super) style_sliders: Option<BackgroundStyleSliders>,
+    /// Each live background's Visibility and Dim sliders (P1286).
+    pub(super) live_style: HashMap<&'static str, LiveStyleSliders>,
+    /// The live background whose Adjust style is open: its tile keeps the
+    /// control shown, as Electron's `data-popup-open` does.
+    live_style_open: Option<&'static str>,
+    /// The compositor's word on the live background it draws (`liveBackgroundStatus`).
+    live_status: Option<videorc_app_core::protocol::LiveBackgroundStatus>,
     shell: Option<WeakEntity<Shell>>,
     #[cfg(debug_assertions)]
     smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
@@ -194,6 +203,31 @@ impl ImagesPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
+        // The compositor says how it draws the live background on the scene
+        // (a still frame and why), for that background's Adjust style.
+        let mut events = studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                match events.recv().await {
+                    Ok(videorc_app_core::BackendEvent::CompositorStatus(status)) => {
+                        let live = status.live_background.clone();
+                        let alive = this.update(cx, |panel, cx| {
+                            if panel.live_status != live {
+                                panel.live_status = live;
+                                cx.notify();
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
         let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
@@ -260,6 +294,9 @@ impl ImagesPanel {
             replace_dialog: DialogHandle::new(false),
             pending_replace: None,
             style_sliders: None,
+            live_style: HashMap::new(),
+            live_style_open: None,
+            live_status: None,
             shell: None,
             #[cfg(debug_assertions)]
             smoke_scene_banners_seed: initial_smoke_seed.clone(),
@@ -1039,6 +1076,26 @@ impl ImagesPanel {
         .detach();
     }
 
+    /// `setLiveBackgroundSettings`: stored for the live background, and
+    /// applied at once when it is the one on the scene (the Studio does).
+    pub(super) fn apply_live_style_patch(
+        &mut self,
+        live_id: &'static str,
+        patch: LiveBackgroundSettingsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let _ = runtime
+                .spawn(async move {
+                    let _ = studio.set_live_background_settings(live_id, &patch).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
     pub(super) fn apply_style_patch(
         &mut self,
         target: StyleTarget,
@@ -1105,14 +1162,16 @@ impl ImagesPanel {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn live_background_tile(
         &self,
         live_id: &'static str,
         name: SharedString,
         picture: Option<ImageSource>,
         t: &Theme,
-        cx: &Context<Self>,
-    ) -> MediaCard {
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self
             .background_active
             .as_ref()
@@ -1122,11 +1181,59 @@ impl ImagesPanel {
             == Some(live_id);
         let pending = self.background_pending.as_deref() == Some(&format!("live-{live_id}"));
         let entity = cx.entity();
-        picture_tile(
+        // Adjust style in the name strip (P1286), while live or not. A tile
+        // that isn't on the scene shows it on hover and focus, and keeps it
+        // while its popover is open (`REVEAL_ON_HOVER`).
+        let style = self.live_style.get(live_id).map(|sliders| {
+            let open = self.live_style_open == Some(live_id);
+            let focus = window
+                .use_keyed_state(
+                    SharedString::from(format!("live-bg-style-{live_id}/focus")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone();
+            let hidden = !selected && !open && !focus.contains_focused(window, cx);
+            let open_entity = entity.clone();
+            let popover = live_background_style_popover(
+                SharedString::from(format!("live-bg-style-{live_id}")),
+                live_id,
+                name.clone(),
+                &self.registry.live_settings(live_id),
+                live_background_still_for(self.live_status.as_ref(), live_id),
+                !self.connected,
+                t,
+                entity.clone(),
+                sliders,
+            )
+            .on_open_change(move |open, _, cx| {
+                open_entity.update(cx, |panel, cx| {
+                    if open {
+                        panel.live_style_open = Some(live_id);
+                    } else if panel.live_style_open == Some(live_id) {
+                        panel.live_style_open = None;
+                    }
+                    cx.notify();
+                });
+            });
+            div()
+                .flex_none()
+                .ml_auto()
+                .track_focus(&focus)
+                .when(hidden, |host| {
+                    host.opacity(0.0)
+                        .group_hover(KEBAB_HOST, |style| style.opacity(1.0))
+                })
+                .child(popover)
+                .into_any_element()
+        });
+        let card = picture_tile(
             SharedString::from(format!("live-bg-{live_id}")),
             name.clone(),
             true,
             picture,
+            style,
             t,
         )
         .selected(selected)
@@ -1159,7 +1266,14 @@ impl ImagesPanel {
                     cx,
                 );
             });
-        })
+        });
+        div()
+            .group(KEBAB_HOST)
+            .relative()
+            .w_full()
+            .min_w(px(0.))
+            .child(card)
+            .into_any_element()
     }
 
     pub(super) fn import_background(
@@ -1325,6 +1439,7 @@ fn picture_tile(
     name: SharedString,
     live: bool,
     picture: Option<ImageSource>,
+    trailing: Option<AnyElement>,
     t: &Theme,
 ) -> MediaCard {
     // Over a picture the strip fades up from the background
@@ -1385,7 +1500,9 @@ fn picture_tile(
                             .flex_none()
                             .child(Badge::new(assets::LIVE_BADGE).variant(BadgeVariant::Outline)),
                     )
-                }),
+                })
+                // The tile's one control, at the strip's end (`ml-auto`).
+                .children(trailing),
         )
 }
 
@@ -1486,6 +1603,16 @@ impl Render for ImagesPanel {
             self.style_sliders = Some(sliders);
         }
 
+        for &id in assets::live_backgrounds_offered() {
+            let settings = self.registry.live_settings(id);
+            let mut sliders = self
+                .live_style
+                .remove(id)
+                .unwrap_or_else(|| LiveStyleSliders::new(id, cx));
+            sliders.sync(&settings, window, cx);
+            self.live_style.insert(id, sliders);
+        }
+
         let mut notices = div().flex().flex_col().gap(px(8.));
         if offline {
             notices = notices.child(
@@ -1552,6 +1679,7 @@ impl Render for ImagesPanel {
                 SharedString::from(assets::live_background_name(id)),
                 crate::screens::first_run::pictures::live_thumb(id).map(ImageSource::from),
                 t,
+                window,
                 cx,
             ));
         }
@@ -1600,6 +1728,17 @@ impl Render for ImagesPanel {
                 })
             });
             let is_live = live_label.is_some();
+            // The live background on the scene, as a catalogue id.
+            let live_id = background
+                .get("live")
+                .and_then(|live| live.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| {
+                    assets::live_backgrounds_offered()
+                        .iter()
+                        .copied()
+                        .find(|known| *known == id)
+                });
             let name = live_label
                 .or_else(|| {
                     self.registry
@@ -1633,6 +1772,21 @@ impl Render for ImagesPanel {
                     SharedString::from(name),
                     style,
                     target,
+                    offline,
+                    t,
+                    entity.clone(),
+                    sliders,
+                ));
+            } else if let Some(live_id) = live_id
+                && let Some(sliders) = self.live_style.get(live_id)
+            {
+                // Assets' "In this scene" row uses the live one too (P1286).
+                row = row.child(live_background_style_popover(
+                    SharedString::from("images-scene-live-style"),
+                    live_id,
+                    SharedString::from(assets::live_background_name(live_id)),
+                    &self.registry.live_settings(live_id),
+                    live_background_still_for(self.live_status.as_ref(), live_id),
                     offline,
                     t,
                     entity.clone(),
