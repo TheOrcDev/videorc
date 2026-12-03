@@ -400,6 +400,16 @@ fn idle_badge(target: &Target, account: Option<&PlatformAccount>) -> Option<(Ton
         .then(|| (Tone::Warning, copy::NEEDS_SETUP.to_string()))
 }
 
+/// `SignInPending` for a wait that still belongs to the account as it is
+/// now (`from`), as the Destinations cards and first run's rows show it.
+pub fn pending_view(
+    wait: Option<&SignInWait>,
+    from: &str,
+    platform_name: &str,
+) -> Option<PendingView> {
+    pending(wait, from, platform_name)
+}
+
 fn pending(wait: Option<&SignInWait>, from: &str, platform_name: &str) -> Option<PendingView> {
     let wait = wait.filter(|wait| wait.from == from)?;
     Some(PendingView {

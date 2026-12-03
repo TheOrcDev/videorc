@@ -22,6 +22,7 @@ mod watchdog;
 mod x_details;
 mod x_live;
 mod youtube_consent;
+pub(crate) use youtube_consent::{ConsentHandlers, consent_dialog};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
