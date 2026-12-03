@@ -887,11 +887,19 @@ impl SourcesPanel {
                         if !panel.active {
                             return true;
                         }
-                        let snapshot = panel.studio.watch().borrow().clone();
-                        let levels = panel.studio.mic_levels().borrow().clone();
-                        panel.meters_view = panel.meters.step(&snapshot, &levels, Instant::now());
+                        // As the Studio's meters: borrows, and a redraw only
+                        // when the meter looks different.
+                        let snapshot = panel.studio.watch();
+                        let levels = panel.studio.mic_levels();
+                        let view =
+                            panel
+                                .meters
+                                .step(&snapshot.borrow(), &levels.borrow(), Instant::now());
                         let done = panel.meters.settled();
-                        cx.notify();
+                        if view != panel.meters_view {
+                            panel.meters_view = view;
+                            cx.notify();
+                        }
                         done
                     })
                     .ok()
