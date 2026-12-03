@@ -35,6 +35,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
@@ -1075,7 +1076,7 @@ fn preview_column(
                 .max_w(px(TAB_PREVIEW_PX))
                 .type_scale(text::META)
                 .text_color(hsla(t.destructive))
-                .child(error),
+                .child(static_text_with_id("avatar-preview-error", error)),
         );
         return column.into_any_element();
     }

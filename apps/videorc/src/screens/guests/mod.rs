@@ -779,7 +779,7 @@ impl Render for GuestsPanel {
         let invite_input = self.invite_input(&invite_url, window, cx);
         let mut invite = PanelSection::new("guests-invite").title(INVITE_SECTION);
         if let Some(line) = &limits_line {
-            invite = invite.description(line.clone());
+            invite = invite.description_text(line.clone());
         }
         invite = invite
             .child(

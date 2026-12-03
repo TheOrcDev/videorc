@@ -24,6 +24,7 @@ use videorc_kit::{
     },
     field::{Field, FieldGroup},
     icon::{IconName, icon},
+    label::static_text_with_id,
     list_row::GroupedList,
     navigable_row::NavigableRow,
     page::{CAPTIONS_GRID, CONFIG_GRID_TWO_COLUMNS, ConfigColumn, ConfigGrid},
@@ -727,7 +728,7 @@ impl CaptionsPanel {
         );
 
         // The live strip: the last three lines, partials in the secondary
-        // tone; screen readers hear settled lines only.
+        // tone. Only settled lines go in the live announcement.
         if view.show_strip || !strip.is_empty() {
             let mut lines = div()
                 .id("captions-strip")
@@ -748,7 +749,7 @@ impl CaptionsPanel {
                         .text_size(px(14.))
                         .line_height(px(24.))
                         .text_color(muted)
-                        .child(c::LISTENING),
+                        .child(static_text_with_id("listening", c::LISTENING)),
                 );
             }
             for line in &strip {
@@ -762,13 +763,16 @@ impl CaptionsPanel {
                         } else {
                             t.foreground
                         }))
-                        .child(line.text.clone()),
+                        .child(static_text_with_id("text", line.text.clone())),
                 );
             }
             fields.push(lines.into_any_element());
         }
         if let Some(final_text) = announcement {
-            fields.push(live_region(final_text).into_any_element());
+            fields.push(
+                super::caption_announcement("captions-final-announcement", final_text)
+                    .into_any_element(),
+            );
         }
 
         let reader_label = if reader_open {
@@ -1010,18 +1014,6 @@ fn status_tone(tone: Tone) -> StatusTone {
         Tone::Error => StatusTone::Error,
         Tone::Neutral => StatusTone::Neutral,
     }
-}
-
-/// The settled line for screen readers (`aria-live="polite"`), drawn
-/// nowhere.
-fn live_region(text: String) -> impl IntoElement {
-    div()
-        .id("captions-final-announcement")
-        .absolute()
-        .w(px(1.))
-        .h(px(1.))
-        .overflow_hidden()
-        .child(text)
 }
 
 impl Render for CaptionsPanel {

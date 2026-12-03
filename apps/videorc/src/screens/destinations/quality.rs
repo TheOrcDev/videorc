@@ -3,7 +3,7 @@
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::targets::QualityView;
-use videorc_kit::label::Label;
+use videorc_kit::label::{Label, static_text};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -57,7 +57,7 @@ impl DestinationsPanel {
 pub(super) fn quality_field(
     t: &videorc_kit::tokens::Theme,
     control: SegmentedControl,
-    description: impl IntoElement,
+    description: impl Into<SharedString>,
     disabled: bool,
 ) -> gpui::Div {
     div()
@@ -70,7 +70,7 @@ pub(super) fn quality_field(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(description),
+                .child(static_text(description)),
         )
 }
 
