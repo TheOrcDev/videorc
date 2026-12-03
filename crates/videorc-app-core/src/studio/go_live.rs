@@ -132,6 +132,12 @@ pub struct GoLiveState {
     /// (`verticalLegUnsupported`), and its stream profile, encode backend
     /// and roles feed the output advice. `None` until the check settled.
     pub output_check: Option<Value>,
+    /// `overlays.layout.get`'s answer, read beside the destinations' check:
+    /// "Overlays this time" names the switch pairs this session can't
+    /// honour (P834). `None` while unread or when the read failed.
+    pub overlay_layout: Option<Value>,
+    /// The showing banners' "Appears in" switches (`banners.list`).
+    pub banners: Vec<crate::livestream::start_notices::Switches>,
 }
 
 /// One prepared answer's fields (`Prepared*` in `shared/capture-state.ts`).
@@ -287,17 +293,34 @@ impl<B: StudioBackend> Studio<B> {
             .await
             .map_err(|error| error.message)?;
         let captions_on = self.snapshot().settings.capture.captions.enabled;
-        let (preflight, capabilities) = tokio::join!(self.validate_go_live(&sent), async {
-            if !captions_on {
-                return None;
-            }
-            self.backend
-                .captions_request(AI_CAPABILITIES_GET, json!({}))
-                .await
-                .ok()
-                .filter(Value::is_object)
+        let (preflight, capabilities, overlay_layout, banners) = tokio::join!(
+            self.validate_go_live(&sent),
+            async {
+                if !captions_on {
+                    return None;
+                }
+                self.backend
+                    .captions_request(AI_CAPABILITIES_GET, json!({}))
+                    .await
+                    .ok()
+                    .filter(Value::is_object)
+            },
+            // "Overlays this time" (P834): what each overlay and banner shows
+            // on the stream and in the recording. A read that fails says
+            // nothing, as Electron's dialog with no layout yet.
+            async { self.overlay_layout().await.ok().filter(Value::is_object) },
+            async {
+                self.banners()
+                    .await
+                    .map(|list| crate::livestream::start_notices::shown_banner_switches(&list))
+                    .unwrap_or_default()
+            },
+        );
+        self.edit_go_live(|state| {
+            state.ai_capabilities = capabilities;
+            state.overlay_layout = overlay_layout;
+            state.banners = banners;
         });
-        self.edit_go_live(|state| state.ai_capabilities = capabilities);
         preflight.map_err(|error| error.message)
     }
 
@@ -406,15 +429,26 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// Debug-only smoke seam (`studio-go-live {action: "seed"}`): the dialog
-    /// open on `preflight` and the output check's answer, as an opening
-    /// that settled, with nothing asked of the backend or a platform.
+    /// open on `preflight`, the output check's answer, the overlay layout
+    /// and the banners, as an opening that settled, with nothing asked of
+    /// the backend or a platform.
     #[cfg(debug_assertions)]
-    pub fn seed_go_live_for_smoke(&self, preflight: Preflight, output_check: Option<Value>) {
+    pub fn seed_go_live_for_smoke(
+        &self,
+        preflight: Preflight,
+        output_check: Option<Value>,
+        overlay_layout: Option<Value>,
+        banners: Option<&Value>,
+    ) {
         self.edit_go_live(|state| {
             *state = GoLiveState {
                 open: true,
                 preflight: Some(preflight),
                 output_check,
+                overlay_layout,
+                banners: banners
+                    .map(crate::livestream::start_notices::shown_banner_switches)
+                    .unwrap_or_default(),
                 ..GoLiveState::default()
             };
         });

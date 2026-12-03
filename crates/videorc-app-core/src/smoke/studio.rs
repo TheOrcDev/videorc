@@ -2004,6 +2004,11 @@ impl SmokeCommandHandler for StudioSmoke {
                             self.studio.seed_go_live_for_smoke(
                                 preflight,
                                 params.get("outputCheck").cloned().filter(|v| !v.is_null()),
+                                params
+                                    .get("overlayLayout")
+                                    .cloned()
+                                    .filter(|v| !v.is_null()),
+                                params.get("banners").filter(|v| !v.is_null()),
                             );
                         }
                         "state" => {}

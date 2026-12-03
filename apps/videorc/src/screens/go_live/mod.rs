@@ -14,11 +14,13 @@ use videorc_app_core::livestream::accounts::{destination_label, platform_label};
 use videorc_app_core::livestream::copy as dest_copy;
 use videorc_app_core::livestream::details::Privacy;
 use videorc_app_core::livestream::go_live_copy as copy;
+use videorc_app_core::livestream::go_live_output::{self, OutputAlert};
 use videorc_app_core::livestream::go_live_privacy::{self, ConfirmCopy};
 use videorc_app_core::livestream::golive::{
     self, Advice, CaptionsStatus, DialogView, PrimaryPress, SignInFix,
 };
 use videorc_app_core::livestream::lifecycle::streaming_without_targets;
+use videorc_app_core::livestream::start_notices::{self, StartNotice};
 use videorc_app_core::livestream::targets::{self, Target};
 use videorc_app_core::livestream::x_categories::{
     self as x, X_CATEGORIES_FAILED, X_CATEGORIES_LOADING, X_CATEGORIES_RETRY,
@@ -92,6 +94,12 @@ pub struct GoLiveDialog {
     /// "Streaming both orientations" and "Publish in Live Producer", and
     /// whether the vertical leg can run here, for what this Go Live sends.
     advice: Advice,
+    /// `GoLiveOutputAdvice` (P833): what this computer's measurement says
+    /// about the stream as it will go out.
+    output_alert: Option<OutputAlert>,
+    /// "Overlays this time" (P834): the switch pairs this session can't
+    /// honour.
+    overlay_notices: Vec<StartNotice>,
     /// "Go live unlisted?": its words while a YouTube destination this Go
     /// Live sends isn't Public (P840).
     privacy_step: Option<ConfirmCopy>,
@@ -158,6 +166,8 @@ impl GoLiveDialog {
             privacy_lines: Vec::new(),
             title_counter: String::new(),
             advice: Advice::default(),
+            output_alert: None,
+            overlay_notices: Vec::new(),
             privacy_step: None,
             privacy_dialog: DialogHandle::new(false),
             body_focus: cx.focus_handle(),
@@ -232,6 +242,27 @@ impl GoLiveDialog {
             advice.vertical_leg_unsupported,
         );
         let privacy_step = go_live_privacy::confirm_step(&gate.non_public_youtube);
+        // What the output check and this computer's measurement say about the
+        // stream as configured, before anything starts (P833), and every
+        // overlay switch pair this session can't honour (P834). The
+        // auxiliary leg is the topology's: the vertical leg when both
+        // orientations stream, a proven stream leg, else one shared encode.
+        let record_enabled = snapshot.settings.capture.record_enabled;
+        let simulcast = videorc_app_core::studio::capture_config::simulcast_armed(&sent_capture);
+        let output_alert = go_live_output::go_live_alert(
+            go_live_output::go_live_advice(
+                state.output_check.as_ref(),
+                simulcast,
+                &sent_capture["streaming"],
+                snapshot.performance.state.as_ref(),
+            )
+            .as_ref(),
+        );
+        let overlay_notices = start_notices::start_notices(
+            start_notices::go_live_shape(record_enabled, simulcast, state.output_check.as_ref()),
+            state.overlay_layout.as_ref(),
+            &state.banners,
+        );
         let confirm_label = if state.pending {
             golive::pending_label(state.phase.as_ref(), through_cloud)
         } else if let Some(partial) = &state.partial {
@@ -313,9 +344,13 @@ impl GoLiveDialog {
             || self.entitlement_upgrade != entitlement_upgrade
             || self.captions != captions
             || self.advice != advice
-            || self.privacy_step != privacy_step;
+            || self.privacy_step != privacy_step
+            || self.output_alert != output_alert
+            || self.overlay_notices != overlay_notices;
         self.state = state;
         self.advice = advice;
+        self.output_alert = output_alert;
+        self.overlay_notices = overlay_notices;
         self.privacy_step = privacy_step;
         self.view = gate.view;
         self.gate_blocked = gate.blocked;
@@ -1149,6 +1184,61 @@ impl Render for GoLiveDialog {
                                         SharedString::from(format!("go-live-producer-step-{i}")),
                                         *step,
                                     )
+                                }),
+                        ),
+                    ),
+            );
+        }
+
+        // `GoLiveOutputAdvice` (P833): quiet when the stream goes out as it
+        // holds.
+        if let Some(alert) = &self.output_alert {
+            body = body.child(
+                Alert::new("go-live-output-advice")
+                    .variant(if alert.warning {
+                        AlertVariant::Warning
+                    } else {
+                        AlertVariant::Default
+                    })
+                    .title(alert.title.clone())
+                    .description(static_text_with_id(
+                        "go-live-output-advice-description",
+                        alert.description.clone(),
+                    )),
+            );
+        }
+
+        // "Overlays this time" (P834): one line per item, its lead word
+        // first ("Chat · Both the stream and the recording will include…").
+        if !self.overlay_notices.is_empty() {
+            body = body.child(
+                Alert::new("go-live-overlay-notices")
+                    .title(start_notices::OVERLAYS_THIS_TIME)
+                    .description(
+                        div().flex().flex_col().gap(px(4.)).children(
+                            self.overlay_notices
+                                .iter()
+                                .enumerate()
+                                .map(|(index, notice)| {
+                                    let id =
+                                        format!("go-live-overlay-notice-{}-{index}", notice.item);
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(hsla(t.foreground))
+                                                .child(static_text_with_id(
+                                                    SharedString::from(format!("{id}-lead")),
+                                                    notice.lead,
+                                                )),
+                                        )
+                                        .child(static_text_with_id(
+                                            SharedString::from(id),
+                                            format!("· {}", notice.notice),
+                                        ))
                                 }),
                         ),
                     ),
