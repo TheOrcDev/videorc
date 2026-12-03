@@ -1083,6 +1083,70 @@ pub fn dead_air_toast(state: &CohostState, last_key: Option<&str>) -> Option<(St
     Some((nudge.key.clone(), nudge.text.clone()))
 }
 
+/// One Sidekick toast: its key (a newer one replaces the one shown) and
+/// its words. Never tinted: a plain toast (plan 250 D11 keeps these three
+/// as toasts; everything else Sidekick notices goes to the bell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidekickToast {
+    pub id: &'static str,
+    pub message: String,
+}
+
+/// What the Stream Manager keeps between `cohost.state`s for its toasts
+/// (`cohostToastAtRef`, `deadAirToastKeyRef`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidekickToastMemory {
+    pub question_at_ms: Option<i64>,
+    pub dead_air_key: Option<String>,
+}
+
+/// `stream-manager.tsx`'s `cohostState` effect: the question toast (pane
+/// hidden, a new high question, one a minute), the promise reminder (once
+/// per reminder) and the dead-air nudge (once per key), in that order.
+/// Only for a live session the streamer started (`sessionId` set): with no
+/// session Sidekick isn't listening, and nothing toasts.
+pub fn sidekick_toasts(
+    previous: Option<&CohostState>,
+    next: &CohostState,
+    pane_open: bool,
+    memory: &mut SidekickToastMemory,
+    now: DateTime<Utc>,
+    shortcut: &str,
+) -> Vec<SidekickToast> {
+    let mut toasts = Vec::new();
+    if next.session_id.as_deref().is_none_or(str::is_empty) {
+        return toasts;
+    }
+    if let Some(message) = question_toast(
+        previous,
+        next,
+        pane_open,
+        memory.question_at_ms,
+        now,
+        shortcut,
+    ) {
+        memory.question_at_ms = Some(now.timestamp_millis());
+        toasts.push(SidekickToast {
+            id: QUESTION_TOAST_ID,
+            message,
+        });
+    }
+    if let Some(message) = promise_reminder_toast(previous, next) {
+        toasts.push(SidekickToast {
+            id: PROMISE_TOAST_ID,
+            message,
+        });
+    }
+    if let Some((key, message)) = dead_air_toast(next, memory.dead_air_key.as_deref()) {
+        memory.dead_air_key = Some(key);
+        toasts.push(SidekickToast {
+            id: DEAD_AIR_TOAST_ID,
+            message,
+        });
+    }
+    toasts
+}
+
 // --- The nudge and the listening card --------------------------------------
 
 /// `cohostNudgeVisible`: live, allowed, consented, and simply off.
@@ -2542,6 +2606,88 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_state_toasts_the_question_the_promise_and_the_dead_air_once_each() {
+        let now = at("2026-11-11T10:00:00Z");
+        let previous = CohostState {
+            session_id: Some("s".into()),
+            status: "listening".into(),
+            ..CohostState::default()
+        };
+        let mut high = question("a", "high", "2026-11-11T09:59:00Z");
+        high.text = "What keyboard is that?".into();
+        let next = CohostState {
+            questions: vec![high],
+            promise_reminder: Some(CohostPromiseReminder {
+                promise_id: "p1".into(),
+                text: "show the keyboard after this round".into(),
+                at: "2026-11-11T09:59:30Z".into(),
+            }),
+            dead_air_nudge: Some(CohostDeadAirNudge {
+                key: "d1".into(),
+                text: "Quiet for a minute. Read a comment?".into(),
+                at: "2026-11-11T09:59:50Z".into(),
+            }),
+            ..previous.clone()
+        };
+        let mut memory = SidekickToastMemory::default();
+        let toasts = sidekick_toasts(Some(&previous), &next, false, &mut memory, now, "⌘J");
+        assert_eq!(
+            toasts,
+            vec![
+                SidekickToast {
+                    id: "cohost-question",
+                    message: "Sidekick: Ada is asking: What keyboard is that? · ⌘J".into(),
+                },
+                SidekickToast {
+                    id: "cohost-promise",
+                    message: "You promised: show the keyboard after this round".into(),
+                },
+                SidekickToast {
+                    id: "cohost-dead-air",
+                    message: "Quiet for a minute. Read a comment?".into(),
+                },
+            ]
+        );
+        assert_eq!(memory.question_at_ms, Some(now.timestamp_millis()));
+        assert_eq!(memory.dead_air_key.as_deref(), Some("d1"));
+        // The same state again: each one is said once.
+        assert_eq!(
+            sidekick_toasts(Some(&next), &next, false, &mut memory, now, "⌘J"),
+            vec![]
+        );
+        // The pane in view: the question waits there, the others still toast.
+        let mut fresh = SidekickToastMemory::default();
+        let shown = sidekick_toasts(Some(&previous), &next, true, &mut fresh, now, "⌘J");
+        assert_eq!(
+            shown.iter().map(|toast| toast.id).collect::<Vec<_>>(),
+            vec!["cohost-promise", "cohost-dead-air"]
+        );
+        assert_eq!(fresh.question_at_ms, None);
+    }
+
+    #[test]
+    fn nothing_toasts_without_a_session_the_streamer_started() {
+        let now = at("2026-11-11T10:00:00Z");
+        let next = CohostState {
+            session_id: None,
+            status: "listening".into(),
+            questions: vec![question("a", "high", "2026-11-11T09:59:00Z")],
+            dead_air_nudge: Some(CohostDeadAirNudge {
+                key: "d1".into(),
+                text: "Quiet for a minute.".into(),
+                at: "2026-11-11T09:59:50Z".into(),
+            }),
+            ..CohostState::default()
+        };
+        let mut memory = SidekickToastMemory::default();
+        assert_eq!(
+            sidekick_toasts(None, &next, false, &mut memory, now, "⌘J"),
+            vec![]
+        );
+        assert_eq!(memory, SidekickToastMemory::default());
     }
 
     #[test]

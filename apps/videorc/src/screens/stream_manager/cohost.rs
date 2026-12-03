@@ -22,17 +22,20 @@ use videorc_app_core::chat::highlight_driver::{
     self as highlight, STATUS_EVENT as HIGHLIGHT_EVENT,
 };
 use videorc_app_core::chat::model::{CommentHighlightPhase, CommentHighlightState};
+use videorc_app_core::desktop::accelerator::accelerator_label;
+use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::stream_manager::buddy::{
     BuddyOverlaySnapshot, CohostSettingsView, CohostState, PaneGate, PaneMode, RowCommand, RowKey,
-    apply_cohost_state, buddy_outputs, draft_for_question, enable_patch, grouped_delta_flash,
-    move_selection, pane_mode, pane_rows, resolve_selection, row_command, say_text,
-    with_buddy_on_stream, words as pane_words,
+    SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs, draft_for_question,
+    enable_patch, grouped_delta_flash, move_selection, pane_mode, pane_rows, resolve_selection,
+    row_command, say_text, sidekick_toasts, with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
 use videorc_app_core::stream_manager::send::writable_providers;
 use videorc_app_core::studio::families;
+use videorc_app_core::studio::health_page::current_platform;
 use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
 use videorc_kit::command::InputEvent;
 use videorc_kit::input::InputState;
@@ -132,6 +135,9 @@ pub enum SidekickEvent {
     /// Open question message ids currently held by Sidekick (P958: Chat's
     /// `Questions` filter chip + menu item).
     QuestionMessages(Vec<String>),
+    /// Sidekick's private nudges (P944): the question, the promise
+    /// reminder and the dead air, each a keyed plain toast in this window.
+    Toasts(Vec<SidekickToast>),
 }
 
 impl EventEmitter<SidekickEvent> for SidekickPane {}
@@ -171,6 +177,8 @@ pub struct Cohost {
     nudge_dismissed_session: Option<String>,
     /// Turn on or Not now on the listening card, in this window's life.
     listen_answered: bool,
+    /// The last question toast's time and the last dead-air key toasted.
+    toasts: SidekickToastMemory,
     _say: Subscription,
 }
 
@@ -207,6 +215,7 @@ impl Cohost {
             answered_open: false,
             nudge_dismissed_session: None,
             listen_answered: false,
+            toasts: SidekickToastMemory::default(),
             _say: say_sub,
         }
     }
@@ -328,7 +337,25 @@ impl SidekickPane {
             })
             .detach();
         }
-        self.state = apply_cohost_state(Some(&self.state), next);
+        let previous = std::mem::take(&mut self.state);
+        self.state = apply_cohost_state(Some(&previous), next);
+        // `stream-manager.tsx`'s effect: the question waits in the pane
+        // while it is in view; the promise and the dead air toast anyway.
+        let shortcut = accelerator_label(
+            shortcut_accelerator("cohost-focus").as_deref(),
+            Some(current_platform()),
+        );
+        let toasts = sidekick_toasts(
+            Some(&previous),
+            &self.state,
+            self.pane_visible(),
+            &mut self.cohost.toasts,
+            chrono::Utc::now(),
+            &shortcut,
+        );
+        if !toasts.is_empty() {
+            cx.emit(SidekickEvent::Toasts(toasts));
+        }
         let mut question_ids: Vec<String> = Vec::new();
         for question in &self.state.questions {
             for id in &question.message_ids {
