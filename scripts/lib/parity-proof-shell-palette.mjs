@@ -15,6 +15,13 @@ const STUDIO = { tab: 'studio' }
 const SETTINGS = { tab: 'settings' }
 const PALETTE = { key: 'k', mods: ['Meta'], wait: 1200 }
 const ESC = { key: 'Escape', wait: 300 }
+// The search field has the focus when ⌘K opens but no accessibility node, so the query goes in
+// as key presses (a space is the key "space"), bringing a row into the list's view.
+const SEARCH = (text) => ({
+  group: [...text].map((char) => ({ key: char === ' ' ? 'space' : char, wait: 60 }))
+})
+const RUN = (name) => ({ click: { name }, wait: 1500 })
+const UNDO = (text, name) => [ESC, PALETTE, SEARCH(text), { click: { name }, opt: true }, ESC]
 const LIVE_ON = { cmd: ['os-integration-parity-seed', { liveSessionStopTest: true }], wait: 1500 }
 const LIVE_OFF = { cmd: ['os-integration-parity-seed', { clear: true }], optional: true }
 const CLOCK = /^\d+:\d{2}(:\d{2})?$/
@@ -47,7 +54,8 @@ export const SCENARIOS = [
     close: []
   },
   {
-    // P088, P089, P090, P100, P102 in the palette's resting state.
+    // P088, P089, P090, P100, P102 in the palette's resting state (the baseline's two banners
+    // are showing, so their rows say Hide, with Hide all banners after them).
     id: 'a-palette-rows',
     open: STUDIO,
     steps: [PICK_CAMERA, PALETTE],
@@ -56,8 +64,8 @@ export const SCENARIOS = [
       'Blur background',
       'Turn on green screen',
       'Hide Stream Manager from stream',
-      /^Show banner: /,
-      'Banners'
+      /^(Show|Hide) banner: /,
+      'Hide all banners'
     ],
     close: [ESC]
   },
@@ -65,31 +73,31 @@ export const SCENARIOS = [
     // P100's effect: the row hides the (closed) Stream Manager from stream, then says Show.
     id: 'a-palette-sm-hidden',
     open: STUDIO,
-    steps: [PALETTE, { click: { name: 'Hide Stream Manager from stream' }, wait: 900 }, PALETTE],
+    steps: [ESC, PALETTE, SEARCH('manager'), RUN('Hide Stream Manager from stream'), PALETTE],
     expect: ['Show Stream Manager on stream'],
     close: [ESC],
-    finally: [ESC, PALETTE, { click: { name: 'Show Stream Manager on stream' }, opt: true }, ESC]
+    finally: UNDO('manager', 'Show Stream Manager on stream')
   },
   {
-    // P102's effect: a banner shown from ⌘K, then Hide banner and Hide all banners.
-    id: 'a-palette-banner-shown',
+    // P102's effect: ⌘K hides one banner, and its row then says Show.
+    id: 'a-palette-banner-hidden',
     open: STUDIO,
-    steps: [PALETTE, { click: { name: /^Show banner: / }, wait: 1500 }, PALETTE],
-    expect: [/^Hide banner: /, 'Hide all banners'],
+    steps: [ESC, PALETTE, SEARCH('logo'), RUN('Hide banner: banner-logo'), PALETTE],
+    expect: ['Show banner: banner-logo', 'Hide banner: banner-lower-third', 'Hide all banners'],
     close: [ESC],
-    finally: [ESC, PALETTE, { click: { name: 'Hide all banners' }, opt: true }, ESC]
+    finally: UNDO('logo', 'Show banner: banner-logo')
   },
   {
     // P090's effect: Turn on green screen keys the camera, then the row turns it off.
     id: 'a-palette-green-on',
     open: STUDIO,
-    steps: [PICK_CAMERA, PALETTE, { click: { name: 'Turn on green screen' }, wait: 1500 }, PALETTE],
+    steps: [ESC, PICK_CAMERA, PALETTE, SEARCH('green'), RUN('Turn on green screen'), PALETTE],
     expect: ['Turn off green screen'],
     close: [ESC],
-    finally: [ESC, PALETTE, { click: { name: 'Turn off green screen' }, opt: true }, ESC]
+    finally: UNDO('green', 'Turn off green screen')
   },
   {
-    // P094: Stop agents shows while Agents is on, and turns it off.
+    // P094: Stop agents shows while Agents is on.
     id: 'a-palette-stop-agents',
     open: SETTINGS,
     steps: [...AGENTS_ON, PALETTE],
@@ -97,10 +105,11 @@ export const SCENARIOS = [
     close: [ESC]
   },
   {
-    // P094's effect: after Stop agents, ⌘K no longer offers it.
+    // P094's effect: after Stop agents, ⌘K no longer offers it (Agents is off).
     id: 'a-palette-agents-stopped',
     open: SETTINGS,
-    steps: [PALETTE, { click: { name: 'Stop agents' }, opt: true, wait: 1500 }, PALETTE],
+    steps: [ESC, PALETTE, SEARCH('agents'), RUN('Stop agents'), PALETTE],
+    expect: ['Start recording'],
     close: [ESC]
   }
 ]
@@ -166,7 +175,7 @@ export const ROWS = [
     row: 'P102',
     title: 'Group "Banners": "Show/Hide banner: {name}", "Hide all banners"',
     kind: 'control',
-    states: ['a-palette-rows', 'a-palette-banner-shown'],
+    states: ['a-palette-rows', 'a-palette-banner-hidden'],
     label: '^(Show|Hide) banner: ',
     role: null
   }
