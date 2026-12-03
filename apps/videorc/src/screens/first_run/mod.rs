@@ -514,7 +514,8 @@ impl FirstRunScreen {
             .spawn(async move { studio.start_x_live_authorization().await });
         cx.spawn(async move |_, cx| {
             if let Ok(Some(url)) = job.await {
-                cx.update(|cx| cx.open_url(&url));
+                // A debug smoke can capture the page instead of opening it.
+                cx.update(|cx| crate::app::menus::open_url_or_capture(&url, cx));
             }
         })
         .detach();
