@@ -346,6 +346,11 @@ try {
   // Go Live refuses an untitled stream ("Add a title before you go live").
   await setInput('#stream-title', 'X live mock show')
   await capture('x-live-mock-stream-details-category')
+  if (gpui) {
+    // Save sits in Stream details' header, now above the view and under the
+    // tab strip, where a click lands on the strip: scroll back up first.
+    await native.ui().scroll(null, { dy: -900 })
+  }
   assert.ok(
     await (gpui
       ? native.clickEnabled({ id: 'stream-details-save' })
