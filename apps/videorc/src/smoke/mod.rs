@@ -43,6 +43,8 @@
 pub mod activate;
 pub mod capture;
 pub mod driver;
+#[cfg(test)]
+mod kit_accessibility_tests;
 pub mod obs_import;
 mod preview_drain;
 pub mod runtime_info;
