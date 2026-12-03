@@ -242,8 +242,17 @@ impl ShowStage {
     /// `show-stage-program-takeover` (P391): the takeover covers the managed
     /// program, so the preview draws its picture over the stage while it is
     /// on air and the stage is drawn. A node show's return carries it.
-    pub(super) fn program_takeover_picture(&self, view: ProgramMonitorView) -> Option<AnyElement> {
-        let image = self.takeover_image.clone()?;
+    pub(super) fn program_takeover_picture(
+        &self,
+        view: ProgramMonitorView,
+        cx: &gpui::App,
+    ) -> Option<AnyElement> {
+        let raw = self.takeover_image.as_ref()?;
+        let user_data_dir = self
+            .room_host
+            .as_ref()
+            .map(|host| host.read(cx).user_data_dir().to_path_buf())?;
+        let image = takeover_file(&raw.to_string_lossy(), &user_data_dir)?;
         takeover_mutes_program(view, true).then(|| {
             div()
                 .id("show-stage-program-takeover")
@@ -366,6 +375,25 @@ fn takeover_image(payload: &Value) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The takeover's picture on disk. The backend names it as Electron's
+/// renderer reads it, `videorc-asset://screen/<file>` (never the absolute
+/// path, `redact_managed_screen_paths`); the file lives in the managed
+/// `Screens` folder beside `Banners` under the app's data folder (the
+/// backend's `screen_assets_dir`). Only a bare file name is taken.
+fn takeover_file(image_path: &str, user_data_dir: &std::path::Path) -> Option<PathBuf> {
+    const SCREEN_ASSET: &str = "videorc-asset://screen/";
+    if let Some(name) = image_path.strip_prefix(SCREEN_ASSET) {
+        let bare = !name.is_empty()
+            && name.len() <= 255
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', '\0', '?', '#'])
+            && !name.contains("..");
+        return bare.then(|| user_data_dir.join("Screens").join(name));
+    }
+    let path = PathBuf::from(image_path);
+    path.is_absolute().then_some(path)
+}
+
 /// The takeover picture's accessible name.
 const TAKEOVER_ON_PROGRAM: &str = "Takeover on the program";
 
@@ -425,6 +453,23 @@ mod tests {
     fn a_takeover_payload_is_on_air_until_null() {
         assert!(on_air(&serde_json::json!({ "id": "t1" })));
         assert!(!on_air(&Value::Null));
+    }
+
+    #[test]
+    fn the_takeover_file_is_the_managed_screens_file_by_its_bare_name() {
+        let data = std::path::Path::new("/data");
+        assert_eq!(
+            takeover_file("videorc-asset://screen/239f.png", data),
+            Some(PathBuf::from("/data/Screens/239f.png"))
+        );
+        assert_eq!(takeover_file("videorc-asset://screen/../x.png", data), None);
+        assert_eq!(takeover_file("videorc-asset://screen/a/b.png", data), None);
+        assert_eq!(takeover_file("videorc-asset://screen/", data), None);
+        assert_eq!(
+            takeover_file("/abs/brb.png", data),
+            Some(PathBuf::from("/abs/brb.png"))
+        );
+        assert_eq!(takeover_file("relative.png", data), None);
     }
 
     #[test]

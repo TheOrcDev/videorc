@@ -628,6 +628,11 @@ impl TalkShowRoomHost {
 
     /// What the room's program pages draw of the avatar, the graphics and the
     /// scene: the Program's lines and chips, and the Guests page's switches.
+    /// The app's data folder (the managed `Screens` and `Banners` live in it).
+    pub fn user_data_dir(&self) -> &std::path::Path {
+        &self.user_data_dir
+    }
+
     pub fn room_presentation(&self) -> &RoomPresentation {
         &self.room_presentation
     }

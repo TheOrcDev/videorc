@@ -1630,7 +1630,7 @@ impl ShowStage {
                     .child(body)
                     // Over the stage: the takeover, then the room's graphics
                     // (a managed show's; a node show's return carries both).
-                    .children(self.program_takeover_picture(view))
+                    .children(self.program_takeover_picture(view, cx))
                     .when(matches!(view, ProgramMonitorView::Stage(_)), |frame| {
                         let count = self.program_graphics_count();
                         frame.child(
