@@ -852,6 +852,9 @@ struct Inner {
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
     smoke_camera_reason_override: Option<String>,
+    /// Debug-only: the microphone's switch reason (`studio-camera-state-seed`).
+    #[cfg(debug_assertions)]
+    smoke_microphone_reason_override: Option<String>,
     announced_returns: Vec<String>,
     /// S1.6b part 5b: the caption service's status, and the camera's
     /// low-light compensation with its reads.
@@ -1233,6 +1236,8 @@ impl<B: StudioBackend> Studio<B> {
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
             smoke_camera_reason_override: None,
+            #[cfg(debug_assertions)]
+            smoke_microphone_reason_override: None,
             announced_returns: Vec::new(),
             captions_status: None,
             captions_skip: None,
@@ -3708,6 +3713,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut reasons = inner.source_reasons.clone();
             if let Some(reason) = inner.smoke_camera_reason_override.clone() {
                 reasons[1] = Some(reason);
+            }
+            if let Some(reason) = inner.smoke_microphone_reason_override.clone() {
+                reasons[2] = Some(reason);
             }
             reasons
         };

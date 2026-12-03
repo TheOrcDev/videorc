@@ -10,7 +10,7 @@ use videorc_kit::{
     button::Button,
     command::{CommandInput, InputState},
     field::Field,
-    kbd::Kbd,
+    kbd::{Kbd, kbd_group},
     power_slider::{PowerSlider, PowerSliderMark},
     settings_row::SettingsRow,
     slider::SliderState,
@@ -85,6 +85,42 @@ fn kit_fields_expose_their_words_in_both_themes(cx: &mut TestAppContext) {
             );
         }
     }
+}
+
+/// The same key twice under one parent: the status bar's ⌘ chips, a group's
+/// repeated key. Each chip's words are a `Label` whose id is made from them,
+/// so they collided into one node (a debug panic on the first Studio frame,
+/// 2026-12-03) until each chip took an id of its own.
+struct RepeatedKeys;
+
+impl Render for RepeatedKeys {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("status-bar")
+            .child(Kbd::new("⌘K").id(("hint", 0usize)))
+            .child(Kbd::new("⌘K").id(("hint", 1usize)))
+            .child(kbd_group([Kbd::new("⌘"), Kbd::new("⌘")]))
+    }
+}
+
+#[gpui::test]
+fn repeated_key_chips_are_each_their_own_node_and_keep_their_words(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|_, _| RepeatedKeys);
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let labels = |words: &str| {
+        dump["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|node| node["aria"]["role"] == "Label" && node["aria"]["value"] == words)
+            .count()
+    };
+    assert_eq!(labels("⌘K"), 2, "both ⌘K chips are named nodes");
+    assert_eq!(labels("⌘"), 2, "both chips of the group are named nodes");
 }
 
 struct RetryToast {
