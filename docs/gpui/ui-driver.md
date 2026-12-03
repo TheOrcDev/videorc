@@ -54,6 +54,48 @@ element id or accessibility name; `ui-click {x,y}` and `ui-drag
 sources without a11y nodes); `ui-key` with no selector sends keys to
 whatever has the focus.
 
+## The input harness (Linux switch, 2026-12-03)
+
+The parity sweeps on Linux stopped at lines that need more than "open the page
+and read the tree": key chords, Tab order, right-click menus, drags, hover
+tooltips and forced states. The harness drives them through this driver, not
+through synthetic OS input (no `ydotool`, `xdotool` or portal), so it works the
+same on the lab's headless Sway, X11, macOS and Windows, and never touches the
+desktop's keyboard, pointer or input source.
+
+- `ui-hover {…selector}` or `ui-hover {x, y}` leaves the pointer over an
+  element with no button held; GPUI's hover delay then shows its tooltip, a
+  `tooltip` node in the tree. `ui-modifiers {held}` holds modifiers with no
+  key (`["control"]`, then `[]` to let go), as holding Ctrl shows the
+  sidebar's key chips. `ui-click` takes `button: "right"` for context menus;
+  `ui-key` takes any chord; `ui-drag` takes window points.
+- `scripts/lib/input-harness.mjs` builds the verbs on the JS driver:
+  `chord`, `holding` (modifiers held while a check runs), `tabWalk` (Tab until the focus cycles, Shift-Tab back, the stops it
+  missed), `contextMenu` (the menu items read back), `dragBetween` (one
+  element's centre to another's, from `ui-find` bounds), `hoverTooltip` (the
+  tooltip's words) and `force` (a smoke command, a backend reply override or a
+  pushed backend event).
+- `scripts/backend-mitm.mjs` is the backend proxy `force` talks to: the app is
+  launched with `--backend scripts/backend-mitm.mjs`, the proxy starts the real
+  backend and forwards everything except the RPC replies and events a scenario
+  overrides (`scripts/lib/backend-mitm.mjs`): a whole reply or error, a patch
+  merged into the real reply, or a `delayMs` that holds a request so a
+  loading state stays up. Fake data only.
+- `pnpm proof:linux-input -- --scenarios <file.mjs> --out <dir> [--mitm]` runs a
+  scenario file's states and writes, per state, the tree, dark, light and
+  Increase Contrast shots and `results.json` + `summary.md` with one verdict
+  per parity line. A line passes only when its scenario checked it and its
+  three shots exist.
+- `scripts/linux-headless-lab.sh <command>` (`pnpm lab:linux-headless`) is the
+  sweeps' private session: a headless Sway on its own runtime dir and D-Bus
+  bus, the command inside bubblewrap with no input devices and only the GPU's
+  render node (so no panel can wake). Shots come from `grim` there.
+
+Every result is read from the window's AccessKit tree (`ui-tree`), the tree
+the AT-SPI adapter publishes on Linux. Text drawn as a plain `div` with no
+role has no node: the harness can't see it and neither can a screen reader,
+so such a line is an accessibility gap to fix, never a line to tick.
+
 ## Gaps in gpui-pre 0.3.14
 
 Each gap is answered by name in the driver and listed here until it closes.
