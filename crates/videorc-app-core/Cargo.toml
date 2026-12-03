@@ -35,6 +35,10 @@ sha2 = "0.10"
 getrandom = "0.4"
 # The interruption lease routes' query strings.
 url = "2.5"
+# The packaged smoke's bundled-background decode
+# (`inspect-packaged-bundled-background`), with the codecs the app already
+# builds `image` with, so it adds no new code to the build.
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
 # The backend ownership token and admin request ids.
 uuid = { version = "1.19", features = ["v4"] }
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
