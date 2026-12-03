@@ -32290,6 +32290,42 @@ mod tests {
         assert!(audio_levels_due(&clipped, &mut sent, at(450)));
     }
 
+    #[test]
+    fn sound_after_suppressed_silence_goes_out_on_the_next_tick_and_every_tick_after() {
+        let floor = crate::protocol::AudioLevelReading {
+            peak_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+            rms_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+        };
+        let voice = crate::protocol::AudioLevelReading {
+            peak_db: -30.0,
+            rms_db: -40.0,
+        };
+        let event = |microphone| crate::protocol::AudioLevelsEvent {
+            session_id: Some("s".to_string()),
+            microphone: Some(microphone),
+            system_audio: None,
+            sounds: None,
+            master: Some(microphone),
+            master_clipped_samples: 0,
+            microphone_silent: false,
+        };
+        let tick = AUDIO_LEVELS_INTERVAL.as_millis() as u64;
+        let start = Instant::now();
+        let at = |n: u64| start + std::time::Duration::from_millis(n * tick);
+        let mut sent = None;
+        assert!(audio_levels_due(&event(floor), &mut sent, at(0)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(1)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(2)));
+        // The microphone hears something on tick 3: it goes out on tick 3,
+        // and so does every reading after it, 20 a second.
+        for n in 3..23 {
+            assert!(
+                audio_levels_due(&event(voice), &mut sent, at(n)),
+                "tick {n}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[allow(
         clippy::await_holding_lock,
