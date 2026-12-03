@@ -27,7 +27,7 @@ use videorc_app_core::desktop::system_access::{
 };
 use videorc_app_core::first_run::backdrop::{self as backdrop_rules, StillReason};
 use videorc_app_core::first_run::destinations::{
-    self as fr_destinations, RowAction, TurnOn, row_action, x_live_needs_authorizing,
+    self as fr_destinations, RowAction, TurnOn, x_live_needs_authorizing,
 };
 use videorc_app_core::first_run::{self as fr, Goal, Leave, SetupMode, Step};
 use videorc_app_core::format::device_noun;
@@ -2873,7 +2873,8 @@ fn destinations_body(
                     .as_ref()
                     .map(|pending| sign_in_pending(id, pending, entity, t)),
             );
-        let action = row_action(id, connected, unavailable, pending.is_some(), x_needs);
+        let action =
+            fr_destinations::row_action(id, connected, unavailable, pending.is_some(), x_needs);
         let action_focus = (action != RowAction::None && !(locked || offline))
             .then(|| first_control.take())
             .flatten();
