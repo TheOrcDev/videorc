@@ -66,6 +66,9 @@ use videorc_app_core::client::methods::{
 };
 use videorc_app_core::client::{BackendSocket, RpcError};
 use videorc_app_core::process::BackendBootstrap;
+use videorc_app_core::studio::scene_switch::{
+    is_scene_reload_superseded, scene_reload_retry_delay,
+};
 use videorc_app_core::supervisor::BackendState;
 use videorc_app_core::{Level, Logger};
 use videorc_protocol::{
@@ -1844,6 +1847,10 @@ struct ScenePolicy {
     /// S3.1e: the Studio's transaction commit last adopted (each is
     /// adopted once).
     adopted: Option<u64>,
+    /// #1639: the commits the engine refused in a row because a session
+    /// still held its slot (`scene-reload-superseded`): each is tried again
+    /// after `scene_reload_retry_delay`, as the renderer's reload effect does.
+    superseded: u32,
 }
 
 impl ScenePolicy {
@@ -1880,7 +1887,48 @@ impl ScenePolicy {
     fn committed(&mut self, params: SceneConfigParams) {
         self.committed = Some(params);
         self.held = false;
+        self.superseded = 0;
     }
+
+    /// #1639: the engine refused the commit because a session still held its
+    /// slot (a stop still finalizing, a Clips ring, a performance check's
+    /// hidden session). Nothing failed: the same scene is tried again after
+    /// the backoff (1 s, doubling, at most 15 s), and a change in between
+    /// takes over as any change does. Returns the wait.
+    fn superseded(&mut self) -> Duration {
+        let wait = scene_reload_retry_delay(self.superseded);
+        self.superseded = self.superseded.saturating_add(1);
+        self.due = Some(tokio::time::Instant::now() + wait);
+        wait
+    }
+}
+
+/// #1639: whether a failed commit is the engine's "a session took the slot
+/// first" refusal, which the policy retries instead of dropping.
+fn scene_reload_was_superseded(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RpcError>()
+            .is_some_and(is_scene_reload_superseded)
+    })
+}
+
+/// The commit was refused because a session still held the engine's slot:
+/// schedule the retry, and say so once per streak (an Info, not a warning:
+/// nothing failed; a Clips ring can hold the slot for long, and its retries
+/// stay quiet; the commit's own line says when it lands).
+fn retry_superseded_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
+    let wait = policy.superseded();
+    if policy.superseded > 1 {
+        return;
+    }
+    config.logger.log(
+        Level::Info,
+        &format!(
+            "[preview] the Studio's scene waits: a session still holds the engine (scene-reload-superseded); trying again in {} ms",
+            wait.as_millis()
+        ),
+    );
 }
 
 /// S4.1d: the CPU route's reader and its requests to the session.
@@ -2038,6 +2086,7 @@ async fn session_body(
     match first {
         Some(params) => match commit_scene(control, &params, config, telemetry, "connected").await {
             Ok(_) => policy.committed(params),
+            Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
             Err(error) => config.logger.log(
                 Level::Warn,
                 &format!("[preview] the Studio's scene was not committed: {error:#}"),
@@ -2154,6 +2203,7 @@ async fn session_body(
                 if let Some(params) = policy.due(request, adopted.as_ref()) {
                     match commit_scene(control, &params, config, telemetry, "the Studio's scene changed").await {
                         Ok(_) => policy.committed(params),
+                        Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
                         Err(error) => config.logger.log(Level::Warn, &format!("[preview] the Studio's scene was not committed: {error:#}")),
                     }
                 }
@@ -2926,6 +2976,69 @@ mod tests {
         .unwrap();
         params.layout.layout_preset = preset;
         params
+    }
+
+    /// #1639, as the renderer's reload effect: a session stops and the
+    /// Studio's scene comes back, but the engine refuses the commit while the
+    /// stopping session still holds its slot (`scene-reload-superseded`).
+    /// The same scene is tried again (1 s, then 2 s, ...) and commits once the
+    /// slot is free; it was dropped before, so the engine kept the session's
+    /// scene until the Studio's next change.
+    #[test]
+    fn a_commit_refused_while_a_stop_finishes_is_tried_again_until_it_lands() {
+        use videorc_protocol::LayoutPreset::{ScreenCamera, ScreenOnly};
+        let mut policy = ScenePolicy::default();
+        let only = scene(ScreenOnly);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        policy.committed(only.clone());
+        // A recording runs, then stops: the Studio's scene comes back.
+        policy.changed(None);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        // Refused: the stopping session is still in the engine's slot.
+        let refused_at = tokio::time::Instant::now();
+        assert_eq!(policy.superseded(), Duration::from_secs(1));
+        let retry = policy.due.expect("the refused scene is due again");
+        assert!(retry >= refused_at + Duration::from_secs(1));
+        // Still refused: the wait doubles, and it is the same scene again.
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        assert_eq!(policy.superseded(), Duration::from_secs(2));
+        // The slot is free: it commits, and nothing is left to send.
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only.clone()), None), None);
+        // A success starts the backoff over; a change during a wait wins.
+        policy.changed(None);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        assert_eq!(policy.superseded(), Duration::from_secs(1));
+        let camera = scene(ScreenCamera);
+        policy.changed(Some(&camera));
+        assert_eq!(policy.due(Some(camera.clone()), None), Some(camera));
+    }
+
+    /// #1639: only the engine's "a session took the slot first" refusal is
+    /// retried; any other failure stays a warning, as before.
+    #[test]
+    fn only_the_superseded_refusal_is_retried() {
+        let refused = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "scene-reload-superseded",
+            "Idle capture-config scene reload was superseded by session startup",
+        ))
+        .context("scene.load_from_capture_config");
+        assert!(scene_reload_was_superseded(&refused));
+        let failed = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "scene-commit-failed",
+            "the compositor is gone",
+        ))
+        .context("scene.load_from_capture_config");
+        assert!(!scene_reload_was_superseded(&failed));
+        assert!(!scene_reload_was_superseded(&anyhow!(
+            "the scene was not applied: idle"
+        )));
     }
 
     /// S3.1b: the renderer's reload effect: a change commits once its wait
