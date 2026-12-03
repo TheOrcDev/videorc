@@ -51,7 +51,7 @@ use videorc_app_core::studio::preview_startup::{
     OPEN_SOURCES_LABEL, PREVIEW_STARTUP_STEPS, PreviewStartupAction, PreviewStartupInputs,
     StallClock, preview_startup_segment_state, step_words,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use videorc_app_core::studio::screen_views::KEEP_ON_TOP_LABEL;
 use videorc_app_core::studio::screen_views::{
     BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PreviewAction, PreviewMode,
@@ -933,7 +933,7 @@ impl StudioPage {
                 .variant(ButtonVariant::Default),
         };
         let floating = preview.mode() == WindowMode::Floating;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let keep_on_top = preview.keep_on_top();
         let muted = hsla(theme.muted_foreground);
         // P138: while the performance check runs the docked Preview keeps
