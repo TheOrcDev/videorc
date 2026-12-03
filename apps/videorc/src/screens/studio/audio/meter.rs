@@ -60,6 +60,20 @@ pub fn segmented_meter(
     row
 }
 
+/// A quiet secondary line under a meter or picker, named by an id of its own:
+/// two lines with the same words under one parent (a status and a reason that
+/// read alike) would otherwise be one a11y node twice.
+pub fn meta_line_with_id(
+    theme: &Theme,
+    id: &'static str,
+    text_value: impl Into<SharedString>,
+) -> impl IntoElement {
+    div()
+        .type_scale(text::META)
+        .text_color(hsla(theme.muted_foreground))
+        .child(videorc_kit::label::static_text_with_id(id, text_value))
+}
+
 /// A quiet secondary line under a meter or picker.
 pub fn meta_line(theme: &Theme, text_value: impl Into<SharedString>) -> impl IntoElement {
     div()
