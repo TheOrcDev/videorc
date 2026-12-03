@@ -775,6 +775,7 @@ mod tests {
                 path: "ffmpeg".into(),
                 available,
                 version: None,
+                message: None,
             },
             database_path: String::new(),
             secret_store_backend: String::new(),
