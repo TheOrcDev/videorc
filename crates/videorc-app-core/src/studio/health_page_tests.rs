@@ -737,9 +737,10 @@ fn the_alerts_group_lists_the_sessions_watchdog_history_only_when_there_is_one()
     assert_eq!(group.meta, "Friday show");
     assert!(!group.attention, "a record of the past never opens itself");
     let titles: Vec<&str> = group.history.iter().map(|row| row.0.as_str()).collect();
+    // `message.split('. ')[0]`: a one-sentence message keeps its period.
     assert_eq!(
         titles,
-        ["Your microphone went quiet", "The picture is black"]
+        ["Your microphone went quiet", "The picture is black."]
     );
     assert!(
         group.history[0].1.ends_with("(0:52)"),

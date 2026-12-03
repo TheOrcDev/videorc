@@ -227,7 +227,7 @@ mod tests {
             ),
             event(
                 "watchdog-destination-down-cleared",
-                "Twitch (main) is back.",
+                "Twitch (main) is back",
                 "2026-12-03T12:01:00Z",
             ),
             event(
