@@ -45,6 +45,7 @@ use crate::nav::PageId;
 use crate::notices::{MicrophoneNotice, MicrophonePhase, microphone_notice_title};
 use crate::scenes::model::using_visual_sources;
 use crate::scenes::window::{AppWindowFailure, SceneAppState, app_window_failure_copy};
+use crate::stream_manager::buddy::{CohostState, active_alerts, alert_label, presence_view};
 use crate::stream_manager::dashboard::CLOUD_PHASES;
 
 /// The inspector's words that depend on the session.
@@ -54,6 +55,9 @@ pub mod copy {
     pub const DESTINATIONS_ROW: &str = "Destinations";
     pub const STREAM_ROW: &str = "Stream";
     pub const SIDEKICK_ROW: &str = "Sidekick";
+    /// `COHOST_ROW_OPENS`: where the Sidekick row goes (plan 213 B2), its
+    /// last hint line.
+    pub const SIDEKICK_ROW_OPENS: &str = "Open Stream Manager";
     /// `streamingSummary` with nothing enabled.
     pub const NO_DESTINATIONS: &str = "No destinations";
     /// `cameraCaptureNotice`'s words for the Clips ring and a livestream (a
@@ -1100,6 +1104,41 @@ pub struct StartFailureAlert {
 pub struct SidekickFact {
     pub value: String,
     pub tone: &'static str,
+    /// The row's hint lines: the viewers' alerts, the presence's tooltip
+    /// lines, then where the row goes ([`copy::SIDEKICK_ROW_OPENS`]).
+    pub hint: Vec<String>,
+}
+
+impl SidekickFact {
+    /// `CohostSessionRow` (P164): the same derivation as the Stream
+    /// Manager's Sidekick pane (`cohostPresenceView`, `activeCohostAlerts`),
+    /// so the two never disagree. A viewers' alert leads in the warning
+    /// tone; otherwise the presence's dot and label. No state yet reads as
+    /// Sidekick's off presence.
+    pub fn of(state: Option<&CohostState>, now: DateTime<Utc>) -> Self {
+        let view = presence_view(state, now, false);
+        let alerts: Vec<String> = state
+            .map(|state| active_alerts(state, now))
+            .unwrap_or_default()
+            .iter()
+            .map(alert_label)
+            .collect();
+        let (value, tone) = match alerts.first() {
+            Some(alert) => (alert.clone(), "warn"),
+            None => (
+                view.label.clone(),
+                match view.dot_tone {
+                    "live" => "live",
+                    "destructive" => "error",
+                    _ => "neutral",
+                },
+            ),
+        };
+        let mut hint = alerts;
+        hint.extend(view.tooltip_lines);
+        hint.push(copy::SIDEKICK_ROW_OPENS.to_string());
+        Self { value, tone, hint }
+    }
 }
 
 /// What the Session section reads beyond the snapshot: the telemetry, and
