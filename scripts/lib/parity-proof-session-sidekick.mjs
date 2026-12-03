@@ -31,7 +31,8 @@ const LISTENING = cohost({
 // while the three looks are shot).
 const ALERTED = cohost({
   status: 'listening',
-  tickSeq: 9001,
+  // Well past the listening seeds (one per look), so `applyCohostState` takes it as newer.
+  tickSeq: 50000,
   alerts: [{ kind: 'audio', viewers: 3, active: true, lastSeenAt: '2099-01-01T00:00:00Z' }]
 })
 
@@ -87,7 +88,8 @@ export const ROWS = [
     kind: 'control',
     states: ['c-session-sidekick-listening'],
     label: '^Sidekick$',
-    role: 'button'
+    role: 'button',
+    id: 'sidekick'
   },
   {
     row: 'P164',
