@@ -2287,7 +2287,11 @@ mod occlusion_tests {
         assert!(!*rx.borrow(), "listening says the current state");
         let t0 = Instant::now();
         let first = occlusion.probe(t0).expect("the first frame probes");
-        assert_eq!(occlusion.probe(t0 + Duration::from_millis(40)), None, "one in flight");
+        assert_eq!(
+            occlusion.probe(t0 + Duration::from_millis(40)),
+            None,
+            "one in flight"
+        );
         occlusion.answered(first);
         assert_eq!(
             occlusion.probe(t0 + OCCLUSION_PROBE_EVERY - Duration::from_millis(1)),

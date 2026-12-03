@@ -104,7 +104,10 @@ async fn rest_controller(
         }
         if !want && resting {
             resting = false;
-            logger.log(Level::Info, "[preview] a Preview shows again: the feed is back");
+            logger.log(
+                Level::Info,
+                "[preview] a Preview shows again: the feed is back",
+            );
             if feed.send(FeedCommand::Rest(false)).is_err() {
                 return;
             }
