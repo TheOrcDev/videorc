@@ -32,7 +32,7 @@ mod windows;
 #[cfg(target_os = "macos")]
 use gpui::AppContext;
 use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, prelude::*, px};
-use videorc_kit::theme::hsla;
+use videorc_kit::{label::static_text_with_id, theme::hsla};
 // The video ground and its words are the same in every appearance.
 use tokio::sync::watch;
 use videorc_app_core::{BackendState, Level, Logger};
@@ -1810,6 +1810,7 @@ fn docked_corner_mask(ground: videorc_kit::tokens::Color, radius: f32) -> impl I
 /// A slot's words: the title, and the detail when there is one.
 fn words_card(words: PreviewWords) -> impl IntoElement {
     let mut card = div()
+        .id("preview-words")
         .absolute()
         .top_0()
         .left_0()
@@ -1825,14 +1826,14 @@ fn words_card(words: PreviewWords) -> impl IntoElement {
             div()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(words.title),
+                .child(static_text_with_id("title", words.title)),
         );
     if !words.detail.is_empty() {
         card = card.child(
             div()
                 .text_size(px(12.))
                 .text_color(hsla(VIDEO.video_ground_muted))
-                .child(words.detail),
+                .child(static_text_with_id("detail", words.detail)),
         );
     }
     card
@@ -1946,5 +1947,35 @@ mod scene_committer_tests {
         assert!(!docked_native_shown(WindowMode::Docked, true));
         assert!(!docked_native_shown(WindowMode::Floating, false));
         assert!(!docked_native_shown(WindowMode::Floating, true));
+    }
+}
+
+#[cfg(test)]
+mod words_card_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    struct WaitingPreview;
+
+    impl Render for WaitingPreview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            words_card(PreviewWords {
+                title: "Waiting for the first frame…",
+                detail: "The camera is starting.",
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn preview_placeholder_exposes_both_lines(cx: &mut TestAppContext) {
+        let (_, window) = cx.add_window_view(|_, _| WaitingPreview);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        for line in ["Waiting for the first frame…", "The camera is starting."] {
+            assert_eq!(UiSelector::label(line).find(&tree).unwrap().role, "label");
+        }
     }
 }

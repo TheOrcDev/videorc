@@ -945,6 +945,7 @@ impl StudioPage {
                 div()
                     .id("preview-checking")
                     .role(Role::Status)
+                    .aria_label(label.clone())
                     .flex_1()
                     .min_w_0()
                     .flex()

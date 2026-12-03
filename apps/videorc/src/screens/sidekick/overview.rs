@@ -232,7 +232,7 @@ pub fn render_overview(
                 )),
             ),
         )
-        .children(save_error_line(state.listen_error, theme));
+        .children(save_error_line(state.listen_error));
 
     // `BuddyLivePowers`: each power with the way to the tab that holds its
     // settings (a ghost button with its chevron, on the title line).

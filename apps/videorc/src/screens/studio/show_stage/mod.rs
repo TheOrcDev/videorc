@@ -678,6 +678,7 @@ impl ShowStage {
                     .type_scale(text::META)
                     .text_color(fg)
                     .role(Role::Status)
+                    .aria_label(words)
                     .child(Spinner::new("show-stage-joining"))
                     .child(words),
             );
