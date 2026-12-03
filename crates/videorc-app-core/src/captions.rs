@@ -14,8 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::account::entitlements::EntitlementGate;
-use crate::livestream::captions_preflight::{self as preflight, BurnTarget};
-use crate::livestream::plan;
+use crate::livestream::captions_preflight as preflight;
 
 // --- the words ---
 
@@ -637,7 +636,7 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         !inputs.room_open && preflight::platform_unavailable_reason(inputs.platform).is_some();
     let outputs = text("burnTarget", "stream");
     let livestream_blocker = if enabled && !platform_unavailable && !inputs.room_open {
-        livestream_blocker(capture, &outputs)
+        preflight::livestream_blocker_for(capture).map(preflight::OutputRule::description)
     } else {
         None
     };
@@ -694,30 +693,6 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         show_strip: inputs.status.is_active(),
         position_top: captions["position"].as_str() == Some("top"),
     }
-}
-
-/// `livestreamCaptionsBlockerFor`: the rule today's setup would break.
-fn livestream_blocker(capture: &Value, outputs: &str) -> Option<&'static str> {
-    let recording = plan::recording_video(capture);
-    let go_live = plan::go_live_plan(capture, &recording, false);
-    let streams: Vec<plan::Video> = go_live
-        .targets
-        .iter()
-        .map(|(.., video)| video.clone())
-        .collect();
-    let burn = if outputs == "both" {
-        BurnTarget::Both
-    } else {
-        BurnTarget::Stream
-    };
-    preflight::livestream_blocker(
-        true,
-        burn,
-        capture["recordEnabled"].as_bool().unwrap_or(false),
-        &recording,
-        &streams,
-    )
-    .map(|rule| rule.description())
 }
 
 /// `cloud.speech.transcript`'s rows, newest first: `12.3s` and the words.

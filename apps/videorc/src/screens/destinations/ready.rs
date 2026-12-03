@@ -5,16 +5,20 @@ use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::plan;
 use videorc_app_core::livestream::ready::{self, ReadyInput, ReadyRow, ReadyView, RowState};
 use videorc_app_core::livestream::targets;
+use videorc_app_core::nav::PageId;
+use videorc_app_core::studio::health_page;
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonVariant};
+use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
+use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
-use super::DestinationsPanel;
+use super::{DestinationsPanel, OpenPage};
 
 impl DestinationsPanel {
     pub(super) fn build_ready(&self) -> ReadyView {
@@ -40,10 +44,10 @@ impl DestinationsPanel {
             record_enabled,
             stream_enabled,
             recording: &recording,
-            ffmpeg_ready: true,
+            ffmpeg_ready: ready::ffmpeg_ready(snapshot.health.backend.as_ref()),
             topology: &details.topology,
             profile_blocking: None,
-            captions: None,
+            captions: ready::captions_input(capture, health_page::current_platform()),
             recording_matches_stream: false,
             live: None,
             cloud: None,
@@ -84,34 +88,57 @@ impl DestinationsPanel {
             .last(true);
 
         let mut list = GroupedList::new();
-        for (index, row) in view.rows.iter().enumerate() {
-            list = list.item(ready_row(index, row, t));
+        for row in &view.rows {
+            list = if row.state == RowState::Nav {
+                // `NavigableRow` (FFmpeg · Missing): the row is the button
+                // that goes where FFmpeg is fixed, Health (D-24). A grouped
+                // row, flush in the list as Captions' rows are.
+                let entity = entity.clone();
+                list.row(
+                    NavigableRow::new(
+                        ready_row_id(&row.label),
+                        row.label.clone(),
+                        row.detail.clone(),
+                    )
+                    .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+                    .on_navigate(move |_, _, cx| {
+                        entity.update(cx, |_, cx| cx.emit(OpenPage(PageId::Diagnostics)))
+                    }),
+                )
+            } else {
+                list.item(ready_row(row, t))
+            };
         }
         for (target_id, line) in &view.not_ready {
             let id = target_id.clone();
             let entity = entity.clone();
             list = list.item(
-                ListRow::new(format!("ready-nav-{target_id}"), line.clone()).child(
-                    Button::new(format!("ready-open-{target_id}"))
-                        .label("Open")
-                        .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.open_destination(id.clone(), cx))
-                        }),
-                ),
+                // Indented under Destinations (`pl-6`), past the glyph column.
+                ListRow::new(format!("ready-nav-{target_id}"), line.clone())
+                    .icon(div().size(px(16.)))
+                    .child(
+                        Button::new(format!("ready-open-{target_id}"))
+                            .label("Open")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.open_destination(id.clone(), cx))
+                            }),
+                    ),
             );
         }
         if view.retry {
             let entity = entity.clone();
             list = list.item(
-                ListRow::new("ready-retry", "Output check failed").child(
-                    Button::new("ready-retry-check")
-                        .label("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, _| this.retry_output_check())
-                        }),
-                ),
+                ListRow::new("ready-retry", "Output check failed")
+                    .icon(div().size(px(16.)))
+                    .child(
+                        Button::new("ready-retry-check")
+                            .label("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, _| this.retry_output_check())
+                            }),
+                    ),
             );
         }
 
@@ -147,35 +174,73 @@ fn compatibility_warning(warning: impl Into<SharedString>) -> Alert {
         ))
 }
 
-fn ready_row(index: usize, row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
-    let badge = match row.state {
-        RowState::Ok => Badge::new("Ready").variant(BadgeVariant::Success),
-        RowState::Pending => Badge::new("Checking…").variant(BadgeVariant::Outline),
-        RowState::Info => Badge::new(row.detail.clone()).variant(BadgeVariant::Outline),
-        RowState::Nav => Badge::new("Needs attention").variant(BadgeVariant::Warning),
-    };
-    let mut block = div().child(
-        ListRow::new(format!("ready-row-{index}"), row.label.clone())
-            .context(if matches!(row.state, RowState::Info) {
-                String::new()
-            } else {
-                row.detail.clone()
-            })
-            .child(badge),
+/// A checklist row's stable id, from its label: `ready-row-captions`,
+/// `ready-row-ffmpeg` (the ui-driver finds a row by it).
+fn ready_row_id(label: &str) -> String {
+    format!("ready-row-{}", label.to_lowercase().replace(' ', "-"))
+}
+
+/// What a screen reader says for a checklist row: its label and its words,
+/// as `NavigableRow` speaks them ("Captions, Need 30 fps or less").
+fn ready_row_name(row: &ReadyRow) -> String {
+    if row.detail.is_empty() {
+        row.label.clone()
+    } else {
+        format!("{}, {}", row.label, row.detail)
+    }
+}
+
+fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
+    let id = ready_row_id(&row.label);
+    let mut list_row = ListRow::new(id.clone(), row.label.clone()).context(
+        if matches!(row.state, RowState::Info) {
+            String::new()
+        } else {
+            row.detail.clone()
+        },
     );
-    if !row.hint.is_empty() || !row.lines.is_empty() {
-        let mut body = div().flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(8.));
-        if !row.hint.is_empty() {
-            body = body.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(row.hint.clone()),
-            );
+    // `ChecklistRow`: every row leads with its state glyph, the check when
+    // it's done and the alert when it isn't (no "Checking…" that isn't
+    // happening); an `InfoRow` keeps the same 16 px lead so the labels line up.
+    list_row = match row.state {
+        RowState::Ok => list_row.icon(icon(IconName::CheckCircleFill, 16., hsla(t.primary))),
+        RowState::Pending => {
+            list_row.icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
         }
-        for line in &row.lines {
+        RowState::Info => list_row
+            .icon(div().size(px(16.)))
+            .child(Badge::new(row.detail.clone()).variant(BadgeVariant::Outline)),
+        RowState::Nav => list_row
+            .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+            .child(Badge::new("Needs attention").variant(BadgeVariant::Warning)),
+    };
+    let mut block = div()
+        .id(SharedString::from(format!("{id}/group")))
+        .role(gpui::Role::Group)
+        .aria_label(SharedString::from(ready_row_name(row)))
+        .child(list_row);
+    if !row.hint.is_empty() || !row.lines.is_empty() {
+        // `checklist-row-description`: each sentence is its own node, so a
+        // screen reader (and the ui-driver) reads it.
+        // Under the label, past the glyph column (Electron's `pl-6`): the
+        // row's 12 px inset, the 20 px glyph tile and its 10 px gap.
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pl(px(12. + 20. + 10.))
+            .pr(px(12.))
+            .pb(px(8.));
+        for (index, line) in std::iter::once(&row.hint)
+            .filter(|hint| !hint.is_empty())
+            .chain(row.lines.iter())
+            .enumerate()
+        {
             body = body.child(
                 div()
+                    .id(SharedString::from(format!("{id}/line-{index}")))
+                    .role(gpui::Role::Label)
+                    .aria_label(SharedString::from(line.clone()))
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .child(line.clone()),
@@ -220,5 +285,32 @@ mod tests {
         assert!(alert.label.is_empty());
         let words = UiSelector::label(WARNING).find(alert).unwrap();
         assert_eq!(words.role, "label");
+    }
+
+    fn row(label: &str, detail: &str, state: RowState) -> ReadyRow {
+        ReadyRow {
+            label: label.into(),
+            detail: detail.into(),
+            hint: String::new(),
+            lines: Vec::new(),
+            state,
+        }
+    }
+
+    /// P774/P776: the rows the ui-driver proves are found by a stable id and
+    /// a spoken name that carries their words.
+    #[test]
+    fn the_captions_and_ffmpeg_rows_have_stable_ids_and_names() {
+        assert_eq!(ready_row_id("Captions"), "ready-row-captions");
+        assert_eq!(ready_row_id("FFmpeg"), "ready-row-ffmpeg");
+        assert_eq!(ready_row_id("Upload needed"), "ready-row-upload-needed");
+        assert_eq!(
+            ready_row_name(&row("Captions", "Need 30 fps or less", RowState::Pending)),
+            "Captions, Need 30 fps or less"
+        );
+        assert_eq!(
+            ready_row_name(&row("Captions", "", RowState::Ok)),
+            "Captions"
+        );
     }
 }

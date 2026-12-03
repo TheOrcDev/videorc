@@ -491,6 +491,14 @@ impl Shell {
         cx.observe(&sources, |_, _, cx| cx.notify()).detach();
         cx.observe(&output, |_, _, cx| cx.notify()).detach();
         cx.observe(&destinations, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &destinations,
+            window,
+            |this, _, open: &crate::screens::destinations::OpenPage, window, cx| {
+                this.open_page(open.0, window, cx)
+            },
+        )
+        .detach();
         cx.observe(&guests, |_, _, cx| cx.notify()).detach();
         cx.observe(&avatar, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
