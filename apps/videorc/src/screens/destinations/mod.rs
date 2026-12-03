@@ -7,6 +7,7 @@ mod category;
 mod chat_commands;
 mod cloud;
 mod details;
+mod details_each;
 mod discord;
 mod oauth_extras;
 mod quality;
@@ -113,6 +114,10 @@ pub struct DestinationsPanel {
     cloud: Option<CloudSectionView>,
     details: DetailsState,
     details_inputs: Option<details::DetailsInputs>,
+    /// Stream details rows the streamer opened (P738), by platform.
+    details_open: std::collections::BTreeSet<String>,
+    /// Each destination's own title and description boxes (P740).
+    override_inputs: std::collections::BTreeMap<String, details_each::OverrideInputs>,
     details_dirty: bool,
     /// The title was edited or Save pressed: only then is an empty title an
     /// error (`titleChecked`, Electron V-3).
@@ -308,6 +313,8 @@ impl DestinationsPanel {
             cloud: None,
             details: DetailsState::default(),
             details_inputs: None,
+            details_open: std::collections::BTreeSet::new(),
+            override_inputs: std::collections::BTreeMap::new(),
             details_dirty: false,
             title_checked: false,
             chat_commands: ChatCommandsStore::default(),
