@@ -166,8 +166,10 @@ pub enum ProgramOutput {
     Recording,
 }
 
-/// The guest pages' graphics counts (plan 249 S6, D4).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The guest pages' graphics counts (plan 249 S6, D4): the avatar entry's
+/// `guests` on `cloud.room.presentation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct GuestGraphics {
     pub enabled: bool,
     pub capable: u32,
@@ -211,6 +213,9 @@ pub struct RoomProgramOptIn {
     pub reason: Option<String>,
     /// Each output page's acknowledgement: which output applied it.
     pub observed: BTreeMap<String, ObservedOutput>,
+    /// The avatar's guest pages (avatar only): the host's opt-in to show
+    /// the avatar to guests, and how many pages drew it.
+    pub guests: Option<GuestGraphics>,
 }
 
 fn applied_line(opt_in: &RoomProgramOptIn) -> &'static str {

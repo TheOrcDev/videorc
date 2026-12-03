@@ -127,6 +127,7 @@ pub mod remote_screens;
 pub mod room_background;
 pub mod room_frames;
 pub mod room_media;
+pub mod room_presentation;
 pub mod room_scene;
 pub mod room_screen_source;
 pub mod scene_editor;

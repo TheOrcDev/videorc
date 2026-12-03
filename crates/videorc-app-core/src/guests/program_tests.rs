@@ -130,6 +130,7 @@ fn opt_in(enabled: bool, state: Option<&str>, reason: Option<&str>) -> RoomProgr
         state: state.map(str::to_string),
         reason: reason.map(str::to_string),
         observed: BTreeMap::new(),
+        guests: None,
     }
 }
 

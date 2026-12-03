@@ -573,7 +573,7 @@ impl StudioSmoke {
         let kind = crate::studio::gallery_show_stage::GalleryShowStage::parse(kind)
             .ok_or_else(|| {
                 format!(
-                    "gallery-seed-show-stage kind must be none, closed, open, screens or host-camera-off (got {kind})."
+                    "gallery-seed-show-stage kind must be none, closed, open, screens, host-camera-off or program (got {kind})."
                 )
             })?;
         self.studio.seed_gallery_show_stage(kind).await;

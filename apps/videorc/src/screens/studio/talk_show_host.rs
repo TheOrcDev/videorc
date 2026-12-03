@@ -44,6 +44,7 @@ use videorc_app_core::studio::room_media::{
     PRESENTATION_SET, RETURN_SET, RoomMedia, SCREEN_SET, STAGE_SET, host_shape_for_camera,
     stage_has_screen, stage_set_params,
 };
+use videorc_app_core::studio::room_presentation::{RoomPresentation, presentation_topics};
 use videorc_app_core::studio::room_scene::{
     self, BACKEND_SCENE_COMMIT_WAIT, PreparedBackgroundAsset, RoomSceneCommit, SCENE_COMMIT,
     SCENE_RESOLVE, SceneCommitAnswer, SceneCommitSettle, SceneContent,
@@ -151,6 +152,12 @@ pub struct TalkShowRoomHost {
     /// What the backend's room publishes and who is in it, for the open
     /// room's show (S1.8; `None` until it says, and after the room closes).
     room_media: Option<RoomMedia>,
+    /// What the room's program pages draw of the avatar, the graphics and
+    /// the scene (`cloud.room.presentation`'s topics, each kept until the
+    /// next report of it), for the open room's show. Empty after it closes.
+    room_presentation: RoomPresentation,
+    /// The presentation came from the gallery seed, not the room.
+    gallery_presentation: bool,
     /// The takeover hold the streamer last turned the devices on for.
     enabled_epoch: u64,
     /// The cloud-controller entry last asked for (what else stays off), so a
@@ -251,6 +258,10 @@ impl TalkShowRoomHost {
                 if this
                     .update(cx, |host, cx| {
                         host.apply_gallery_room_media(state.gallery_room_media.clone(), cx);
+                        host.apply_gallery_room_presentation(
+                            state.gallery_room_presentation.clone(),
+                            cx,
+                        );
                         host.sync_room(cx);
                     })
                     .is_err()
@@ -279,7 +290,16 @@ impl TalkShowRoomHost {
                     continue;
                 }
                 let media = room_media::presentation_media(&payload);
+                let topics = presentation_topics(&payload);
                 let alive = this.update(cx, |host, cx| {
+                    // The topics are this show's only (`event.showId`).
+                    if let Some((show, topics)) = topics
+                        && host.room_open()
+                        && host.show_id().as_deref() == Some(show.as_str())
+                        && host.room_presentation.merge(topics)
+                    {
+                        cx.notify();
+                    }
                     if let Some((_, media)) = media
                         && host.room_open()
                         && host.room_media.as_ref() != Some(&media)
@@ -441,6 +461,8 @@ impl TalkShowRoomHost {
             last_host_identity: None,
             last_recording_active: false,
             room_media: None,
+            room_presentation: RoomPresentation::default(),
+            gallery_presentation: false,
             enabled_epoch: 0,
             controller_notice: None,
             sent: Default::default(),
@@ -597,6 +619,37 @@ impl TalkShowRoomHost {
     /// is open: the Show stage's people and the Program monitor read it.
     pub fn room_media(&self) -> Option<&RoomMedia> {
         self.room_media.as_ref()
+    }
+
+    /// What the room's program pages draw of the avatar, the graphics and the
+    /// scene: the Program's lines and chips, and the Guests page's switches.
+    pub fn room_presentation(&self) -> &RoomPresentation {
+        &self.room_presentation
+    }
+
+    /// Gallery/smoke seed (`gallery-seed-show-stage kind=program`): the
+    /// presentation topics a managed show's program pages would report.
+    fn apply_gallery_room_presentation(
+        &mut self,
+        presentation: Option<RoomPresentation>,
+        cx: &mut Context<Self>,
+    ) {
+        match presentation {
+            Some(presentation) => {
+                self.gallery_presentation = true;
+                if self.room_presentation != presentation {
+                    self.room_presentation = presentation;
+                    cx.notify();
+                }
+            }
+            // Another seed (or none): the seeded topics go; a real room's
+            // stay.
+            None if std::mem::take(&mut self.gallery_presentation) => {
+                self.room_presentation = RoomPresentation::default();
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     /// Gallery/smoke seed (`gallery-seed-show-stage`): synthetic media so
@@ -980,6 +1033,10 @@ impl TalkShowRoomHost {
             self.refused = [false; SLOTS];
             self.pending_scene = None;
             let mut dropped = self.room_media.take().is_some();
+            if self.room_presentation != RoomPresentation::default() {
+                self.room_presentation = RoomPresentation::default();
+                dropped = true;
+            }
             if !self.frames.is_empty() {
                 for (_, (_, frame)) in self.frames.drain() {
                     cx.drop_image(frame, None);

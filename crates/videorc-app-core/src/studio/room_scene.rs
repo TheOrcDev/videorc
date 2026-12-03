@@ -79,6 +79,84 @@ pub struct PresentationSceneStatus {
     pub revision: u64,
     #[serde(default)]
     pub observed: BTreeMap<String, Value>,
+    /// What the program pages drew for the scene's background (plan 249
+    /// S14): only while the scene names one.
+    #[serde(default)]
+    pub background: Option<SceneBackgroundStatus>,
+}
+
+/// `RoomPresentationStatus.background` (plan 249 S14), read leniently.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SceneBackgroundStatus {
+    /// Each capable lane's last drawn background, as its page reported it.
+    pub drawn: BTreeMap<String, BackgroundDrawn>,
+    /// Program pages that cannot draw scene backgrounds (older pages).
+    pub unsupported: u32,
+}
+
+/// `BackgroundDrawn`: one lane's drawn background, and why it is still.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BackgroundDrawn {
+    pub key: String,
+    pub reason: Option<String>,
+}
+
+/// `STILL_COPY` (`room-scene-preview.ts`): why the output shows the
+/// background still. `None` for a reason this desktop doesn't know.
+fn still_copy(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "no-webgl2" => "the output cannot animate it",
+        "shader-compile-failed" => "the animation didn't start on the output",
+        "context-lost" => "the output lost its graphics",
+        "gpu-budget" => "the output is too busy to animate it",
+        "unknown-look" => "the output doesn't know this look",
+        "asset-missing" => "the picture hasn't arrived",
+        "asset-invalid" => "the output refused the picture",
+        _ => return None,
+    })
+}
+
+/// `backgroundNote` (plan 249 S14): what the outputs said about the scene's
+/// background, only when it is not simply drawn. A still poster is never
+/// reported as moving. The lanes are read in key order (`h` before `v`).
+pub fn background_note(status: Option<&PresentationSceneStatus>) -> Option<String> {
+    let background = status?.background.as_ref()?;
+    if background.unsupported > 0 {
+        return Some("Background unconfirmed: reload older program pages".to_string());
+    }
+    background
+        .drawn
+        .values()
+        .find_map(|drawn| drawn.reason.as_deref().and_then(still_copy))
+        .map(|copy| format!("Background shows still: {copy}"))
+}
+
+/// `sceneStatusLine` (`room-scene-preview.ts`): the scene's line under the
+/// Program preview, what the outputs confirmed and never more. `None` while
+/// the room shows its own layouts.
+pub fn scene_status_line(status: Option<&PresentationSceneStatus>) -> Option<String> {
+    let scene = status.filter(|status| status.enabled)?;
+    let reason = scene.reason.as_deref().filter(|reason| !reason.is_empty());
+    let line = match scene.state {
+        PresentationSceneState::Applied => {
+            "Scene drawn by each output · Preview reconstruction".to_string()
+        }
+        PresentationSceneState::Preview => {
+            "Scene set · Shows once the stream or recording starts".to_string()
+        }
+        PresentationSceneState::Failed => reason
+            .unwrap_or("The scene couldn't be sent to the program.")
+            .to_string(),
+        PresentationSceneState::Off | PresentationSceneState::Waiting => reason
+            .unwrap_or("Scene sent · Output unconfirmed")
+            .to_string(),
+    };
+    Some(match background_note(Some(scene)) {
+        Some(background) => format!("{line} · {background}"),
+        None => line,
+    })
 }
 
 /// Wire states for a presentation scene entry.
@@ -318,7 +396,97 @@ mod tests {
             reason: None,
             revision,
             observed: BTreeMap::new(),
+            background: None,
         }
+    }
+
+    fn still(lane: &str, reason: &str) -> SceneBackgroundStatus {
+        SceneBackgroundStatus {
+            drawn: [(
+                lane.to_string(),
+                BackgroundDrawn {
+                    key: "live:aurora".into(),
+                    reason: Some(reason.into()),
+                },
+            )]
+            .into(),
+            unsupported: 0,
+        }
+    }
+
+    /// Ported from `room-scene-preview.test.ts`'s `sceneStatusLine` cases.
+    #[test]
+    fn the_scene_line_says_what_the_outputs_confirmed_and_never_more() {
+        assert_eq!(scene_status_line(None), None);
+        let mut off = status(1, PresentationSceneState::Applied);
+        off.enabled = false;
+        assert_eq!(scene_status_line(Some(&off)), None);
+        assert_eq!(
+            scene_status_line(Some(&status(1, PresentationSceneState::Applied))).as_deref(),
+            Some("Scene drawn by each output · Preview reconstruction")
+        );
+        assert_eq!(
+            scene_status_line(Some(&status(1, PresentationSceneState::Preview))).as_deref(),
+            Some("Scene set · Shows once the stream or recording starts")
+        );
+        assert_eq!(
+            scene_status_line(Some(&status(1, PresentationSceneState::Failed))).as_deref(),
+            Some("The scene couldn't be sent to the program.")
+        );
+        assert_eq!(
+            scene_status_line(Some(&status(1, PresentationSceneState::Waiting))).as_deref(),
+            Some("Scene sent · Output unconfirmed")
+        );
+        let mut refused = status(1, PresentationSceneState::Failed);
+        refused.reason = Some("The program page refused the scene.".into());
+        assert_eq!(
+            scene_status_line(Some(&refused)).as_deref(),
+            Some("The program page refused the scene.")
+        );
+    }
+
+    #[test]
+    fn the_background_note_rides_the_scene_line_only_when_not_simply_drawn() {
+        let mut still_scene = status(2, PresentationSceneState::Applied);
+        still_scene.background = Some(still("h", "gpu-budget"));
+        assert_eq!(
+            scene_status_line(Some(&still_scene)).as_deref(),
+            Some(
+                "Scene drawn by each output · Preview reconstruction · Background shows still: the output is too busy to animate it"
+            )
+        );
+        let mut older = still("h", "gpu-budget");
+        older.unsupported = 1;
+        still_scene.background = Some(older);
+        assert_eq!(
+            background_note(Some(&still_scene)).as_deref(),
+            Some("Background unconfirmed: reload older program pages")
+        );
+        // Drawn moving, or a reason this desktop doesn't know: no note.
+        still_scene.background = Some(still("h", "something-new"));
+        assert_eq!(background_note(Some(&still_scene)), None);
+    }
+
+    #[test]
+    fn the_presentation_scene_reads_its_background() {
+        let payload = json!({
+            "showId": "sh_1",
+            "scene": {
+                "enabled": true, "state": "applied", "reason": null, "revision": 3,
+                "observed": {},
+                "background": {
+                    "wanted": { "h": "live:aurora", "v": "none" },
+                    "drawn": { "h": { "key": "live:aurora", "rendering": "still", "reason": "context-lost" } },
+                    "unsupported": 0
+                }
+            }
+        });
+        let (show, scene) = presentation_scene(&payload).expect("scene");
+        assert_eq!(show, "sh_1");
+        assert_eq!(
+            background_note(Some(&scene)).as_deref(),
+            Some("Background shows still: the output lost its graphics")
+        );
     }
 
     #[test]
