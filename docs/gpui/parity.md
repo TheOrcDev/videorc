@@ -1329,16 +1329,16 @@ until the runtime, visual and accessibility checks above can run.
 | P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [x] | [ ] | [ ] |
 | P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [ ] | [x] |
 | P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [ ] | [x] |
-| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [ ] | [ ] |
+| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [ ] | [x] |
 | P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [ ] | [x] |
 | P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [ ] | [x] |
 | P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [ ] | [x] |
-| P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [ ] | [ ] |
-| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [ ] | [ ] |
-| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [ ] | [ ] |
-| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [x] | [ ] | [ ] |
-| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [x] | [ ] | [ ] |
-| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [x] | [ ] | [ ] |
+| P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [ ] | [x] |
+| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [ ] | [x] |
+| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [ ] | [x] |
+| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [x] | [ ] | [x] |
+| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [x] | [ ] | [x] |
+| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [x] | [ ] | [x] |
 
 ### Discord view (discord-section.tsx)
 
