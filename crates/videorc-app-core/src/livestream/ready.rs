@@ -403,6 +403,26 @@ pub fn ready_view(input: &ReadyInput<'_>) -> ReadyView {
     }
 }
 
+/// `ReadyToGoLive`'s `captions` (`go-live-panel.tsx`): `None` while live
+/// captions are off, so the row is absent; else the rule a livestream would
+/// break with today's setup (`livestreamCaptionsBlockerFor`), or none when
+/// it fits. On a platform that can't caption (Linux) captions never run, so
+/// the row is absent there too: the Captions page says why (GPUI-true; the
+/// Electron panel never checked the platform).
+pub fn captions_input(capture: &Value, platform: &str) -> Option<Option<OutputRule>> {
+    let enabled = capture["captions"]["enabled"].as_bool().unwrap_or(false);
+    let unavailable = super::captions_preflight::platform_unavailable_reason(platform).is_some();
+    (enabled && !unavailable).then(|| super::captions_preflight::livestream_blocker_for(capture))
+}
+
+/// `ffmpegReady` (`Boolean(health?.ffmpeg.available)`): the FFmpeg ·
+/// Missing row shows only once the backend's health has said FFmpeg is
+/// missing, never while the first health answer is still on its way (the
+/// Studio's "Open Health" jump reads it the same way).
+pub fn ffmpeg_ready(health: Option<&videorc_protocol::BackendHealth>) -> bool {
+    health.is_none_or(|health| health.ffmpeg.available)
+}
+
 /// `streamHealthDescription` on air.
 pub fn live_description(attribution: StreamHealthAttribution) -> &'static str {
     use StreamHealthAttribution as A;
@@ -662,6 +682,135 @@ mod tests {
             ..input
         });
         assert!(!off.rows.iter().any(|r| r.label == "Captions"));
+    }
+
+    /// P774: the panel's Captions row is there only while captions are on,
+    /// and names the rule today's setup breaks.
+    #[test]
+    fn the_captions_row_follows_the_saved_switch_and_the_output() {
+        let custom = json!([{
+            "id": "custom",
+            "platform": "custom",
+            "label": "Custom RTMP",
+            "enabled": true,
+            "authMode": "manual-rtmp",
+            "serverUrl": "rtmp://127.0.0.1/live",
+            "streamKeyPresent": true,
+        }]);
+        let capture = |enabled: bool, preset: &str| {
+            let fps = if preset.ends_with("60") { 60 } else { 30 };
+            json!({
+                "recordEnabled": true,
+                "streamEnabled": true,
+                "video": { "preset": preset, "fps": fps },
+                "captions": { "enabled": enabled, "burnTarget": "stream" },
+                "streaming": { "targets": custom.clone() },
+            })
+        };
+        assert_eq!(
+            captions_input(&capture(false, "tutorial-1080p60"), "darwin"),
+            None
+        );
+        assert_eq!(
+            captions_input(&capture(true, "tutorial-1080p60"), "darwin"),
+            Some(Some(OutputRule::FrameRate))
+        );
+        assert_eq!(
+            captions_input(&capture(true, "tutorial-1080p30"), "darwin"),
+            Some(None)
+        );
+        // Linux can't caption: the row is absent, as on the Captions page.
+        assert_eq!(
+            captions_input(&capture(true, "tutorial-1080p60"), "linux"),
+            None
+        );
+
+        let targets = custom_target();
+        let recording = video("tutorial-1080p60");
+        let plan = live_plan();
+        let row = |captions| {
+            ready_view(&ReadyInput {
+                targets: &targets,
+                platforms: &PlatformsState::default(),
+                plan: &plan,
+                record_enabled: true,
+                stream_enabled: true,
+                recording: &recording,
+                ffmpeg_ready: true,
+                topology: &Topology::NotRequested,
+                profile_blocking: None,
+                captions,
+                recording_matches_stream: false,
+                live: None,
+                cloud: None,
+            })
+            .rows
+            .into_iter()
+            .find(|r| r.label == "Captions")
+        };
+        let blocked = row(captions_input(&capture(true, "tutorial-1080p60"), "darwin")).unwrap();
+        assert_eq!(
+            (blocked.detail.as_str(), blocked.state),
+            ("Need 30 fps or less", RowState::Pending)
+        );
+        assert_eq!(blocked.lines, [OutputRule::FrameRate.description()]);
+        assert!(
+            row(captions_input(
+                &capture(false, "tutorial-1080p60"),
+                "darwin"
+            ))
+            .is_none()
+        );
+    }
+
+    /// P776: FFmpeg · Missing shows once health says FFmpeg is missing, as a
+    /// row that goes to Health.
+    #[test]
+    fn the_ffmpeg_row_shows_only_when_health_says_missing() {
+        let health = |available: bool| videorc_protocol::BackendHealth {
+            status: "ok".into(),
+            version: "0".into(),
+            platform: "darwin".into(),
+            ffmpeg: videorc_protocol::ToolStatus {
+                path: "ffmpeg".into(),
+                available,
+                version: None,
+            },
+            database_path: String::new(),
+            secret_store_backend: String::new(),
+        };
+        assert!(ffmpeg_ready(None));
+        assert!(ffmpeg_ready(Some(&health(true))));
+        assert!(!ffmpeg_ready(Some(&health(false))));
+
+        let targets = custom_target();
+        let recording = video("tutorial-1080p30");
+        let plan = live_plan();
+        let rows = |ffmpeg_ready| {
+            ready_view(&ReadyInput {
+                targets: &targets,
+                platforms: &PlatformsState::default(),
+                plan: &plan,
+                record_enabled: true,
+                stream_enabled: true,
+                recording: &recording,
+                ffmpeg_ready,
+                topology: &Topology::NotRequested,
+                profile_blocking: None,
+                captions: None,
+                recording_matches_stream: false,
+                live: None,
+                cloud: None,
+            })
+            .rows
+        };
+        let missing = rows(false);
+        let ffmpeg = missing.last().unwrap();
+        assert_eq!(
+            (ffmpeg.label.as_str(), ffmpeg.detail.as_str(), ffmpeg.state),
+            ("FFmpeg", "Missing", RowState::Nav)
+        );
+        assert!(!rows(true).iter().any(|r| r.label == "FFmpeg"));
     }
 
     #[test]

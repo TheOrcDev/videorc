@@ -106,6 +106,36 @@ pub fn livestream_blocker(
     session_output_readiness(burn_target, record_enabled, true, recording, streams)
 }
 
+/// `captionsOutputsFromSaved`: the saved `captions.burnTarget` as the
+/// outputs the Captions page offers (the stream, or the stream and the
+/// recording). A legacy `recording` reads as both.
+pub fn burn_target_from_saved(saved: Option<&str>) -> BurnTarget {
+    match saved {
+        Some("both" | "recording") => BurnTarget::Both,
+        _ => BurnTarget::Stream,
+    }
+}
+
+/// `livestreamCaptionsBlockerFor`: [`livestream_blocker`] for a whole
+/// capture config, with the stream outputs the destinations would get if
+/// the streamer went live now.
+pub fn livestream_blocker_for(capture: &Value) -> Option<OutputRule> {
+    let recording = super::plan::recording_video(capture);
+    let go_live = super::plan::go_live_plan(capture, &recording, false);
+    let streams: Vec<Video> = go_live
+        .targets
+        .iter()
+        .map(|(.., video)| video.clone())
+        .collect();
+    livestream_blocker(
+        capture["captions"]["enabled"].as_bool().unwrap_or(false),
+        burn_target_from_saved(capture["captions"]["burnTarget"].as_str()),
+        capture["recordEnabled"].as_bool().unwrap_or(false),
+        &recording,
+        &streams,
+    )
+}
+
 /// `captionRuntimeStartBlocked`.
 pub fn runtime_start_blocked(capture_active: bool, output: Option<OutputRule>) -> bool {
     capture_active && output.is_some()
@@ -362,6 +392,15 @@ mod tests {
         );
         assert!(runtime_start_blocked(true, Some(OutputRule::FrameRate)));
         assert!(!runtime_start_blocked(false, Some(OutputRule::FrameRate)));
+    }
+
+    #[test]
+    fn the_saved_outputs_read_as_electron_reads_them() {
+        assert_eq!(burn_target_from_saved(Some("both")), BurnTarget::Both);
+        assert_eq!(burn_target_from_saved(Some("recording")), BurnTarget::Both);
+        assert_eq!(burn_target_from_saved(Some("stream")), BurnTarget::Stream);
+        assert_eq!(burn_target_from_saved(Some("off")), BurnTarget::Stream);
+        assert_eq!(burn_target_from_saved(None), BurnTarget::Stream);
     }
 
     #[test]

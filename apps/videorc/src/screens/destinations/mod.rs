@@ -62,6 +62,13 @@ use videorc_kit::tokens::{size, text};
 
 pub type AppStudio = Studio<BackendClient>;
 
+/// A door to another page: Ready to go live's FFmpeg · Missing row goes to
+/// Health (`openWorkspaceTab('diagnostics')`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPage(pub videorc_app_core::nav::PageId);
+
+impl gpui::EventEmitter<OpenPage> for DestinationsPanel {}
+
 /// `LIVESTREAM_SETUP_GRID`'s one breakpoint: two columns from 940 px of page.
 const SETUP_SPLIT_MIN: f32 = 940.;
 /// The shell's sidebar (`app/shell.rs`, L7's `w-52`): a page is the window

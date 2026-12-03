@@ -5,15 +5,19 @@ use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::plan;
 use videorc_app_core::livestream::ready::{self, ReadyInput, ReadyRow, ReadyView, RowState};
 use videorc_app_core::livestream::targets;
+use videorc_app_core::nav::PageId;
+use videorc_app_core::studio::health_page;
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonVariant};
+use videorc_kit::icon::{IconName, icon};
 use videorc_kit::list_row::{GroupedList, ListRow};
+use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
-use super::DestinationsPanel;
+use super::{DestinationsPanel, OpenPage};
 
 impl DestinationsPanel {
     pub(super) fn build_ready(&self) -> ReadyView {
@@ -39,10 +43,10 @@ impl DestinationsPanel {
             record_enabled,
             stream_enabled,
             recording: &recording,
-            ffmpeg_ready: true,
+            ffmpeg_ready: ready::ffmpeg_ready(snapshot.health.backend.as_ref()),
             topology: &details.topology,
             profile_blocking: None,
-            captions: None,
+            captions: ready::captions_input(capture, health_page::current_platform()),
             recording_matches_stream: false,
             live: None,
             cloud: None,
@@ -87,8 +91,24 @@ impl DestinationsPanel {
             .last(true);
 
         let mut list = GroupedList::new();
-        for (index, row) in view.rows.iter().enumerate() {
-            list = list.item(ready_row(index, row, t));
+        for row in &view.rows {
+            list = list.item(if row.state == RowState::Nav {
+                // `NavigableRow` (FFmpeg · Missing): the row is the button
+                // that goes where FFmpeg is fixed, Health (D-24).
+                let entity = entity.clone();
+                NavigableRow::new(
+                    ready_row_id(&row.label),
+                    row.label.clone(),
+                    row.detail.clone(),
+                )
+                .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+                .on_navigate(move |_, _, cx| {
+                    entity.update(cx, |_, cx| cx.emit(OpenPage(PageId::Diagnostics)))
+                })
+                .into_any_element()
+            } else {
+                ready_row(row, t).into_any_element()
+            });
         }
         for (target_id, line) in &view.not_ready {
             let id = target_id.clone();
@@ -140,22 +160,43 @@ impl DestinationsPanel {
     }
 }
 
-fn ready_row(index: usize, row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
+/// A checklist row's stable id, from its label: `ready-row-captions`,
+/// `ready-row-ffmpeg` (the ui-driver finds a row by it).
+fn ready_row_id(label: &str) -> String {
+    format!("ready-row-{}", label.to_lowercase().replace(' ', "-"))
+}
+
+/// What a screen reader says for a checklist row: its label and its words,
+/// as `NavigableRow` speaks them ("Captions, Need 30 fps or less").
+fn ready_row_name(row: &ReadyRow) -> String {
+    if row.detail.is_empty() {
+        row.label.clone()
+    } else {
+        format!("{}, {}", row.label, row.detail)
+    }
+}
+
+fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
     let badge = match row.state {
         RowState::Ok => Badge::new("Ready").variant(BadgeVariant::Success),
         RowState::Pending => Badge::new("Checking…").variant(BadgeVariant::Outline),
         RowState::Info => Badge::new(row.detail.clone()).variant(BadgeVariant::Outline),
         RowState::Nav => Badge::new("Needs attention").variant(BadgeVariant::Warning),
     };
-    let mut block = div().child(
-        ListRow::new(format!("ready-row-{index}"), row.label.clone())
-            .context(if matches!(row.state, RowState::Info) {
-                String::new()
-            } else {
-                row.detail.clone()
-            })
-            .child(badge),
-    );
+    let id = ready_row_id(&row.label);
+    let mut block = div()
+        .id(SharedString::from(format!("{id}/group")))
+        .role(gpui::Role::Group)
+        .aria_label(SharedString::from(ready_row_name(row)))
+        .child(
+            ListRow::new(id, row.label.clone())
+                .context(if matches!(row.state, RowState::Info) {
+                    String::new()
+                } else {
+                    row.detail.clone()
+                })
+                .child(badge),
+        );
     if !row.hint.is_empty() || !row.lines.is_empty() {
         let mut body = div().flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(8.));
         if !row.hint.is_empty() {
@@ -177,4 +218,36 @@ fn ready_row(index: usize, row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> im
         block = block.child(body);
     }
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(label: &str, detail: &str, state: RowState) -> ReadyRow {
+        ReadyRow {
+            label: label.into(),
+            detail: detail.into(),
+            hint: String::new(),
+            lines: Vec::new(),
+            state,
+        }
+    }
+
+    /// P774/P776: the rows the ui-driver proves are found by a stable id and
+    /// a spoken name that carries their words.
+    #[test]
+    fn the_captions_and_ffmpeg_rows_have_stable_ids_and_names() {
+        assert_eq!(ready_row_id("Captions"), "ready-row-captions");
+        assert_eq!(ready_row_id("FFmpeg"), "ready-row-ffmpeg");
+        assert_eq!(ready_row_id("Upload needed"), "ready-row-upload-needed");
+        assert_eq!(
+            ready_row_name(&row("Captions", "Need 30 fps or less", RowState::Pending)),
+            "Captions, Need 30 fps or less"
+        );
+        assert_eq!(
+            ready_row_name(&row("Captions", "", RowState::Ok)),
+            "Captions"
+        );
+    }
 }
