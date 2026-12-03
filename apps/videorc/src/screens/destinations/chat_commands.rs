@@ -11,6 +11,7 @@ use videorc_app_core::livestream::chat_commands::{
     REPLY_LABEL, REPLY_PLACEHOLDER,
 };
 use videorc_app_core::studio::chat_commands_store::ChatCommandsStore;
+use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
@@ -152,10 +153,23 @@ impl DestinationsPanel {
     ) -> AnyElement {
         let t = theme::current(window, cx).theme();
         let entity = cx.entity();
+        // P797: while Videorc reconnects the section says so, and nothing in
+        // it acts (`OfflineAlert`, every control `disabled={offline}`).
+        let offline = !self.connected;
+        #[cfg(debug_assertions)]
+        let offline = offline || store.smoke_offline;
         // The lead column's last section: no hairline under it (`last:border-b-0`).
         let mut section = PanelSection::new("destinations-chat-commands")
             .title(SECTION_TITLE)
             .last(true);
+
+        if offline {
+            section = section.child(
+                Alert::new("chat-commands-offline")
+                    .variant(AlertVariant::Locked)
+                    .title(chat_commands::OFFLINE_LOCK),
+            );
+        }
 
         if store.load_failed {
             let studio = self.studio.clone();
@@ -180,7 +194,7 @@ impl DestinationsPanel {
         }
 
         let Some(state) = store.state.as_ref() else {
-            if !store.load_failed {
+            if !store.load_failed && !offline {
                 section = section.child(
                     div()
                         .type_scale(text::META)
@@ -191,7 +205,14 @@ impl DestinationsPanel {
                         )),
                 );
             }
-            return section.into_any_element();
+            return self
+                .chat_commands_add(
+                    section,
+                    chat_commands::add_blocked_reason(offline, false, 0),
+                    t,
+                    cx,
+                )
+                .into_any_element();
         };
 
         section = section.child(
@@ -202,6 +223,7 @@ impl DestinationsPanel {
                         Switch::new("chat-commands-list-enabled")
                             .accessibility_label(LIST_LABEL)
                             .checked(state.list_enabled)
+                            .disabled(offline)
                             .on_change({
                                 let entity = entity.clone();
                                 move |value, _, cx| {
@@ -229,7 +251,8 @@ impl DestinationsPanel {
                             format!("!{}", command.name),
                         )
                         .context(command.description.clone())
-                        .interactive(true)
+                        .interactive(!offline)
+                        .disabled(offline)
                         .on_click({
                             let entity = entity.clone();
                             let command = command_clone.clone();
@@ -241,8 +264,9 @@ impl DestinationsPanel {
                         })
                         .child(
                             Switch::new(format!("chat-cmd-enabled-{}", command.id))
-                                .accessibility_label(format!("Enable !{}", command.name))
+                                .accessibility_label(format!("Answer !{}", command.name))
                                 .checked(enabled)
+                                .disabled(offline)
                                 .on_change({
                                     let entity = entity.clone();
                                     let command = command_clone.clone();
@@ -271,17 +295,21 @@ impl DestinationsPanel {
                                             )
                                         })
                                     }),
-                                    KebabMenuItem::new("delete", DELETE, move |_, cx| {
-                                        delete_entity.update(cx, |this, _| {
-                                            this.delete_command(
+                                    KebabMenuItem::new("delete", DELETE, move |window, cx| {
+                                        delete_entity.update(cx, |this, cx| {
+                                            this.ask_delete_command(
                                                 delete_id.clone(),
                                                 delete_name.clone(),
+                                                window,
+                                                cx,
                                             )
                                         })
                                     })
                                     .destructive(true),
                                 ],
                             )
+                            .label(format!("Actions for !{}", command.name))
+                            .disabled(offline)
                         }),
                     ),
                 );
@@ -289,25 +317,28 @@ impl DestinationsPanel {
             section = section.child(list);
         }
 
-        let add_blocked = if state.commands.len() >= chat_commands::MAX_COUNT {
-            Some(format!(
-                "You can have up to {} commands. Delete one to add another.",
-                chat_commands::MAX_COUNT
-            ))
-        } else {
-            None
-        };
-        section = section
+        let add_blocked = chat_commands::add_blocked_reason(offline, true, state.commands.len());
+        self.chat_commands_add(section, add_blocked, t, cx)
+            .into_any_element()
+    }
+
+    /// Add command… and the line under it: the help, or why Add is off.
+    fn chat_commands_add(
+        &self,
+        section: PanelSection,
+        add_blocked: Option<String>,
+        t: &videorc_kit::tokens::Theme,
+        cx: &mut Context<Self>,
+    ) -> PanelSection {
+        let entity = cx.entity();
+        section
             .child(
                 Button::new("chat-commands-add")
                     .label(ADD_LABEL)
                     .variant(ButtonVariant::Outline)
                     .disabled(add_blocked.is_some())
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| this.open_command_editor(None, window, cx))
-                        }
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.open_command_editor(None, window, cx))
                     }),
             )
             .child(
@@ -315,9 +346,112 @@ impl DestinationsPanel {
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .child(add_blocked.unwrap_or_else(|| HELP.to_string())),
-            );
+            )
+    }
 
-        section.into_any_element()
+    /// Kebab Delete asks first (P806, `ConfirmDialog` "Delete !go?").
+    fn ask_delete_command(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_delete = Some((id, name));
+        self.command_delete_pending = false;
+        self.command_delete_confirm.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_command_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While Deleting… runs, the two answers are off (`cancelDisabled`).
+        if self.command_delete_pending {
+            return;
+        }
+        self.command_delete = None;
+        if self.command_delete_confirm.is_open() {
+            self.command_delete_confirm.close(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `deleteCommand`: Deleting… until the backend answers, then the
+    /// dialog closes whatever the answer (a failure toasts from the store).
+    fn confirm_command_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, name)) = self.command_delete.clone() else {
+            return;
+        };
+        if self.command_delete_pending {
+            return;
+        }
+        self.command_delete_pending = true;
+        cx.notify();
+        let studio = self.studio.clone();
+        let job = self
+            .runtime
+            .spawn(async move { studio.delete_chat_command(&id, &name).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.command_delete_pending = false;
+                this.close_command_delete(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn command_delete_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((_, name)) = &self.command_delete else {
+            return div().into_any_element();
+        };
+        if !self.command_delete_confirm.is_open() {
+            return div().into_any_element();
+        }
+        let pending = self.command_delete_pending;
+        let entity = cx.entity();
+        Dialog::new(
+            "chat-command-delete",
+            &self.command_delete_confirm,
+            chat_commands::delete_title(name),
+        )
+        .description(chat_commands::delete_description(name))
+        .close_button(false)
+        .on_open_change({
+            let entity = entity.clone();
+            move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&entity.downgrade(), window, cx, |this, window, cx| {
+                        this.close_command_delete(window, cx)
+                    });
+                }
+            }
+        })
+        .footer(
+            Button::new("chat-command-delete-cancel")
+                .label("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .disabled(pending)
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.close_command_delete(window, cx));
+                    }
+                }),
+        )
+        .footer(
+            Button::new("chat-command-delete-confirm")
+                .label(if pending {
+                    chat_commands::DELETING
+                } else {
+                    chat_commands::DELETE_COMMAND
+                })
+                .variant(ButtonVariant::Destructive)
+                .disabled(pending)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| this.confirm_command_delete(window, cx));
+                }),
+        )
+        .into_any_element()
     }
 
     pub(super) fn command_dialog_element(
@@ -672,13 +806,6 @@ impl DestinationsPanel {
         };
         self.runtime.spawn(async move {
             let _ = studio.save_chat_command(&params).await;
-        });
-    }
-
-    fn delete_command(&self, id: String, name: String) {
-        let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let _ = studio.delete_chat_command(&id, &name).await;
         });
     }
 }

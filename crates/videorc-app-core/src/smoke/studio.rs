@@ -1550,6 +1550,13 @@ impl StudioSmoke {
         if refresh_accounts {
             self.studio.refresh_platform_accounts().await;
         }
+        if let Some(offline) = params
+            .get("chatCommandsOffline")
+            .and_then(Value::as_bool)
+            .or(clear.then_some(false))
+        {
+            self.studio.seed_chat_commands_offline_for_smoke(offline);
+        }
         if clear_chat_commands {
             let existing = self
                 .studio

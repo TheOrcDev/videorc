@@ -8,6 +8,7 @@ mod chat_commands;
 mod cloud;
 mod details;
 mod discord;
+mod key_save;
 mod oauth_extras;
 mod quality;
 mod ready;
@@ -138,6 +139,19 @@ pub struct DestinationsPanel {
     /// The destination whose saved key (or full URL) Clear asks to remove.
     clear_key_target: Option<String>,
     clear_key_confirm: DialogHandle,
+    /// A Save that needs the streamer's OK first (`pendingKeySave`): it
+    /// replaces a saved key, or the paste looks like another platform's.
+    key_save: Option<setup::Question>,
+    key_save_confirm: DialogHandle,
+    /// Chat commands' Delete asks first (`pendingDelete`, P806): the
+    /// command's id and name.
+    command_delete: Option<(String, String)>,
+    command_delete_confirm: DialogHandle,
+    /// The Delete runs (`deletePending`): "Deleting…", and no way out.
+    command_delete_pending: bool,
+    /// The backend is connected: offline, Chat commands say Videorc is
+    /// reconnecting and nothing in it acts (P797).
+    connected: bool,
     /// P1493: keyring LinuxSetupAlert before sign-in (Linux only).
     keyring_issue: Option<videorc_app_core::studio::linux_desktop::LinuxSetupIssue>,
     youtube_consent: DialogHandle,
@@ -331,6 +345,12 @@ impl DestinationsPanel {
             manual_looks: std::collections::BTreeMap::new(),
             clear_key_target: None,
             clear_key_confirm: DialogHandle::new(false),
+            key_save: None,
+            key_save_confirm: DialogHandle::new(false),
+            command_delete: None,
+            command_delete_confirm: DialogHandle::new(false),
+            command_delete_pending: false,
+            connected: false,
             manual_url_drafts: std::collections::BTreeMap::new(),
             keyring_issue: None,
             youtube_consent: DialogHandle::new(false),
@@ -438,6 +458,7 @@ impl DestinationsPanel {
         );
         self.details = self.studio.details_now();
         self.chat_commands = self.studio.chat_commands_now();
+        self.connected = self.studio.is_connected();
         self.watchdog = self.studio.watchdog_settings_now();
         self.stream_report = self.studio.stream_report_now();
         self.scheduled = self.studio.scheduled_now();
@@ -453,6 +474,7 @@ impl DestinationsPanel {
         let before_cloud = self.cloud.clone();
         let before_details = self.details.clone();
         let before_chat = self.chat_commands.clone();
+        let before_connected = self.connected;
         let before_watchdog = self.watchdog.clone();
         let before_stream_report = self.stream_report.clone();
         let before_scheduled = self.scheduled.clone();
@@ -464,6 +486,7 @@ impl DestinationsPanel {
             || self.cloud != before_cloud
             || self.details != before_details
             || self.chat_commands != before_chat
+            || self.connected != before_connected
             || self.watchdog != before_watchdog
             || self.stream_report != before_stream_report
             || self.scheduled != before_scheduled
@@ -853,11 +876,7 @@ impl DestinationsPanel {
 
     fn confirm_clear_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.clear_key_target.take() {
-            for drafts in [&self.manual_key_drafts, &self.manual_url_drafts] {
-                if let Some(input) = drafts.get(&id) {
-                    input.update(cx, |state, cx| state.set_value("", window, cx));
-                }
-            }
+            self.clear_manual_draft(&id, None, window, cx);
             self.save_manual_key(id, String::new());
         }
         if self.clear_key_confirm.is_open() {
@@ -933,6 +952,13 @@ impl DestinationsPanel {
                     state.set_value(value, window, cx);
                     state
                 });
+                self.watch_manual_input(
+                    dest.id.clone(),
+                    key_save::ManualField::Server,
+                    &input,
+                    window,
+                    cx,
+                );
                 self.manual_url_drafts.insert(dest.id.clone(), input);
             }
             if !self.manual_key_drafts.contains_key(&dest.id) {
@@ -942,6 +968,13 @@ impl DestinationsPanel {
                     state.set_value(value, window, cx);
                     state
                 });
+                self.watch_manual_input(
+                    dest.id.clone(),
+                    key_save::ManualField::Key,
+                    &input,
+                    window,
+                    cx,
+                );
                 self.manual_key_drafts.insert(dest.id.clone(), input);
             }
             // Electron: the key box (and a full URL, which holds the key) is a
@@ -1475,10 +1508,16 @@ impl DestinationsPanel {
                                         .label(page_copy::SAVE_URL)
                                         .variant(ButtonVariant::Outline)
                                         .disabled(dest.disabled)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let url = url_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, _| {
-                                                this.save_manual_url(id.clone(), url)
+                                            entity.update(cx, |this, cx| {
+                                                this.request_key_save(
+                                                    id.clone(),
+                                                    url,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
                                             })
                                         }),
                                 )
@@ -1533,10 +1572,16 @@ impl DestinationsPanel {
                                         .label(page_copy::SAVE_KEY)
                                         .variant(ButtonVariant::Outline)
                                         .disabled(dest.disabled)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let key = key_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, _| {
-                                                this.save_manual_key(id.clone(), key)
+                                            entity.update(cx, |this, cx| {
+                                                this.request_key_save(
+                                                    id.clone(),
+                                                    key,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                )
                                             })
                                         }),
                                 )
@@ -1850,6 +1895,8 @@ impl Render for DestinationsPanel {
         let youtube_consent = self.youtube_consent_dialog(window, cx);
         let disconnect = self.disconnect_dialog(window, cx);
         let clear_key = self.clear_key_dialog(cx);
+        let key_save = self.key_save_dialog(cx);
+        let command_delete = self.command_delete_dialog(cx);
         let discord_remove = self.discord_remove_dialog(cx);
         let schedule = self.schedule_dialog(window, cx);
         let schedule_discard = self.schedule_discard_dialog(window, cx);
@@ -1874,6 +1921,8 @@ impl Render for DestinationsPanel {
             .child(youtube_consent)
             .child(disconnect)
             .child(clear_key)
+            .child(key_save)
+            .child(command_delete)
             .child(discord_remove)
             .child(schedule)
             .child(schedule_discard)
