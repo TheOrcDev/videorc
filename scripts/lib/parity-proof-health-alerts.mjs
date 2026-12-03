@@ -63,9 +63,9 @@ export const SCENARIOS = [
     steps: [
       SEED,
       DETAILS,
-      { scroll: { dy: 600 }, wait: 600 },
+      { scroll: { dy: 4000 }, wait: 700 },
       ALERTS,
-      { scroll: { dy: 600 }, wait: 600 }
+      { scroll: { dy: 4000 }, wait: 700 }
     ],
     expect: [
       'Alerts, Friday show',
@@ -75,10 +75,10 @@ export const SCENARIOS = [
       /, still open$/
     ],
     close: [
-      { scroll: { dy: -2000 }, wait: 400 },
-      { scroll: { dy: 600 }, wait: 400 },
+      { scroll: { dy: -6000 }, wait: 400 },
+      { scroll: { dy: 4000 }, wait: 500 },
       ALERTS,
-      { scroll: { dy: -2000 }, wait: 400 },
+      { scroll: { dy: -6000 }, wait: 400 },
       DETAILS
     ],
     finally: [CLEAR]
