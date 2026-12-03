@@ -210,7 +210,7 @@ pub fn portrait_fill(
     }
     let blurred = box_blur(&small, width, height, FILL_BLUR_PX);
     let mut out = Vec::with_capacity(width * height * 4);
-    for pixel in blurred.chunks_exact(3) {
+    for pixel in blurred.as_chunks::<3>().0 {
         for value in pixel {
             out.push((value * (1. - FILL_SHADE)).round().clamp(0., 255.) as u8);
         }
@@ -382,7 +382,9 @@ mod tests {
         assert_eq!(top, (255. * 0.55f64).round() as u8);
         assert!(
             fill.pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] <= 141 && p[3] == 255)
         );
         // No picture: no fill.
