@@ -60,6 +60,11 @@ pub const SUSPENDED_REASON: &str = "The preview surface is suspended (smoke harn
 /// ([`PreviewElement::park`]).
 pub const PARKED_REASON: &str = "The Preview is closed: no surface until it opens.";
 
+/// How long no Preview may be on screen before the feed rests
+/// ([`PreviewElement::rest`]): a page flip and back inside it never stops
+/// the feed.
+pub const REST_AFTER: Duration = Duration::from_secs(1);
+
 /// S2.3c: a route handover that has not settled by then settles anyway, with
 /// a warning (the new sink shows nothing, so the old one must not hold on).
 pub const HANDOVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -576,6 +581,10 @@ pub struct PreviewElement {
     /// Retry preview's count: the watchdog starts the first-frame contract
     /// again, with a fresh budget, whenever it moves.
     rearm: Arc<AtomicU64>,
+    /// [`Self::rest`]: what the host last said, and the count that cancels a
+    /// rest still in its hold.
+    rest_wanted: bool,
+    rest_generation: Arc<AtomicU64>,
     logger: Logger,
 }
 
@@ -625,6 +634,8 @@ impl PreviewElement {
             watchdog: Some(watchdog),
             status,
             rearm,
+            rest_wanted: false,
+            rest_generation: Arc::new(AtomicU64::new(0)),
             logger: config.logger,
         };
         if route == Route::Texture {
@@ -1334,6 +1345,37 @@ impl PreviewElement {
         }
     }
 
+    /// No Preview is on screen (true: the docked slot's page is away and no
+    /// Preview window is open), or one is again (false). After [`REST_AFTER`]
+    /// with none on screen the feed rests: the backend's surface goes down
+    /// and it renders no preview frames (recording and streaming don't use
+    /// them). Shown again, the surface comes back at once and the phase
+    /// never left (no "opening" words while the first frame returns). The
+    /// host may say it on every visibility pass: only a change acts.
+    pub fn rest(&mut self, on: bool) {
+        if self.rest_wanted == on {
+            return;
+        }
+        self.rest_wanted = on;
+        // Any change cancels a rest still in its hold.
+        let generation = self.rest_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        if !on {
+            feed.send(FeedCommand::Rest(false));
+            return;
+        }
+        let sender = feed.sender();
+        let current = self.rest_generation.clone();
+        self.handle.spawn(async move {
+            tokio::time::sleep(REST_AFTER).await;
+            if current.load(Ordering::SeqCst) == generation {
+                let _ = sender.send(FeedCommand::Rest(true));
+            }
+        });
+    }
+
     /// S3.1b: destroys and creates the backend's surface (the surface loss
     /// the smokes exercise); the feed, the presenter and the layer stay.
     pub fn recreate_surface(&self) {
@@ -1481,11 +1523,12 @@ async fn watchdog(
             );
             continue;
         }
-        if t.hidden_by_host || t.held_by_check {
+        if t.hidden_by_host || t.held_by_check || t.resting {
             // The host hid the video on purpose (its page is away, a dialog
-            // is over the slot), or a performance check holds its last
-            // picture (`previewHold`): nothing on screen to judge, and
-            // nothing to heal. Unlike a park, the contract isn't reset: the phase stays,
+            // is over the slot), the feed rests (no Preview on screen), or a
+            // performance check holds its last picture (`previewHold`):
+            // nothing on screen to judge, and nothing to heal. Unlike a
+            // park, the contract isn't reset: the phase stays,
             // so a Preview that was presenting is still presenting when it
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
             last_frames_rendered = None;

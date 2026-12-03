@@ -573,11 +573,16 @@ impl Preview {
             self.scrolled_away,
             covered,
         );
+        // On screen at all: the docked slot's page shows, or the Preview
+        // window is open. A dialog over the slot or a scroll only hides the
+        // child; the feed rests when no Preview is on screen.
+        let on_screen = !self.closed && (self.mode == WindowMode::Floating || self.docked_shown);
         if let Some(native) = self.native.as_mut() {
             native.element.set_visible(visible);
             // A closed Preview presents nothing and the backend renders no
             // preview frames (Electron destroys its host on close).
             native.element.park(self.closed);
+            native.element.rest(!on_screen);
         }
     }
 

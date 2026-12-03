@@ -1416,9 +1416,12 @@ impl Preview {
         if let Some(native) = self.native.as_mut() {
             native.element.set_visible(visible);
             // A closed Preview presents nothing and the backend renders no
-            // preview frames (Electron destroys its host on close); a Preview
-            // that is only off screen (another page) keeps its surface.
+            // preview frames (Electron destroys its host on close).
             native.element.park(self.closed);
+            // Beyond Electron (which kept the surface of a Preview that is
+            // only off screen): with no Preview on screen the feed rests
+            // after a short hold, so another page costs no preview frames.
+            native.element.rest(!visible);
         }
     }
 
