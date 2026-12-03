@@ -451,6 +451,9 @@ use crate::audio::{
     NativeAudioInputState, NativeAudioSource, VoiceFold, fold_interleaved_f32,
     fold_interleaved_f32_into,
 };
+use crate::microphone_reference::{
+    MicrophoneReference, ReferenceHearing, microphone_reference_window,
+};
 use crate::sound_mix::{SoundVoices, VoiceStart};
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -1544,8 +1547,11 @@ pub struct MicrophoneDenoiseSilencedEvent {
 pub(crate) const MICROPHONE_DENOISE_EPISODE_RECOVERY: Duration = Duration::from_secs(1);
 
 /// Issue 1064: captured microphone samples under this peak are digital
-/// silence (-80 dBFS: three 16-bit steps). A real room, however quiet, sits
-/// far above it; a 1-LSB DirectShow device sits 10 dB under it.
+/// silence (-80 dBFS: three 16-bit steps); a 1-LSB DirectShow device sits
+/// 10 dB under it. Most rooms sit far above it, but not every microphone: a
+/// Logitech C920 holds a quiet room at one or two steps through every path.
+/// On Windows the watchdog suppresses a report while WASAPI also hears a
+/// quiet floor (`microphone_reference`).
 pub(crate) const MICROPHONE_SILENCE_FLOOR: f32 = 1.0e-4;
 /// How long the captured microphone stays under the floor before it is
 /// reported, and how long sound must stay above it before the report ends.
@@ -1584,6 +1590,8 @@ impl MicrophoneSilenceVerdict {
 pub(crate) struct MicrophoneSilenceWatchdog {
     /// Captured frames under the floor in the current run.
     silent_frames: u64,
+    /// Bus position of the first chunk of that run.
+    silent_start_frame: u64,
     /// Captured frames above the floor since the run, while reported silent.
     sounding_frames: u64,
     silent: bool,
@@ -1600,12 +1608,16 @@ impl MicrophoneSilenceWatchdog {
     }
 
     /// One chunk: `peak` is its loudest captured sample and `captured_frames`
-    /// how many frames the device really delivered.
+    /// how many frames the device really delivered. `reference` is asked,
+    /// only when a run has held long enough to report, what WASAPI heard of
+    /// the same microphone since the run's first chunk on the bus timeline.
     pub(crate) fn observe(
         &mut self,
         peak: f32,
         captured_frames: u64,
         eligible: bool,
+        chunk_start_frame: u64,
+        reference: impl FnOnce(u64) -> ReferenceHearing,
     ) -> Option<MicrophoneSilenceVerdict> {
         if !eligible || captured_frames == 0 {
             self.silent_frames = 0;
@@ -1616,9 +1628,19 @@ impl MicrophoneSilenceWatchdog {
             (hold.as_secs_f64() * f64::from(NATIVE_AUDIO_SAMPLE_RATE)).round() as u64
         };
         if peak < MICROPHONE_SILENCE_FLOOR {
+            if self.silent_frames == 0 {
+                self.silent_start_frame = chunk_start_frame;
+            }
             self.sounding_frames = 0;
             self.silent_frames += captured_frames;
             if !self.silent && self.silent_frames >= hold_frames(MICROPHONE_SILENCE_HOLD) {
+                // WASAPI heard nothing either: a quiet room, not a silent
+                // microphone. The run keeps counting and asks again with
+                // the next chunk, so sound the recording misses still raises
+                // it.
+                if reference(self.silent_start_frame) == ReferenceHearing::Quiet {
+                    return None;
+                }
                 self.silent = true;
                 return Some(MicrophoneSilenceVerdict::Silent {
                     silent_ms: self.silent_ms(),
@@ -1862,6 +1884,29 @@ fn handoff_budget(microphone_delay_frames: u64, playout_delay: Duration) -> Dura
                 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
         )
         + playout_delay
+}
+
+/// The reference follows microphone ownership even while watchdog sampling
+/// is ineligible. A muted microphone keeps its reader only for the same
+/// capture generation; a failed start is attempted once per generation.
+fn sync_microphone_reference<T>(
+    reference: &mut Option<(u64, Option<T>)>,
+    active_generation: Option<u64>,
+    eligible: bool,
+    start: impl FnOnce() -> Option<T>,
+) {
+    if reference
+        .as_ref()
+        .is_some_and(|(generation, _)| Some(*generation) != active_generation)
+    {
+        *reference = None;
+    }
+    if reference.is_none()
+        && eligible
+        && let Some(generation) = active_generation
+    {
+        *reference = Some((generation, start()));
+    }
 }
 
 enum HandoffPurpose {
@@ -5941,8 +5986,10 @@ fn run_bus_owned(
     // Plan 189: the soundboard's voices. Idle, they render nothing and the
     // chunk takes the same microphone-only path.
     let mut sound_voices = SoundVoices::new();
-    // Issue 1064: digital silence from a live microphone, across chunks.
+    // Issue 1064: digital silence from a live microphone, across chunks, and
+    // what WASAPI hears of the same microphone (Windows), per generation.
     let mut silence_watchdog = MicrophoneSilenceWatchdog::default();
+    let mut microphone_reference = None;
     let system_stats = shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6598,13 +6645,47 @@ fn run_bus_owned(
         // the rest.
         {
             let (peak, captured_frames) = captured_peak(&raw);
-            let eligible = producer.is_some()
+            let active_generation =
+                (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
+            let eligible = active_generation.is_some()
                 && !ramp_in
                 && !ramp_old
-                && !draining.load(Ordering::Acquire)
                 && !settings.load().muted
                 && stats.input_state() == NativeAudioInputState::Live;
-            if let Some(verdict) = silence_watchdog.observe(peak, captured_frames, eligible) {
+            sync_microphone_reference(
+                &mut microphone_reference,
+                active_generation,
+                eligible,
+                || {
+                    let device_name = shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .status
+                        .device_name
+                        .clone();
+                    MicrophoneReference::start(&device_name)
+                },
+            );
+            let reference = |run_start_frame| {
+                let Some(reference) = microphone_reference
+                    .as_ref()
+                    .and_then(|(_, reference)| reference.as_ref())
+                else {
+                    return ReferenceHearing::Unknown;
+                };
+                microphone_reference_window(
+                    epoch,
+                    run_start_frame,
+                    start,
+                    timing.microphone_delay_frames,
+                )
+                .map_or(ReferenceHearing::Unknown, |window| {
+                    reference.hearing(Instant::now(), window)
+                })
+            };
+            if let Some(verdict) =
+                silence_watchdog.observe(peak, captured_frames, eligible, start, reference)
+            {
                 let after_ms =
                     (stats.recording_window_elapsed_secs().unwrap_or_default() * 1_000.0) as u64;
                 let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -7644,23 +7725,124 @@ fn write_rendered_chunk(
 mod tests {
     use super::{
         MICROPHONE_SILENCE_FLOOR, MICROPHONE_SILENCE_HOLD, MicrophoneSilenceVerdict,
-        MicrophoneSilenceWatchdog,
+        MicrophoneSilenceWatchdog, ReferenceHearing,
     };
 
     /// Feeds the watchdog `seconds` of eligible chunks at `peak`, returning
-    /// the verdicts it raised.
+    /// the verdicts it raised. No reference answers, as off Windows.
     fn feed(
         watchdog: &mut MicrophoneSilenceWatchdog,
         peak: f32,
         seconds: f64,
         eligible: bool,
     ) -> Vec<MicrophoneSilenceVerdict> {
+        feed_hearing(watchdog, peak, seconds, eligible, ReferenceHearing::Unknown)
+    }
+
+    /// [`feed`] with WASAPI's reference answering `hearing` throughout.
+    fn feed_hearing(
+        watchdog: &mut MicrophoneSilenceWatchdog,
+        peak: f32,
+        seconds: f64,
+        eligible: bool,
+        hearing: ReferenceHearing,
+    ) -> Vec<MicrophoneSilenceVerdict> {
         let chunks = (seconds * f64::from(super::NATIVE_AUDIO_SAMPLE_RATE)
             / super::CHUNK_FRAMES as f64)
             .round() as usize;
         (0..chunks)
-            .filter_map(|_| watchdog.observe(peak, super::CHUNK_FRAMES as u64, eligible))
+            .filter_map(|chunk| {
+                let frames = super::CHUNK_FRAMES as u64;
+                watchdog.observe(peak, frames, eligible, chunk as u64 * frames, |_| hearing)
+            })
             .collect()
+    }
+
+    #[test]
+    fn a_muted_microphone_swap_drops_the_old_reader_before_unmute() {
+        use super::sync_microphone_reference;
+        use std::sync::Arc;
+
+        let mut reference = None;
+        let reader = Arc::new(());
+        let retired = Arc::downgrade(&reader);
+        sync_microphone_reference(&mut reference, Some(1), true, || Some(reader));
+        sync_microphone_reference(&mut reference, Some(1), false, || panic!("still owns A"));
+        assert!(retired.upgrade().is_some());
+
+        sync_microphone_reference(&mut reference, Some(2), false, || panic!("B is muted"));
+        assert!(retired.upgrade().is_none());
+        assert!(reference.is_none());
+
+        sync_microphone_reference(&mut reference, Some(2), true, || Some(Arc::new(())));
+        assert_eq!(
+            reference.as_ref().map(|(generation, _)| *generation),
+            Some(2)
+        );
+        sync_microphone_reference(&mut reference, None, false, || panic!("bus stopped"));
+        assert!(reference.is_none());
+    }
+
+    /// A C920 in a quiet room sits at one 16-bit step through DirectShow and
+    /// WASAPI alike: no report while WASAPI hears nothing either. Sound only
+    /// WASAPI hears is reported at once, with the whole run's length; no
+    /// answer from WASAPI judges as before.
+    #[test]
+    fn silence_watchdog_asks_wasapi_before_calling_a_quiet_room_silent() {
+        let lsb = 1.0 / 32_768.0;
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        assert!(feed_hearing(&mut watchdog, lsb, 30.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(!watchdog.is_silent());
+        // WASAPI hears a word the recording does not: reported, once.
+        let verdicts = feed_hearing(&mut watchdog, lsb, 0.1, true, ReferenceHearing::Sound);
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        assert!(matches!(
+            verdicts[0],
+            MicrophoneSilenceVerdict::Silent { silent_ms } if silent_ms >= 30_000
+        ));
+        assert!(watchdog.is_silent());
+        // A quiet room after the report keeps it: only captured sound ends it.
+        assert!(feed_hearing(&mut watchdog, lsb, 5.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(watchdog.is_silent());
+        assert_eq!(feed(&mut watchdog, 0.01, 0.6, true).len(), 1);
+        assert!(!watchdog.is_silent());
+        // A mute switch (exact zeros through WASAPI too) is reported after
+        // the usual hold: it is the silence the report names.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        assert_eq!(
+            feed_hearing(&mut watchdog, 0.0, 3.2, true, ReferenceHearing::Zero).len(),
+            1
+        );
+        assert!(watchdog.is_silent());
+        // A reference that stopped answering leaves the watchdog to judge
+        // alone, after the usual hold.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        let hold = MICROPHONE_SILENCE_HOLD.as_secs_f64();
+        assert!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold - 0.1,
+                true,
+                ReferenceHearing::Unknown
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            feed_hearing(&mut watchdog, lsb, 0.2, true, ReferenceHearing::Unknown).len(),
+            1
+        );
+        // The reference is only asked once a run could be reported.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        let mut asked = 0;
+        for chunk in 0..10 {
+            let frames = super::CHUNK_FRAMES as u64;
+            watchdog.observe(lsb, frames, true, chunk * frames, |_| {
+                asked += 1;
+                ReferenceHearing::Quiet
+            });
+        }
+        assert_eq!(asked, 0);
     }
 
     /// Issue 1064: a 1-LSB DirectShow microphone (-90 dBFS) is reported after
@@ -7721,7 +7903,10 @@ mod tests {
         assert!(!watchdog.is_silent());
         // Timeline fill (no captured frames) counts for nothing either way.
         for _ in 0..1_000 {
-            assert_eq!(watchdog.observe(0.0, 0, true), None);
+            assert_eq!(
+                watchdog.observe(0.0, 0, true, 0, |_| ReferenceHearing::Unknown),
+                None
+            );
         }
         assert!(!watchdog.is_silent());
         // A mute in the middle of a run restarts the hold.
