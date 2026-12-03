@@ -726,7 +726,7 @@ mod tests {
         );
 
         let targets = custom_target();
-        let recording = video("tutorial-1080p60");
+        let recording = video("stream-safe-1080p60");
         let plan = live_plan();
         let row = |captions| {
             ready_view(&ReadyInput {
