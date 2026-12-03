@@ -2593,28 +2593,15 @@ impl AudioSwitchHandle {
                 .map_err(|_| {
                     anyhow::anyhow!("Previous microphone release was not acknowledged.")
                 })??;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            for mut receipt in receipts {
-                loop {
-                    self.ensure_switch_current(&request, &coordinator, &cancelled)?;
-                    match *receipt.borrow() {
-                        ProducerCompletion::Closed => break,
-                        ProducerCompletion::Panicked => anyhow::bail!(
-                            "Previous microphone owner failed during cleanup; capture remains unavailable."
-                        ),
-                        ProducerCompletion::Running => {}
-                    }
-                    tokio::select! {
-                        changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
-                        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                    }
-                }
-            }
+            self.wait_for_retired_close(&request, &coordinator, &cancelled, receipts)
+                .await?;
         }
         let prepared = match request.device_id.clone() {
             None => Ok(None),
-            Some(id) => open(id).await.map(Some),
+            Some(id) => self
+                .open_after_retired_close(&request, &coordinator, &cancelled, &mut open, id)
+                .await
+                .map(Some),
         };
         self.ensure_switch_current(&request, &coordinator, &cancelled)?;
         let result = match prepared {
@@ -2670,6 +2657,84 @@ impl AudioSwitchHandle {
                 "{target_failure} Restoring the previous microphone also failed: {error}"
             )),
         }
+    }
+
+    /// Opens the switch target. A committed switch acknowledges before the
+    /// microphone it replaced has closed: that owner releases its pool slot
+    /// on its own thread a little later. A further switch in that window
+    /// (A to B, then straight on to C) found both slots taken and failed with
+    /// "still opening or closing" although only this session's own retired
+    /// microphone was closing. When the pool is full and this session has
+    /// such a microphone, wait for its completion receipt (the owner frees
+    /// its slot before it reports Closed) and open once more. Any other busy
+    /// pool (a quarantined owner, another session) still fails at once.
+    async fn open_after_retired_close<F, Fut>(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        open: &mut F,
+        id: String,
+    ) -> anyhow::Result<ManagedProducer>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<ManagedProducer>>,
+    {
+        match open(id.clone()).await {
+            Err(error) if error.is::<ProducerPoolBusy>() => {
+                let closing = self.closing_retired_microphones();
+                if closing.is_empty() {
+                    return Err(error);
+                }
+                self.wait_for_retired_close(request, coordinator, cancelled, closing)
+                    .await?;
+                open(id).await
+            }
+            opened => opened,
+        }
+    }
+
+    /// Completion receipts of the microphones this session retired that are
+    /// still closing.
+    fn closing_retired_microphones(&self) -> Vec<tokio::sync::watch::Receiver<ProducerCompletion>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retiring
+            .iter()
+            .filter(|(_, completion)| *completion.borrow() == ProducerCompletion::Running)
+            .map(|(_, completion)| completion.clone())
+            .collect()
+    }
+
+    /// Waits up to 5 s for each retired microphone owner to report Closed,
+    /// giving up at once if the switch is cancelled or superseded.
+    async fn wait_for_retired_close(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        receipts: Vec<tokio::sync::watch::Receiver<ProducerCompletion>>,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut receipt in receipts {
+            loop {
+                self.ensure_switch_current(request, coordinator, cancelled)?;
+                match *receipt.borrow() {
+                    ProducerCompletion::Closed => break,
+                    ProducerCompletion::Panicked => anyhow::bail!(
+                        "Previous microphone owner failed during cleanup; capture remains unavailable."
+                    ),
+                    ProducerCompletion::Running => {}
+                }
+                tokio::select! {
+                    changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
+                    _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_switch_current(
@@ -9733,6 +9798,18 @@ mod tests {
         controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
         packet_frames: usize,
     ) -> ManagedProducer {
+        try_paced_test_producer(id, value, count, controls, packet_frames)
+            .await
+            .unwrap()
+    }
+
+    async fn try_paced_test_producer(
+        id: &str,
+        value: f32,
+        count: Arc<AtomicU64>,
+        controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
+        packet_frames: usize,
+    ) -> anyhow::Result<ManagedProducer> {
         let id = id.to_string();
         prepare_producer_with(
             move || {
@@ -9789,7 +9866,6 @@ mod tests {
             true,
         )
         .await
-        .unwrap()
     }
 
     async fn send_test_switch(
@@ -9813,15 +9889,29 @@ mod tests {
             coordinator.admit(&request).unwrap();
             coordinator.cancellation(&request).unwrap()
         };
+        // Open as a real switch does: the microphone the previous switch
+        // retired may still hold its pool slot while its owner closes.
+        let controls = controls.map(|settings| (session.processing_settings.clone(), settings));
+        let count = session.handle.producer_count.clone();
         let candidate = match target {
             Some(id) => Some(
-                paced_test_producer(
-                    id,
-                    value,
-                    session.handle.producer_count.clone(),
-                    controls.map(|settings| (session.processing_settings.clone(), settings)),
-                )
-                .await,
+                session
+                    .handle
+                    .open_after_retired_close(
+                        &request,
+                        coordinator,
+                        &cancelled,
+                        &mut |id: String| {
+                            let count = count.clone();
+                            let controls = controls.clone();
+                            async move {
+                                try_paced_test_producer(&id, value, count, controls, 480).await
+                            }
+                        },
+                        id.to_string(),
+                    )
+                    .await
+                    .unwrap(),
             ),
             None => None,
         };
