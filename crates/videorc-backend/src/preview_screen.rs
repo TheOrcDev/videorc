@@ -4643,7 +4643,15 @@ pub(crate) async fn test_publish_screen_pixels(
         )
     };
     let admitted = Instant::now();
-    let pixels = pixel.repeat((width * height) as usize);
+    // A recycled store buffer filled outside the lock, as the native callback
+    // does: a fresh full-frame allocation per fixture frame can stall the
+    // fixture on a busy Mac (the camera twin's 66 ms stall, S2.5).
+    let mut pixels = shared
+        .lock()
+        .unwrap()
+        .frame_store
+        .checkout_overwrite_buffer((width * height) as usize * pixel.len());
+    crate::frame_store::fill_with_pixel(&mut pixels, &pixel);
     // Match native callbacks: publishing owns a generation's shared store,
     // independently of the source admission authority, and goes through the
     // Hide screen gate (plan 210 S7).
