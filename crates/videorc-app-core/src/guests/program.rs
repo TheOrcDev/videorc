@@ -338,6 +338,79 @@ pub fn room_opt_in_tone(opt_in: Option<&RoomProgramOptIn>) -> Tone {
     }
 }
 
+/// One switch row of Guests → Room's "On the program".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptInRow {
+    /// The switch's state, as the room reports it (never optimistic).
+    pub checked: bool,
+    /// The row's sentence.
+    pub description: String,
+    /// The state as a dot beside the name; off needs none (the switch
+    /// says it).
+    pub tone: Option<Tone>,
+}
+
+/// Guests → Room's "On the program" (`guests-tab.tsx` RoomProgramOptIns,
+/// plan 249 S4/S9): the room's avatar and graphics on a managed show's
+/// program, their one home. Graphics are off until turned on for the room;
+/// the avatar follows its own "on stream" switch, and guests see it only
+/// once it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomProgramOptInsView {
+    pub avatar: OptInRow,
+    /// "Show the avatar to guests": only while the avatar is on.
+    pub avatar_guests: Option<OptInRow>,
+    pub graphics: OptInRow,
+    /// Every switch waits: offline, locked, a session, or the room shut.
+    pub disabled: bool,
+    /// Why, on hover of the avatar and graphics switches: only the room
+    /// being shut says so here (the page's own alert says the rest).
+    pub disabled_reason: Option<&'static str>,
+}
+
+fn opt_in_tone(opt_in: Option<&RoomProgramOptIn>) -> Option<Tone> {
+    opt_in
+        .filter(|opt_in| opt_in.enabled)
+        .map(|opt_in| room_opt_in_tone(Some(opt_in)))
+}
+
+/// The section, on a managed show only (`isManagedShow`); `None` elsewhere.
+/// `page_disabled` is the page's own lock (offline, locked, a session).
+pub fn room_program_opt_ins(
+    managed: bool,
+    room_open: bool,
+    page_disabled: bool,
+    avatar: Option<&RoomProgramOptIn>,
+    graphics: Option<&RoomProgramOptIn>,
+) -> Option<RoomProgramOptInsView> {
+    if !managed {
+        return None;
+    }
+    let avatar_on = avatar.is_some_and(|avatar| avatar.enabled);
+    let guests = avatar.and_then(|avatar| avatar.guests);
+    Some(RoomProgramOptInsView {
+        avatar: OptInRow {
+            checked: avatar_on,
+            description: room_avatar_description(avatar),
+            tone: opt_in_tone(avatar),
+        },
+        // The backend's avatar entry carries no preview, so no output
+        // (`avatar?.preview?.output ?? null`).
+        avatar_guests: avatar_on.then(|| OptInRow {
+            checked: guests.is_some_and(|guests| guests.enabled),
+            description: guest_graphics_line(guests, None),
+            tone: None,
+        }),
+        graphics: OptInRow {
+            checked: graphics.is_some_and(|graphics| graphics.enabled),
+            description: room_graphics_description(graphics),
+            tone: opt_in_tone(graphics),
+        },
+        disabled: page_disabled || !room_open,
+        disabled_reason: (!page_disabled && !room_open).then_some(super::view::OPEN_THE_ROOM_FIRST),
+    })
+}
+
 // --- System audio on a new controller (plan 249 S8 on S24) -------------------
 
 /// System capture starts off on any new epoch after the first one seen, on
