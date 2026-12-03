@@ -68,7 +68,7 @@ impl DestinationsPanel {
                 .child(
                     Alert::new("destinations-compatibility")
                         .variant(AlertVariant::Warning)
-                        .description(SharedString::from(warning)),
+                        .title(SharedString::from(warning)),
                 )
                 .into_any_element(),
         )

@@ -47,6 +47,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::channel_toggle::{ChannelToggle, ChannelToggleSize, mute_toggle};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
@@ -238,7 +239,7 @@ fn facts_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words.into())
+        .child(static_text(words))
 }
 
 /// The status hint under the body: `text-xs text-foreground`.
@@ -903,11 +904,12 @@ impl SourcesPanel {
 
     fn level_meter(
         &self,
+        label: &'static str,
         meter: videorc_app_core::studio::audio_mixer::MeterView,
         muted: bool,
         theme: &videorc_kit::tokens::Theme,
     ) -> AnyElement {
-        segmented_meter(meter, muted, theme).into_any_element()
+        segmented_meter(label, meter, muted, theme).into_any_element()
     }
 
     fn push_model(&mut self, cx: &mut Context<Self>) {
@@ -1097,7 +1099,7 @@ impl SourcesPanel {
         div()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(text_value.into())
+            .child(static_text(text_value))
     }
 }
 
@@ -1384,7 +1386,12 @@ impl SourcesPanel {
         if !mic.selected {
             body = body.child(facts_line(t, audio_copy::NO_MICROPHONE));
         }
-        body = body.child(self.level_meter(self.meters_view.microphone, muted || !mic.selected, t));
+        body = body.child(self.level_meter(
+            audio_mixer::copy::MICROPHONE_LEVEL,
+            self.meters_view.microphone,
+            muted || !mic.selected,
+            t,
+        ));
         let gain_value = match mic.row.gain_reset.clone() {
             Some(reset) => {
                 let entity = cx.entity();
@@ -1572,7 +1579,12 @@ impl SourcesPanel {
 
         let mut body = item_body().child(facts_line(t, system.facts.clone()));
         if system.row.show_level {
-            body = body.child(self.level_meter(self.meters_view.system_audio, false, t));
+            body = body.child(self.level_meter(
+                audio_mixer::copy::SYSTEM_AUDIO_LEVEL,
+                self.meters_view.system_audio,
+                false,
+                t,
+            ));
         } else if system.row.idle_line {
             body = body.child(facts_line(t, audio_mixer::copy::IDLE_LINE));
         }
@@ -1709,7 +1721,12 @@ impl SourcesPanel {
         ));
         let mut body = item_body();
         if sounds.show_level {
-            body = body.child(self.level_meter(self.meters_view.sounds, false, t));
+            body = body.child(self.level_meter(
+                audio_copy::SOUNDS_LEVEL,
+                self.meters_view.sounds,
+                false,
+                t,
+            ));
         } else {
             body = body.child(facts_line(t, audio_copy::SOUNDS_IDLE));
         }

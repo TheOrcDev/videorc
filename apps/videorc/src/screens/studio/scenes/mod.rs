@@ -1101,6 +1101,10 @@ fn status_line(status: &SceneSwitchStatusLine, t: &Theme) -> AnyElement {
     div()
         .id("scene-switch-status")
         .role(Role::Status)
+        .aria_label(status.title.clone())
+        .when_some(status.detail.clone(), |row, detail| {
+            row.aria_description(detail)
+        })
         .flex()
         .items_start()
         .gap(px(6.))

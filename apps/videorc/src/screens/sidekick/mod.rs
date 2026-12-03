@@ -37,6 +37,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::balanced_text::BalancedText;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::DialogHandle;
+use videorc_kit::field::FieldError;
 use videorc_kit::page::ConfigGrid;
 use videorc_kit::page_tabs::PageTabs;
 use videorc_kit::theme::{FONT, TypeScale, hsla};
@@ -245,22 +246,8 @@ pub(crate) fn field_stack(
 
 /// `FieldError`: a failed save under its card, monochrome text after the
 /// destructive icon.
-pub(crate) fn save_error_line(message: Option<&str>, t: &Theme) -> Option<gpui::Div> {
-    message.map(|message| {
-        div()
-            .flex()
-            .items_start()
-            .gap(px(6.))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(hsla(t.foreground))
-            .child(videorc_kit::icon::icon(
-                videorc_kit::icon::IconName::XCircleFill,
-                14.,
-                hsla(t.destructive),
-            ))
-            .child(div().min_w_0().child(message.to_string()))
-    })
+pub(crate) fn save_error_line(message: Option<&str>) -> Option<FieldError> {
+    message.map(|message| FieldError::new(message.to_owned()))
 }
 
 /// A Field whose control sits beside its words (`flex items-center
@@ -1576,14 +1563,40 @@ impl Render for SidekickScreen {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window};
     use serde_json::json;
     use videorc_app_core::BackendEvent;
     use videorc_app_core::client::EventsLagged;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
     use videorc_protocol::BackendConnection;
 
     use super::{
         ENTITLEMENTS_UPDATED, backend_event_invalidates_tabs, backend_event_triggers_refresh,
+        save_error_line,
     };
+
+    struct FailedSave;
+
+    impl Render for FailedSave {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            save_error_line(Some("Could not save your settings.")).unwrap()
+        }
+    }
+
+    #[gpui::test]
+    fn sidekick_save_error_is_a_named_alert(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        assert!(save_error_line(None).is_none());
+        let (_, window) = cx.add_window_view(|_, _| FailedSave);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let alert = UiSelector::label("Could not save your settings.")
+            .find(&tree)
+            .unwrap();
+        assert_eq!(alert.role, "alert");
+    }
 
     fn ready_event() -> BackendEvent {
         BackendEvent::Ready(BackendConnection {
