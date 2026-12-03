@@ -1224,10 +1224,11 @@ impl Render for GoLiveDialog {
                                         format!("go-live-overlay-notice-{}-{index}", notice.item);
                                     div()
                                         .flex()
-                                        .flex_wrap()
+                                        .items_start()
                                         .gap(px(4.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(hsla(t.foreground))
                                                 .child(static_text_with_id(
@@ -1235,10 +1236,11 @@ impl Render for GoLiveDialog {
                                                     notice.lead,
                                                 )),
                                         )
-                                        .child(static_text_with_id(
+                                        // The sentence wraps in its own column, never under the lead.
+                                        .child(div().flex_1().min_w_0().child(static_text_with_id(
                                             SharedString::from(id),
                                             format!("· {}", notice.notice),
-                                        ))
+                                        )))
                                 }),
                         ),
                     ),
