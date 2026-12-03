@@ -319,17 +319,19 @@ impl HealthScreen {
                         // group (`sessions.healthEvents.list`, as the
                         // Library's details read them); a failed read
                         // leaves the group out.
+                        let logs_params = SessionDetailListParams {
+                            session_id: id.clone(),
+                            cursor: None,
+                            limit: h::RECORDING_LOG_LIMIT,
+                        };
+                        let health_params = SessionDetailListParams {
+                            session_id: id,
+                            cursor: None,
+                            limit: SESSION_DETAIL_BUFFER_LIMIT,
+                        };
                         let (logs, health) = tokio::join!(
-                            client.call::<SessionLogsList>(&SessionDetailListParams {
-                                session_id: id.clone(),
-                                cursor: None,
-                                limit: h::RECORDING_LOG_LIMIT,
-                            }),
-                            client.call::<SessionHealthEventsList>(&SessionDetailListParams {
-                                session_id: id,
-                                cursor: None,
-                                limit: SESSION_DETAIL_BUFFER_LIMIT,
-                            })
+                            client.call::<SessionLogsList>(&logs_params),
+                            client.call::<SessionHealthEventsList>(&health_params)
                         );
                         if let Ok(page) = health {
                             log.health_events = page.events;
