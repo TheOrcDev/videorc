@@ -1010,6 +1010,7 @@ mod tests {
 
     impl Render for ReadOnlyRows {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui::ParentElement as _;
             gpui::div()
                 .child(videorc_kit::navigable_row::NavigableRow::new(
                     "captions-allowance",
