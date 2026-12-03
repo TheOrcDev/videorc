@@ -156,6 +156,8 @@ impl DestinationsPanel {
         // P797: while Videorc reconnects the section says so, and nothing in
         // it acts (`OfflineAlert`, every control `disabled={offline}`).
         let offline = !self.connected;
+        #[cfg(debug_assertions)]
+        let offline = offline || store.smoke_offline;
         // The lead column's last section: no hairline under it (`last:border-b-0`).
         let mut section = PanelSection::new("destinations-chat-commands")
             .title(SECTION_TITLE)
