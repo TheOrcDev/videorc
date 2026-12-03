@@ -124,6 +124,8 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 **P738, P739, P740, P744 and P746 are re-ticked on macOS (slice I, #2854).** Stream details has "Details for each destination": one collapsible row per YouTube, Twitch, Kick or X destination in use, with its summary and a Needs attention mark that keeps a row with a title issue open. Inside a row are the custom title switch (and its own title, YouTube's description and privacy), Made for kids, the categories, Twitch's Language and X's announcement. With none of them on, one line says to turn one on. Proven per line on the PR's build with fake destinations: each control is in the tree, and each one's effect is in its row's summary ("YouTube, Own title · Private · Made for kids", "Twitch, Shared title · ar"), in dark, light and Increase Contrast (`evidence/not-built-slices/I/proof/`, PASS 10/10). smoke:x-live-mock passes on GPUI.
 
+**P774 and P776 are re-ticked on macOS (slice J, #2845).** Ready to go live has a Captions row while captions are on: "On", or the rule a captioned livestream breaks ("Need 30 fps or less"), with the rule's sentence under it. It also has a FFmpeg · Missing row once health says FFmpeg is missing, and that row opens Health. Proven per line on the merged code's build, with the backend's FFmpeg pointed at a missing path and captions seeded on: the group "Captions, Need 30 fps or less" and its sentence, "Captions, On", and button "FFmpeg, Missing" are in the tree, and its click opens window "Health – Videorc", in dark, light and Increase Contrast (`evidence/not-built-slices/J/proof/`, PASS 5/5).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1204,9 +1206,9 @@ until the runtime, visual and accessibility checks above can run.
 | P771 | "Retry" (stream settings) | Re-runs output topology preflight | `renderer/components/streaming/go-live-panel.tsx:424` | [x] | [ ] | [x] |
 | P772 | "Stream" row (live) | Healthy / problem label; sentence on hover | `renderer/components/streaming/go-live-panel.tsx:472` | [x] | [ ] | [x] |
 | P773 | "Quality" row (+ per-destination lines) | Summarises output quality / "Varies by destination" | `renderer/components/streaming/go-live-panel.tsx:346` | [x] | [ ] | [x] |
-| P774 | "Captions" row | Caption output rule blocker | `renderer/components/streaming/go-live-panel.tsx:354` | [ ] | [ ] | [ ] |
+| P774 | "Captions" row | Caption output rule blocker | `renderer/components/streaming/go-live-panel.tsx:354` | [x] | [ ] | [ ] |
 | P775 | "Recording" / "Upload needed" / "Disk" info rows | Recording quality, Mbps, GB per hour | `renderer/components/streaming/go-live-panel.tsx:367,375,378` | [x] | [ ] | [x] |
-| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [ ] | [ ] | [x] |
+| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [x] | [ ] | [x] |
 
 ### Videorc Cloud section (cloud-section.tsx)
 

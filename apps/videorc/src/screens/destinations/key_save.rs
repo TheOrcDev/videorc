@@ -106,9 +106,8 @@ impl DestinationsPanel {
                         if value != target.server_url {
                             this.save_manual_url(id.clone(), value);
                         }
-                        if this.memory.url_checked.insert(id.clone()) {
-                            this.rebuild(cx);
-                        }
+                        this.memory.server_left(&target);
+                        this.rebuild(cx);
                     }
                     ManualInput::Nothing => {}
                 }

@@ -8,7 +8,6 @@ use videorc_app_core::livestream::targets;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::health_page;
 use videorc_kit::alert::{Alert, AlertVariant};
-use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
@@ -115,7 +114,7 @@ impl DestinationsPanel {
             list = list.item(
                 // Indented under Destinations (`pl-6`), past the glyph column.
                 ListRow::new(format!("ready-nav-{target_id}"), line.clone())
-                    .icon(div().size(px(16.)))
+                    .leading(div().size(px(16.)))
                     .child(
                         Button::new(format!("ready-open-{target_id}"))
                             .label("Open")
@@ -130,7 +129,7 @@ impl DestinationsPanel {
             let entity = entity.clone();
             list = list.item(
                 ListRow::new("ready-retry", "Output check failed")
-                    .icon(div().size(px(16.)))
+                    .leading(div().size(px(16.)))
                     .child(
                         Button::new("ready-retry-check")
                             .label("Retry")
@@ -194,30 +193,35 @@ fn ready_row_name(row: &ReadyRow) -> String {
     }
 }
 
+/// The widest a row's detail grows before it wraps, so a long one ("Not
+/// checked yet. Go Live checks it first.") never cuts its label short.
+const DETAIL_MAX_WIDTH: f32 = 200.;
+
 fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement {
     let id = ready_row_id(&row.label);
-    let mut list_row = ListRow::new(id.clone(), row.label.clone()).context(
-        if matches!(row.state, RowState::Info) {
-            String::new()
-        } else {
-            row.detail.clone()
-        },
-    );
-    // `ChecklistRow`: every row leads with its state glyph, the check when
-    // it's done and the alert when it isn't (no "Checking…" that isn't
-    // happening); an `InfoRow` keeps the same 16 px lead so the labels line up.
-    list_row = match row.state {
-        RowState::Ok => list_row.icon(icon(IconName::CheckCircleFill, 16., hsla(t.primary))),
-        RowState::Pending => {
-            list_row.icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
+    // `ChecklistRow` / `InfoRow`: the state glyph (or the same 16 px of room)
+    // leads, the label keeps its width, and the detail sits on the right in
+    // small secondary words, wrapping rather than cutting the label short.
+    // The glyph goes in the leading slot (no 20 px tile), so the label lines
+    // up with the FFmpeg row's (`NavigableRow`: 16 px icon, 10 px gap).
+    let glyph = match row.state {
+        RowState::Ok => icon(IconName::CheckCircleFill, 16., hsla(t.primary)).into_any_element(),
+        RowState::Pending | RowState::Nav => {
+            icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)).into_any_element()
         }
-        RowState::Info => list_row
-            .icon(div().size(px(16.)))
-            .child(Badge::new(row.detail.clone()).variant(BadgeVariant::Outline)),
-        RowState::Nav => list_row
-            .icon(icon(IconName::WarningCircle, 16., hsla(t.muted_foreground)))
-            .child(Badge::new("Needs attention").variant(BadgeVariant::Warning)),
+        RowState::Info => div().size(px(16.)).into_any_element(),
     };
+    let list_row = ListRow::new(id.clone(), row.label.clone())
+        .auto_height(true)
+        .leading(glyph)
+        .meta_element(
+            div()
+                .max_w(px(DETAIL_MAX_WIDTH))
+                .text_right()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(row.detail.clone()),
+        );
     let mut block = div()
         .id(SharedString::from(format!("{id}/group")))
         .role(gpui::Role::Group)
@@ -227,12 +231,12 @@ fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement
         // `checklist-row-description`: each sentence is its own node, so a
         // screen reader (and the ui-driver) reads it.
         // Under the label, past the glyph column (Electron's `pl-6`): the
-        // row's 12 px inset, the 20 px glyph tile and its 10 px gap.
+        // row's 12 px inset, the 16 px glyph and its 10 px gap.
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .pl(px(12. + 20. + 10.))
+            .pl(px(12. + 16. + 10.))
             .pr(px(12.))
             .pb(px(8.));
         for (index, line) in std::iter::once(&row.hint)
