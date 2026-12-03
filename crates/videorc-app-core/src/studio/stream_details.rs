@@ -367,6 +367,7 @@ impl<B: StudioBackend> Studio<B> {
             || seed.credentials.is_some()
             || seed.x_live_categories.is_some()
             || seed.x_live_categories_status.is_some()
+            || seed.x_capability.is_some()
         {
             self.edit_platforms(|state| {
                 if seed.clear {
@@ -389,6 +390,10 @@ impl<B: StudioBackend> Studio<B> {
                 if let Some(status) = seed.x_live_categories_status {
                     state.x_live_categories_status = status;
                 }
+                if let Some(capability) = seed.x_capability {
+                    state.x_capability = capability;
+                    state.x_capability_loading = false;
+                }
             });
         }
         self.edit_details(|state| {
@@ -400,6 +405,7 @@ impl<B: StudioBackend> Studio<B> {
                 state.smoke_thumbnail_error = None;
                 state.smoke_x_live = None;
                 state.smoke_entitlements = None;
+                state.smoke_oauth_url = None;
                 if let Some(draft) = state.draft.as_mut() {
                     draft.thumbnail_asset_id = None;
                     if let Some(twitch) = draft
@@ -503,6 +509,9 @@ impl<B: StudioBackend> Studio<B> {
             }
             if let Some(x_live) = seed.x_live {
                 state.smoke_x_live = x_live;
+            }
+            if let Some(url) = seed.oauth_start_url {
+                state.smoke_oauth_url = url;
             }
             if let Some(asset_id) = seed.thumbnail_asset_id {
                 let draft = state.draft.get_or_insert_with(MetadataDraft::default);
@@ -950,6 +959,11 @@ pub struct SmokeDestinationsParitySeed {
     pub x_category: Option<Option<(String, String)>>,
     pub x_live_categories: Option<Vec<crate::livestream::x_categories::XLiveCategory>>,
     pub x_live_categories_status: Option<crate::livestream::x_categories::XLiveCategoriesStatus>,
+    /// X Live's capability as `x.capability` would answer it (first run's
+    /// Authorize X Live…, P1483); `Some(None)` clears it.
+    pub x_capability: Option<Option<crate::livestream::accounts::XCapability>>,
+    /// A fake sign-in page for every platform (P1484); `Some(None)` clears it.
+    pub oauth_start_url: Option<Option<String>>,
     pub draft_title: Option<String>,
     pub x_live: Option<Option<crate::livestream::SmokeXLiveParityOverride>>,
     pub thumbnail_asset_id: Option<Option<String>>,

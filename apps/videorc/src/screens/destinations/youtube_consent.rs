@@ -4,13 +4,13 @@
 //! shows its own browser wait on the card). Disconnect asks first (P720),
 //! then [`crate::app::accounts::disconnect_provider`].
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
 use videorc_app_core::accounts::{self, WebLinks};
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::setup::{self, Question, SignInWait};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::checkbox::{Checkbox, CheckboxChecked};
-use videorc_kit::dialog::Dialog;
+use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -39,114 +39,24 @@ impl DestinationsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.youtube_consent.is_open() {
-            return div().into_any_element();
-        }
-        let t = theme::current(window, cx).theme();
-        let entity = cx.entity();
-        let links = cx
-            .try_global::<app_accounts::Shared>()
-            .map(|shared| shared.web.clone())
-            .unwrap_or_else(WebLinks::production);
-        let privacy = format!("{}/privacy", links.origin);
-        let terms = format!("{}/terms", links.origin);
-        let accepted = self.youtube_consent_accepted;
-
-        Dialog::new(
-            "youtube-consent",
+        consent_dialog(
+            cx.entity(),
             &self.youtube_consent,
-            page_copy::YOUTUBE_CONSENT_TITLE,
+            self.youtube_consent_accepted,
+            ConsentHandlers {
+                agree: |this: &mut Self, on, cx| {
+                    this.youtube_consent_accepted = on;
+                    cx.notify();
+                },
+                cancel: |this, window, cx| this.close_youtube_consent(window, cx),
+                proceed: |this, window, cx| {
+                    this.close_youtube_consent(window, cx);
+                    this.connect_platform("youtube", cx);
+                },
+            },
+            window,
+            cx,
         )
-        .description(page_copy::YOUTUBE_CONSENT_DESCRIPTION)
-        .on_open_change({
-            let entity = entity.clone();
-            move |open, _, window, cx| {
-                if !open {
-                    // Escape / backdrop — same as Cancel.
-                    after_open_change(&entity.downgrade(), window, cx, |this, window, cx| {
-                        this.close_youtube_consent(window, cx)
-                    });
-                }
-            }
-        })
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(12.))
-                .child(link_button(
-                    "yt-privacy",
-                    page_copy::PRIVACY_POLICY,
-                    privacy,
-                ))
-                .child(link_button("yt-terms", page_copy::VIDEORC_TERMS, terms))
-                .child(link_button(
-                    "yt-yt-terms",
-                    page_copy::YOUTUBE_TERMS,
-                    page_copy::YOUTUBE_TERMS_URL,
-                ))
-                .child(link_button(
-                    "yt-google",
-                    page_copy::GOOGLE_PRIVACY,
-                    page_copy::GOOGLE_PRIVACY_URL,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .child(
-                    Checkbox::new("youtube-consent-agree")
-                        .accessibility_label(page_copy::YOUTUBE_CONSENT_AGREE)
-                        .checked(accepted)
-                        .on_change({
-                            let entity = entity.clone();
-                            move |state, _, cx| {
-                                let on = matches!(state, CheckboxChecked::Checked);
-                                entity.update(cx, |this, cx| {
-                                    this.youtube_consent_accepted = on;
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .type_scale(text::META)
-                        .text_color(hsla(t.foreground))
-                        .child(page_copy::YOUTUBE_CONSENT_AGREE),
-                ),
-        )
-        .footer(
-            Button::new("youtube-consent-cancel")
-                .label(page_copy::CANCEL)
-                .variant(ButtonVariant::Outline)
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        entity.update(cx, |this, cx| this.close_youtube_consent(window, cx));
-                    }
-                }),
-        )
-        .footer(
-            Button::new("youtube-consent-continue")
-                .label(page_copy::CONTINUE_TO_GOOGLE)
-                .variant(ButtonVariant::Default)
-                .disabled(!accepted)
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.close_youtube_consent(window, cx);
-                            this.connect_platform("youtube", cx);
-                        });
-                    }
-                }),
-        )
-        .into_any_element()
     }
 
     /// Connect a destination: YouTube opens consent first (`needs_consent`).
@@ -307,6 +217,127 @@ impl DestinationsPanel {
             )
             .into_any_element()
     }
+}
+
+/// What the consent dialog's controls do to the view that shows it.
+pub(crate) struct ConsentHandlers<T: 'static> {
+    /// The "I agree" checkbox.
+    pub agree: fn(&mut T, bool, &mut Context<T>),
+    /// Cancel, Escape or the backdrop.
+    pub cancel: fn(&mut T, &mut Window, &mut Context<T>),
+    /// Continue to Google.
+    pub proceed: fn(&mut T, &mut Window, &mut Context<T>),
+}
+
+/// `YouTubeConsentDialog` (P730–P733, and first run's P1485): the policy
+/// links, the agreement, then Cancel or Continue to Google, for any view
+/// that asks before YouTube's sign-in.
+pub(crate) fn consent_dialog<T: 'static>(
+    entity: Entity<T>,
+    handle: &DialogHandle,
+    accepted: bool,
+    handlers: ConsentHandlers<T>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if !handle.is_open() {
+        return div().into_any_element();
+    }
+    let t = theme::current(window, cx).theme();
+    let links = cx
+        .try_global::<app_accounts::Shared>()
+        .map(|shared| shared.web.clone())
+        .unwrap_or_else(WebLinks::production);
+    let privacy = format!("{}/privacy", links.origin);
+    let terms = format!("{}/terms", links.origin);
+    let ConsentHandlers {
+        agree,
+        cancel,
+        proceed,
+    } = handlers;
+
+    Dialog::new("youtube-consent", handle, page_copy::YOUTUBE_CONSENT_TITLE)
+        .description(page_copy::YOUTUBE_CONSENT_DESCRIPTION)
+        .on_open_change({
+            let entity = entity.clone();
+            move |open, _, window, cx| {
+                if !open {
+                    // Escape / backdrop — same as Cancel.
+                    after_open_change(&entity.downgrade(), window, cx, move |this, window, cx| {
+                        cancel(this, window, cx)
+                    });
+                }
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(12.))
+                .child(link_button(
+                    "yt-privacy",
+                    page_copy::PRIVACY_POLICY,
+                    privacy,
+                ))
+                .child(link_button("yt-terms", page_copy::VIDEORC_TERMS, terms))
+                .child(link_button(
+                    "yt-yt-terms",
+                    page_copy::YOUTUBE_TERMS,
+                    page_copy::YOUTUBE_TERMS_URL,
+                ))
+                .child(link_button(
+                    "yt-google",
+                    page_copy::GOOGLE_PRIVACY,
+                    page_copy::GOOGLE_PRIVACY_URL,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    Checkbox::new("youtube-consent-agree")
+                        .accessibility_label(page_copy::YOUTUBE_CONSENT_AGREE)
+                        .checked(accepted)
+                        .on_change({
+                            let entity = entity.clone();
+                            move |state, _, cx| {
+                                let on = matches!(state, CheckboxChecked::Checked);
+                                entity.update(cx, |this, cx| agree(this, on, cx));
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .type_scale(text::META)
+                        .text_color(hsla(t.foreground))
+                        .child(page_copy::YOUTUBE_CONSENT_AGREE),
+                ),
+        )
+        .footer(
+            Button::new("youtube-consent-cancel")
+                .label(page_copy::CANCEL)
+                .variant(ButtonVariant::Outline)
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| cancel(this, window, cx));
+                    }
+                }),
+        )
+        .footer(
+            Button::new("youtube-consent-continue")
+                .label(page_copy::CONTINUE_TO_GOOGLE)
+                .variant(ButtonVariant::Default)
+                .disabled(!accepted)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| proceed(this, window, cx));
+                }),
+        )
+        .into_any_element()
 }
 
 fn link_button(id: &'static str, label: &'static str, url: impl Into<String>) -> Button {

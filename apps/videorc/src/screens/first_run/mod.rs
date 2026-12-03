@@ -5,7 +5,7 @@
 pub(crate) mod backdrop;
 pub(crate) mod pictures;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,8 @@ use gpui::{
     ImageFormat, ObjectFit, SharedString, Subscription, Window, WindowControlArea, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
+use serde_json::json;
+use videorc_app_core::accounts::{connect_scopes, needs_consent};
 use videorc_app_core::assets;
 use videorc_app_core::desktop::permissions::{
     MediaAccessStatus, PermissionPlatform, SystemPermissionPane,
@@ -24,11 +26,21 @@ use videorc_app_core::desktop::system_access::{
     system_access_rows, system_access_status, system_access_visible_detail,
 };
 use videorc_app_core::first_run::backdrop::{self as backdrop_rules, StillReason};
+use videorc_app_core::first_run::destinations::{
+    self as fr_destinations, RowAction, TurnOn, x_live_needs_authorizing,
+};
 use videorc_app_core::first_run::{self as fr, Goal, Leave, SetupMode, Step};
 use videorc_app_core::format::device_noun;
 use videorc_app_core::livestream::accounts::{
     AccountStatus, oauth_unavailable_reason, platform_label,
 };
+use videorc_app_core::livestream::copy as page_copy;
+use videorc_app_core::livestream::setup::{SignInWait, account_version, pending_view};
+use videorc_app_core::livestream::targets::TargetPatch;
+use videorc_kit::dialog::DialogHandle;
+
+use crate::app::accounts as app_accounts;
+use crate::screens::destinations::{ConsentHandlers, consent_dialog};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::protocol::DeviceKind;
 use videorc_app_core::scenes::thumb::{ThumbCorner, ThumbPart, ThumbSize, card_frame, thumb_areas};
@@ -69,7 +81,8 @@ use crate::screens::studio::audio::meter::segmented_meter;
 
 pub type AppStudio = Studio<BackendClient>;
 
-const SETUP_PLATFORMS: [&str; 4] = ["youtube", "twitch", "kick", "x"];
+use fr_destinations::SETUP_PLATFORMS;
+
 const METER_TICK: Duration = Duration::from_millis(33);
 const ROWS_FALLBACK_MS: u64 = 5_000;
 
@@ -292,6 +305,15 @@ pub struct FirstRunScreen {
     /// The step that already took the keyboard (`shownStep`), so a step
     /// focuses its control once, when it appears.
     focused_step: Option<Step>,
+    /// Destinations (P1484): each browser sign-in waiting, by platform, for
+    /// the account as it was at the click (`SignInPending`).
+    sign_in: BTreeMap<String, SignInWait>,
+    /// Sign-ins started on this step: when their account lands, the
+    /// destination turns on (D10). Nothing else here changes a destination.
+    sign_in_started: BTreeSet<String>,
+    /// P1485: YouTube's consent, asked before its sign-in.
+    youtube_consent: DialogHandle,
+    youtube_consent_accepted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,12 +344,15 @@ impl FirstRunScreen {
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
             let mut levels_rx = levels;
+            let mut platforms_rx = studio_watch.platforms();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
                     changed = levels_rx.changed() => if changed.is_err() { break },
+                    changed = platforms_rx.changed() => if changed.is_err() { break },
                 }
                 let _ = this.update(cx, |screen, cx| {
+                    screen.turn_on_signed_in(cx);
                     screen.on_tick(cx);
                 });
             }
@@ -390,9 +415,164 @@ impl FirstRunScreen {
             body_focus: cx.focus_handle(),
             primary_focus: cx.focus_handle(),
             focused_step: None,
+            sign_in: BTreeMap::new(),
+            sign_in_started: BTreeSet::new(),
+            youtube_consent: DialogHandle::new(false),
+            youtube_consent_accepted: false,
         };
         screen.try_auto_show(cx);
         screen
+    }
+
+    /// Sign in… (P1482): YouTube's consent comes first, exactly as on the
+    /// Destinations page; the others go straight to the browser.
+    fn begin_sign_in(&mut self, platform: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if needs_consent(platform) {
+            self.youtube_consent_accepted = false;
+            self.youtube_consent.open(window, cx);
+            cx.notify();
+            return;
+        }
+        self.connect_platform(platform, cx);
+    }
+
+    fn close_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.youtube_consent_accepted = false;
+        if self.youtube_consent.is_open() {
+            self.youtube_consent.close(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `connectPlatformAccount(platform, options, { showsBrowserStep: true })`:
+    /// the row shows the browser wait itself (P1484), and the sign-in counts
+    /// as started here, so its destination turns on when it lands.
+    fn connect_platform(&mut self, platform: &str, cx: &mut Context<Self>) {
+        let from = account_version(self.studio.platforms_now().account(platform));
+        self.sign_in_started.insert(platform.to_string());
+        self.sign_in.insert(
+            platform.to_string(),
+            SignInWait {
+                from: from.clone(),
+                url: None,
+                copied: false,
+            },
+        );
+        cx.notify();
+        let platform_owned = platform.to_string();
+        let entity = cx.entity();
+        app_accounts::connect_provider(
+            cx,
+            platform,
+            connect_scopes(platform),
+            true,
+            move |page, cx| {
+                entity.update(cx, |this, cx| {
+                    match page {
+                        Some(url) => {
+                            if let Some(wait) = this.sign_in.get_mut(&platform_owned)
+                                && wait.from == from
+                            {
+                                wait.url = Some(url);
+                            }
+                        }
+                        None => {
+                            this.sign_in.remove(&platform_owned);
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    /// The wait's Cancel: the row's button comes back.
+    fn cancel_sign_in(&mut self, platform: &str, cx: &mut Context<Self>) {
+        self.sign_in.remove(platform);
+        cx.notify();
+    }
+
+    /// The wait's Copy link: the sign-in page, for another browser.
+    fn copy_sign_in_link(&mut self, platform: &str, cx: &mut Context<Self>) {
+        let Some(wait) = self.sign_in.get_mut(platform) else {
+            return;
+        };
+        let Some(url) = wait.url.clone() else {
+            return;
+        };
+        wait.copied = true;
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        cx.notify();
+    }
+
+    /// Authorize X Live… (P1483): `authorizeXLive`, its page opened in the
+    /// browser (the approval toast says so).
+    fn authorize_x_live(&mut self, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let job = self
+            .runtime
+            .spawn(async move { studio.start_x_live_authorization().await });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Some(url)) = job.await {
+                // A debug smoke can capture the page instead of opening it.
+                cx.update(|cx| crate::app::menus::open_url_or_capture(&url, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// D10: a sign-in started here that has landed switches its destination
+    /// to Sign in and on (inside the cap), and reads X Live's state for X.
+    fn turn_on_signed_in(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_started.is_empty() {
+            return;
+        }
+        let snapshot = self.studio.snapshot();
+        let platforms = self.studio.platforms_now();
+        let targets: Vec<(String, bool)> = snapshot
+            .settings
+            .capture
+            .streaming
+            .as_ref()
+            .map(|streaming| {
+                streaming
+                    .targets
+                    .iter()
+                    .map(|target| (target.id.clone(), target.enabled))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let turn_on = fr_destinations::setup_destinations_to_turn_on(
+            &self.sign_in_started,
+            &platforms.accounts,
+            &targets,
+            snapshot.entitlements.as_ref(),
+        );
+        for TurnOn {
+            platform,
+            target_id,
+            account_id,
+            enabled,
+        } in turn_on
+        {
+            self.sign_in_started.remove(platform);
+            self.sign_in.remove(platform);
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                studio
+                    .patch_stream_target(
+                        target_id,
+                        TargetPatch::default()
+                            .set("authMode", json!("oauth"))
+                            .set("enabled", json!(enabled)),
+                    )
+                    .await;
+                if platform == "x" {
+                    studio.refresh_x_capability(Some(account_id)).await;
+                }
+            });
+            cx.notify();
+        }
     }
 
     // Used by macOS preview restoration, the Linux overlay cover probe and
@@ -1675,6 +1855,26 @@ impl Render for FirstRunScreen {
                     .p(px(16.))
                     .child(card),
             )
+            // P1485: YouTube's consent before its sign-in, as on the
+            // Destinations page.
+            .child(consent_dialog(
+                cx.entity(),
+                &self.youtube_consent,
+                self.youtube_consent_accepted,
+                ConsentHandlers {
+                    agree: |this: &mut Self, on, cx| {
+                        this.youtube_consent_accepted = on;
+                        cx.notify();
+                    },
+                    cancel: |this, window, cx| this.close_youtube_consent(window, cx),
+                    proceed: |this, window, cx| {
+                        this.close_youtube_consent(window, cx);
+                        this.connect_platform("youtube", cx);
+                    },
+                },
+                window,
+                cx,
+            ))
     }
 }
 
@@ -2559,6 +2759,59 @@ fn sound_body(
         .into_any_element()
 }
 
+/// "Authorize X Live…" (`destinations-step.tsx:142`).
+const AUTHORIZE_X_LIVE: &str = "Authorize X Live…";
+
+/// `SignInPending` (P1484): the browser step, with Copy link once the page
+/// is known and Cancel, the Destinations page's own words.
+fn sign_in_pending(
+    id: &'static str,
+    pending: &videorc_app_core::livestream::setup::PendingView,
+    entity: &Entity<FirstRunScreen>,
+    t: &Theme,
+) -> gpui::Div {
+    let words = if pending.has_url {
+        page_copy::WAITING_FOR_BROWSER.to_string()
+    } else {
+        pending.other_browser.clone()
+    };
+    let mut actions = div().flex().items_center().gap(px(8.));
+    if pending.has_url {
+        actions = actions.child(
+            Button::new(format!("first-run-copy-link-{id}"))
+                .label(pending.copy_label.clone())
+                .variant(ButtonVariant::Outline)
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, _, cx| entity.update(cx, |this, cx| this.copy_sign_in_link(id, cx))
+                }),
+        );
+    }
+    actions = actions.child(
+        Button::new(format!("first-run-cancel-sign-in-{id}"))
+            .label(page_copy::CANCEL)
+            .variant(ButtonVariant::Ghost)
+            .on_click({
+                let entity = entity.clone();
+                move |_, _, cx| entity.update(cx, |this, cx| this.cancel_sign_in(id, cx))
+            }),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(videorc_kit::label::static_text_with_id(
+                    format!("first-run-sign-in-pending-{id}"),
+                    words,
+                )),
+        )
+        .child(actions)
+}
+
 fn destinations_body(
     screen: &FirstRunScreen,
     entity: &Entity<FirstRunScreen>,
@@ -2568,10 +2821,14 @@ fn destinations_body(
     t: &Theme,
 ) -> AnyElement {
     let platforms = screen.studio.platforms_now();
+    let x_needs = x_live_needs_authorizing(platforms.x_capability.as_ref());
     let mut list = GroupedList::new();
     for id in SETUP_PLATFORMS {
         let name = platform_label(id);
         let account = platforms.account(id);
+        // P1484: the browser wait belongs to the account as it was at the
+        // click, so a sign-in that lands ends it.
+        let pending = pending_view(screen.sign_in.get(id), &account_version(account), name);
         let connected = account.is_some_and(|a| a.status == AccountStatus::Connected);
         let unavailable = oauth_unavailable_reason(id).is_some()
             || platforms.credentials(id).is_some_and(|c| !c.ready);
@@ -2611,20 +2868,45 @@ fn destinations_body(
                     format!("Signing in to {name} isn't available in this build."),
                     t,
                 )
-            }));
-        let shows_sign_in = !connected && !unavailable;
-        let sign_in_focus = (shows_sign_in && !(locked || offline))
+            }))
+            .children(
+                pending
+                    .as_ref()
+                    .map(|pending| sign_in_pending(id, pending, entity, t)),
+            );
+        let action =
+            fr_destinations::row_action(id, connected, unavailable, pending.is_some(), x_needs);
+        let action_focus = (action != RowAction::None && !(locked || offline))
             .then(|| first_control.take())
             .flatten();
-        let sign_in = shows_sign_in.then(|| {
-            Button::new(format!("first-run-signin-{id}"))
-                .label("Sign in…")
-                .variant(ButtonVariant::Outline)
-                .accessibility_label(format!("{name}: Sign in…"))
-                .disabled(locked || offline)
-                .tooltip("Finish sign-in in Destinations.")
-                .when_some(sign_in_focus, |button, handle| button.track_focus(&handle))
-        });
+        let sign_in = match action {
+            RowAction::SignIn => Some(
+                Button::new(format!("first-run-signin-{id}"))
+                    .label("Sign in…")
+                    .variant(ButtonVariant::Outline)
+                    .accessibility_label(format!("{name}: Sign in…"))
+                    .disabled(locked || offline)
+                    .when_some(action_focus, |button, handle| button.track_focus(&handle))
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.begin_sign_in(id, window, cx))
+                        }
+                    }),
+            ),
+            RowAction::AuthorizeXLive => Some(
+                Button::new("first-run-authorize-x-live")
+                    .label(AUTHORIZE_X_LIVE)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(locked || offline)
+                    .when_some(action_focus, |button, handle| button.track_focus(&handle))
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| entity.update(cx, |this, cx| this.authorize_x_live(cx))
+                    }),
+            ),
+            RowAction::None => None,
+        };
         list = list.item(
             div()
                 .flex()
