@@ -1577,6 +1577,12 @@ impl<B: StudioBackend> Studio<B> {
                 self.remote_lock().forget_connection();
                 self.agent_lock().forget_connection();
                 self.forget_chat_overlay_connection();
+                // A new backend's first `replay.state` publishes, even when
+                // it reads as the last one did before the reconnect.
+                *self
+                    .last_replay_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 self.publish();
                 self.bootstrap(generation).await;
                 // The takeover on air on this backend: a relaunch reads none
@@ -3999,6 +4005,48 @@ pub fn build_start_params(
 mod tests {
     use super::*;
     use videorc_protocol::streaming::{StreamMode, StreamTargetSettings};
+
+    /// The backend re-sends an unchanged `replay.state` every second: only a
+    /// changed one re-publishes the snapshot, and the first one after a
+    /// reconnect always does (the new backend's ring state must reach the
+    /// Output page's Clips section even when it equals the old one).
+    #[tokio::test]
+    async fn an_unchanged_replay_state_publishes_only_after_a_reconnect() {
+        let studio = Studio::new(
+            Arc::new(super::test_support::Silent),
+            StudioConfig::default(),
+        );
+        let mut snapshots = studio.watch();
+        snapshots.borrow_and_update();
+        let replay = || BackendEvent::Untyped {
+            event: crate::client::names::REPLAY_STATE.to_string(),
+            payload: serde_json::json!({ "state": "off" }),
+        };
+
+        studio.handle_event(replay()).await;
+        assert!(snapshots.has_changed().unwrap(), "the first one publishes");
+        snapshots.borrow_and_update();
+
+        studio.handle_event(replay()).await;
+        assert!(!snapshots.has_changed().unwrap(), "the same again does not");
+
+        studio
+            .handle_event(BackendEvent::Ready(crate::client::BackendConnection {
+                host: "127.0.0.1".into(),
+                port: 1,
+                token: "t".into(),
+                pid: 7,
+                parent_pid: None,
+            }))
+            .await;
+        snapshots.borrow_and_update();
+
+        studio.handle_event(replay()).await;
+        assert!(
+            snapshots.has_changed().unwrap(),
+            "after a reconnect the same one publishes again"
+        );
+    }
     use videorc_protocol::{SeparateSourceRecordingsSettings, VideoPreset};
 
     fn target(enabled: bool) -> StreamTargetSettings {
