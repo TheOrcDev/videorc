@@ -409,12 +409,19 @@ impl FirstRunScreen {
         shell_surface_for(self.open, self.auto_decided, first_run_suppressed())
     }
 
+    /// Every Studio change and every `audio.levels` reading (about 20 a
+    /// second) lands here. Closed, the screen draws nothing and the Shell
+    /// reads only whether it is open, so it notifies (and the Shell redraws
+    /// the whole window) only when that changes.
     fn on_tick(&mut self, cx: &mut Context<Self>) {
+        let before = (self.open, self.auto_decided);
         self.try_auto_show(cx);
         if self.open {
             self.sample_mic(cx);
+            cx.notify();
+        } else if (self.open, self.auto_decided) != before {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn try_auto_show(&mut self, cx: &mut Context<Self>) {
