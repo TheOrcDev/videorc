@@ -811,8 +811,8 @@ until the runtime, visual and accessibility checks above can run.
 | P500 | Lock reason "The canvas is fixed while you're recording or live…" | Explains the orientation lock | `renderer/components/tabs/layout-tab.tsx:210-211` | [x] | [ ] | [x] |
 | P501 | Layout presets (horizontal) "Screen + camera", "Screen only", "Camera only", "Side by side" | Applies a layout to the scene on stream | `renderer/components/tabs/layout-tab.tsx:216-221, 862-900; renderer/lib/layout-labels.ts:10-21` | [x] | [ ] | [x] |
 | P502 | Layout presets (vertical) "Camera top", "Camera bottom", "Split", "Screen + camera", "Screen only", "Camera only" | Vertical layouts | `renderer/components/tabs/layout-tab.tsx:223-242` | [x] | [ ] | [x] |
-| P503 | Pending spinner on a preset | Shows while that switch is applying | `renderer/components/tabs/layout-tab.tsx:875-877` | [x] | [ ] | [ ] |
-| P504 | Layout that needs a screen | Opens Change screen when the scene shows none | `renderer/components/tabs/layout-tab.tsx:805-818` | [x] | [ ] | [ ] |
+| P503 | Pending spinner on a preset | Shows while that switch is applying | `renderer/components/tabs/layout-tab.tsx:875-877` | [x] | [ ] | [x] |
+| P504 | Layout that needs a screen | Opens Change screen when the scene shows none | `renderer/components/tabs/layout-tab.tsx:805-818` | [x] | [ ] | [x] |
 | P505 | "Freeform" toggle | Enters freeform mode and restores the remembered arrangement | `renderer/components/tabs/layout-tab.tsx:904-916, 651-673` | [x] | [ ] | [x] |
 | P506 | Scene switch status line | Says what a slow switch is waiting for | `renderer/components/scene/scene-switch-status.tsx:32-69` | [x] | [ ] | [ ] |
 | P507 | Hint "Switching applies live…" | Shown during a session | `renderer/components/tabs/layout-tab.tsx:923-926` | [x] | [ ] | [x] |
@@ -1068,7 +1068,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P681 | "Setup" / "Upcoming" / "Discord" view strip | Switches Destinations view; reopens the last one used | `renderer/components/tabs/streaming-tab.tsx:125 (labels renderer/lib/livestream-tabs.ts:16)` | [x] | [ ] | [x] |
-| P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [ ] |
+| P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [x] |
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
 | P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [ ] | [ ] | [ ] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
@@ -1213,7 +1213,7 @@ until the runtime, visual and accessibility checks above can run.
 | P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [ ] | [x] |
 | P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [ ] | [x] |
 | P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [ ] | [x] |
-| P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [ ] | [ ] |
+| P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [ ] | [x] |
 
 ### Watchdog section (watchdog-section.tsx)
 
@@ -1787,7 +1787,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1170 | "What Sidekick does" rows + tab buttons (Chat / Voice) | Each power links to its settings tab | `renderer/components/tabs/buddy-tab.tsx:352` | [x] | [ ] | [x] |
 | P1171 | Section "Cloud AI": "Allow cloud AI" switch + uses list | Grants or revokes cloud-AI consent | `renderer/components/tabs/buddy-tab.tsx:431` | [x] | [ ] | [x] |
 | P1172 | Consent dialog "Turn on Sidekick Live?" ("Not now" / "Allow and turn on") | Asks for consent before Sidekick turns on | `renderer/components/buddy-consent-dialog.tsx:43` | [x] | [ ] | [x] |
-| P1173 | Error toast with "Retry" | Turning on failed | `renderer/components/tabs/buddy-tab.tsx:468` | [x] | [ ] | [ ] |
+| P1173 | Error toast with "Retry" | Turning on failed | `renderer/components/tabs/buddy-tab.tsx:468` | [x] | [ ] | [x] |
 
 ### Sidekick → Chat (cohost-settings-section.tsx)
 
@@ -2375,7 +2375,7 @@ shows, and the edit of a live X broadcast.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1560 | Stream details → X destination: "Category" select (accessible name "X category") | X's own short list of live categories; placeholder "No category", or the loading line while it loads; the picked category goes with the start | `renderer/components/streaming/x-category-field.tsx:27` | [x] | [ ] | [x] |
 | P1561 | X category note and "Try again" | A note under the select when the list is empty or failed; an outline "Try again" button reloads it when it failed | `renderer/components/streaming/x-category-field.tsx:70` | [x] | [ ] | [x] |
-| P1562 | Go Live: X Category | The same select on the Go Live sheet (Electron's Schedule dialog has no X category select; scheduled shows use the X destination's category from Stream details) | `renderer/lib/x-live-categories.ts:1` | [x] | [ ] | [ ] |
+| P1562 | Go Live: X Category | The same select on the Go Live sheet (Electron's Schedule dialog has no X category select; scheduled shows use the X destination's category from Stream details) | `renderer/lib/x-live-categories.ts:1` | [x] | [ ] | [x] |
 | P1563 | Destinations → live X broadcast: "Update X" section | A panel section while X is live, with its description; "Update X" (secondary, "Updating…" while it runs) is disabled until the title or category changed | `renderer/components/streaming/x-live-edit-section.tsx:78` | [x] | [ ] | [x] |
 | P1564 | Live edit "Title" input | Edits the live X title; "X needs a title." when empty | `renderer/components/streaming/x-live-edit-section.tsx:87` | [x] | [ ] | [x] |
 | P1565 | Live edit "Category" select | Edits the live category (the same select as P1560) | `renderer/components/streaming/x-live-edit-section.tsx:99` | [x] | [ ] | [x] |
