@@ -75,9 +75,12 @@ actions!(
 );
 
 /// P061: shell chords do nothing while a dialog, popover, select or menu is open.
-/// An open popover is `PopoverContent`: gpui-base keys every popover's trigger
-/// `Popover` whether it is open or not, so `!Popover` also silenced the page
-/// chords while a closed trigger ("Sign in", a ⋯ menu) held the focus.
+/// An open popover is `PopoverContent`: gpui-base keys every popover trigger
+/// `Popover` whether open or not, and a negated name fails anywhere in the
+/// context stack, so `!Popover` also silenced the page chords while a closed
+/// trigger ("Sign in", a ⋯ menu) held the focus. A closed select still does
+/// (gpui-base keys it `Select` open or not); its list needs its own context
+/// in the synced kit Select (videorc-ui) first.
 pub const SHELL_GATE: &str = "!Dialog && !PopoverContent && !Select && !Menu";
 
 /// The app's name in its menus.
@@ -591,10 +594,19 @@ mod tests {
         // A closed trigger ("Sign in", a ⋯ menu): gpui-base keys it
         // `Popover` whether or not it is open. Its chords must still fire.
         assert!(page_chord_fires(&["TabRoot", "Popover"]));
-        // The open popover's content, a dialog, a select or a menu holds them.
+        // A closed select (gpui-base keys it `Select` open or not).
+        assert!(page_chord_fires(&["TabRoot", "Select"]));
+        // An open popover, an open select (its list or its search field), a
+        // dialog or a menu holds them.
         assert!(!page_chord_fires(&["TabRoot", "Popover", "PopoverContent"]));
+        assert!(!page_chord_fires(&["TabRoot", "Select", "SelectContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Select",
+            "SelectContent",
+            "Input"
+        ]));
         assert!(!page_chord_fires(&["TabRoot", "Dialog"]));
-        assert!(!page_chord_fires(&["TabRoot", "Select"]));
         assert!(!page_chord_fires(&["TabRoot", "Menu"]));
     }
 
