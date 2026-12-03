@@ -246,15 +246,23 @@ test('the GPUI gates skip the Electron-only steps by name and say why', () => {
     binary: WIN_BINARY,
     ffmpegDir: 'C:\\work\\videorc\\vendor\\ffmpeg\\windows-x64'
   })
+  const protectedRtmpLabels = [
+    'protected physical Windows RTMP matrix (forced D3D11/MF)',
+    'protected physical Windows RTMP matrix (automatic default)'
+  ]
   const skipped = steps.filter((step) => step.skip).map((step) => step.label)
   assert.deepEqual(skipped, [
     'desktop unit tests',
     'verify packaged capture worker and source manifests',
     'packaged recording and bundled-background smoke',
+    ...protectedRtmpLabels,
     'strict Windows support-bundle verification'
   ])
   for (const step of steps.filter((candidate) => candidate.skip)) {
     assert.ok(step.skip.length > 10, step.label)
+  }
+  for (const label of protectedRtmpLabels) {
+    assert.match(gpuiGateSkipReason(label), /signed Electron NSIS candidate.*--gate/, label)
   }
   assert.equal(gpuiGateSkipReason('physical Windows live microphone controls smoke'), null)
 })
