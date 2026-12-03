@@ -114,6 +114,8 @@ A second read, of G05ul's sweep-ready Linux lines, found six more macOS ticks fr
 it), P365 (the host circle is drawn, but there is no portrait blurred fill) and P1483 (first run has no "Authorize X
 Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) were read too, and all 12 are built. A third read, of the rows #2408, #2414 and #2416 ticked, unticked P1484 (first run's sign-in pending state can't show: its "Sign in…" has no click handler); their other rows are built or proven on Linux line by line.
 
+**P944 is re-ticked on macOS (slice M, #2838).** The Stream Manager toasts Sidekick's question (Sidekick pane out of view, one a minute), promise reminder and dead-air nudge as plain keyed toasts on each `cohost.state`, only with a live session. Proven on the merged code's build: a fake state pushed through the pane's real `receive_state` shows all three toasts in the Stream Manager's accessibility tree, dark, light and Increase Contrast (`evidence/not-built-slices/M/proof/parity/`).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1454,7 +1456,7 @@ until the runtime, visual and accessibility checks above can run.
 | P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [ ] |
 | P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [ ] | [x] |
 | P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [ ] | [x] |
-| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [ ] | [ ] | [ ] |
+| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [ ] | [ ] |
 
 ### Stream Manager — stats bar (stats-bar.tsx)
 
