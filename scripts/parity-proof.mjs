@@ -773,6 +773,15 @@ try {
                   )
                   ;(hit ? result.found : result.missing).push(String(expected))
                 }
+                // `absent`: words the state must NOT show (a row gone after its action, a clock
+                // gone at Ready); one that shows is recorded as missing its absence.
+                for (const unwanted of scenario.absent ?? []) {
+                  const hit = [...have].some((label) =>
+                    unwanted instanceof RegExp ? unwanted.test(label) : label === unwanted
+                  )
+                  if (hit) result.missing.push(`absent: ${String(unwanted)}`)
+                  else result.found.push(`absent: ${String(unwanted)}`)
+                }
                 if (scenario.menuWalk && (values.tabwalk || values.keywalk)) {
                   await walkMenu(scenario.id, scenario.menuWalk, result)
                 } else if (values.tabwalk || values.keywalk) {

@@ -351,13 +351,48 @@ pub struct CommandPalette {
     windows: OpenWindows,
     /// Videorc Camera's status for its row; read when Search opens.
     camera: Option<VirtualCameraStatus>,
-    /// `agents.status` for Stop agents (P094); read when Search opens.
-    agents: AgentsState,
-    /// `banners.list` for the Banners group (P102); read when Search opens.
-    banners: Vec<PaletteBanner>,
-    /// `screen.privacy.get`'s `hidden` for Hide/Show screen (P088); read
-    /// when Search opens.
-    screen_hidden: bool,
+    /// What ⌘K reads each time Search opens, each `None` until this
+    /// opening's own read answers, so a row never shows the last opening's
+    /// state: `agents.status` for Stop agents (P094), `banners.list` for the
+    /// Banners group (P102), `screen.privacy.get`'s `hidden` for Hide/Show
+    /// screen (P088).
+    reads: OpenReads,
+    /// Which opening the reads belong to: an answer for an earlier one is
+    /// dropped.
+    opening: u64,
+}
+
+/// One opening's backend reads (see [`CommandPalette::load_states`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OpenReads {
+    agents: Option<AgentsState>,
+    banners: Option<Vec<PaletteBanner>>,
+    screen_hidden: Option<bool>,
+}
+
+impl OpenReads {
+    /// Stop agents shows once `agents.status` says Agents is on.
+    fn agents_on(&self) -> bool {
+        self.agents.as_ref().is_some_and(|agents| agents.enabled)
+    }
+
+    /// The Hide/Show screen row's words once `screen.privacy.get` answered;
+    /// offline it stays "Hide screen", off, as before.
+    fn screen_row(&self, connected: bool) -> Option<&'static str> {
+        match self.screen_hidden {
+            Some(hidden) => Some(screen_privacy_action_label(hidden)),
+            None if !connected => Some(screen_privacy_action_label(false)),
+            None => None,
+        }
+    }
+
+    /// The Banners group's rows once `banners.list` answered.
+    fn banner_rows(&self) -> Vec<(String, Command)> {
+        self.banners
+            .as_deref()
+            .map(banner_commands)
+            .unwrap_or_default()
+    }
 }
 impl CommandPalette {
     pub fn new(
@@ -414,48 +449,76 @@ impl CommandPalette {
             board: None,
             windows: OpenWindows::default(),
             camera: None,
-            agents: AgentsState::default(),
-            banners: Vec::new(),
-            screen_hidden: false,
+            reads: OpenReads::default(),
+            opening: 0,
         }
     }
 
-    /// What ⌘K reads from the backend when Search opens: `agents.status`
-    /// (P094), `banners.list` (P102) and `screen.privacy.get` (P088). A
-    /// failed read leaves that row as it was.
+    /// What ⌘K reads from the backend each time Search opens, the three at
+    /// once, each row following its own answer: `agents.status` (P094),
+    /// `banners.list` (P102) and `screen.privacy.get` (P088). A failed read
+    /// leaves its rows out for this opening.
     fn load_states(&mut self, cx: &mut Context<Self>) {
+        self.opening += 1;
+        self.reads = OpenReads::default();
         if !self.studio.is_connected() {
             return;
         }
+        let opening = self.opening;
         let studio = self.studio.clone();
-        let job = self.runtime.spawn(async move {
-            let client = studio.backend();
-            let agents = client.request("agents.status", json!({})).await.ok();
-            let banners = studio.banners().await.ok();
-            let privacy = client
+        let agents = self.runtime.spawn(async move {
+            studio
+                .backend()
+                .request("agents.status", json!({}))
+                .await
+                .ok()
+                .map(|status| AgentsState::read(&status))
+        });
+        let studio = self.studio.clone();
+        let banners = self
+            .runtime
+            .spawn(async move { studio.banners().await.ok().map(parse_banners) });
+        let studio = self.studio.clone();
+        let privacy = self.runtime.spawn(async move {
+            studio
+                .backend()
                 .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
                 .await
-                .ok();
-            (agents, banners, privacy)
+                .ok()
+                .and_then(|privacy| privacy.get("hidden").and_then(Value::as_bool))
         });
+        self.take_read(opening, agents, |reads, agents| reads.agents = agents, cx);
+        self.take_read(
+            opening,
+            banners,
+            |reads, banners| reads.banners = banners,
+            cx,
+        );
+        self.take_read(
+            opening,
+            privacy,
+            |reads, hidden| reads.screen_hidden = hidden,
+            cx,
+        );
+    }
+
+    /// One read's answer, kept when it belongs to this opening.
+    fn take_read<T: Send + 'static>(
+        &mut self,
+        opening: u64,
+        job: tokio::task::JoinHandle<Option<T>>,
+        keep: fn(&mut OpenReads, Option<T>),
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let Ok((agents, banners, privacy)) = job.await else {
+            let Ok(Some(answer)) = job.await else {
                 return;
             };
             let _ = this.update(cx, |palette, cx| {
-                if let Some(agents) = agents {
-                    palette.agents = AgentsState::read(&agents);
+                if palette.opening != opening {
+                    return;
                 }
-                if let Some(banners) = banners {
-                    palette.banners = parse_banners(banners);
-                }
-                if let Some(hidden) = privacy
-                    .as_ref()
-                    .and_then(|privacy| privacy.get("hidden"))
-                    .and_then(Value::as_bool)
-                {
-                    palette.screen_hidden = hidden;
-                }
+                keep(&mut palette.reads, Some(answer));
                 if palette.handle.is_open() {
                     palette.refresh(cx);
                 }
@@ -583,21 +646,24 @@ impl CommandPalette {
                 .keywords(&["stream", "livestream", "broadcast"]),
             );
         }
-        // P088: Hide screen or Show screen, by the backend's state.
-        rows.push(
-            Row::new(
-                "hide-screen",
-                "Session",
-                screen_privacy_action_label(self.screen_hidden),
-                Command::HideScreen,
-                connected,
-            )
-            .shortcut(screen_hide_accelerator(
-                globals
-                    .get("screenHideToggle")
-                    .and_then(serde_json::Value::as_str),
-            )),
-        );
+        // P088: Hide screen or Show screen, by the backend's state once it
+        // answered.
+        if let Some(label) = self.reads.screen_row(connected) {
+            rows.push(
+                Row::new(
+                    "hide-screen",
+                    "Session",
+                    label,
+                    Command::HideScreen,
+                    connected,
+                )
+                .shortcut(screen_hide_accelerator(
+                    globals
+                        .get("screenHideToggle")
+                        .and_then(serde_json::Value::as_str),
+                )),
+            );
+        }
         // P089 + P090 (plan 258 S5): the camera's Background as the Studio's
         // Camera row picks it, only with a camera.
         let camera_id = s.settings.capture.sources.camera_id.as_deref();
@@ -719,7 +785,7 @@ impl CommandPalette {
         }
         // P094 (plan 209 D12): every agent cut and Agents off, from anywhere,
         // while Agents is on.
-        if self.agents.enabled {
+        if self.reads.agents_on() {
             rows.push(
                 Row::new(
                     "stop-agents",
@@ -899,7 +965,7 @@ impl CommandPalette {
         }
         // Banners (P102, plan 186 S7): each banner by its verb now, then Hide
         // all banners while any shows.
-        for (label, command) in banner_commands(&self.banners) {
+        for (label, command) in self.reads.banner_rows() {
             let (id, words): (String, &[&str]) = match &command {
                 Command::Banner { id, .. } => (
                     format!("banner-{id}"),
@@ -1670,6 +1736,32 @@ mod tests {
                 Some("This system cannot hide a window from screen capture.")
             )
         );
+    }
+
+    #[test]
+    fn rows_from_the_backend_wait_for_this_openings_own_answer() {
+        // Nothing read yet (Search just opened): no Stop agents, no Banners,
+        // no Hide screen while connected, so no stale row from the last time.
+        let fresh = OpenReads::default();
+        assert!(!fresh.agents_on());
+        assert!(fresh.banner_rows().is_empty());
+        assert_eq!(fresh.screen_row(true), None);
+        // Offline the Hide screen row stays, off, as before.
+        assert_eq!(fresh.screen_row(false), Some("Hide screen"));
+        // Each row follows its own answer.
+        let read = OpenReads {
+            agents: Some(AgentsState::read(&json!({"enabled": true}))),
+            banners: Some(vec![banner("b1", "Sponsor", true)]),
+            screen_hidden: Some(true),
+        };
+        assert!(read.agents_on());
+        assert_eq!(read.banner_rows().len(), 2);
+        assert_eq!(read.screen_row(true), Some("Show screen"));
+        let agents_off = OpenReads {
+            agents: Some(AgentsState::read(&json!({"enabled": false}))),
+            ..OpenReads::default()
+        };
+        assert!(!agents_off.agents_on());
     }
 
     #[test]
