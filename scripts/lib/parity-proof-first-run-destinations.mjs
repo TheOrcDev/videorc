@@ -46,6 +46,8 @@ const CLEAR = [
   { cmd: ['studio-destinations-parity-seed', { clear: true }], optional: true },
   { cmd: ['os-integration-parity-seed', { clear: true }], optional: true }
 ]
+// A waiting sign-in outlives the look, so each look cancels it before the next one.
+const CANCEL_WAIT = { click: { name: 'Cancel', role: 'button' }, opt: true, wait: 500 }
 const LEAVE = [
   { click: { name: 'Skip setup', role: 'button' }, opt: true, wait: 400 },
   { cmd: ['open-tab', STUDIO], optional: true, wait: 300 }
@@ -69,7 +71,8 @@ export const SCENARIOS = [
       CAPTURE_URLS,
       X_NEEDS_APPROVAL,
       OPEN_STEP,
-      { click: { name: 'YouTube: Sign in…' }, wait: 1000 }
+      { click: { name: 'YouTube: Sign in…' }, wait: 1000 },
+      { click: { id: 'youtube-consent-agree' }, wait: 600 }
     ],
     expect: ['Continue to Google'],
     close: [{ click: { name: 'Cancel' }, opt: true, wait: 400 }, ...LEAVE],
@@ -87,7 +90,7 @@ export const SCENARIOS = [
       { click: { name: 'Twitch: Sign in…' }, wait: 2500 }
     ],
     expect: ['Waiting for your browser…', 'Copy link', 'Cancel'],
-    close: LEAVE,
+    close: [CANCEL_WAIT, ...LEAVE],
     finally: CLEAR
   },
   {
@@ -104,7 +107,7 @@ export const SCENARIOS = [
       { click: { name: 'Copy link' }, wait: 900 }
     ],
     expect: ['Copied'],
-    close: LEAVE,
+    close: [CANCEL_WAIT, ...LEAVE],
     finally: CLEAR
   },
   {
