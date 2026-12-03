@@ -256,6 +256,8 @@ export const scenarios = [
   {
     id: 'p1491-linux-device-groups',
     rows: [{ row: 'P1491', title: '"Videorc can\'t open {devices}"', verb: 'force-state' }],
+    // Health reads the desktop check again when it opens.
+    setup: [{ rpc: { 'diagnostics.linuxDesktop': { patch: { groups: BLOCKED_GROUPS } } } }],
     act: async (_h, { ui, sleep }) => {
       await ui.openTab('diagnostics')
       await sleep(1200)
@@ -356,7 +358,11 @@ export const scenarios = [
       }
       const crashRow = rows.find((n) => n.id === 'entry:app-crash')
       const steps = []
-      const stop = async () => focusedStop(await ui.tree())
+      // The focus moves in the next frame: settle before reading it.
+      const stop = async () => {
+        await sleep(250)
+        return focusedStop(await ui.tree())
+      }
       await ui.focus({ id: rows[1].id })
       const start = await stop()
       await h.chord('ArrowDown')
