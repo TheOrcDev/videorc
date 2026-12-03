@@ -220,6 +220,26 @@ describe('the GPUI macOS package', () => {
     }
   })
 
+  it('builds a macOS release without runtime_shaders and keeps it on for every other build', () => {
+    const manifest = readFileSync(path.join(repoRoot, 'apps/videorc/Cargo.toml'), 'utf8')
+    assert.match(manifest, /^default = \["runtime-shaders"\]$/m)
+    assert.match(manifest, /^runtime-shaders = \["gpui_platform\/runtime_shaders"\]$/m)
+    const platformLine = manifest.split('\n').find((line) => line.startsWith('gpui_platform ='))
+    assert.ok(platformLine && !platformLine.includes('runtime_shaders'), platformLine)
+
+    const { scripts } = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
+    const steps = scripts['build:gpui:macos:release'].split('&&').map((step) => step.trim())
+    const app = steps.filter((step) => step.includes('-p videorc-app'))
+    assert.deepEqual(app, [
+      'cargo build --release -p videorc-app --bin Videorc --no-default-features'
+    ])
+    // Its own cargo call: --no-default-features beside the backend would turn the backend's off too.
+    for (const step of steps.filter((step) => step.includes('-p videorc-backend'))) {
+      assert.ok(!step.includes('--no-default-features'), step)
+    }
+    assert.ok(steps.includes('pnpm build:camera-extension'))
+  })
+
   it('fails a release that is ad hoc, unsigned, another identity or another team (review I8)', () => {
     const TEAM = 'C2PA37RB58'
     const entry = (label, signature) => ({ label, signature })

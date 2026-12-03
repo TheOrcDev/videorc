@@ -12,15 +12,23 @@ description = "Plan 260: The Videorc binary on GPUI: windows, screens, the previ
 name = "Videorc"
 path = "src/main.rs"
 
+[features]
+default = ["runtime-shaders"]
+# GPUI compiles its Metal shaders at launch from source, so a build needs no
+# Xcode Metal Toolchain: every development and CI build. A macOS release
+# build turns it off with `--no-default-features` (`pnpm
+# build:gpui:macos:release`) and ships the precompiled `shaders.metallib`;
+# `check:gpui-packaged-app --release` fails a bundle that still carries
+# GPUI's shader source. macOS and iOS only: Linux and Windows ignore it.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 anyhow = "1.0"
 # GPUI, pinned once in the root manifest (plan 260 D1). The platform's
-# features are the app's: `font-kit` on macOS, `wayland`/`x11` on Linux, and
-# `runtime_shaders`, which compiles the Metal shaders at run time so a build
-# needs no Metal Toolchain (development; CI's release build sets it aside
-# once the runner has the toolchain).
+# features are the app's: `font-kit` on macOS, `wayland`/`x11` on Linux;
+# `runtime_shaders` comes from this crate's `runtime-shaders` feature above.
 gpui = { workspace = true }
-gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 # InputEvent for Notes' TextareaState subscription (kit Textarea twin).
 gpui_base = { workspace = true }
 # The design system (plan 260 Phase 3): the kit synced from videorc-ui's
