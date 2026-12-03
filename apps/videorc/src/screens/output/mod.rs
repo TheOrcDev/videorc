@@ -381,15 +381,20 @@ impl OutputPanel {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
                     },
                 };
-                let snapshot = studio_rx.borrow().clone();
+                // Every backend event lands here (~70 a second with a live
+                // preview). Hidden, the page keeps only the camera's status
+                // and waits: `set_active` rebuilds it as it shows.
                 let _ = this.update(cx, |panel, cx| {
                     if let Some(videorc_app_core::BackendEvent::Untyped { event, payload }) = event
                         && event == "virtualCamera.changed"
                     {
                         panel.camera_status = serde_json::from_value(payload).ok();
                     }
-                    panel.rebuild(&snapshot, cx);
-                    panel.follow_room(cx);
+                    if panel.active {
+                        let snapshot = studio_rx.borrow().clone();
+                        panel.rebuild(&snapshot, cx);
+                        panel.follow_room(cx);
+                    }
                 });
             }
         })
@@ -474,6 +479,8 @@ impl OutputPanel {
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if active {
+            let snapshot = self.studio.snapshot();
+            self.rebuild(&snapshot, cx);
             self.refresh_camera(cx);
             self.schedule_folder_facts(cx);
             self.follow_room(cx);

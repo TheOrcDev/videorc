@@ -107,6 +107,9 @@ fn badge_variant(tone: Tone) -> BadgeVariant {
 }
 
 pub struct DestinationsPanel {
+    /// The page shows ([`Self::set_active`]). Hidden, it doesn't rebuild on
+    /// every Studio and telemetry change (~12 a second at idle).
+    active: bool,
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     user_data_dir: PathBuf,
@@ -276,8 +279,11 @@ impl DestinationsPanel {
                     changed = watchdog_rx.changed() => if changed.is_err() { break },
                     changed = stream_report_rx.changed() => if changed.is_err() { break },
                 }
+                // Hidden, the page waits: `set_active` rebuilds it as it shows.
                 let _ = this.update(cx, |panel, cx| {
-                    panel.rebuild(cx);
+                    if panel.active {
+                        panel.rebuild(cx);
+                    }
                 });
             }
         })
@@ -319,6 +325,7 @@ impl DestinationsPanel {
             .detach();
         }
         let mut panel = Self {
+            active: false,
             studio,
             runtime,
             user_data_dir,
@@ -391,6 +398,18 @@ impl DestinationsPanel {
         };
         panel.rebuild_from_studio();
         panel
+    }
+
+    /// The Shell says whether the page shows. Shown, it reads the Studio
+    /// afresh (it skipped every change while hidden).
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.rebuild(cx);
+        }
     }
 
     /// Switches to Setup and schedules scrolling/focusing the Videorc Cloud

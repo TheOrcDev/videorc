@@ -274,14 +274,23 @@ impl AudioSection {
             loop {
                 cx.background_executor().timer(METER_TICK).await;
                 let cont = this.update(cx, |section, cx| {
-                    let snapshot = section.studio.watch().borrow().clone();
-                    let levels = section.studio.mic_levels().borrow().clone();
-                    section.meters_view = section.meters.step(&snapshot, &levels, Instant::now());
+                    // Every 33 ms while a meter moves, and a steady level
+                    // never settles: read through borrows (no snapshot
+                    // clone) and redraw only when the meter looks different.
+                    let snapshot = section.studio.watch();
+                    let levels = section.studio.mic_levels();
+                    let view =
+                        section
+                            .meters
+                            .step(&snapshot.borrow(), &levels.borrow(), Instant::now());
                     let done = section.meters.settled();
                     if done {
                         section.settling = false;
                     }
-                    cx.notify();
+                    if view != section.meters_view {
+                        section.meters_view = view;
+                        cx.notify();
+                    }
                     !done
                 });
                 if !cont.unwrap_or(false) {
