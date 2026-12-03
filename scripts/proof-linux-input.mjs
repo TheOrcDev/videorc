@@ -12,8 +12,11 @@
 // `--mitm` starts the app behind `scripts/backend-mitm.mjs` so a scenario
 // can force backend replies and events.
 //
-// A scenario file exports `scenarios`: `{ id, rows, setup?, act, cleanup?,
-// window? }`. `setup` and `cleanup` are `force` steps
+// A scenario file exports `scenarios`: `{ id, rows, setup?, act, restore?,
+// cleanup?, window? }` (`restore` sets a transient state up again after each
+// look change), and optionally `setup({ profileDir })` (seed the profile before
+// launch) and `launch: { initOverrides }` (backend overrides in place from the
+// first frame, for what the app reads once at start). `setup` and `cleanup` are `force` steps
 // (`lib/input-harness.mjs`); `act(harness, context)` drives the inputs and
 // answers `{ checks: [{ row, pass, detail }] }`. Per state the runner keeps
 // the tree, dark, light and Increase Contrast shots and `act`'s answer;
@@ -53,9 +56,11 @@ if (!values.scenarios || !values.out) {
 }
 const outDir = resolve(values.out)
 mkdirSync(outDir, { recursive: true })
-const { scenarios: allScenarios, setup: runSetup } = await import(
-  pathToFileURL(resolve(values.scenarios)).href
-)
+const {
+  scenarios: allScenarios,
+  setup: runSetup,
+  launch: launchOptions = {}
+} = await import(pathToFileURL(resolve(values.scenarios)).href)
 const only = values.only ? new Set(values.only.split(',')) : null
 const scenarios = allScenarios.filter((scenario) => !only || only.has(scenario.id))
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
@@ -133,8 +138,15 @@ try {
       args: ['--backend', join(repoRoot, 'scripts', 'backend-mitm.mjs'), '--workspace', repoRoot],
       cwd: repoRoot
     }
+    // Overrides the app's launch reads (a list read once at start).
+    if (launchOptions.initOverrides) {
+      env.VIDEORC_MITM_INIT_OVERRIDES = JSON.stringify(launchOptions.initOverrides)
+    }
     mitm = createMitmControl(controlPort)
+  } else if (launchOptions.initOverrides) {
+    throw new Error('The scenario file has launch overrides: run it with --mitm.')
   }
+  mkdirSync(env.VIDEORC_USER_DATA_DIR, { recursive: true })
   await runSetup?.({ profileDir: env.VIDEORC_USER_DATA_DIR, env })
   app = await launchDevApp({
     env,
@@ -154,17 +166,21 @@ try {
 
   for (const scenario of scenarios) {
     const harness = createInputHarness({ ui, command, mitm, window: scenario.window ?? null })
+    const context = { ui, command, mitm, sleep }
     const state = { id: scenario.id, rows: scenario.rows, shots: {}, result: null, error: null }
     try {
       if (scenario.setup) await harness.force(scenario.setup)
-      state.result = await scenario.act(harness, { ui, command, mitm, sleep })
+      state.result = await scenario.act(harness, context)
       const tree = await harness.readTree()
       writeFileSync(join(outDir, `${scenario.id}-tree.json`), JSON.stringify(tree, null, 2))
       writeFileSync(join(outDir, `${scenario.id}-tree.txt`), `${flatTree(tree).join('\n')}\n`)
       for (const look of PROOF_LOOKS) {
-        if (!scenario.keepLook) {
-          await ui.setAppearance(lookParams(look))
-          await sleep(300)
+        await ui.setAppearance(lookParams(look))
+        await sleep(300)
+        // A transient state (a hover tooltip, an open menu) set up again.
+        if (scenario.restore) {
+          await scenario.restore(harness, context)
+          await sleep(200)
         }
         const file = `${scenario.id}-${look}.png`
         state.shots[look] = (await shoot(join(outDir, file), {

@@ -11,7 +11,8 @@
 #
 # Env:
 #   VIDEORC_LAB_DIR          state dir (default: a new one under $TMPDIR)
-#   VIDEORC_LAB_SIZE         output size (default 1920x1080)
+#   VIDEORC_LAB_SIZE         output size (default 1920x1600, as the sweeps: the
+#                            Studio's lower panels sit below 1080)
 #   VIDEORC_LAB_RENDER_NODE  GPU render node (default /dev/dri/renderD128)
 #   VIDEORC_LAB_SWAY_PREFIX  a sway unpacked outside the system (its usr/bin
 #                            and usr/lib go first on PATH/LD_LIBRARY_PATH)
@@ -30,7 +31,7 @@ fi
 
 LAB_DIR="${VIDEORC_LAB_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/videorc-headless-lab.XXXXXX")}"
 RENDER_NODE="${VIDEORC_LAB_RENDER_NODE:-/dev/dri/renderD128}"
-SIZE="${VIDEORC_LAB_SIZE:-1920x1080}"
+SIZE="${VIDEORC_LAB_SIZE:-1920x1600}"
 if [ -n "${VIDEORC_LAB_SWAY_PREFIX:-}" ]; then
   export PATH="$VIDEORC_LAB_SWAY_PREFIX/usr/bin:$PATH"
   export LD_LIBRARY_PATH="$VIDEORC_LAB_SWAY_PREFIX/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
