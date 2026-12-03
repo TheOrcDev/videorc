@@ -1989,16 +1989,35 @@ impl SmokeCommandHandler for StudioSmoke {
                         "open" => self.studio.open_go_live().await,
                         "confirm" => self.studio.confirm_go_live().await,
                         "cancel" => self.studio.cancel_go_live().await,
+                        // Debug-only: the dialog open on a fake preflight and
+                        // output check (no platform call), for the per-line
+                        // proofs of its seeded states.
+                        #[cfg(debug_assertions)]
+                        "seed" => {
+                            let preflight =
+                                serde_json::from_value::<crate::livestream::golive::Preflight>(
+                                    params.get("preflight").cloned().unwrap_or(Value::Null),
+                                )
+                                .map_err(|error| {
+                                    format!("studio-go-live seed preflight did not read: {error}")
+                                })?;
+                            self.studio.seed_go_live_for_smoke(
+                                preflight,
+                                params.get("outputCheck").cloned().filter(|v| !v.is_null()),
+                            );
+                        }
                         "state" => {}
                         _ => {
                             return Err(
-                                "studio-go-live action must be open, confirm, cancel or state."
+                                "studio-go-live action must be open, confirm, cancel, seed or state."
                                     .into(),
                             );
                         }
                     }
                     let state = self.studio.go_live_now();
                     Ok(json!({ "open": state.open, "pending": state.pending,
+                        "reconnected": state.reconnected,
+                        "outputCheck": state.output_check,
                         "session": state_json(&self.studio.snapshot()),
                         "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
                 }

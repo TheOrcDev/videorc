@@ -223,6 +223,13 @@ pub fn confirm_copy(non_public: &[NonPublicYouTube]) -> ConfirmCopy {
     }
 }
 
+/// The Go Live dialog's privacy step (`privacyCopy`): its words while a
+/// YouTube destination goes live Unlisted or Private; `None` when every one
+/// is Public, and Go live goes live.
+pub fn confirm_step(non_public: &[NonPublicYouTube]) -> Option<ConfirmCopy> {
+    (!non_public.is_empty()).then(|| confirm_copy(non_public))
+}
+
 /// `ALLOW_NON_PUBLIC_HINT`.
 pub const ALLOW_NON_PUBLIC_HINT: &str =
     "Pass allowNonPublic: true to go live anyway, or change Privacy in Destinations → Setup.";

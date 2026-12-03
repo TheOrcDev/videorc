@@ -400,6 +400,140 @@ pub fn producer_steps(targets: &[Target]) -> Vec<&'static str> {
     .collect()
 }
 
+/// What a press of the Go Live primary (or ⌘↵) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryPress {
+    /// The button wouldn't take a click, or the privacy step is up (its
+    /// keys are its own: ⌘↵ never answers it).
+    Nothing,
+    /// "Go live on {ready}" after a partial setup: no privacy step.
+    ContinuePartial,
+    /// A YouTube destination goes live Unlisted or Private: ask once more
+    /// ("Go live unlisted?").
+    AskPrivacy,
+    GoLive,
+}
+
+/// `confirm` and `onKeyDown`: `can_press` is the primary's enabled state,
+/// `asks_privacy` that the privacy step has words (some YouTube destination
+/// isn't Public), `privacy_open` that it is up.
+pub fn primary_press(
+    can_press: bool,
+    partial: bool,
+    asks_privacy: bool,
+    privacy_open: bool,
+) -> PrimaryPress {
+    if privacy_open || !can_press {
+        PrimaryPress::Nothing
+    } else if partial {
+        PrimaryPress::ContinuePartial
+    } else if asks_privacy {
+        PrimaryPress::AskPrivacy
+    } else {
+        PrimaryPress::GoLive
+    }
+}
+
+/// `SIGN_IN_PLATFORMS`: the platforms whose destinations sign in, so a
+/// Reconnect can fix them.
+pub const SIGN_IN_PLATFORMS: [&str; 4] = ["youtube", "twitch", "kick", "x"];
+
+/// A destination's sign-in fix (`GoLiveDestinationRow`): "Connect
+/// {platform}…" / "Reconnect {platform}…" signs it in again in the browser;
+/// once the streamer was sent there, "Check again" asks the backend once
+/// more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInFix {
+    /// The button's words, "Reconnect YouTube…".
+    Connect(String),
+    CheckAgain,
+}
+
+/// The sign-in fix a destination that isn't ready offers: only a signed-in
+/// destination on a platform that signs in.
+pub fn sign_in_fix(destination: &DestinationPreflight, reconnected: bool) -> Option<SignInFix> {
+    let can_sign_in = destination.auth_mode == "oauth"
+        && SIGN_IN_PLATFORMS.contains(&destination.platform.as_str());
+    if !can_sign_in {
+        return None;
+    }
+    if reconnected {
+        return Some(SignInFix::CheckAgain);
+    }
+    let signed_in = destination
+        .account_label
+        .as_deref()
+        .is_some_and(|label| !label.is_empty());
+    Some(SignInFix::Connect(go_live_copy::connect_platform_again(
+        platform_label(&destination.platform),
+        signed_in,
+    )))
+}
+
+/// What the output check proved about the bridge output
+/// (`streamOutputTopologyPreflight.result.effectiveBridgeOutput`).
+pub fn effective_bridge_output(output_check: Option<&serde_json::Value>) -> Option<&str> {
+    output_check?.get("effectiveBridgeOutput")?.as_str()
+}
+
+/// The destinations a Go Live's streaming settings send: on, and among the
+/// enabled ids (`target.enabled && streaming.enabledTargetIds.includes(id)`).
+pub fn sending_targets(streaming: &serde_json::Value) -> Vec<Target> {
+    let enabled_ids: Vec<&str> = streaming
+        .get("enabledTargetIds")
+        .and_then(serde_json::Value::as_array)
+        .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    streaming
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| serde_json::from_value::<Target>(t.clone()).ok())
+                .filter(|t| t.enabled && enabled_ids.contains(&t.id.as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The advice under the destinations (`GoLiveSimulcastAdvisory`,
+/// `GoLiveProducerReminder`), for what this Go Live sends.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Advice {
+    /// The engine can't encode the vertical leg here (#691): the vertical
+    /// rows say so and hold the primary.
+    pub vertical_leg_unsupported: bool,
+    /// "Streaming both orientations": its sentence, with the upstream
+    /// estimate. `None` unless both orientations go out.
+    pub simulcast: Option<String>,
+    /// "Publish in Live Producer": one step per stream-key Facebook or
+    /// Instagram destination, in that order.
+    pub producer_steps: Vec<&'static str>,
+}
+
+/// [`Advice`] for the sent capture config (the saved one with the left-out
+/// destinations off) and the output check's answer, when it settled.
+pub fn advice(
+    sent_capture: &serde_json::Value,
+    output_check: Option<&serde_json::Value>,
+) -> Advice {
+    let simulcast = crate::studio::capture_config::simulcast_armed(sent_capture);
+    let vertical_unsupported =
+        vertical_leg_unsupported(simulcast, effective_bridge_output(output_check));
+    let streaming = &sent_capture["streaming"];
+    let sending = sending_targets(streaming);
+    let default_kbps = streaming["defaultBitrateKbps"]
+        .as_u64()
+        .and_then(|kbps| u32::try_from(kbps).ok())
+        .unwrap_or(6000);
+    Advice {
+        vertical_leg_unsupported: vertical_unsupported,
+        simulcast: (simulcast && !vertical_unsupported)
+            .then(|| go_live_copy::simulcast_advice(simulcast_mbps(&sending, default_kbps))),
+        producer_steps: producer_steps(&sending),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +681,176 @@ mod tests {
         assert!(confirm_gate(Some(&preflight), Some(&draft), &targets, true, None, false).blocked);
         let vertical = confirm_gate(Some(&preflight), Some(&draft), &targets, false, None, true);
         assert!(vertical.blocked);
+    }
+
+    /// P821: a signed-in destination that isn't ready offers Connect or
+    /// Reconnect, then Check again once the streamer was sent to sign in.
+    #[test]
+    fn a_signed_in_destination_offers_reconnect_then_check_again() {
+        let youtube = DestinationPreflight {
+            target_id: "yt".into(),
+            platform: "youtube".into(),
+            auth_mode: "oauth".into(),
+            account_label: Some("Orc channel".into()),
+            ..DestinationPreflight::default()
+        };
+        assert_eq!(
+            sign_in_fix(&youtube, false),
+            Some(SignInFix::Connect("Reconnect YouTube…".into()))
+        );
+        assert_eq!(sign_in_fix(&youtube, true), Some(SignInFix::CheckAgain));
+        let never = DestinationPreflight {
+            account_label: Some(String::new()),
+            platform: "x".into(),
+            ..youtube.clone()
+        };
+        assert_eq!(
+            sign_in_fix(&never, false),
+            Some(SignInFix::Connect("Connect X…".into()))
+        );
+        let key = DestinationPreflight {
+            auth_mode: "manual-rtmp".into(),
+            ..youtube.clone()
+        };
+        assert_eq!(sign_in_fix(&key, false), None);
+        let facebook = DestinationPreflight {
+            platform: "facebook".into(),
+            ..youtube
+        };
+        assert_eq!(sign_in_fix(&facebook, true), None);
+    }
+
+    /// P840: Go live asks once more while a YouTube destination isn't Public;
+    /// a partial setup's "Go live on …" and a blocked primary never do.
+    #[test]
+    fn the_primary_asks_about_privacy_before_going_live() {
+        assert_eq!(
+            primary_press(true, false, true, false),
+            PrimaryPress::AskPrivacy
+        );
+        assert_eq!(
+            primary_press(true, false, false, false),
+            PrimaryPress::GoLive
+        );
+        assert_eq!(
+            primary_press(false, false, true, false),
+            PrimaryPress::Nothing
+        );
+        assert_eq!(
+            primary_press(true, true, true, false),
+            PrimaryPress::ContinuePartial
+        );
+        // ⌘↵ while the step is up is its own.
+        assert_eq!(
+            primary_press(true, false, true, true),
+            PrimaryPress::Nothing
+        );
+
+        // The gate names the YouTube destinations the step asks about.
+        let preflight = Preflight {
+            valid: true,
+            destinations: vec![destination("yt", true, "")],
+            issues: Vec::new(),
+        };
+        let unlisted = MetadataDraft {
+            title: "Show".into(),
+            default_privacy: super::super::details::Privacy::Unlisted,
+            ..MetadataDraft::default()
+        };
+        let targets = [sent("yt", "youtube", None)];
+        let gate = confirm_gate(
+            Some(&preflight),
+            Some(&unlisted),
+            &targets,
+            false,
+            None,
+            false,
+        );
+        let step = super::super::go_live_privacy::confirm_step(&gate.non_public_youtube)
+            .expect("an unlisted YouTube asks");
+        assert_eq!(step.title, "Go live unlisted?");
+        assert_eq!(step.confirm_label, "Go live unlisted");
+        assert_eq!(step.cancel_label, "Change privacy");
+        let public = MetadataDraft {
+            default_privacy: super::super::details::Privacy::Public,
+            ..unlisted
+        };
+        let gate = confirm_gate(
+            Some(&preflight),
+            Some(&public),
+            &targets,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            super::super::go_live_privacy::confirm_step(&gate.non_public_youtube),
+            None
+        );
+    }
+
+    fn capture(targets: serde_json::Value, enabled_ids: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "streamEnabled": true,
+            "layout": { "layoutPreset": "screen-camera-right" },
+            "streaming": {
+                "enabled": true,
+                "defaultBitrateKbps": 6000,
+                "enabledTargetIds": enabled_ids,
+                "targets": targets,
+            }
+        })
+    }
+
+    /// P831 and P832: both orientations say the upstream they take, unless
+    /// this computer can't encode the vertical leg; a stream-key Facebook or
+    /// Instagram destination that goes out says to publish in Live Producer.
+    #[test]
+    fn the_advice_names_both_orientations_and_the_live_producer_step() {
+        use serde_json::json;
+        let targets = json!([
+            { "id": "yt", "platform": "youtube", "label": "YouTube", "enabled": true, "authMode": "oauth" },
+            { "id": "tt", "platform": "tiktok", "label": "TikTok", "enabled": true,
+              "authMode": "manual-rtmp", "outputOrientation": "vertical", "outputBitrateKbps": 4500 },
+            { "id": "fb", "platform": "facebook", "label": "Facebook", "enabled": true, "authMode": "manual-rtmp" },
+            { "id": "ig", "platform": "instagram", "label": "Instagram", "enabled": true, "authMode": "manual-rtmp" },
+        ]);
+        // Instagram is on but not among the enabled ids: never counted.
+        let sent = capture(targets.clone(), &["yt", "tt", "fb"]);
+        let advice = advice(&sent, Some(&json!({ "effectiveBridgeOutput": "nv12" })));
+        assert!(!advice.vertical_leg_unsupported);
+        assert_eq!(
+            advice.simulcast.as_deref(),
+            Some(
+                "The horizontal scene streams to your landscape destinations while the saved vertical scene streams to the vertical ones, about 17 Mbps upstream across all legs."
+            )
+        );
+        assert_eq!(
+            advice.producer_steps,
+            [go_live_copy::FACEBOOK_PRODUCER_STEP]
+        );
+
+        // The raw-frame path can't encode the vertical leg: no advisory, the
+        // rows say why instead.
+        let raw = super::advice(
+            &sent,
+            Some(&json!({ "effectiveBridgeOutput": "raw-yuv420p" })),
+        );
+        assert!(raw.vertical_leg_unsupported);
+        assert_eq!(raw.simulcast, None);
+
+        // Horizontal only: no advisory, but the Live Producer steps stay.
+        let flat = capture(targets, &["yt", "fb", "ig"]);
+        let flat = super::advice(&flat, None);
+        assert_eq!(flat.simulcast, None);
+        assert!(!flat.vertical_leg_unsupported);
+        assert_eq!(
+            flat.producer_steps,
+            [
+                go_live_copy::FACEBOOK_PRODUCER_STEP,
+                go_live_copy::INSTAGRAM_PRODUCER_STEP
+            ]
+        );
     }
 
     #[test]
