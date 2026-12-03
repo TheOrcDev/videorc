@@ -133,6 +133,18 @@ fn main() -> Result<()> {
     if let Some(code) = app::update_feed::run_helper_if_asked() {
         std::process::exit(code);
     }
+    // A smoke that launched this app through LaunchServices learns its exact
+    // PID from this file (Electron publishes it at main's load); a malformed
+    // request fails the launch closed.
+    if let Err(error) = videorc_app_core::smoke::ownership::publish(
+        |name| std::env::var(name).ok(),
+        std::process::id(),
+        // Read only when a smoke asked: an empty path fails its publish.
+        &std::env::current_exe().unwrap_or_default(),
+    ) {
+        eprintln!("[videorc-app] {error}");
+        std::process::exit(1);
+    }
     // Dates read the way this computer writes them (Electron's `Intl` with
     // the system locale), before any page formats one.
     if let Some(style) = platform::system_date_style() {
