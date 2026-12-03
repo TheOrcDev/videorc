@@ -222,7 +222,15 @@ fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement
     if !row.hint.is_empty() || !row.lines.is_empty() {
         // `checklist-row-description`: each sentence is its own node, so a
         // screen reader (and the ui-driver) reads it.
-        let mut body = div().flex().flex_col().gap(px(2.)).px(px(12.)).pb(px(8.));
+        // Under the label, past the glyph column (Electron's `pl-6`): the
+        // row's 12 px inset, the 20 px glyph tile and its 10 px gap.
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pl(px(12. + 20. + 10.))
+            .pr(px(12.))
+            .pb(px(8.));
         for (index, line) in std::iter::once(&row.hint)
             .filter(|hint| !hint.is_empty())
             .chain(row.lines.iter())
