@@ -116,6 +116,8 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 **P944 is re-ticked on macOS (slice M, #2838).** The Stream Manager toasts Sidekick's question (Sidekick pane out of view, one a minute), promise reminder and dead-air nudge as plain keyed toasts on each `cohost.state`, only with a live session. Proven on the merged code's build: a fake state pushed through the pane's real `receive_state` shows all three toasts in the Stream Manager's accessibility tree, dark, light and Increase Contrast (`evidence/not-built-slices/M/proof/parity/`).
 
+**P1286 is re-ticked on macOS (slice N, #2839).** Every live tile and the "In this scene" row carry the live background's Adjust style: Look (a select of its three looks), Motion (Calm / Normal), Visibility and Dim, and the compositor's still-frame line. Proven per line in a fake profile: the popover's combo-box "Look", radio group "Motion", sliders "Visibility" and "Dim" are in the tree, and with Silk live a Look change to Midnight re-applies at once ("In this scene: Silk · Midnight", the scene row's Look reads Midnight), dark, light and Increase Contrast (`evidence/not-built-slices/N/proof/parity/`).
+
 **P427 is re-ticked on macOS (slice G, #2833).** While the talk-show room is open, the Sources Audio column leads with the "Room microphone" Alert. Its words are GPUI-true, because the backend's room sends the Sources microphone natively: "Sent natively. Gain, mute, noise reduction and sync offset apply as set here. No echo cancellation: use headphones." Electron's words describe its browser lane. Proven per line with a fake CloudStatus (`gallery-seed-show-stage`): status "Room microphone" with the room open, none with it closed, dark, light and Increase Contrast (`evidence/not-built-slices/G/proof/parity/`).
 
 ## Counts
@@ -1933,7 +1935,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1283 | Section "Backgrounds" + "Import image…" | Imports a background image | `renderer/components/tabs/assets-tab.tsx:212` | [x] | [ ] | [x] |
 | P1284 | Current-scene background row: style control + "Use no background" | Tunes or removes the current background | `renderer/components/tabs/assets-tab.tsx:222` | [x] | [ ] | [x] |
 | P1285 | Live backgrounds tiles (click applies or removes) | Animated backgrounds | `renderer/components/live-backgrounds-group.tsx:122` | [x] | [ ] | [x] |
-| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [ ] | [ ] | [ ] |
+| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [ ] | [ ] |
 | P1287 | Image tiles (click applies, removes or imports; double-click renames) | Toggles a background on the scene | `renderer/components/tabs/assets-tab.tsx:400` | [x] | [ ] | [x] |
 | P1288 | Status badges (Empty / Ready / In use / File missing / Unsupported) | Tile status | `renderer/components/tabs/assets-tab.tsx:77` | [x] | [ ] | [x] |
 | P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [ ] | [x] |
