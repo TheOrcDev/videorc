@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use videorc_protocol::{
-    CompositorFramePipelineStatus, HealthLevel, RecordingPipelineStage,
+    CompositorFramePipelineStatus, HealthEvent, HealthLevel, RecordingPipelineStage,
     RecordingPipelineStageState, RecordingPipelineStatus, SessionLogEntry, VirtualCameraState,
     VirtualCameraStatus,
 };
@@ -33,6 +33,7 @@ use super::linux_desktop::{
 };
 use super::virtual_camera::{VIDEORC_CAMERA, camera_copy, camera_hidden};
 use crate::crash_log::CrashRecord;
+use crate::livestream::watchdog_history;
 use crate::log::LogLine;
 use crate::notices::{NoticeCommand, ToastRequest};
 
@@ -75,6 +76,8 @@ pub mod copy {
     pub const LOG_OF_THIS_RECORDING: &str = "Log of this recording";
     pub const LOG_OF_THE_LAST_RECORDING: &str = "Log of the last recording";
     pub const APP_LOG: &str = "App log";
+    /// P082: the session's watchdog alerts (`diagnostics-tab.tsx:384`).
+    pub const ALERTS: &str = "Alerts";
     /// `Showing the last {APP_LOG_LIMIT} lines. The support bundle keeps more.`
     pub fn app_log_cut(limit: usize) -> String {
         format!("Showing the last {limit} lines. The support bundle keeps more.")
@@ -1536,6 +1539,9 @@ pub struct MetricGroupView {
     pub note: String,
     /// S3.6a: the group's one button (Videorc Camera's Remove).
     pub action: Option<GroupAction>,
+    /// P082: the Alerts group's rows (the alert's title, then when it
+    /// opened and cleared), oldest first.
+    pub history: Vec<(String, String)>,
 }
 
 impl MetricGroupView {
@@ -1555,6 +1561,7 @@ impl MetricGroupView {
             is_log: false,
             note: String::new(),
             action: None,
+            history: Vec::new(),
         }
     }
 }
@@ -1735,6 +1742,42 @@ pub struct RecordingLog {
     pub loading: bool,
     pub failed: bool,
     pub entries: Vec<SessionLogEntry>,
+    /// The session's persisted health events (`sessions.healthEvents.list`),
+    /// for the Alerts group's `watchdog-*` history (P082).
+    pub health_events: Vec<HealthEvent>,
+}
+
+/// P082 (`diagnostics-tab.tsx:383`, plan 223 D13): every watchdog alert of
+/// the log's session, when it opened and when it cleared. None when the
+/// session raised none (or there is no session), as Electron leaves the
+/// group out.
+fn alerts_group(log: &RecordingLog) -> Option<MetricGroupView> {
+    log.session_id.as_ref()?;
+    let events: Vec<_> = log
+        .health_events
+        .iter()
+        .map(|event| watchdog_history::HistoryEvent {
+            code: &event.code,
+            message: &event.message,
+            created_at: &event.created_at,
+        })
+        .collect();
+    let rows = watchdog_history::watchdog_history(&events);
+    if rows.is_empty() {
+        return None;
+    }
+    let mut group = MetricGroupView::new("alerts", copy::ALERTS);
+    group.meta = log.title.clone().unwrap_or_default();
+    group.history = rows
+        .iter()
+        .map(|row| {
+            (
+                row.title.clone(),
+                watchdog_history::watchdog_history_span(row),
+            )
+        })
+        .collect();
+    Some(group)
 }
 
 /// Everything the page reads besides the diagnostics.
@@ -1980,6 +2023,7 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     }
     groups.push(pipeline);
 
+    groups.extend(alerts_group(inputs.recording_log));
     groups.push(recording_log_group(inputs.recording_log));
     groups.push(app_log_group(inputs.app_log, inputs.crash));
 

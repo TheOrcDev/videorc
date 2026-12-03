@@ -695,6 +695,79 @@ fn a_missing_recorder_says_so_and_opens_its_group() {
 }
 
 #[test]
+fn the_alerts_group_lists_the_sessions_watchdog_history_only_when_there_is_one() {
+    let event = |code: &str, message: &str, at: &str| videorc_protocol::HealthEvent {
+        id: format!("{code}-{at}"),
+        session_id: Some("s".to_string()),
+        level: videorc_protocol::HealthLevel::Warn,
+        code: code.to_string(),
+        message: message.to_string(),
+        permission_pane: None,
+        created_at: at.to_string(),
+    };
+    let log = RecordingLog {
+        session_id: Some("s".to_string()),
+        title: Some("Friday show".to_string()),
+        health_events: vec![
+            event(
+                "camera-missing",
+                "Camera unplugged.",
+                "2026-12-03T12:00:00Z",
+            ),
+            event(
+                "watchdog-mic-silent",
+                "Your microphone went quiet. Check it.",
+                "2026-12-03T12:04:10Z",
+            ),
+            event(
+                "watchdog-mic-silent-cleared",
+                "Sound is back.",
+                "2026-12-03T12:05:02Z",
+            ),
+            event(
+                "watchdog-picture-black",
+                "The picture is black.",
+                "2026-12-03T12:06:00Z",
+            ),
+        ],
+        ..RecordingLog::default()
+    };
+    let group = alerts_group(&log).expect("two alerts make the group");
+    assert_eq!((group.id, group.title.as_str()), ("alerts", "Alerts"));
+    assert_eq!(group.meta, "Friday show");
+    assert!(!group.attention, "a record of the past never opens itself");
+    let titles: Vec<&str> = group.history.iter().map(|row| row.0.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Your microphone went quiet", "The picture is black"]
+    );
+    assert!(
+        group.history[0].1.ends_with("(0:52)"),
+        "{:?}",
+        group.history[0]
+    );
+    assert!(group.history[1].1.ends_with(", still open"));
+
+    // No watchdog event, or no session: no group (Electron leaves it out).
+    let quiet = RecordingLog {
+        health_events: vec![event(
+            "camera-missing",
+            "Camera unplugged.",
+            "2026-12-03T12:00:00Z",
+        )],
+        ..log.clone()
+    };
+    assert!(alerts_group(&quiet).is_none());
+    assert!(
+        alerts_group(&RecordingLog {
+            session_id: None,
+            ..log
+        })
+        .is_none()
+    );
+}
+
+#[test]
 fn logs_say_whose_they_are_and_when_they_were_cut() {
     let entry = |index: usize| videorc_protocol::SessionLogEntry {
         id: index.to_string(),
@@ -714,6 +787,7 @@ fn logs_say_whose_they_are_and_when_they_were_cut() {
         loading: false,
         failed: false,
         entries: (0..150).map(entry).collect(),
+        health_events: Vec::new(),
     };
     let group = recording_log_group(&log);
     assert_eq!(group.title, copy::LOG_OF_THIS_RECORDING);

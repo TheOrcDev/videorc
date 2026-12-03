@@ -276,6 +276,17 @@ impl HealthScreen {
                     .child(detail.clone()),
             );
         }
+        // P082: the Alerts group's rows (`data-testid="watchdog-history-row"`):
+        // the alert, then when it opened and cleared.
+        for (index, (title, span)) in group.history.iter().enumerate() {
+            metrics = metrics.item(
+                ListRow::new(
+                    SharedString::from(format!("watchdog-history-{index}")),
+                    title.clone(),
+                )
+                .meta(span.clone()),
+            );
+        }
         section = section.child(metrics);
         for warning in &group.warnings {
             section = section.child(warning.clone());

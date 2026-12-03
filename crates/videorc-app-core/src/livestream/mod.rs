@@ -71,6 +71,7 @@ pub mod talk_show_outputs;
 pub mod targets;
 pub mod time_zones;
 pub mod watchdog;
+pub mod watchdog_history;
 pub mod watchdog_notify;
 pub mod watchdog_section;
 pub mod x_categories;
