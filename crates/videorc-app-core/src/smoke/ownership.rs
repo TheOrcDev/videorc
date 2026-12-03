@@ -88,9 +88,13 @@ pub fn publish(
 
 /// `launchServicesAppBundlePath`: the path up to the `.app` whose
 /// `Contents/` holds the executable (matched without case, as Electron's).
+/// ASCII-only lowering keeps every byte where it was, so the index found in
+/// the lowered copy slices the original; `to_lowercase` changes the length of
+/// some non-ASCII letters ('İ' is 2 bytes, its lowercase 3) and would cut in
+/// the wrong place or panic on a char boundary.
 fn bundle_path(executable: &Path) -> Option<PathBuf> {
     let text = executable.to_str()?;
-    let index = text.to_lowercase().find(".app/contents/")?;
+    let index = text.to_ascii_lowercase().find(".app/contents/")?;
     Some(PathBuf::from(&text[..index + ".app".len()]))
 }
 
@@ -207,5 +211,17 @@ mod tests {
             Some(Path::new("/A/Videorc.APP"))
         );
         assert_eq!(bundle_path(Path::new("/A/Videorc/MacOS/Videorc")), None);
+    }
+
+    #[test]
+    fn a_non_ascii_folder_keeps_the_bundle_whole() {
+        // 'İ' lowers to 3 bytes from 2: a full lowercase would shift the index.
+        assert_eq!(
+            bundle_path(Path::new(
+                "/Users/İlkay/Ünïcode/Videorc.app/Contents/MacOS/Videorc"
+            ))
+            .as_deref(),
+            Some(Path::new("/Users/İlkay/Ünïcode/Videorc.app"))
+        );
     }
 }
