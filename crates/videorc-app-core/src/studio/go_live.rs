@@ -311,10 +311,21 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         let mut blocked = SessionOutput::saved(&saved);
-        blocked.reason = Some(go_live_copy::output_check_failed(
-            go_live_copy::OUTPUT_CHECK_UNSETTLED,
-        ));
+        blocked.reason = Some(go_live_copy::OUTPUT_DIDNT_SETTLE.to_string());
         (blocked, None)
+    }
+
+    /// Forget what the settle remembers. An explicit re-check
+    /// (`refreshStreamOutputTopology`, Destinations' "Check again") asks for
+    /// the separate encode from scratch, so `rejections` go too; a reconnect
+    /// (a different backend build may answer differently) forgets the
+    /// session-only checks alone.
+    pub(super) fn forget_session_output_checks(&self, rejections: bool) {
+        let mut memory = self.output_memory();
+        memory.results.clear();
+        if rejections {
+            memory.rejected.clear();
+        }
     }
 
     /// The split keys and session-only checks this Studio remembers.
@@ -354,6 +365,24 @@ impl<B: StudioBackend> Studio<B> {
             .map_err(|error| error.message)?;
         self.output_memory().results.insert(key, result.clone());
         Ok(result)
+    }
+
+    /// The settled recording profile as `session.start` takes it. A preset
+    /// the protocol can't name can't come from the plan (its presets are
+    /// the protocol's); should one, the start records at the saved Output and
+    /// the log says so, never silently.
+    pub(super) fn session_output_video(
+        &self,
+        output: &SessionOutput,
+    ) -> Option<videorc_protocol::VideoSettings> {
+        let video = session_output::settings(&output.video);
+        if video.is_none() {
+            self.config.logger.warn(format!(
+                "[go-live] the settled recording profile {:?} didn't read; the start records at the saved Output.",
+                output.video
+            ));
+        }
+        video
     }
 
     /// The session's notice when its output differs from the saved settings
@@ -653,6 +682,11 @@ impl<B: StudioBackend> Studio<B> {
         // profile this session sends (plan 090).
         let (output, output_check) = self.settle_go_live_session_output(&sent).await;
         if let Some(reason) = output.reason.clone() {
+            // The open dialog never says "Streaming at …" beside a refusal.
+            self.edit_go_live(|state| {
+                state.output_check = output_check;
+                state.session_output = None;
+            });
             return Err(reason);
         }
         self.edit_go_live(|state| {
@@ -730,7 +764,7 @@ impl<B: StudioBackend> Studio<B> {
                     owner: Some(streaming.clone()),
                     output_video: output
                         .as_ref()
-                        .and_then(|output| session_output::settings(&output.video)),
+                        .and_then(|output| self.session_output_video(output)),
                 },
             )
             .await;
@@ -839,8 +873,7 @@ impl<B: StudioBackend> Studio<B> {
         // the saved profile would advertise a size the stream never reaches.
         let mut session = capture.clone();
         if let Some(output) = output {
-            session["video"] = serde_json::to_value(session_output::settings(&output.video))
-                .unwrap_or(Value::Null);
+            session["video"] = session_output::video_json(&output.video);
             session["streaming"] = output.streaming.clone();
         }
         let recording = plan::recording_video(&session);

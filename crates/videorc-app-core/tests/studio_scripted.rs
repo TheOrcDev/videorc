@@ -6868,3 +6868,145 @@ async fn a_rejected_split_goes_live_on_one_shared_encode_at_the_streams_profile(
     // The saved Output is untouched.
     assert_eq!(studio.snapshot().settings.capture.video.height, 1440);
 }
+
+/// P833 (plan 090 D2): a CPU compositor with no measured room for the
+/// untouched default steps the stream down. The second check asks at the
+/// stepped profile, the platforms are prepared and `session.start` records
+/// and streams at it, the notice says so, and a Retry after a refused start
+/// sends that same stepped profile (never the saved Output).
+#[tokio::test]
+async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it() {
+    use videorc_app_core::livestream::golive::Preflight;
+
+    let mut config = capture_config_with_twitch();
+    config["streamEnabled"] = json!(true);
+    config["sources"] = capture_config_with_camera()["sources"].clone();
+    // The shipped default, never picked: a headroom step-down may move it.
+    config["streaming"]["defaultOutputPreset"] = json!("tutorial-1080p30");
+    config["video"] = json!({
+        "preset": "tutorial-1080p30", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000
+    });
+    let (backend, studio) = scenes_studio(config).await;
+    let video = |preset: &str, w: u32, h: u32, kbps: u32| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    // The check measured a CPU compositor that held 1080p30 as a Record,
+    // with no rung of the room going live needs.
+    let performance = serde_json::from_value(json!({
+        "running": false, "stale": false,
+        "result": {
+            "capabilityKey": "performance-check-v2:test", "checkedAt": "2026-12-03T00:00:00Z",
+            "appVersion": "0.0.0", "durationMs": 1, "belowFloor": false,
+            "recommended": video("tutorial-1080p30", 1920, 1080, 6000),
+            "rungs": [{ "video": video("tutorial-1080p30", 1920, 1080, 6000),
+                        "verdict": "passed", "compositorBackend": "cpu", "reasons": [] }],
+        },
+    }))
+    .unwrap();
+    studio.seed_go_live_for_smoke(Preflight::default(), None, None, None, Some(performance));
+    studio.cancel_go_live().await;
+
+    let preflight = json!({
+        "valid": true,
+        "destinations": [{
+            "targetId": "twitch", "platform": "twitch", "label": "Twitch",
+            "authMode": "manual-rtmp", "ready": true, "message": "",
+            "chatRead": "unavailable", "chatWrite": "unavailable", "chatMessage": "",
+        }],
+        "issues": [],
+    });
+    let shared = |profile: Value| {
+        json!({
+            "streamProfile": profile, "recordingProfile": profile, "outputRoles": ["shared"],
+            "effectiveBridgeOutput": "nv12", "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "not-required",
+        })
+    };
+    backend.with(|script| {
+        let probes = script
+            .livestream
+            .entry("stream.output.topology.probe".to_string())
+            .or_default();
+        probes.push_back(Ok(shared(video("tutorial-1080p30", 1920, 1080, 6000))));
+        probes.push_back(Ok(shared(video("tutorial-720p30", 1280, 720, 4000))));
+        let validate = script
+            .livestream
+            .entry("streamTargets.confirmation.validate".to_string())
+            .or_default();
+        validate.push_back(Ok(preflight.clone()));
+        validate.push_back(Ok(preflight.clone()));
+        // The first start is refused; the Retry goes.
+        script.start_answers.push_back(Err(RpcError::new(
+            "session.start",
+            "session-start-failed",
+            "The encoder didn't start.",
+        )));
+    });
+
+    studio.open_go_live().await;
+    let state = studio.go_live_now();
+    assert!(state.open, "{state:?}");
+    let stepped = state
+        .session_output
+        .as_ref()
+        .and_then(|output| output.stepped_down.clone())
+        .expect("a step-down");
+    assert_eq!((stepped.video.width, stepped.video.height), (1280, 720));
+    let probes: Vec<Value> = backend
+        .script
+        .lock()
+        .unwrap()
+        .livestream_calls
+        .iter()
+        .filter(|(method, _)| method == "stream.output.topology.probe")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(probes.len(), 2, "the saved request, then the stepped one");
+    assert_eq!(probes[1]["streamProfile"]["height"], json!(720));
+
+    let mut notices = studio.notices();
+    studio.confirm_go_live().await;
+    let titles = shown_titles(&mut notices);
+    assert!(
+        titles.iter().any(|t| t == "Streaming at 720p · 30 fps"),
+        "{titles:?}"
+    );
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 1);
+    let at_720 = |params: &videorc_protocol::StartSessionParams| {
+        let video = &params.output.video;
+        let streaming = serde_json::to_value(&params.streaming).unwrap();
+        (
+            (video.width, video.height, video.bitrate_kbps),
+            streaming["targets"][0]["outputPreset"].clone(),
+            streaming["targets"][0]["outputBitrateKbps"].clone(),
+        )
+    };
+    assert_eq!(
+        at_720(&started[0]),
+        ((1280, 720, 4000), json!("tutorial-720p30"), json!(4000)),
+        "the recording shares the stepped encode, the prepared target carries it"
+    );
+    let failure = studio.snapshot().session.start_failure.expect("refused");
+    assert_eq!(failure.kind, SessionStartFailureKind::Live);
+
+    // Retry re-runs the exact start: the stepped profile again.
+    assert_eq!(studio.retry_start().await, StartOutcome::Started);
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 2);
+    assert_eq!(
+        at_720(&started[1]),
+        ((1280, 720, 4000), json!("tutorial-720p30"), json!(4000))
+    );
+    assert_eq!(
+        studio.snapshot().settings.capture.video.height,
+        1080,
+        "saved Output untouched"
+    );
+    // Two checks in all: the confirm's settle reused both answers.
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "stream.output.topology.probe")
+            .count(),
+        2
+    );
+}

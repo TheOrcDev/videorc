@@ -534,7 +534,7 @@ impl<B: StudioBackend> Studio<B> {
                 super::StartVia {
                     rpc: super::StartRpc::SessionStart,
                     owner: Some(streaming.clone()),
-                    output_video: crate::livestream::session_output::settings(&output.video),
+                    output_video: self.session_output_video(&output),
                 },
             )
             .await;

@@ -51,7 +51,8 @@ pub fn video(settings: &VideoSettings) -> Video {
     }
 }
 
-fn video_json(video: &Video) -> Value {
+/// The plan's video as the capture config spells it.
+pub fn video_json(video: &Video) -> Value {
     json!({
         "preset": video.preset,
         "width": video.width,

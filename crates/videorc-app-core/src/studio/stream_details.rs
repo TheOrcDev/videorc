@@ -855,6 +855,11 @@ impl<B: StudioBackend> Studio<B> {
     /// `None` when it couldn't settle: offline, superseded by another
     /// request, or reset. Go Live reads `None` as a check that didn't pass.
     pub async fn check_stream_output(&self, params: Value, force: bool) -> Option<Topology> {
+        // An explicit re-check asks for the separate encode from scratch: a
+        // rejection isn't remembered past it (P833).
+        if force {
+            self.forget_session_output_checks(true);
+        }
         let key = crate::livestream::ready::probe_key(&params);
         let current = self.details_now().topology;
         let in_flight = matches!(&current, Topology::Pending { key: pending } if *pending == key);

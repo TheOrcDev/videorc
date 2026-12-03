@@ -823,6 +823,11 @@ struct Inner {
     /// sheet's destination is not saved to the capture config), so the End
     /// livestream question names them.
     live_streaming: Option<StreamingSettings>,
+    /// The recording profile the last start sent (Go Live's settled output,
+    /// P833), so a Retry re-runs the exact start (`runStartSession`'s
+    /// `preparedOutput`) and never records at the saved Output beside a
+    /// stepped-down or shared stream.
+    live_output_video: Option<VideoSettings>,
     exclusion: Exclusion,
     /// The toasts' memory between events.
     notices: SessionNotices,
@@ -1216,6 +1221,7 @@ impl<B: StudioBackend> Studio<B> {
             finalization: None,
             last_error: None,
             live_streaming: None,
+            live_output_video: None,
             exclusion: Exclusion::default(),
             notices: SessionNotices::new(),
             latency: latency::LatencyTracker::new(),
@@ -1591,6 +1597,8 @@ impl<B: StudioBackend> Studio<B> {
                     .last_replay_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                // P833: a reconnect may be a different backend build.
+                self.forget_session_output_checks(false);
                 self.publish();
                 self.bootstrap(generation).await;
                 // The takeover on air on this backend: a relaunch reads none
@@ -2398,21 +2406,29 @@ impl<B: StudioBackend> Studio<B> {
         // destinations it went to, and the cloud's Resume as a resume again
         // (the same `rpc`). Go Live's preflight (which reopens the dialog)
         // arrives with S1.6c.
-        let (streaming, rpc) = match failure.kind {
-            SessionStartFailureKind::Record => (None, StartRpc::SessionStart),
-            SessionStartFailureKind::Live => {
-                (self.lock().live_streaming.clone(), StartRpc::SessionStart)
+        // A Go Live's settled recording profile (P833) goes again with it.
+        let (streaming, rpc, output_video) = {
+            let inner = self.lock();
+            match failure.kind {
+                SessionStartFailureKind::Record => (None, StartRpc::SessionStart, None),
+                SessionStartFailureKind::Live => (
+                    inner.live_streaming.clone(),
+                    StartRpc::SessionStart,
+                    inner.live_output_video.clone(),
+                ),
+                SessionStartFailureKind::Resume => (
+                    inner.live_streaming.clone(),
+                    StartRpc::CloudShowResume,
+                    inner.live_output_video.clone(),
+                ),
             }
-            SessionStartFailureKind::Resume => (
-                self.lock().live_streaming.clone(),
-                StartRpc::CloudShowResume,
-            ),
         };
         self.start_via(
             failure.intent,
             streaming,
             StartVia {
                 rpc,
+                output_video,
                 ..StartVia::default()
             },
         )
@@ -2623,6 +2639,7 @@ impl<B: StudioBackend> Studio<B> {
                 None
             };
             inner.live_streaming = streaming.clone();
+            inner.live_output_video = output_video.clone();
             let requested_at_ms =
                 inner
                     .latency

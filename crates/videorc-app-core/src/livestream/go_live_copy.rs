@@ -138,6 +138,8 @@ pub fn go_live_heavy_advice(holds: &str) -> String {
     )
 }
 
+/// `settleGoLiveSessionOutput`: the settle ran out of attempts.
+pub const OUTPUT_DIDNT_SETTLE: &str = "Livestream output check didn't settle. Try Go Live again.";
 /// P833 (plan 090 D2, plan 088 S6): the step-down and the shared encode a
 /// Go Live session takes, in the dialog (`GoLiveOutputAdvice`) and in its
 /// notice (`goLiveSessionOutputNotice`).
