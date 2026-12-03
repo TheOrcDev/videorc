@@ -131,43 +131,139 @@ pub fn live_background_label(id: &str, look: &str) -> String {
     format!("{} · {}", live_background_name(id), look_name(id, look))
 }
 
+/// `LIVE_BACKGROUND_CATALOG[id].looks`: each look's id and name, in the
+/// catalogue's order (the first is the default). Empty for an unknown id.
+pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "silk" => &[
+            ("satin", "Satin"),
+            ("champagne", "Champagne"),
+            ("midnight", "Midnight"),
+        ],
+        "side-rays" => &[
+            ("sunbeam", "Sunbeam"),
+            ("moonlight", "Moonlight"),
+            ("spotlight", "Spotlight"),
+        ],
+        "plasma-wave" => &[
+            ("plasma", "Plasma"),
+            ("ember", "Ember"),
+            ("glacier", "Glacier"),
+        ],
+        "liquid-chrome" => &[
+            ("polished", "Polished"),
+            ("gold", "Gold"),
+            ("mercury", "Mercury"),
+        ],
+        "line-waves" => &[("silk", "Silk"), ("gold", "Gold"), ("aurora", "Aurora")],
+        "beams" => &[
+            ("studio", "Studio"),
+            ("chrome", "Chrome"),
+            ("ember", "Ember"),
+        ],
+        "color-bends" => &[
+            ("default", "Default"),
+            ("ember", "Ember"),
+            ("ocean", "Ocean"),
+        ],
+        "dither" => &[
+            ("classic", "Classic"),
+            ("amber", "Amber"),
+            ("blueprint", "Blueprint"),
+        ],
+        "ferrofluid" => &[("studio", "Studio"), ("ember", "Ember"), ("frost", "Frost")],
+        "ghost-fibers" => &[
+            ("violet", "Violet"),
+            ("fiber", "Fiber Optic"),
+            ("ember", "Ember"),
+        ],
+        _ => &[],
+    }
+}
+
+/// `liveBackgroundLook(id, look)`: the look shown, the first one when the
+/// saved look isn't in the catalogue.
+pub fn live_background_shown_look(id: &str, look: &str) -> Option<&'static str> {
+    let looks = live_background_looks(id);
+    looks
+        .iter()
+        .find(|(known, _)| *known == look)
+        .or_else(|| looks.first())
+        .map(|(known, _)| *known)
+}
+
 fn look_name(id: &str, look: &str) -> String {
-    let known = match (id, look) {
-        ("silk", "satin") => Some("Satin"),
-        ("silk", "champagne") => Some("Champagne"),
-        ("silk", "midnight") => Some("Midnight"),
-        ("side-rays", "sunbeam") => Some("Sunbeam"),
-        ("side-rays", "moonlight") => Some("Moonlight"),
-        ("side-rays", "spotlight") => Some("Spotlight"),
-        ("plasma-wave", "plasma") => Some("Plasma"),
-        ("plasma-wave", "ember") => Some("Ember"),
-        ("plasma-wave", "glacier") => Some("Glacier"),
-        ("liquid-chrome", "polished") => Some("Polished"),
-        ("liquid-chrome", "gold") => Some("Gold"),
-        ("liquid-chrome", "mercury") => Some("Mercury"),
-        ("line-waves", "silk") => Some("Silk"),
-        ("line-waves", "gold") => Some("Gold"),
-        ("line-waves", "aurora") => Some("Aurora"),
-        ("beams", "studio") => Some("Studio"),
-        ("beams", "chrome") => Some("Chrome"),
-        ("beams", "ember") => Some("Ember"),
-        ("color-bends", "default") => Some("Default"),
-        ("color-bends", "ember") => Some("Ember"),
-        ("color-bends", "ocean") => Some("Ocean"),
-        ("dither", "classic") => Some("Classic"),
-        ("dither", "amber") => Some("Amber"),
-        ("dither", "blueprint") => Some("Blueprint"),
-        ("ferrofluid", "studio") => Some("Studio"),
-        ("ferrofluid", "ember") => Some("Ember"),
-        ("ferrofluid", "frost") => Some("Frost"),
-        ("ghost-fibers", "violet") => Some("Violet"),
-        ("ghost-fibers", "fiber") => Some("Fiber Optic"),
-        ("ghost-fibers", "ember") => Some("Ember"),
-        _ => None,
-    };
-    known
-        .map(str::to_string)
+    live_background_looks(id)
+        .iter()
+        .find(|(known, _)| *known == look)
+        .map(|(_, name)| (*name).to_string())
         .unwrap_or_else(|| look.to_string())
+}
+
+/// `LIVE_BACKGROUND_MOTION_OPTIONS`: Motion's segments (value, label).
+pub const LIVE_BACKGROUND_MOTION_OPTIONS: [(&str, &str); 2] =
+    [("calm", "Calm"), ("normal", "Normal")];
+
+/// `LIVE_STYLE_FIELDS`: of the picture style fields, the two a live
+/// background has (Visibility, then Dim), with the picture popover's ranges.
+pub fn live_background_style_fields() -> Vec<super::BackgroundStyleFieldSpec> {
+    super::BACKGROUND_STYLE_FIELDS
+        .iter()
+        .filter(|spec| {
+            matches!(
+                spec.field,
+                super::NumericStyleField::VisibilityPercent | super::NumericStyleField::DimPercent
+            )
+        })
+        .copied()
+        .collect()
+}
+
+/// `liveBackgroundStillLine(reason)`: why the background on the scene shows
+/// a still frame; a reason this build doesn't know still says what shows.
+pub fn live_background_still_line(
+    reason: Option<videorc_protocol::LiveBackgroundStillReason>,
+) -> &'static str {
+    use videorc_protocol::LiveBackgroundStillReason as Reason;
+    match reason {
+        Some(Reason::Forced) => "Showing a still frame: animation is turned off for testing.",
+        Some(Reason::LegacyGraph) => {
+            "Showing a still frame: it can't move at this resolution and frame rate."
+        }
+        Some(Reason::CpuFallback) => {
+            "Showing a still frame: Videorc is drawing this scene without the graphics card."
+        }
+        Some(Reason::NoGpu) => {
+            "Showing a still frame: Videorc couldn't find a graphics card it can use."
+        }
+        Some(Reason::SoftwareGpu) => {
+            "Showing a still frame: the graphics driver runs in software, and animating would slow everything down."
+        }
+        Some(Reason::QuarantinedNode) => {
+            "Showing a still frame: this graphics card stopped responding once, so Videorc leaves it alone."
+        }
+        Some(Reason::ShaderCompileFailed) => {
+            "Showing a still frame: the graphics card couldn't prepare the animation."
+        }
+        Some(Reason::GpuBudget) => {
+            "Showing a still frame: your graphics card is too busy to animate it."
+        }
+        None => "Showing a still frame.",
+    }
+}
+
+/// `status?.rendering === 'still' ? liveBackgroundStillLine(status.reason)
+/// : null` for one live background: only the one the compositor draws (the
+/// one on the scene) has a still line, and only while it shows its poster.
+pub fn live_background_still_for(
+    status: Option<&videorc_protocol::LiveBackgroundStatus>,
+    live_id: &str,
+) -> Option<&'static str> {
+    let status = status?;
+    let drawn = serde_json::to_value(status.id).ok()?;
+    (drawn.as_str() == Some(live_id)
+        && status.rendering == videorc_protocol::LiveBackgroundRendering::Still)
+        .then(|| live_background_still_line(status.reason))
 }
 
 /// The ten live backgrounds the Images page offers, in catalogue order.
@@ -221,6 +317,83 @@ pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_live_background_has_three_looks_in_catalogue_order() {
+        for id in live_backgrounds_offered() {
+            let looks = live_background_looks(id);
+            assert_eq!(looks.len(), 3, "{id}");
+            // The first look is the default the registry falls back to.
+            assert_eq!(
+                Some(looks[0].0),
+                super::super::live_background_default_look(id),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            live_background_label("ghost-fibers", "fiber"),
+            "Ghost Fibers · Fiber Optic"
+        );
+        assert_eq!(
+            live_background_shown_look("silk", "midnight"),
+            Some("midnight")
+        );
+        assert_eq!(live_background_shown_look("silk", "gone"), Some("satin"));
+        assert_eq!(live_background_shown_look("nope", "x"), None);
+    }
+
+    #[test]
+    fn adjust_style_offers_motion_visibility_and_dim_with_their_ranges() {
+        assert_eq!(
+            LIVE_BACKGROUND_MOTION_OPTIONS,
+            [("calm", "Calm"), ("normal", "Normal")]
+        );
+        let fields: Vec<_> = live_background_style_fields()
+            .iter()
+            .map(|spec| (spec.label, spec.min, spec.max, spec.suffix))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("Visibility", 0.0, 40.0, Some("%")),
+                ("Dim", 0.0, 80.0, Some("%")),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_drawn_background_shows_its_still_line_while_still() {
+        use videorc_protocol::{LiveBackgroundRendering, LiveBackgroundStatus};
+        let status: LiveBackgroundStatus = serde_json::from_value(serde_json::json!({
+            "id": "side-rays",
+            "look": "sunbeam",
+            "rendering": "still",
+            "reason": "cpu-fallback",
+        }))
+        .expect("a status");
+        assert_eq!(
+            live_background_still_for(Some(&status), "side-rays"),
+            Some("Showing a still frame: Videorc is drawing this scene without the graphics card.")
+        );
+        assert_eq!(live_background_still_for(Some(&status), "silk"), None);
+        let moving = LiveBackgroundStatus {
+            rendering: LiveBackgroundRendering::Shader,
+            reason: None,
+            ..status
+        };
+        assert_eq!(live_background_still_for(Some(&moving), "side-rays"), None);
+        assert_eq!(live_background_still_for(None, "side-rays"), None);
+    }
+
+    #[test]
+    fn the_still_line_says_why_or_what_shows() {
+        use videorc_protocol::LiveBackgroundStillReason as Reason;
+        assert_eq!(
+            live_background_still_line(Some(Reason::GpuBudget)),
+            "Showing a still frame: your graphics card is too busy to animate it."
+        );
+        assert_eq!(live_background_still_line(None), "Showing a still frame.");
+    }
 
     #[test]
     fn importing_an_html_banner_says_it_comes_in_a_later_update() {
