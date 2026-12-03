@@ -21,6 +21,7 @@ import {
   gpuiNestedCodePaths,
   infoPlistProblems,
   notarizationProblems,
+  RUNTIME_SHADER_MARKER,
   releaseSignatureProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
@@ -205,6 +206,18 @@ describe('the GPUI macOS package', () => {
     assert.equal(runtimeShaderProblems({ carriesShaderSource: true, release: true }).length, 1)
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: true, release: false }), [])
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: false, release: true }), [])
+  })
+
+  it("marks runtime_shaders by GPUI's own shader source, never Videorc's", () => {
+    const read = (relative) => readFileSync(path.join(repoRoot, relative), 'utf8')
+    assert.ok(read('patches/gpui-pre-apple/src/shaders.metal').includes(RUNTIME_SHADER_MARKER))
+    for (const own of [
+      'crates/videorc-backend/src/live_background/live_background.metal',
+      'apps/videorc/src/screens/first_run/backdrop.rs',
+      'crates/videorc-preview/src/macos.rs'
+    ]) {
+      assert.ok(!read(own).includes(RUNTIME_SHADER_MARKER), own)
+    }
   })
 
   it('fails a release that is ad hoc, unsigned, another identity or another team (review I8)', () => {
