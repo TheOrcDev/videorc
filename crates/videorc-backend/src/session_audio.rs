@@ -2593,28 +2593,15 @@ impl AudioSwitchHandle {
                 .map_err(|_| {
                     anyhow::anyhow!("Previous microphone release was not acknowledged.")
                 })??;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            for mut receipt in receipts {
-                loop {
-                    self.ensure_switch_current(&request, &coordinator, &cancelled)?;
-                    match *receipt.borrow() {
-                        ProducerCompletion::Closed => break,
-                        ProducerCompletion::Panicked => anyhow::bail!(
-                            "Previous microphone owner failed during cleanup; capture remains unavailable."
-                        ),
-                        ProducerCompletion::Running => {}
-                    }
-                    tokio::select! {
-                        changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
-                        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                    }
-                }
-            }
+            self.wait_for_retired_close(&request, &coordinator, &cancelled, receipts)
+                .await?;
         }
         let prepared = match request.device_id.clone() {
             None => Ok(None),
-            Some(id) => open(id).await.map(Some),
+            Some(id) => self
+                .open_after_retired_close(&request, &coordinator, &cancelled, &mut open, id)
+                .await
+                .map(Some),
         };
         self.ensure_switch_current(&request, &coordinator, &cancelled)?;
         let result = match prepared {
@@ -2670,6 +2657,83 @@ impl AudioSwitchHandle {
                 "{target_failure} Restoring the previous microphone also failed: {error}"
             )),
         }
+    }
+
+    /// Opens the switch target. A committed switch acknowledges before the
+    /// microphone it replaced has closed: that owner releases its pool slot
+    /// on its own thread a little later. A further switch in that window
+    /// (A to B, then straight on to C) found both slots taken and failed with
+    /// "still opening or closing" although only this session's own retired
+    /// microphone was closing. When the pool is full, wait for the completion
+    /// receipts of this session's retired microphones still closing (the
+    /// owner frees its slot before it reports Closed) and always open once
+    /// more: a retired owner may have closed between the busy open and the
+    /// receipt check, leaving nothing to wait for but a free slot. A second
+    /// busy open (a quarantined owner, another session) fails as is.
+    async fn open_after_retired_close<F, Fut>(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        open: &mut F,
+        id: String,
+    ) -> anyhow::Result<ManagedProducer>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<ManagedProducer>>,
+    {
+        match open(id.clone()).await {
+            Err(error) if error.is::<ProducerPoolBusy>() => {
+                let closing = self.closing_retired_microphones();
+                self.wait_for_retired_close(request, coordinator, cancelled, closing)
+                    .await?;
+                open(id).await
+            }
+            opened => opened,
+        }
+    }
+
+    /// Completion receipts of the microphones this session retired that are
+    /// still closing.
+    fn closing_retired_microphones(&self) -> Vec<tokio::sync::watch::Receiver<ProducerCompletion>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retiring
+            .iter()
+            .filter(|(_, completion)| *completion.borrow() == ProducerCompletion::Running)
+            .map(|(_, completion)| completion.clone())
+            .collect()
+    }
+
+    /// Waits up to 5 s for each retired microphone owner to report Closed,
+    /// giving up at once if the switch is cancelled or superseded.
+    async fn wait_for_retired_close(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        receipts: Vec<tokio::sync::watch::Receiver<ProducerCompletion>>,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut receipt in receipts {
+            loop {
+                self.ensure_switch_current(request, coordinator, cancelled)?;
+                match *receipt.borrow() {
+                    ProducerCompletion::Closed => break,
+                    ProducerCompletion::Panicked => anyhow::bail!(
+                        "Previous microphone owner failed during cleanup; capture remains unavailable."
+                    ),
+                    ProducerCompletion::Running => {}
+                }
+                tokio::select! {
+                    changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
+                    _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_switch_current(
@@ -9733,6 +9797,18 @@ mod tests {
         controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
         packet_frames: usize,
     ) -> ManagedProducer {
+        try_paced_test_producer(id, value, count, controls, packet_frames)
+            .await
+            .unwrap()
+    }
+
+    async fn try_paced_test_producer(
+        id: &str,
+        value: f32,
+        count: Arc<AtomicU64>,
+        controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
+        packet_frames: usize,
+    ) -> anyhow::Result<ManagedProducer> {
         let id = id.to_string();
         prepare_producer_with(
             move || {
@@ -9789,7 +9865,6 @@ mod tests {
             true,
         )
         .await
-        .unwrap()
     }
 
     async fn send_test_switch(
@@ -9813,15 +9888,29 @@ mod tests {
             coordinator.admit(&request).unwrap();
             coordinator.cancellation(&request).unwrap()
         };
+        // Open as a real switch does: the microphone the previous switch
+        // retired may still hold its pool slot while its owner closes.
+        let controls = controls.map(|settings| (session.processing_settings.clone(), settings));
+        let count = session.handle.producer_count.clone();
         let candidate = match target {
             Some(id) => Some(
-                paced_test_producer(
-                    id,
-                    value,
-                    session.handle.producer_count.clone(),
-                    controls.map(|settings| (session.processing_settings.clone(), settings)),
-                )
-                .await,
+                session
+                    .handle
+                    .open_after_retired_close(
+                        &request,
+                        coordinator,
+                        &cancelled,
+                        &mut |id: String| {
+                            let count = count.clone();
+                            let controls = controls.clone();
+                            async move {
+                                try_paced_test_producer(&id, value, count, controls, 480).await
+                            }
+                        },
+                        id.to_string(),
+                    )
+                    .await
+                    .unwrap(),
             ),
             None => None,
         };
@@ -14214,6 +14303,198 @@ mod mix_tests {
                 );
             }
         }
+    }
+
+    /// Holds a retired microphone's owner open, with its pool slot, until the
+    /// test releases it.
+    struct HeldClose {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        release: mpsc::Receiver<()>,
+        _source: Box<dyn Send>,
+    }
+    impl Drop for HeldClose {
+        fn drop(&mut self) {
+            if let Some(started) = self.started.take() {
+                let _ = started.send(());
+            }
+            // A deterministic close barrier, with its own failure bound.
+            let _ = self.release.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// A live bus on which microphone A was replaced by B and A's owner is
+    /// still closing (holding its pool slot) until `release` is sent. The pool
+    /// is full: closing A and live B.
+    async fn bus_with_replaced_microphone_closing() -> (Bus, AudioSwitchHandle, mpsc::Sender<()>) {
+        let bus = start_bus(
+            Instant::now(),
+            None,
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                ..SessionAudioOptions::default()
+            },
+        )
+        .await;
+        bus.wait_for_frames(4_800).await;
+        let handle = bus.session.switch_handle();
+        let count = bus.session.handle.producer_count.clone();
+
+        let (close_started_tx, close_started) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Mutex::new(Some((close_started_tx, release_rx)));
+        let (request, coordinator, cancelled) = microphone_switch("a", "microphone:coreaudio:7");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                let (started, release) = held.lock().unwrap().take().expect("A opens once");
+                prepare_producer_with(
+                    move || {
+                        let mut source = timed_source(
+                            &id,
+                            signal_packets(Instant::now(), 0, 480_000, 480, |_| (0.1, 0.1)),
+                            None,
+                        );
+                        let inner: Box<dyn Send> =
+                            std::mem::replace(&mut source._owner, Box::new(()) as Box<dyn Send>);
+                        source._owner = Box::new(HeldClose {
+                            started: Some(started),
+                            release,
+                            _source: inner,
+                        });
+                        Ok(source)
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                    open_count.clone(),
+                    spawn_owner,
+                    |_| {},
+                    true,
+                )
+            })
+            .await
+            .expect("A commits");
+
+        let (request, coordinator, cancelled) = microphone_switch("b", "microphone:coreaudio:8");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                open_live_microphone(id, open_count.clone(), 0.2)
+            })
+            .await
+            .expect("B commits");
+        // B's commit retired A; A's owner is now closing and holds its slot.
+        tokio::time::timeout(Duration::from_secs(5), close_started)
+            .await
+            .expect("A's owner started closing")
+            .unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2, "closing A and live B");
+        (bus, handle, release_tx)
+    }
+
+    /// Switches to microphone C (level 0.3) on its own task. Each open
+    /// attempt reports whether it found the pool full.
+    fn spawn_switch_to_c(
+        handle: &AudioSwitchHandle,
+        count: Arc<AtomicU64>,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<AudioCommitReceipt>>,
+        tokio::sync::mpsc::UnboundedReceiver<bool>,
+    ) {
+        let (attempt_tx, attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (request, coordinator, cancelled) = microphone_switch("c", "microphone:coreaudio:9");
+        let handle = handle.clone();
+        let task = tokio::spawn(async move {
+            handle
+                .replace_with(request, coordinator, cancelled, move |id| {
+                    let count = count.clone();
+                    let attempt_tx = attempt_tx.clone();
+                    async move {
+                        let opened = open_live_microphone(id, count, 0.3).await;
+                        let busy = opened
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| error.is::<ProducerPoolBusy>());
+                        let _ = attempt_tx.send(busy);
+                        opened
+                    }
+                })
+                .await
+        });
+        (task, attempts)
+    }
+
+    /// A switch acknowledges at its commit, before the microphone it replaced
+    /// has closed. A second switch to a third microphone in that window found
+    /// both pool slots taken (the closing one and the live one) and failed
+    /// with "still opening or closing" (CI run 47072393681). It now waits for
+    /// the retired owner's completion receipt and opens once more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_right_after_a_switch_waits_for_the_replaced_microphone_to_close() {
+        let (bus, handle, release_a) = bus_with_replaced_microphone_closing().await;
+        let (switch_c, mut attempts) =
+            spawn_switch_to_c(&handle, bus.session.handle.producer_count.clone());
+        // C's first open ran while A still held its slot: the pool was full.
+        let first_busy = tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("C tried to open")
+            .unwrap();
+        assert!(first_busy, "C's first open finds the pool full");
+        release_a.send(()).unwrap();
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("C finished")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("C failed instead of waiting for A: {error}"));
+        assert_eq!(receipt.device_id.as_deref(), Some("microphone:coreaudio:9"));
+        assert_eq!(attempts.recv().await, Some(false), "C opened once A closed");
+        let cutover = receipt.cutover_sample as usize;
+        bus.wait_for_frames(cutover + 9_600).await;
+        drop(handle);
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        assert!(
+            samples[(cutover + RAMP_FRAMES as usize) * 2..(cutover + 9_600) * 2]
+                .iter()
+                .all(|sample| (*sample - 0.3).abs() < 1.0e-6),
+            "C plays from its cutover"
+        );
+    }
+
+    /// The wait for a retired microphone is bounded: if its owner never
+    /// reports Closed, the switch fails in words at the 5 s deadline (never
+    /// hangs), and the live microphone stays on air.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_behind_a_retired_microphone_that_never_closes_fails_in_words_at_its_deadline()
+    {
+        let (bus, handle, release_a) = bus_with_replaced_microphone_closing().await;
+        let started = Instant::now();
+        let (switch_c, mut attempts) =
+            spawn_switch_to_c(&handle, bus.session.handle.producer_count.clone());
+        let error = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("the switch never hangs behind a stuck close")
+            .unwrap()
+            .expect_err("C cannot open while A never closes");
+        let took = started.elapsed();
+        assert!(
+            error.to_string().contains("did not close within 5s"),
+            "the failure names the stuck close: {error}"
+        );
+        assert!(
+            took >= Duration::from_secs(5) && took < Duration::from_secs(8),
+            "the switch gives up at its 5 s deadline: {took:?}"
+        );
+        assert_eq!(attempts.recv().await, Some(true), "one open, pool full");
+        assert_eq!(attempts.recv().await, None, "no second open");
+        assert_eq!(
+            handle.shared.lock().unwrap().status.device_id.as_deref(),
+            Some("microphone:coreaudio:8"),
+            "B stays on air"
+        );
+        release_a.send(()).unwrap();
+        drop(handle);
+        let _ = bus.finish();
     }
 
     /// Finding 3: a system-audio start may take its 12 s start budget plus a
