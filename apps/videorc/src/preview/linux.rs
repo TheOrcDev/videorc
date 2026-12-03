@@ -724,8 +724,12 @@ impl FloatingPreview {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        // On the first frame: the window is mapped by then, and a window
+        // manager takes `_NET_WM_STATE` only for a mapped window.
         if frame.as_ref().is_some_and(PreviewFrame::always_on_top) {
-            let _ = crate::platform::current().set_keep_on_top(window, true);
+            window.on_next_frame(|window, _| {
+                let _ = crate::platform::current().set_keep_on_top(window, true);
+            });
         }
         let closing = preview.clone();
         window.on_window_should_close(cx, move |_, cx| {

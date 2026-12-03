@@ -999,35 +999,53 @@ impl StudioPage {
         let row = if floating {
             // `preview-stage.tsx`'s floating card: Show here, Bring to front
             // (P130), Close Preview (P131), the fix; then "Keep on top of
-            // other apps" (P132), macOS's Preview window only.
+            // other apps" (P132), macOS and Linux. On Wayland, where no app
+            // can keep a window on top, it stays off and says why.
             let front = self.preview.clone();
             let shut = self.preview.clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let pin_row = {
                 let pin = self.preview.clone();
+                let unavailable = crate::platform::current().keep_on_top_unavailable();
                 Some(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            videorc_kit::switch::Switch::new("preview-keep-on-top")
-                                .small(true)
-                                .accessibility_label(KEEP_ON_TOP_LABEL)
-                                .checked(keep_on_top)
-                                .on_change(move |on, _, cx| {
-                                    pin.update(cx, |preview, cx| preview.set_keep_on_top(on, cx));
-                                }),
-                        )
+                        .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    videorc_kit::switch::Switch::new("preview-keep-on-top")
+                                        .small(true)
+                                        .accessibility_label(KEEP_ON_TOP_LABEL)
+                                        .checked(keep_on_top && unavailable.is_none())
+                                        .disabled(unavailable.is_some())
+                                        .on_change(move |on, _, cx| {
+                                            pin.update(cx, |preview, cx| {
+                                                preview.set_keep_on_top(on, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .type_scale(text::META)
+                                        .text_color(muted)
+                                        .child(KEEP_ON_TOP_LABEL),
+                                ),
+                        )
+                        .children(unavailable.map(|why| {
+                            div()
+                                .id("preview-keep-on-top-unavailable")
                                 .type_scale(text::META)
                                 .text_color(muted)
-                                .child(KEEP_ON_TOP_LABEL),
-                        ),
+                                .child(videorc_kit::label::static_text(why))
+                        })),
                 )
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let pin_row: Option<gpui::Div> = None;
             row.child(button)
                 .child(
