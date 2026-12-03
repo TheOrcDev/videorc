@@ -116,6 +116,8 @@ struct SessionWords {
     tone: SessionTone,
     pulse: bool,
     also_records: bool,
+    /// The running session's `startedAt`, for the clocks (P004, P036).
+    started_at: Option<String>,
 }
 
 impl SessionWords {
@@ -127,8 +129,26 @@ impl SessionWords {
             tone,
             pulse: transport::session_status_pulses(&snapshot.session, &snapshot.connection),
             also_records: connected && transport::session_also_records(&snapshot.session),
+            started_at: snapshot.session.status.started_at.clone(),
         }
     }
+
+    /// The status bar's clock and the sidebar Studio row's, now
+    /// (`transport::session_clocks`).
+    fn clocks(&self, now: chrono::DateTime<chrono::Utc>) -> (Option<String>, Option<String>) {
+        transport::session_clocks(self.pulse, self.started_at.as_deref(), now)
+    }
+}
+
+/// How long until the session clock next turns over: the rest of the
+/// current elapsed second, so the clocks change on the second (a second when
+/// `startedAt` doesn't read).
+fn until_next_clock_tick(
+    started_at: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::time::Duration {
+    let into = transport::session_elapsed_ms(started_at, now).map_or(0, |ms| ms.rem_euclid(1000));
+    std::time::Duration::from_millis((1000 - into) as u64)
 }
 
 fn session_tone(tone: SessionTone) -> StatusTone {
@@ -139,6 +159,32 @@ fn session_tone(tone: SessionTone) -> StatusTone {
         SessionTone::Warn => StatusTone::Warn,
         SessionTone::Error => StatusTone::Error,
     }
+}
+
+/// The Studio slab's clock (`sidebar.tsx` `SessionClock`, P004): the live
+/// dot and the elapsed time at `text-xs font-medium`, in the slab's ink. The
+/// time is a label node (`sidebar-session-clock`) a smoke can read; it is
+/// no live region, so assistive technology never hears it tick (the status
+/// bar announces the state).
+fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .child(
+            StatusDot::new("sidebar-session-clock-dot")
+                .tone(tone)
+                .pulse(true),
+        )
+        .child(videorc_kit::label::static_text_with_id(
+            "sidebar-session-clock",
+            clock,
+        ))
 }
 
 /// `NavRow` and the Studio slab set their words at `text-sm`: 14/20.
@@ -247,6 +293,9 @@ pub struct Shell {
     command_held: bool,
     /// The status bar's state: the session's own words.
     session: Option<Entity<Mirror<SessionWords>>>,
+    /// Redraws the session clocks each second while the state pulses
+    /// (`useSessionElapsedMs`); none otherwise.
+    clock_tick: Option<gpui::Task<()>>,
     /// `guestsVisible`: the Guests row shows with talk shows or a room
     /// that isn't closed (L2, plan 224 D16).
     guests_visible: Option<Entity<Mirror<bool>>>,
@@ -321,7 +370,11 @@ impl Shell {
             .map(|shared| shared.studio.watch());
         let session = session_store.map(|store| super::bridge::mirror(cx, store, SessionWords::of));
         if let Some(session) = &session {
-            cx.observe(session, |_, _, cx| cx.notify()).detach();
+            cx.observe(session, |this, _, cx| {
+                this.arm_clock(cx);
+                cx.notify();
+            })
+            .detach();
         }
         let cloud_store = cx
             .try_global::<super::accounts::Shared>()
@@ -577,7 +630,7 @@ impl Shell {
             },
         )
         .detach();
-        let shell = Self {
+        let mut shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
             root_focus: cx.focus_handle(),
             page: PageId::Studio,
@@ -609,11 +662,54 @@ impl Shell {
             chat_waits,
             command_held,
             session,
+            clock_tick: None,
             guests_visible,
             workspace_painted_before_setup: false,
         };
         shell.sync_docked_preview(cx);
+        shell.arm_clock(cx);
         shell
+    }
+
+    /// Starts the clocks' second tick while the session state pulses and
+    /// stops it otherwise. Each tick redraws the shell on the second, so the
+    /// sidebar's and the status bar's clocks turn over together.
+    fn arm_clock(&mut self, cx: &mut Context<Self>) {
+        let pulsing = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.read(cx).value().pulse);
+        if !pulsing {
+            self.clock_tick = None;
+            return;
+        }
+        if self.clock_tick.is_some() {
+            return;
+        }
+        self.clock_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(started_at) = this.update(cx, |this, cx| {
+                    this.session
+                        .as_ref()
+                        .and_then(|session| session.read(cx).value().started_at.clone())
+                }) else {
+                    break;
+                };
+                let wait = until_next_clock_tick(started_at.as_deref(), chrono::Utc::now());
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The session clocks now: the status bar's and the sidebar's.
+    fn session_clocks(&self, cx: &gpui::App) -> (Option<String>, Option<String>) {
+        self.session
+            .as_ref()
+            .map(|session| session.read(cx).value().clocks(chrono::Utc::now()))
+            .unwrap_or((None, None))
     }
 
     /// Keeps the docked preview hidden whenever the workspace is replaced by
@@ -685,6 +781,7 @@ impl Shell {
             preview: !self.preview.read(cx).is_closed(),
             notes: crate::screens::notes::window::handle(cx).is_some(),
             stream_manager: crate::screens::stream_manager::window::handle(cx).is_some(),
+            stream_manager_hidden: crate::screens::stream_manager::window::hidden_from_stream(cx),
         };
         self.palette
             .update(cx, |palette, _| palette.set_open_windows(windows));
@@ -2135,9 +2232,24 @@ impl Shell {
         } else {
             page_icon(PageId::Studio)
         };
+        // P004 (`SessionClock`): the live dot and the elapsed time while the
+        // session records or is on air. It takes the shortcut chip's slot
+        // while ⌘ isn't held (`trailingShown`), and the chip takes it back.
+        let clock = self
+            .session_clocks(cx)
+            .1
+            .filter(|_| !self.command_held)
+            .map(|clock| {
+                let tone = self.session.as_ref().map_or(StatusTone::Live, |session| {
+                    session_tone(session.read(cx).value().tone)
+                });
+                sidebar_clock(clock, tone, ink)
+            });
+        let clock_shown = clock.is_some();
         let shortcut = PageId::Studio
             .key(self.guests_shown(cx))
             .and_then(super::menus::page_action)
+            .filter(|_| !clock_shown)
             .map(|action| {
                 div()
                     .flex_none()
@@ -2186,6 +2298,7 @@ impl Shell {
                             .truncate()
                             .child(PageId::Studio.label()),
                     )
+                    .children(clock)
                     .children(shortcut),
             )
             .on_click(cx.listener(|this, _, window, cx| this.open_page(PageId::Studio, window, cx)))
@@ -2446,6 +2559,9 @@ impl Shell {
             ),
             None => (connection.into(), status_tone(status.tone), false, false),
         };
+        // P036: the elapsed time after the words while it pulses and
+        // `startedAt` reads (`status-bar-session.tsx:63`).
+        let clock = self.session_clocks(cx).0;
         let (accent, foreground) = (hsla(t.accent), hsla(t.foreground));
         gpui_base::Button::new("open-health")
             .accessibility_label(label.clone())
@@ -2474,6 +2590,16 @@ impl Shell {
                         .child(transport::ALSO_RECORDS_LABEL),
                 )
             })
+            .children(clock.map(|clock| {
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .child(videorc_kit::label::static_text_with_id(
+                        "status-bar-session-clock",
+                        clock,
+                    ))
+            }))
             .on_click(
                 cx.listener(|this, _, window, cx| this.open_page(PageId::Diagnostics, window, cx)),
             )
@@ -2835,7 +2961,60 @@ fn docked_preview_shown(
 
 #[cfg(test)]
 mod tests {
-    use super::{PageId, ShellSurface, docked_preview_shown};
+    use super::{
+        PageId, SessionTone, SessionWords, ShellSurface, docked_preview_shown,
+        until_next_clock_tick,
+    };
+    use chrono::TimeZone;
+    use std::time::Duration;
+
+    fn words(pulse: bool, started_at: Option<&str>) -> SessionWords {
+        SessionWords {
+            label: if pulse { "Recording" } else { "Ready" },
+            tone: if pulse {
+                SessionTone::Live
+            } else {
+                SessionTone::Good
+            },
+            pulse,
+            also_records: false,
+            started_at: started_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_sidebar_and_status_bar_clocks_show_only_while_the_session_pulses() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 1, 5).unwrap();
+        // P004 + P036: recording for 1:05, both clocks read it.
+        assert_eq!(
+            words(true, Some("2026-12-03T12:00:00Z")).clocks(now),
+            (Some("1:05".into()), Some("1:05".into()))
+        );
+        // No readable start: the sidebar still shows 0:00, the status bar
+        // nothing (`SessionClock` vs `StatusBarSessionState`).
+        assert_eq!(words(true, None).clocks(now), (None, Some("0:00".into())));
+        // Ready: no clock anywhere, so the slab keeps its shortcut chip.
+        assert_eq!(
+            words(false, Some("2026-12-03T12:00:00Z")).clocks(now),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn the_clock_tick_waits_for_the_next_whole_second_of_the_session() {
+        let started = Some("2026-12-03T12:00:00Z");
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 7).unwrap()
+            + chrono::Duration::milliseconds(250);
+        assert_eq!(
+            until_next_clock_tick(started, now),
+            Duration::from_millis(750)
+        );
+        // On the second: a whole second to the next one.
+        let on = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 7).unwrap();
+        assert_eq!(until_next_clock_tick(started, on), Duration::from_secs(1));
+        // No start time: tick each second.
+        assert_eq!(until_next_clock_tick(None, now), Duration::from_secs(1));
+    }
 
     #[test]
     fn docked_preview_hides_off_studio_and_under_setup_or_error_surfaces() {
