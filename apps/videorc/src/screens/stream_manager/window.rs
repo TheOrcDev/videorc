@@ -152,6 +152,37 @@ pub fn handle(cx: &App) -> Option<gpui::AnyWindowHandle> {
         .map(Into::into)
 }
 
+/// Hide from stream as ⌘K reads it (P100, plan 215 D6): the remembered
+/// switch, with the window open or closed, and how this platform hides a
+/// window. None before [`install`].
+pub fn hidden_from_stream(cx: &App) -> Option<(bool, HideMethod)> {
+    let open = cx.try_global::<Open>()?;
+    Some((
+        open.frame.hidden_from_stream(),
+        stream_manager_hide_method(PermissionPlatform::current().as_str()),
+    ))
+}
+
+/// ⌘K's Hide/Show Stream Manager from stream
+/// (`setCommentsWindowHiddenFromStream`): the open window's own switch, or,
+/// while it is closed, the remembered one its next opening applies. Nothing
+/// where a window can't be hidden.
+pub fn set_hidden_from_stream(hidden: bool, cx: &mut App) {
+    let Some(open) = cx.try_global::<Open>() else {
+        return;
+    };
+    if stream_manager_hide_method(PermissionPlatform::current().as_str()) == HideMethod::Unsupported
+    {
+        return;
+    }
+    match open.window {
+        Some(window) => {
+            let _ = window.update(cx, |sm, window, cx| sm.set_hidden(hidden, window, cx));
+        }
+        None => open.frame.set_hidden_from_stream(hidden),
+    }
+}
+
 /// Closes the window when it is open, opens it otherwise
 /// (`toggleCommentsWindow`).
 pub fn toggle(cx: &mut App) {

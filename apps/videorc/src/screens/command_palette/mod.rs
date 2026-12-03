@@ -8,20 +8,27 @@ use gpui::{
     Context, Entity, EntityInputHandler, EventEmitter, Focusable, ScrollHandle, SharedString,
     Window, div, prelude::*, px,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
+use videorc_app_core::desktop::capture_protection::{self, HideMethod};
 use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
-use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
+use videorc_app_core::protocol::{Banner, SoundboardState, VirtualCameraStatus};
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::audio_section::bound_accelerator;
-use videorc_app_core::studio::scene_on_stream::{copy as screen_copy, screen_hide_accelerator};
+use videorc_app_core::studio::camera_background_view::{self, ChoiceId};
+use videorc_app_core::studio::inspector::AgentsState;
+use videorc_app_core::studio::scene_on_stream::{
+    SCREEN_PRIVACY_GET_METHOD, screen_hide_accelerator, screen_privacy_action_label,
+};
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::virtual_camera::OutputCameraView;
 use videorc_app_core::studio::{
-    StudioBackend, camera_background_view, families, inspector::StartGates,
-    transport::TransportView,
+    StudioBackend, families, inspector::StartGates, transport::TransportView,
 };
-use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
+use videorc_app_core::user_error::{
+    Failure, UserErrorContext, backend_error_toast, toast_user_error,
+};
 use videorc_app_core::{BackendClient, StopOrigin, Studio};
 use videorc_app_core::{
     nav::{self, PageId, ThemeChoice},
@@ -75,7 +82,131 @@ pub enum Command {
     SidekickTab(usize),
     /// Plan 214 E2: Output → Videorc Camera's switch, to this state.
     VideorcCamera(bool),
+    /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
+    /// Camera row picks it (`background.choose`).
+    CameraBackground(ChoiceId),
+    /// Plan 209 D12 (P094): every agent cut and Agents off.
+    StopAgents,
+    /// Plan 215 D6 (P100): the Stream Manager's Hide from stream, to this
+    /// state, with the window open or closed.
+    StreamManagerHidden(bool),
+    /// Plan 186 S7 (P102): one banner shown or hidden.
+    Banner {
+        id: String,
+        show: bool,
+    },
+    /// Plan 186 S7 (P102): every banner hidden (`hideBanner()`).
+    HideAllBanners,
 }
+
+/// `STOP_AGENTS_COMMAND` (`lib/agents-view.ts:43`).
+const STOP_AGENTS_COMMAND: &str = "Stop agents";
+/// `HIDE_ALL_BANNERS` (`command-palette.tsx:676`).
+const HIDE_ALL_BANNERS: &str = "Hide all banners";
+
+/// A banner as ⌘K reads it (`banners.list`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaletteBanner {
+    pub id: String,
+    pub name: String,
+    pub shown: bool,
+}
+
+/// `banners.list`'s answer: the list itself or `{banners: [...]}`; an
+/// unreadable answer is no banners.
+fn parse_banners(value: Value) -> Vec<PaletteBanner> {
+    let list = value.get("banners").cloned().unwrap_or(value);
+    serde_json::from_value::<Vec<Banner>>(list)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|banner| PaletteBanner {
+            id: banner.id,
+            name: banner.name,
+            shown: banner.shown,
+        })
+        .collect()
+}
+
+/// `command-palette.tsx:654-686`: each banner by its verb now, then Hide all
+/// banners while any shows.
+fn banner_commands(banners: &[PaletteBanner]) -> Vec<(String, Command)> {
+    let mut rows: Vec<(String, Command)> = banners
+        .iter()
+        .map(|banner| {
+            let verb = if banner.shown { "Hide" } else { "Show" };
+            (
+                format!("{verb} banner: {}", banner.name),
+                Command::Banner {
+                    id: banner.id.clone(),
+                    show: !banner.shown,
+                },
+            )
+        })
+        .collect();
+    if banners.iter().any(|banner| banner.shown) {
+        rows.push((HIDE_ALL_BANNERS.to_string(), Command::HideAllBanners));
+    }
+    rows
+}
+
+/// `command-palette.tsx:332-354` (plan 258 S5): the camera's Background
+/// commands, only with a camera picked. The blur command by state (P089) is
+/// left out where an effect can't be turned on (`effect_reason`) unless one
+/// is on, since turning one off always can; the green screen switch (P090)
+/// is always there with a camera.
+fn camera_background_commands(
+    camera_selected: bool,
+    background: &Value,
+    layout: &Value,
+    effect_reason: Option<&str>,
+) -> Vec<(&'static str, String, ChoiceId)> {
+    if !camera_selected {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if camera_background_view::is_effect(Some(background)) || effect_reason.is_none() {
+        let (label, next) = camera_background_view::command(background);
+        rows.push((CAMERA_BACKGROUND_ROW, label.to_string(), next));
+    }
+    let keyed = layout["cameraChromaKeyEnabled"] == Value::Bool(true);
+    rows.push((
+        GREEN_SCREEN_ROW,
+        camera_background_view::green_screen_command_label(layout),
+        if keyed {
+            ChoiceId::Off
+        } else {
+            ChoiceId::Green
+        },
+    ));
+    rows
+}
+
+/// The two Background rows' ids (P089, P090).
+const CAMERA_BACKGROUND_ROW: &str = "camera-background";
+const GREEN_SCREEN_ROW: &str = "green-screen";
+
+/// `command-palette.tsx:578-603` (plan 215 D6): the Stream Manager's Hide
+/// from stream by state; a platform that can't hide a window keeps the row,
+/// off, with the reason as its context.
+fn stream_manager_hidden_command(
+    hidden: bool,
+    method: HideMethod,
+) -> (String, bool, Option<&'static str>) {
+    let label = if hidden {
+        format!("Show {STREAM_MANAGER} on stream")
+    } else {
+        format!("Hide {STREAM_MANAGER} from stream")
+    };
+    let unsupported = method == HideMethod::Unsupported;
+    (
+        label,
+        !unsupported,
+        unsupported.then_some(capture_protection::UNSUPPORTED_REASON),
+    )
+}
+
+/// `WINDOW_NAMES.streamManager`.
+const STREAM_MANAGER: &str = "Stream Manager";
 
 /// `VIDEORC_CAMERA_COPY.turnOn` / `.turnOff` (`virtual-camera-view.ts`).
 const CAMERA_TURN_ON: &str = "Turn Videorc Camera on";
@@ -181,7 +312,11 @@ fn command_icon(command: &Command) -> Option<IconName> {
         // the Avatar page's glyph stands in.
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
-        Command::VideorcCamera(_) => IconName::VideoCamera,
+        Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
+        Command::StopAgents => IconName::Stop,
+        // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
+        Command::StreamManagerHidden(_) => IconName::EyeClosed,
+        Command::Banner { .. } | Command::HideAllBanners => IconName::ImageSquare,
     })
 }
 
@@ -191,6 +326,9 @@ pub struct OpenWindows {
     pub preview: bool,
     pub notes: bool,
     pub stream_manager: bool,
+    /// The Stream Manager's Hide from stream and how this platform hides a
+    /// window (P100); none before its window module is installed.
+    pub stream_manager_hidden: Option<(bool, HideMethod)>,
 }
 impl EventEmitter<Command> for CommandPalette {}
 pub struct CommandPalette {
@@ -208,6 +346,13 @@ pub struct CommandPalette {
     windows: OpenWindows,
     /// Videorc Camera's status for its row; read when Search opens.
     camera: Option<VirtualCameraStatus>,
+    /// `agents.status` for Stop agents (P094); read when Search opens.
+    agents: AgentsState,
+    /// `banners.list` for the Banners group (P102); read when Search opens.
+    banners: Vec<PaletteBanner>,
+    /// `screen.privacy.get`'s `hidden` for Hide/Show screen (P088); read
+    /// when Search opens.
+    screen_hidden: bool,
 }
 impl CommandPalette {
     pub fn new(
@@ -264,7 +409,54 @@ impl CommandPalette {
             board: None,
             windows: OpenWindows::default(),
             camera: None,
+            agents: AgentsState::default(),
+            banners: Vec::new(),
+            screen_hidden: false,
         }
+    }
+
+    /// What ⌘K reads from the backend when Search opens: `agents.status`
+    /// (P094), `banners.list` (P102) and `screen.privacy.get` (P088). A
+    /// failed read leaves that row as it was.
+    fn load_states(&mut self, cx: &mut Context<Self>) {
+        if !self.studio.is_connected() {
+            return;
+        }
+        let studio = self.studio.clone();
+        let job = self.runtime.spawn(async move {
+            let client = studio.backend();
+            let agents = client.request("agents.status", json!({})).await.ok();
+            let banners = studio.banners().await.ok();
+            let privacy = client
+                .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
+                .await
+                .ok();
+            (agents, banners, privacy)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((agents, banners, privacy)) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |palette, cx| {
+                if let Some(agents) = agents {
+                    palette.agents = AgentsState::read(&agents);
+                }
+                if let Some(banners) = banners {
+                    palette.banners = parse_banners(banners);
+                }
+                if let Some(hidden) = privacy
+                    .as_ref()
+                    .and_then(|privacy| privacy.get("hidden"))
+                    .and_then(Value::as_bool)
+                {
+                    palette.screen_hidden = hidden;
+                }
+                if palette.handle.is_open() {
+                    palette.refresh(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Videorc Camera's status (`virtualCamera.status`), for its row.
@@ -336,6 +528,7 @@ impl CommandPalette {
             self.selected = 0;
             self.load_board(cx);
             self.load_camera(cx);
+            self.load_states(cx);
             self.refresh(cx);
             self.handle.open(window, cx);
             cx.on_next_frame(window, |this, window, cx| {
@@ -385,11 +578,12 @@ impl CommandPalette {
                 .keywords(&["stream", "livestream", "broadcast"]),
             );
         }
+        // P088: Hide screen or Show screen, by the backend's state.
         rows.push(
             Row::new(
                 "hide-screen",
                 "Session",
-                screen_copy::HIDE_SCREEN,
+                screen_privacy_action_label(self.screen_hidden),
                 Command::HideScreen,
                 connected,
             )
@@ -399,6 +593,40 @@ impl CommandPalette {
                     .and_then(serde_json::Value::as_str),
             )),
         );
+        // P089 + P090 (plan 258 S5): the camera's Background as the Studio's
+        // Camera row picks it, only with a camera.
+        let camera_id = s.settings.capture.sources.camera_id.as_deref();
+        let background = camera_background_view::background_for(
+            s.settings.studio.get("cameraBackgrounds"),
+            camera_id,
+        );
+        let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
+        let effect_reason =
+            camera_background_view::platform_reason(Some(crate::app::hotkeys::node_platform()))
+                .or(room_open.then_some(camera_background_view::ROOM_BACKGROUND_UNAVAILABLE));
+        for (id, label, choice) in camera_background_commands(
+            camera_id.is_some_and(|id| !id.is_empty()),
+            &background,
+            &s.settings.capture_doc["layout"],
+            effect_reason,
+        ) {
+            let words: &[&str] = if id == GREEN_SCREEN_ROW {
+                &camera_background_view::GREEN_SCREEN_KEYWORDS
+            } else {
+                &camera_background_view::KEYWORDS
+            };
+            rows.push(
+                Row::new(
+                    id,
+                    "Session",
+                    label,
+                    Command::CameraBackground(choice),
+                    connected,
+                )
+                .keywords(words)
+                .context("Camera"),
+            );
+        }
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -483,6 +711,29 @@ impl CommandPalette {
                     .shortcut(bound_accelerator(&globals, key)),
                 );
             }
+        }
+        // P094 (plan 209 D12): every agent cut and Agents off, from anywhere,
+        // while Agents is on.
+        if self.agents.enabled {
+            rows.push(
+                Row::new(
+                    "stop-agents",
+                    "Session",
+                    STOP_AGENTS_COMMAND,
+                    Command::StopAgents,
+                    connected,
+                )
+                .keywords(&[
+                    "agents",
+                    "ai",
+                    "mcp",
+                    "claude",
+                    "cursor",
+                    "codex",
+                    "disconnect",
+                    "off",
+                ]),
+            );
         }
         // Pages: one verb for every page, in sidebar order, Health last.
         // The shell routes every page, as its sidebar row does.
@@ -579,6 +830,23 @@ impl CommandPalette {
             .keywords(&["chat", "comments", "activity", "viewers", "window", "buddy"])
             .shortcut(shortcut_accelerator("comments-window")),
         );
+        // P100 (plan 215 D6): the Stream Manager's Hide from stream, with
+        // the window closed too (the switch is remembered).
+        if let Some((hidden, method)) = self.windows.stream_manager_hidden {
+            let (label, enabled, reason) = stream_manager_hidden_command(hidden, method);
+            let mut row = Row::new(
+                "manager-hidden-from-stream",
+                "Windows",
+                label,
+                Command::StreamManagerHidden(!hidden),
+                enabled,
+            )
+            .keywords(&["chat", "window", "capture", "hidden", "private", "pin"]);
+            if let Some(reason) = reason {
+                row = row.context(reason);
+            }
+            rows.push(row);
+        }
         rows.push(
             Row::new(
                 "captions-reader",
@@ -623,6 +891,21 @@ impl CommandPalette {
                 .keywords(&["scene", "layout"])
                 .context("Scene"),
             );
+        }
+        // Banners (P102, plan 186 S7): each banner by its verb now, then Hide
+        // all banners while any shows.
+        for (label, command) in banner_commands(&self.banners) {
+            let (id, words): (String, &[&str]) = match &command {
+                Command::Banner { id, .. } => (
+                    format!("banner-{id}"),
+                    &["banner", "sponsor", "logo", "image", "overlay"],
+                ),
+                _ => (
+                    "hide-all-banners".to_string(),
+                    &["banners", "off", "clear", "remove"],
+                ),
+            };
+            rows.push(Row::new(id, "Banners", label, command, connected).keywords(words));
         }
         // Sounds (P103): each pad with its Studio key, then Stop all.
         if let Some(board) = &self.board {
@@ -848,6 +1131,10 @@ impl CommandPalette {
                 }
                 .run(action);
             }
+            // P100: the open window's own switch, or the remembered one.
+            Command::StreamManagerHidden(hidden) => {
+                crate::screens::stream_manager::window::set_hidden_from_stream(hidden, cx);
+            }
             _ => {
                 if command == Command::Stop {
                     cx.emit(Command::Page(PageId::Studio));
@@ -930,6 +1217,45 @@ impl CommandPalette {
                                     studio.post_notices(vec![command]);
                                 }
                             }
+                        }
+                        // P089 + P090: `background.choose(next)` on the
+                        // selected camera's background now.
+                        Command::CameraBackground(choice) => {
+                            let snapshot = studio.snapshot();
+                            let current = camera_background_view::background_for(
+                                snapshot.settings.studio.get("cameraBackgrounds"),
+                                snapshot.settings.capture.sources.camera_id.as_deref(),
+                            );
+                            let next =
+                                camera_background_view::background_for_choice(&current, &choice);
+                            studio.apply_camera_background(&next).await;
+                        }
+                        // P094: a failed stop is `toastUserError(error,
+                        // { action: 'stop', object: 'the agents' })`.
+                        Command::StopAgents => {
+                            if let Err(error) = studio.backend().agents_stop().await {
+                                let context = UserErrorContext {
+                                    action: "stop",
+                                    object: "the agents",
+                                };
+                                if let Some(command) =
+                                    backend_error_toast(&error, studio.is_connected(), context)
+                                {
+                                    studio.post_notices(vec![command]);
+                                }
+                            }
+                        }
+                        // P102: the picture is the confirmation; a refusal
+                        // is the Studio's toast.
+                        Command::Banner { id, show } => {
+                            if show {
+                                studio.show_banner(&id).await;
+                            } else {
+                                studio.hide_banner(&id).await;
+                            }
+                        }
+                        Command::HideAllBanners => {
+                            studio.hide_all_banners().await;
                         }
                         _ => {}
                     }
@@ -1197,5 +1523,164 @@ fn page_keywords(page: PageId) -> &'static [&'static str] {
             "report",
             "checks",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn banner(id: &str, name: &str, shown: bool) -> PaletteBanner {
+        PaletteBanner {
+            id: id.into(),
+            name: name.into(),
+            shown,
+        }
+    }
+
+    #[test]
+    fn banners_read_from_the_list_or_its_wrapper() {
+        let list = json!([
+            {"id": "b1", "name": "Sponsor", "shown": true},
+            {"id": "b2", "name": "Logo", "shown": false},
+        ]);
+        let want = vec![banner("b1", "Sponsor", true), banner("b2", "Logo", false)];
+        assert_eq!(parse_banners(list.clone()), want);
+        assert_eq!(parse_banners(json!({ "banners": list })), want);
+        assert!(parse_banners(json!({"nope": true})).is_empty());
+    }
+
+    #[test]
+    fn each_banner_says_its_verb_now_and_hide_all_only_while_one_shows() {
+        // P102 (`command-palette.tsx:660-686`).
+        let rows = banner_commands(&[banner("b1", "Sponsor", true), banner("b2", "Logo", false)]);
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "Hide banner: Sponsor".to_string(),
+                    Command::Banner {
+                        id: "b1".into(),
+                        show: false
+                    }
+                ),
+                (
+                    "Show banner: Logo".to_string(),
+                    Command::Banner {
+                        id: "b2".into(),
+                        show: true
+                    }
+                ),
+                ("Hide all banners".to_string(), Command::HideAllBanners),
+            ]
+        );
+        let none_shown = banner_commands(&[banner("b2", "Logo", false)]);
+        assert_eq!(none_shown.len(), 1);
+        assert!(banner_commands(&[]).is_empty(), "no banners, no group");
+    }
+
+    #[test]
+    fn the_camera_background_rows_need_a_camera_and_follow_the_state() {
+        let off = json!({"mode": "off", "blurPct": 70});
+        let blur = json!({"mode": "blur", "blurPct": 70});
+        let unkeyed = json!({"cameraChromaKeyEnabled": false});
+        let green_on = json!({"cameraChromaKeyEnabled": true, "cameraChromaKeyColor": "#00FF00"});
+        let blue_on = json!({"cameraChromaKeyEnabled": true, "cameraChromaKeyColor": "#0000ff"});
+        // No camera: neither row (`cameraPicked`).
+        assert!(camera_background_commands(false, &off, &unkeyed, None).is_empty());
+        // P089 + P090 on macOS with a camera.
+        assert_eq!(
+            camera_background_commands(true, &off, &unkeyed, None),
+            vec![
+                (
+                    CAMERA_BACKGROUND_ROW,
+                    "Blur background".to_string(),
+                    ChoiceId::StrongBlur
+                ),
+                (
+                    GREEN_SCREEN_ROW,
+                    "Turn on green screen".to_string(),
+                    ChoiceId::Green
+                ),
+            ]
+        );
+        // An effect on: the command turns it off.
+        assert_eq!(
+            camera_background_commands(true, &blur, &unkeyed, None)[0],
+            (
+                CAMERA_BACKGROUND_ROW,
+                "Turn off background effect".to_string(),
+                ChoiceId::Off
+            )
+        );
+        // A keyed screen turns off, in its own colour.
+        assert_eq!(
+            camera_background_commands(true, &off, &green_on, None)[1],
+            (
+                GREEN_SCREEN_ROW,
+                "Turn off green screen".to_string(),
+                ChoiceId::Off
+            )
+        );
+        assert_eq!(
+            camera_background_commands(true, &off, &blue_on, None)[1].1,
+            "Turn off blue screen"
+        );
+        // Where an effect can't run (Windows, Linux, an open room) the blur
+        // command goes unless one is on; the green screen stays.
+        let reason = Some("Background effects come to Linux in a later update.");
+        let keyed_only = camera_background_commands(true, &off, &green_on, reason);
+        assert_eq!(keyed_only.len(), 1);
+        assert_eq!(
+            keyed_only[0],
+            (
+                GREEN_SCREEN_ROW,
+                "Turn off green screen".to_string(),
+                ChoiceId::Off
+            )
+        );
+        assert_eq!(
+            camera_background_commands(true, &blur, &unkeyed, reason)[0].2,
+            ChoiceId::Off,
+            "turning an effect off always can"
+        );
+    }
+
+    #[test]
+    fn the_stream_manager_row_says_hide_or_show_and_is_off_where_it_cannot_hide() {
+        // P100 (`command-palette.tsx:578-603`).
+        assert_eq!(
+            stream_manager_hidden_command(false, HideMethod::CaptureFilter),
+            ("Hide Stream Manager from stream".to_string(), true, None)
+        );
+        assert_eq!(
+            stream_manager_hidden_command(true, HideMethod::CaptureFilter).0,
+            "Show Stream Manager on stream"
+        );
+        assert_eq!(
+            stream_manager_hidden_command(false, HideMethod::Unsupported),
+            (
+                "Hide Stream Manager from stream".to_string(),
+                false,
+                Some("This system cannot hide a window from screen capture.")
+            )
+        );
+    }
+
+    #[test]
+    fn every_new_command_wears_electrons_glyph() {
+        assert_eq!(
+            command_icon(&Command::CameraBackground(ChoiceId::Green)),
+            Some(IconName::VideoCamera)
+        );
+        assert_eq!(command_icon(&Command::StopAgents), Some(IconName::Stop));
+        assert_eq!(
+            command_icon(&Command::StreamManagerHidden(true)),
+            Some(IconName::EyeClosed)
+        );
+        assert_eq!(
+            command_icon(&Command::HideAllBanners),
+            Some(IconName::ImageSquare)
+        );
     }
 }
