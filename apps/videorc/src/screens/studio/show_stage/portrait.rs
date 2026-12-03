@@ -147,15 +147,15 @@ impl PortraitFills {
                 .and_then(|bytes| portrait_fill(bytes, w, h, tile))
                 .and_then(|fill| image::RgbaImage::from_raw(fill.width, fill.height, fill.pixels))
                 .map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])));
-            if let Some(image) = next {
-                if let Some(old) = person.fill.replace(Fill {
+            if let Some(image) = next
+                && let Some(old) = person.fill.replace(Fill {
                     drawn_at: now,
                     frame: frame.id,
                     tile: key,
                     image,
-                }) {
-                    self.retired.borrow_mut().push(old.image);
-                }
+                })
+            {
+                self.retired.borrow_mut().push(old.image);
             }
         }
         (true, person.fill.as_ref().map(|fill| fill.image.clone()))
