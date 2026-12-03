@@ -120,8 +120,8 @@ pub struct AudioInputs {
     /// A takeover is on air (`activeScreen !== null`); app-core holds no
     /// takeovers yet, so the app says.
     pub takeover_active: bool,
-    /// A room is open (`cloudStatus.room.phase === 'open'`); rooms don't
-    /// exist in app-core, so false.
+    /// A room is open (`cloudStatus.room.phase === 'open'`); the app reads
+    /// it from the cloud status (`screen_views::talk_show_room`).
     pub room_open: bool,
 }
 
@@ -423,10 +423,63 @@ impl AudioMeters {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
     use videorc_protocol::DeviceStatus;
 
     use super::*;
+
+    /// `audio.levels` every 50 ms (the backend's 20 a second) for `ms`,
+    /// returning each step's section view and meters.
+    fn readings(
+        snapshot: &StudioSnapshot,
+        reading: &Value,
+        ms: u64,
+    ) -> Vec<(AudioSectionView, AudioMetersView)> {
+        let start = Instant::now();
+        let mut levels = MicLevels::default();
+        let mut meters = AudioMeters::default();
+        (0..=ms / 50)
+            .map(|step| {
+                let now = start + Duration::from_millis(step * 50);
+                levels.read(reading, now);
+                (
+                    AudioSectionView::from_snapshot(snapshot, &levels, now, AudioInputs::default()),
+                    meters.step(snapshot, &levels, now),
+                )
+            })
+            .collect()
+    }
+
+    /// The app redraws the Studio window only when one of these views
+    /// changes (GPUI idle CPU, 2026-12-03: notifying on every reading kept
+    /// the window at 30 draws a second). The same reading again, only later,
+    /// must give the same views.
+    #[test]
+    fn the_same_level_reading_again_gives_the_same_views() {
+        let reading = json!({"microphone": {"peakDb": -30.0}, "systemAudio": {"peakDb": -90.0}});
+
+        // The microphone Off, as the idle Studio was measured.
+        let off = crate::studio::test_support::ready_snapshot();
+        let views = readings(&off, &reading, 2_000);
+        assert!(
+            views.iter().all(|view| view == &views[0]),
+            "a microphone that is Off never changes the section"
+        );
+
+        // A microphone on a steady level: once the meter has risen and its
+        // peak hold has passed, the views stop changing.
+        let mut on = crate::studio::test_support::ready_snapshot();
+        on.settings.capture.sources.microphone_id = Some("mic:test".to_string());
+        let views = readings(&on, &reading, 5_000);
+        let tail = &views[views.len() - 20..];
+        assert!(
+            tail.iter().all(|view| view == &tail[0]),
+            "a steady level settles to one look"
+        );
+        assert_ne!(tail[0].1, AudioMetersView::default(), "the meter shows it");
+    }
 
     #[test]
     fn the_chip_says_the_takeover_before_the_mute() {

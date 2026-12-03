@@ -148,11 +148,12 @@ impl DestinationsPanel {
                         div()
                             .id("upcoming-header-title")
                             .role(gpui::Role::Heading)
+                            .aria_label(title)
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(t.foreground))
-                            .child(static_text_with_id("upcoming-title-text", title)),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -234,14 +235,12 @@ impl DestinationsPanel {
                         section.provider
                     )))
                     .role(gpui::Role::Heading)
+                    .aria_label(label)
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(t.foreground))
-                    .child(static_text_with_id(
-                        SharedString::from(format!("scheduled-{}-title", section.provider)),
-                        label,
-                    )),
+                    .child(label),
             );
         if !section.events.is_empty() {
             head = head.child(

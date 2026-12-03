@@ -377,6 +377,11 @@ pub struct ReconcileOptions {
     /// Recording grants, which Electron's dev app does not have, so a fresh
     /// smoke profile must not open the owner's real devices on its own.
     pub withhold_defaults: bool,
+    /// #2786: a withheld run still takes the first display (never a window,
+    /// a camera or a microphone). For hosts where a display needs no OS
+    /// grant (Windows): the D3D11 session draws the scene the Studio
+    /// committed, and a screenless first scene records black.
+    pub allow_default_screen: bool,
 }
 
 /// `WantedSource`.
@@ -526,7 +531,7 @@ pub fn reconcile_source_selection(
         .iter()
         .copied()
         .find(|device| device.kind == DeviceKind::Screen)
-        .filter(|_| !options.withhold_defaults);
+        .filter(|_| !options.withhold_defaults || options.allow_default_screen);
 
     let sources_value = Value::Object(next.clone());
     let field = |key: &str| text_of(&sources_value, key);

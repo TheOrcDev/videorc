@@ -127,6 +127,7 @@ pub mod remote_screens;
 pub mod room_background;
 pub mod room_frames;
 pub mod room_media;
+pub mod room_presentation;
 pub mod room_scene;
 pub mod room_screen_source;
 pub mod scene_editor;
@@ -369,6 +370,11 @@ pub struct StudioConfig {
     /// a harness never opens a real device on its own; the app turns it off
     /// except under the smoke command server.
     pub withhold_device_defaults: bool,
+    /// #2786: with defaults withheld, the reconcile still picks the first
+    /// display ([`source_selection::ReconcileOptions::allow_default_screen`]).
+    /// Off by default; the app turns it on where a display needs no OS
+    /// grant (Windows).
+    pub allow_default_screen: bool,
 }
 
 impl Default for StudioConfig {
@@ -380,6 +386,7 @@ impl Default for StudioConfig {
             clock: now_iso,
             app_version: None,
             withhold_device_defaults: true,
+            allow_default_screen: false,
         }
     }
 }
@@ -1550,6 +1557,8 @@ impl<B: StudioBackend> Studio<B> {
                         pid: connection.pid,
                     };
                     inner.bootstrapped = false;
+                    // #2786: this backend's bootstrap reconciles again.
+                    inner.sources.working_sources_reconciled = false;
                     inner.bootstrap_generation += 1;
                     inner.bootstrap_generation
                 };
@@ -2059,6 +2068,28 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
         // Health's reads, as the renderer's bootstrap makes them.
         self.read_telemetry(generation).await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        // Land journaled writes and the camera background migration before
+        // allowing Preview to commit the first scene. The reconcile needs
+        // camera telemetry to retain a disconnected pick, but must be ready
+        // before account reads that can wait on the network.
+        let _ = self.flush_settings().await;
+        self.settle_camera_background_migration().await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        self.reconcile_working_sources().await;
+        {
+            let mut inner = self.lock();
+            if inner.bootstrap_generation != generation {
+                return;
+            }
+            // A reconcile that changed nothing (or was held) ends the wait.
+            inner.sources.working_sources_reconciled = true;
+        }
+        self.publish();
         // S1.6b part 5b: the caption service's status, for the Captions row.
         self.read_captions_status(generation).await;
         // The plan, for Record's and Go Live's entitlement gates.
@@ -2085,17 +2116,8 @@ impl<B: StudioBackend> Studio<B> {
         self.read_live_chat().await;
         // The other areas' first reads (the agents line, takeovers and the
         // soundboard, Sidekick, destinations, chat commands, scheduled
-        // streams, the performance check, Hide screen, captions, the working
-        // sources) land with them (S1.6b to S1.6e).
-        // The writes made while the engine was away (or journaled by a
-        // previous run) land now, after the snapshot.
-        let _ = self.flush_settings().await;
-        // S1.6b part 4: plan 258's D4 migration, once the scenes are read.
-        self.settle_camera_background_migration().await;
-        // S1.6b part 5a: the working sources against the first device list.
-        if self.lock().bootstrap_generation == generation {
-            self.reconcile_working_sources().await;
-        }
+        // streams, the performance check, Hide screen and captions) land
+        // with them (S1.6b to S1.6e).
     }
 
     /// S3.0g: `diagnostics.stats` and the four `preview.*.status` reads of

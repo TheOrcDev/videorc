@@ -607,3 +607,17 @@ fn the_hold_line_shows_only_while_the_check_runs_and_names_its_rung() {
         Some("Checking this computer · 2 of 4")
     );
 }
+
+/// P143: the Linux CPU route's line is `previewDisabledCopy`'s Linux words,
+/// byte for byte.
+#[test]
+fn the_runs_on_the_cpu_words_are_electrons_linux_words() {
+    const STAGE: &str =
+        include_str!("../../../../apps/desktop/src/renderer/src/components/preview-stage.tsx");
+    for words in [PREVIEW_RUNS_ON_CPU_TITLE, PREVIEW_RUNS_ON_CPU_DETAIL] {
+        assert!(
+            STAGE.contains(&format!("'{words}'")),
+            "preview-stage.tsx lost {words:?}"
+        );
+    }
+}

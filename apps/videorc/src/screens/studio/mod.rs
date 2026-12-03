@@ -51,11 +51,12 @@ use videorc_app_core::studio::preview_startup::{
     OPEN_SOURCES_LABEL, PREVIEW_STARTUP_STEPS, PreviewStartupAction, PreviewStartupInputs,
     StallClock, preview_startup_segment_state, step_words,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use videorc_app_core::studio::screen_views::KEEP_ON_TOP_LABEL;
 use videorc_app_core::studio::screen_views::{
-    BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PreviewAction, PreviewMode,
-    PreviewStageView, PreviewWindowState, RETRY_PREVIEW_LABEL, SHOW_HERE_LABEL, preview_stage,
+    BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PREVIEW_RUNS_ON_CPU_DETAIL,
+    PREVIEW_RUNS_ON_CPU_TITLE, PreviewAction, PreviewMode, PreviewStageView, PreviewWindowState,
+    RETRY_PREVIEW_LABEL, SHOW_HERE_LABEL, preview_stage,
 };
 use videorc_kit::ShortcutKeys;
 use videorc_kit::icon::{IconName, icon};
@@ -933,7 +934,7 @@ impl StudioPage {
                 .variant(ButtonVariant::Default),
         };
         let floating = preview.mode() == WindowMode::Floating;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let keep_on_top = preview.keep_on_top();
         let muted = hsla(theme.muted_foreground);
         // P138: while the performance check runs the docked Preview keeps
@@ -945,6 +946,7 @@ impl StudioPage {
                 div()
                     .id("preview-checking")
                     .role(Role::Status)
+                    .aria_label(label.clone())
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -960,6 +962,21 @@ impl StudioPage {
                     )
                     .child(div().min_w_0().truncate().child(label))
             });
+        // P143: Linux draws this Preview on the CPU (no child surface took
+        // it): Electron's Linux words at the row's start, the detail for
+        // screen readers (its "Open Preview" is the closed card's advice).
+        let on_cpu = (checking.is_none() && preview.runs_on_cpu()).then(|| {
+            div()
+                .id("preview-runs-on-cpu")
+                .role(Role::Status)
+                .aria_label(PREVIEW_RUNS_ON_CPU_TITLE)
+                .aria_description(PREVIEW_RUNS_ON_CPU_DETAIL)
+                .flex_1()
+                .min_w_0()
+                .type_scale(text::META)
+                .text_color(muted)
+                .child(div().min_w_0().truncate().child(PREVIEW_RUNS_ON_CPU_TITLE))
+        });
         // P146: the open Preview failed ("Preview failed" in the slot) and
         // its native path can be re-armed: Retry preview, outlined as the
         // card's (`preview-stage.tsx:660-663`).
@@ -995,39 +1012,58 @@ impl StudioPage {
             .justify_end()
             .items_center()
             .gap(px(8.))
-            .children(checking);
+            .children(checking)
+            .children(on_cpu);
         let row = if floating {
             // `preview-stage.tsx`'s floating card: Show here, Bring to front
             // (P130), Close Preview (P131), the fix; then "Keep on top of
-            // other apps" (P132), macOS's Preview window only.
+            // other apps" (P132), macOS and Linux. On Wayland, where no app
+            // can keep a window on top, it stays off and says why.
             let front = self.preview.clone();
             let shut = self.preview.clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let pin_row = {
                 let pin = self.preview.clone();
+                let unavailable = crate::platform::current().keep_on_top_unavailable();
                 Some(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            videorc_kit::switch::Switch::new("preview-keep-on-top")
-                                .small(true)
-                                .accessibility_label(KEEP_ON_TOP_LABEL)
-                                .checked(keep_on_top)
-                                .on_change(move |on, _, cx| {
-                                    pin.update(cx, |preview, cx| preview.set_keep_on_top(on, cx));
-                                }),
-                        )
+                        .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    videorc_kit::switch::Switch::new("preview-keep-on-top")
+                                        .small(true)
+                                        .accessibility_label(KEEP_ON_TOP_LABEL)
+                                        .checked(keep_on_top && unavailable.is_none())
+                                        .disabled(unavailable.is_some())
+                                        .on_change(move |on, _, cx| {
+                                            pin.update(cx, |preview, cx| {
+                                                preview.set_keep_on_top(on, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .type_scale(text::META)
+                                        .text_color(muted)
+                                        .child(KEEP_ON_TOP_LABEL),
+                                ),
+                        )
+                        .children(unavailable.map(|why| {
+                            div()
+                                .id("preview-keep-on-top-unavailable")
                                 .type_scale(text::META)
                                 .text_color(muted)
-                                .child(KEEP_ON_TOP_LABEL),
-                        ),
+                                .child(videorc_kit::label::static_text(why))
+                        })),
                 )
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let pin_row: Option<gpui::Div> = None;
             row.child(button)
                 .child(
@@ -1291,11 +1327,11 @@ impl Render for StudioPage {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_record))
-            .capture_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == SPACE {
                     page.space_held = event.is_held;
                 }
-                let _ = soundboard::handle_key_down(&page.soundboard, event, cx);
+                let _ = soundboard::handle_key_down(&page.soundboard, event, window, cx);
             }))
             .capture_key_up(cx.listener(|page, event: &KeyUpEvent, _, cx| {
                 let _ = soundboard::handle_key_up(&page.soundboard, event, cx);

@@ -376,7 +376,7 @@ pub fn render_chat(
                     theme,
                 )),
         )
-        .children(save_error_line(replies_error, theme));
+        .children(save_error_line(replies_error));
 
     let rules: Vec<String> = settings
         .and_then(|s| s.raw.get("rules"))
@@ -558,7 +558,7 @@ pub fn render_chat(
                     theme,
                 )),
         )
-        .children(save_error_line(moderation_error, theme));
+        .children(save_error_line(moderation_error));
 
     div()
         .flex()

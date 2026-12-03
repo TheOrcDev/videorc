@@ -37,6 +37,11 @@ pub struct ChatCommandsStore {
     /// The Stream Manager asked for the section; the page scrolls there
     /// once and says so.
     pub reveal_pending: bool,
+    /// Debug-only parity seed (`chatCommandsOffline`): the section reads as
+    /// if Videorc were reconnecting, so P797's alert can be proven without
+    /// dropping the backend.
+    #[cfg(debug_assertions)]
+    pub smoke_offline: bool,
     /// Bumped by every state that arrives, so a `chatCommands.list` answer
     /// older than a `chatCommands.changed` never wins.
     revision: u64,
@@ -250,5 +255,11 @@ impl<B: StudioBackend> Studio<B> {
 
     pub fn chat_commands_reveal_handled(&self) {
         self.edit_chat_commands(|store| store.reveal_pending = false);
+    }
+
+    /// Debug-only (`studio-destinations-parity-seed` `chatCommandsOffline`).
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_commands_offline_for_smoke(&self, offline: bool) {
+        self.edit_chat_commands(|store| store.smoke_offline = offline);
     }
 }

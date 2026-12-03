@@ -230,10 +230,18 @@ impl AudioSection {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        self.view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
-        self.meters_view = self.meters.step(snapshot, levels, now);
+        let view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
+        let meters_view = self.meters.step(snapshot, levels, now);
+        // `audio.levels` arrives about 20 times a second, also with the
+        // microphone Off; the whole window redraws on a notify, so only a
+        // section that looks different notifies.
+        let changed = view != self.view || meters_view != self.meters_view;
+        self.view = view;
+        self.meters_view = meters_view;
         self.ensure_meter_ticks(cx);
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn sync_gains_on_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -605,6 +613,7 @@ impl AudioSection {
             body = body.child(meta_line(theme, reason.clone()));
         }
         body = body.child(segmented_meter(
+            words::MICROPHONE_LEVEL,
             self.meters_view.microphone,
             muted || mic.takeover_hold.is_some(),
             theme,
@@ -680,7 +689,12 @@ impl AudioSection {
         // then the issue with its one action.
         let mut body = source_body("studio-system-audio-row");
         if row.show_level {
-            body = body.child(segmented_meter(self.meters_view.system_audio, false, theme));
+            body = body.child(segmented_meter(
+                words::SYSTEM_AUDIO_LEVEL,
+                self.meters_view.system_audio,
+                false,
+                theme,
+            ));
         }
         if row.idle_line {
             body = body.child(meta_line(theme, words::IDLE_LINE));

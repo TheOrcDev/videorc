@@ -10,20 +10,24 @@ use gpui::{
 use videorc_app_core::assets::{
     self, BACKGROUND_STYLE_FIELDS, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry,
     BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
-    BackgroundStylePatch, NumericStyleField, default_background_style, resolve_asset_disk_path,
-    slot_asset, slot_display_status, slot_name,
+    BackgroundStylePatch, LIVE_BACKGROUND_MOTION_OPTIONS, LiveBackgroundMotion,
+    LiveBackgroundSettings, LiveBackgroundSettingsPatch, NumericStyleField,
+    default_background_style, live_background_looks, live_background_shown_look,
+    live_background_style_fields, normalize_live_settings, resolve_asset_disk_path, slot_asset,
+    slot_display_status, slot_name,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
-use videorc_kit::label::Label;
+use videorc_kit::label::{Label, static_text_with_id};
 use videorc_kit::media_card::MediaCard;
 use videorc_kit::page::Gallery;
 use videorc_kit::popover::Popover;
 use videorc_kit::power_slider::PowerSlider;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
+use videorc_kit::select::Select;
 use videorc_kit::slider::{SliderEvent, SliderState};
 use videorc_kit::theme::{hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
@@ -179,6 +183,256 @@ impl BackgroundStyleSliders {
             .find(|(entry_field, _, _)| *entry_field == field)
             .map(|(_, state, _)| state)
     }
+}
+
+/// One live background's Visibility or Dim, as stored.
+pub(super) fn live_field(settings: &LiveBackgroundSettings, field: NumericStyleField) -> f64 {
+    match field {
+        NumericStyleField::VisibilityPercent => settings.visibility_percent,
+        NumericStyleField::DimPercent => settings.dim_percent,
+        _ => 0.0,
+    }
+}
+
+/// The patch a Visibility or Dim slider sends (`onChange({ [field.key]: next })`).
+pub(super) fn live_field_patch(
+    field: NumericStyleField,
+    value: f64,
+) -> LiveBackgroundSettingsPatch {
+    match field {
+        NumericStyleField::VisibilityPercent => LiveBackgroundSettingsPatch {
+            visibility_percent: Some(value),
+            ..Default::default()
+        },
+        NumericStyleField::DimPercent => LiveBackgroundSettingsPatch {
+            dim_percent: Some(value),
+            ..Default::default()
+        },
+        _ => LiveBackgroundSettingsPatch::default(),
+    }
+}
+
+/// Motion's segment value to the stored choice.
+pub(super) fn live_motion(value: &str) -> Option<LiveBackgroundMotion> {
+    match value {
+        "calm" => Some(LiveBackgroundMotion::Calm),
+        "normal" => Some(LiveBackgroundMotion::Normal),
+        _ => None,
+    }
+}
+
+/// The Visibility and Dim sliders of one live background's Adjust style
+/// (plan 190 D8). Each live background keeps its own, so an edit to one
+/// that isn't on the scene is only remembered for its next click.
+pub(super) struct LiveStyleSliders {
+    entries: Vec<(NumericStyleField, Entity<SliderState>, bool)>,
+}
+
+impl LiveStyleSliders {
+    pub fn new(live_id: &'static str, cx: &mut Context<ImagesPanel>) -> Self {
+        let defaults = normalize_live_settings(live_id, None);
+        let mut entries = Vec::new();
+        for (idx, spec) in live_background_style_fields().into_iter().enumerate() {
+            let default_value = live_field(&defaults, spec.field) as f32;
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(spec.min as f32)
+                    .max(spec.max as f32)
+                    .step(1.0)
+                    .default_value(default_value)
+            });
+            let field = spec.field;
+            cx.subscribe(&slider, move |panel, _, event: &SliderEvent, cx| {
+                let value = match event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => f64::from(v.end()),
+                };
+                if let Some(sliders) = panel.live_style.get_mut(live_id)
+                    && let Some(entry) = sliders.entries.get_mut(idx)
+                {
+                    entry.2 = matches!(event, SliderEvent::Change(_));
+                }
+                if matches!(event, SliderEvent::Release(_)) {
+                    panel.apply_live_style_patch(live_id, live_field_patch(field, value), cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            entries.push((field, slider, false));
+        }
+        Self { entries }
+    }
+
+    /// Follows the stored choices, except a slider being dragged.
+    pub fn sync(
+        &mut self,
+        settings: &LiveBackgroundSettings,
+        window: &mut Window,
+        cx: &mut Context<ImagesPanel>,
+    ) {
+        for (field, slider, dragging) in &mut self.entries {
+            if *dragging {
+                continue;
+            }
+            let wanted = live_field(settings, *field) as f32;
+            slider.update(cx, |state, cx| {
+                if (state.value().end() - wanted).abs() >= 0.5 {
+                    state.set_value(wanted, window, cx);
+                }
+            });
+        }
+    }
+}
+
+/// "Adjust style" for one live background (`LiveBackgroundStylePopover`,
+/// `live-backgrounds-group.tsx:208`): Look, Motion, Visibility and Dim, and
+/// why the one on the scene shows a still frame. On a tile and in the "In
+/// this scene" row, while live or not.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn live_background_style_popover(
+    popover_id: SharedString,
+    live_id: &'static str,
+    name: SharedString,
+    settings: &LiveBackgroundSettings,
+    still_line: Option<&'static str>,
+    disabled: bool,
+    t: &Theme,
+    panel: Entity<ImagesPanel>,
+    sliders: &LiveStyleSliders,
+) -> Popover {
+    let trigger = Button::new(SharedString::from(format!("{popover_id}-trigger")))
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::Icon)
+        .disabled(disabled)
+        .accessibility_label(format!("Adjust style for {name}"))
+        .tooltip(assets::ADJUST_STYLE)
+        .child(icon(IconName::SlidersHorizontal, 16., hsla(t.foreground)));
+    let look = live_background_shown_look(live_id, &settings.look).unwrap_or_default();
+    let motion = settings.motion.as_str();
+    let defaults = normalize_live_settings(live_id, None);
+    let slider_states: Vec<(NumericStyleField, Entity<SliderState>)> = sliders
+        .entries
+        .iter()
+        .map(|(field, state, _)| (*field, state.clone()))
+        .collect();
+    let id_prefix = popover_id.clone();
+    let muted = hsla(t.muted_foreground);
+
+    Popover::new(popover_id)
+        .trigger(trigger)
+        .anchor(Anchor::TopRight)
+        .width(320.)
+        .content(move |_, _| {
+            let look_panel = panel.clone();
+            let mut look_select = Select::new(SharedString::from(format!("{id_prefix}-look")))
+                .accessibility_label(assets::LIVE_LOOK)
+                .full_width(true)
+                .disabled(disabled)
+                .value(Some(SharedString::from(look)))
+                .on_change(move |value, _, cx| {
+                    let look = value.to_string();
+                    look_panel.update(cx, |panel, cx| {
+                        panel.apply_live_style_patch(
+                            live_id,
+                            LiveBackgroundSettingsPatch {
+                                look: Some(look),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                });
+            for (value, label) in live_background_looks(live_id) {
+                look_select = look_select.option(*value, *label);
+            }
+
+            let motion_panel = panel.clone();
+            let mut motion_control =
+                SegmentedControl::new(SharedString::from(format!("{id_prefix}-motion")))
+                    .accessibility_label(assets::LIVE_MOTION)
+                    .full(true)
+                    .disabled(disabled)
+                    .value(Some(motion))
+                    .on_change(move |value, _, cx| {
+                        if let Some(motion) = live_motion(value.as_ref()) {
+                            motion_panel.update(cx, |panel, cx| {
+                                panel.apply_live_style_patch(
+                                    live_id,
+                                    LiveBackgroundSettingsPatch {
+                                        motion: Some(motion),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+            for (value, label) in LIVE_BACKGROUND_MOTION_OPTIONS {
+                motion_control = motion_control.option(Segment::new(value, label));
+            }
+
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(Label::new(assets::LIVE_LOOK))
+                        .child(look_select),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(Label::new(assets::LIVE_MOTION))
+                        .child(motion_control),
+                );
+            for (spec, (field, state)) in live_background_style_fields()
+                .iter()
+                .zip(slider_states.iter())
+            {
+                let panel = panel.clone();
+                let field = *field;
+                let mut slider = PowerSlider::new(
+                    SharedString::from(format!("{id_prefix}-slider-{}", spec.label)),
+                    spec.label,
+                    state,
+                )
+                .step(1.0)
+                .default_value(live_field(&defaults, field) as f32)
+                .disabled(disabled)
+                .on_reset(move |reset_value, _, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.apply_live_style_patch(
+                            live_id,
+                            live_field_patch(field, f64::from(reset_value)),
+                            cx,
+                        );
+                    });
+                });
+                if let Some(suffix) = spec.suffix {
+                    slider = slider.suffix(suffix);
+                }
+                body = body.child(slider);
+            }
+            if let Some(line) = still_line {
+                // `text-meta text-muted-foreground`, an accessible node.
+                body = body.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(muted)
+                        .child(static_text_with_id(
+                            SharedString::from(format!("{id_prefix}-still")),
+                            line,
+                        )),
+                );
+            }
+            body
+        })
 }
 
 pub(super) fn status_badge(status: BackgroundAssetSlotStatus) -> (&'static str, BadgeVariant) {
@@ -779,6 +1033,41 @@ pub(super) fn replace_background_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_adjust_style_reads_and_patches_its_four_choices() {
+        let settings = normalize_live_settings("silk", None);
+        // A live background's defaults: its first look, Calm, no Dim, 20 %.
+        assert_eq!(settings.look, "satin");
+        assert_eq!(settings.motion, LiveBackgroundMotion::Calm);
+        assert_eq!(
+            live_field(&settings, NumericStyleField::VisibilityPercent),
+            20.0
+        );
+        assert_eq!(live_field(&settings, NumericStyleField::DimPercent), 0.0);
+        assert_eq!(
+            live_field_patch(NumericStyleField::DimPercent, 35.0),
+            LiveBackgroundSettingsPatch {
+                dim_percent: Some(35.0),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            live_field_patch(NumericStyleField::VisibilityPercent, 12.0),
+            LiveBackgroundSettingsPatch {
+                visibility_percent: Some(12.0),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            live_field_patch(NumericStyleField::Scale, 1.0),
+            LiveBackgroundSettingsPatch::default(),
+            "a live background has no Scale"
+        );
+        assert_eq!(live_motion("calm"), Some(LiveBackgroundMotion::Calm));
+        assert_eq!(live_motion("normal"), Some(LiveBackgroundMotion::Normal));
+        assert_eq!(live_motion("fast"), None);
+    }
 
     #[test]
     fn radio_step_matches_electron_arrow_home_end_navigation() {

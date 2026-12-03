@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit, SharedString, Window, div,
-    img, prelude::*, px,
+    Context, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit, Role, SharedString, Window,
+    div, img, prelude::*, px,
 };
 use videorc_app_core::buddy::pet_pack::{self, Cell, read_manifest, read_pack_file, still_pack};
 use videorc_app_core::buddy::pet_player::{Pack, PetPlayer, REACTION_HOLD_MS, TICK_MS};
@@ -436,12 +436,19 @@ impl Render for PetPreview {
             .border_color(hsla(t.border))
             .bg(hsla(t.inset));
         if self.interactive {
+            let ring = videorc_kit::chrome::focus_ring(t);
             stage = stage
+                .role(Role::Button)
+                .aria_label("Avatar preview")
+                .aria_description("Activate to react. Press Escape to re-center.")
+                .tab_index(0)
+                .focus_visible(move |style| style.shadow(vec![ring]))
                 .cursor_pointer()
                 .on_click(cx.listener(|preview, _, _, cx| preview.click(cx)))
                 .on_key_down(cx.listener(|preview, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
                         preview.recenter(cx);
+                        cx.stop_propagation();
                     }
                 }));
         }
@@ -494,6 +501,34 @@ fn cell_picture(cell: &Cell, sheet: &Sheet, size: f32) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    #[gpui::test]
+    fn only_the_interactive_avatar_preview_has_a_button_and_tab_stop(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        for interactive in [false, true] {
+            let (_, window) = cx.add_window_view(|_, _| {
+                let mut preview = PetPreview::new(120., "keyboard-test");
+                preview.set_interactive(interactive);
+                preview
+            });
+            window.update(|window, _| window.activate_a11y_in_process());
+            window.run_until_parked();
+            window.update(|window, cx| window.focus_next(cx));
+            window.run_until_parked();
+            let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let tree = parse_gpui_tree(&dump).unwrap();
+            let preview = UiSelector::label("Avatar preview").find(&tree);
+            if interactive {
+                let preview = preview.unwrap();
+                assert_eq!(preview.role, "button");
+                assert!(preview.focused);
+            } else {
+                assert!(preview.is_none());
+            }
+        }
+    }
 
     #[test]
     fn the_bundled_pack_reads_from_the_resources() {

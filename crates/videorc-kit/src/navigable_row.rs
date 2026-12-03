@@ -14,8 +14,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, Role, SharedString, Window,
+    div, prelude::*, px,
 };
 
 use crate::{
@@ -45,6 +45,9 @@ pub struct NavigableRow {
     on_navigate: Option<NavigateHandler>,
     grouped: bool,
     appearance: Option<Appearance>,
+    /// The words a composed value says to a screen reader (a status dot and
+    /// its words): "Livestream, On air" instead of the label alone.
+    spoken_value: Option<SharedString>,
 }
 
 impl NavigableRow {
@@ -77,6 +80,7 @@ impl NavigableRow {
             on_navigate: None,
             grouped: false,
             appearance: None,
+            spoken_value: None,
         }
     }
 
@@ -115,6 +119,13 @@ impl NavigableRow {
         self.appearance = Some(appearance);
         self
     }
+
+    /// The words a composed value (`with_control`) says after the label,
+    /// where it shows words: a status dot and "On air".
+    pub fn spoken_value(mut self, words: impl Into<SharedString>) -> Self {
+        self.spoken_value = Some(words.into());
+        self
+    }
 }
 
 impl GroupedRow for NavigableRow {
@@ -144,9 +155,11 @@ impl RenderOnce for NavigableRow {
         // What a screen reader says for the row's button: "Captions, Off".
         // A composed value (a control or a row of parts) has no one sentence,
         // so the label alone names it (P255, P256, P594).
-        let spoken: SharedString = match &self.value {
-            Value::Text(words) => format!("{}, {}", self.label, words).into(),
-            Value::Control(_) => self.label.clone(),
+        let spoken: SharedString = match (&self.value, &self.spoken_value) {
+            (Value::Text(words), _) | (Value::Control(_), Some(words)) => {
+                format!("{}, {}", self.label, words).into()
+            }
+            (Value::Control(_), None) => self.label.clone(),
         };
         let corner = if self.grouped { 0.0 } else { radius::ROW };
         let leading = match self.icon {
@@ -223,7 +236,16 @@ impl RenderOnce for NavigableRow {
                 }
                 row.into_any_element()
             }
-            None => body(div()).rounded(px(corner)).into_any_element(),
+            // A read-only row is no button, but a screen reader still reads
+            // it: a label node with the same words ("Allowance, 1,234 min
+            // left this month"); a control in it keeps its own node inside a
+            // named group.
+            None => body(div())
+                .id(self.id)
+                .role(if text_value { Role::Label } else { Role::Group })
+                .aria_label(spoken)
+                .rounded(px(corner))
+                .into_any_element(),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Stream details basics on Setup (`MetadataEditor` title/description/privacy/save).
 
-use gpui::{AnyElement, Context, Entity, Focusable, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, Role, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details;
@@ -126,6 +126,9 @@ impl DestinationsPanel {
                 .title(page_copy::STREAM_DETAILS)
                 .child(
                     div()
+                        .id("stream-details-loading")
+                        .role(Role::Status)
+                        .aria_label(page_copy::LOADING_DETAILS)
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
                         .child(page_copy::LOADING_DETAILS),
@@ -246,56 +249,17 @@ impl DestinationsPanel {
             cx,
         ));
 
-        // Category pickers for Twitch / Kick, and X's category and
-        // announcement, when those destinations are on.
-        let platforms = self.studio.platforms_now();
-        let capture = self.studio.snapshot().settings.capture_doc.clone();
-        let targets = videorc_app_core::livestream::targets::targets(&capture);
-        for target in &targets {
-            if !target.enabled {
-                continue;
-            }
-            let platform = target.platform.as_str();
-            let override_draft =
-                draft.and_then(|d| d.target_overrides.iter().find(|o| o.platform == platform));
-            match platform {
-                "twitch" if platforms.account("twitch").is_some() => {
-                    section = section.child(self.category_row(
-                        "twitch",
-                        page_copy::TWITCH_CATEGORY,
-                        override_draft.and_then(|o| o.twitch_category_id.as_deref()),
-                        override_draft.and_then(|o| o.twitch_category_name.as_deref()),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                "kick" if platforms.account("kick").is_some() => {
-                    let kick_id = override_draft
-                        .and_then(|o| o.kick_category_id)
-                        .map(|id| id.to_string());
-                    section = section.child(self.category_row(
-                        "kick",
-                        page_copy::KICK_CATEGORY,
-                        kick_id.as_deref(),
-                        override_draft.and_then(|o| o.kick_category_name.as_deref()),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                "x" => {
-                    section = section.child(self.x_details_rows(
-                        override_draft.and_then(|o| o.x_category_id.as_deref()),
-                        override_draft.and_then(|o| o.x_category_name.as_deref()),
-                        override_draft.and_then(|o| o.x_announce),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                _ => {}
-            }
+        // P738–P746: the rows for each destination (its categories,
+        // language, X's announcement and Made for kids live inside them).
+        if let Some(draft) = state.draft.as_ref() {
+            section = section.child(self.details_for_each(
+                draft,
+                state.validation.as_ref(),
+                disabled || state.save_pending,
+                t,
+                window,
+                cx,
+            ));
         }
 
         section.into_any_element()

@@ -332,7 +332,9 @@ impl SessionSection {
                     .gap(px(6.))
                     .child(StatusDot::new((fact.id, 0usize)).tone(tone))
                     .child(div().min_w_0().truncate().child(fact.value.clone())),
-            ),
+            )
+            // The dot's words, said after the label as a word value is.
+            .spoken_value(fact.value.clone()),
             None => NavigableRow::new(fact.id, fact.label.clone(), fact.value.clone()),
         };
         // Electron's NavigableRow leading icon: 16 px, secondary gray.

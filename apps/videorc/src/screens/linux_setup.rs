@@ -7,6 +7,7 @@ use gpui::{AnyElement, IntoElement, SharedString, div, prelude::*};
 use serde_json::Value;
 use videorc_app_core::studio::linux_desktop::{LinuxKeyringStatus, LinuxSetupIssue, keyring_issue};
 use videorc_kit::alert::{Alert, AlertVariant};
+use videorc_kit::label::static_text_with_id;
 
 /// Warning alert with the install copy (`LinuxSetupAlert`).
 pub fn linux_setup_alert(issue: &LinuxSetupIssue) -> AnyElement {
@@ -16,7 +17,7 @@ pub fn linux_setup_alert(issue: &LinuxSetupIssue) -> AnyElement {
         .description(
             div()
                 .id(SharedString::from(format!("linux-setup-{}-body", issue.id)))
-                .child(issue.description.clone()),
+                .child(static_text_with_id("text", issue.description.clone())),
         )
         .into_any_element()
 }

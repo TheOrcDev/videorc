@@ -73,7 +73,10 @@ pub(crate) fn microphone_reference_window(
 pub(crate) enum ReferenceHearing {
     /// No answer: no reference, a stale one, or too little history.
     Unknown,
-    /// The reference heard a live but quiet floor: a quiet room.
+    /// The reference heard a live but quiet floor: a quiet room. It hides the
+    /// silence report only for a microphone that has already carried real
+    /// sound this session (Q229): before that, faint hiss may be a
+    /// microphone muted at the source or turned to 0 %.
     Quiet,
     /// The reference heard exact digital zero too: the device sends nothing
     /// (a mute switch, a mute in Windows).

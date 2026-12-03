@@ -573,7 +573,7 @@ impl StudioSmoke {
         let kind = crate::studio::gallery_show_stage::GalleryShowStage::parse(kind)
             .ok_or_else(|| {
                 format!(
-                    "gallery-seed-show-stage kind must be none, closed, open, screens or host-camera-off (got {kind})."
+                    "gallery-seed-show-stage kind must be none, closed, open, screens, host-camera-off or program (got {kind})."
                 )
             })?;
         self.studio.seed_gallery_show_stage(kind).await;
@@ -1563,6 +1563,13 @@ impl StudioSmoke {
         if refresh_accounts {
             self.studio.refresh_platform_accounts().await;
         }
+        if let Some(offline) = params
+            .get("chatCommandsOffline")
+            .and_then(Value::as_bool)
+            .or(clear.then_some(false))
+        {
+            self.studio.seed_chat_commands_offline_for_smoke(offline);
+        }
         if clear_chat_commands {
             let existing = self
                 .studio
@@ -2002,16 +2009,53 @@ impl SmokeCommandHandler for StudioSmoke {
                         "open" => self.studio.open_go_live().await,
                         "confirm" => self.studio.confirm_go_live().await,
                         "cancel" => self.studio.cancel_go_live().await,
+                        // Debug-only: the dialog open on a fake preflight and
+                        // output check (no platform call), for the per-line
+                        // proofs of its seeded states.
+                        #[cfg(debug_assertions)]
+                        "seed" => {
+                            let preflight =
+                                serde_json::from_value::<crate::livestream::golive::Preflight>(
+                                    params.get("preflight").cloned().unwrap_or(Value::Null),
+                                )
+                                .map_err(|error| {
+                                    format!("studio-go-live seed preflight did not read: {error}")
+                                })?;
+                            self.studio.seed_go_live_for_smoke(
+                                preflight,
+                                params.get("outputCheck").cloned().filter(|v| !v.is_null()),
+                                params
+                                    .get("overlayLayout")
+                                    .cloned()
+                                    .filter(|v| !v.is_null()),
+                                params.get("banners").filter(|v| !v.is_null()),
+                                match params.get("performance").filter(|v| !v.is_null()) {
+                                    Some(state) => Some(
+                                        serde_json::from_value(state.clone()).map_err(|error| {
+                                            format!(
+                                                "studio-go-live seed performance did not read: {error}"
+                                            )
+                                        })?,
+                                    ),
+                                    None => None,
+                                },
+                            );
+                        }
                         "state" => {}
                         _ => {
-                            return Err(
-                                "studio-go-live action must be open, confirm, cancel or state."
-                                    .into(),
-                            );
+                            // `seed` is a debug build's only.
+                            let actions = if cfg!(debug_assertions) {
+                                "open, confirm, cancel, seed or state"
+                            } else {
+                                "open, confirm, cancel or state"
+                            };
+                            return Err(format!("studio-go-live action must be {actions}."));
                         }
                     }
                     let state = self.studio.go_live_now();
                     Ok(json!({ "open": state.open, "pending": state.pending,
+                        "reconnected": state.reconnected,
+                        "outputCheck": state.output_check,
                         "session": state_json(&self.studio.snapshot()),
                         "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
                 }

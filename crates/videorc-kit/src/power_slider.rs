@@ -20,7 +20,7 @@ use crate::{
     badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
     icon::{IconName, icon},
-    label::Label,
+    label::{Label, static_text_with_id},
     slider::{Slider, SliderState},
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::text,
@@ -358,7 +358,7 @@ impl RenderOnce for PowerSlider {
                 .type_scale(text::LABEL)
                 .font_weight(FontWeight::NORMAL)
                 .text_color(hsla(t.muted_foreground))
-                .children(points.into_iter().map(|point| {
+                .children(points.into_iter().enumerate().map(|(index, point)| {
                     let at = ((point.value.clamp(min, max) - min) / span).clamp(0.0, 1.0);
                     let words = point.label.unwrap_or_else(|| {
                         SharedString::from(format_value(
@@ -378,7 +378,7 @@ impl RenderOnce for PowerSlider {
                         .flex()
                         .justify_center()
                         .whitespace_nowrap()
-                        .child(words)
+                        .child(static_text_with_id(("mark", index), words))
                 }))
         });
 

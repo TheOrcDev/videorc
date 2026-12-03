@@ -173,10 +173,11 @@ pub fn studio_scene_params(
 }
 
 /// What the preview feed commits now: the Studio's scene while
-/// [`should_reload_scene_from_capture_config`] holds and the settings have
-/// loaded (a scene from the defaults would flash before the stored one),
-/// `None` otherwise. The scene editor and the performance check hold the
-/// scene. It wears the
+/// [`should_reload_scene_from_capture_config`] holds, the settings have
+/// loaded (a scene from the defaults would flash before the stored one) and
+/// the working sources met the first device list (#2786: before that the
+/// capture config can name no screen yet), `None` otherwise. The scene
+/// editor and the performance check hold the scene. It wears the
 /// working background, as Electron's `loadScene` sent `activeSceneBackground`:
 /// without it every reload (at launch, 250 ms after each Stop) committed the
 /// scene with no background, and a live background and its stage margin left
@@ -187,6 +188,7 @@ pub fn preview_scene_request(
     smoke_preview: bool,
 ) -> Option<SceneConfigParams> {
     let allowed = snapshot.settings.hydrated
+        && snapshot.sources.working_sources_reconciled
         && should_reload_scene_from_capture_config(ReloadInput {
             connected: matches!(snapshot.connection, Connection::Connected { .. }),
             scene_edit_mode: snapshot.scene_edit_mode,
@@ -494,6 +496,23 @@ mod tests {
         assert_eq!(background.asset_id, "live-silk-satin");
         assert_eq!(background.visibility_percent, 20.0);
         assert!(background.live.is_some(), "the live spec rides along");
+    }
+
+    /// #2786: the bootstrap publishes the device list and the settings, then
+    /// makes its other reads, and only then reconciles the working sources.
+    /// A reload in that gap committed the stored sources (no screen yet), and
+    /// a session that started in the gap recorded that empty scene in black.
+    #[test]
+    fn preview_scene_request_waits_for_the_first_source_reconcile() {
+        let mut snapshot = super::super::test_support::ready_snapshot();
+        snapshot.sources.working_sources_reconciled = false;
+        assert!(
+            preview_scene_request(&snapshot, false).is_none(),
+            "no reload before the working sources meet the first device list"
+        );
+
+        snapshot.sources.working_sources_reconciled = true;
+        assert!(preview_scene_request(&snapshot, false).is_some());
     }
 
     #[test]

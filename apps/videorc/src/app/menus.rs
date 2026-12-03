@@ -75,7 +75,12 @@ actions!(
 );
 
 /// P061: shell chords do nothing while a dialog, popover, select or menu is open.
-pub const SHELL_GATE: &str = "!Dialog && !Popover && !Select && !Menu";
+/// An open popover is `PopoverContent` and an open select's list
+/// `SelectContent` (the kit's): gpui-base keys every popover trigger `Popover`
+/// and every select `Select` whether open or not, and a negated name fails
+/// anywhere in the context stack, so gating on those silenced the page chords
+/// while a closed trigger or select held the focus.
+pub const SHELL_GATE: &str = "!Dialog && !PopoverContent && !SelectContent && !Menu";
 
 /// The app's name in its menus.
 pub const APP_NAME: &str = "Videorc";
@@ -485,7 +490,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(
             "d",
             ToggleTheme,
-            Some("!Dialog && !Popover && !Select && !Menu && !Input"),
+            Some("!Dialog && !PopoverContent && !Select && !Menu && !Input"),
         ),
     ]);
     if let Some(bar) = menu_bar(cx, &windows(), true) {
@@ -565,7 +570,50 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static)
 
 #[cfg(test)]
 mod tests {
-    use super::keystroke;
+    use super::{SHELL_GATE, ShowPage1, keystroke};
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+
+    /// Whether ctrl-1 under `SHELL_GATE` fires with `stack` (outermost
+    /// first) as the focused element's key contexts.
+    fn page_chord_fires(stack: &[&str]) -> bool {
+        let keymap = Keymap::new(vec![KeyBinding::new("ctrl-1", ShowPage1, Some(SHELL_GATE))]);
+        let contexts: Vec<KeyContext> = stack
+            .iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect();
+        let (found, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("ctrl-1").unwrap()], &contexts);
+        !found.is_empty()
+    }
+
+    #[test]
+    fn page_chords_fire_from_a_closed_trigger_or_select_but_not_an_open_one() {
+        // The window root (`tab_root`), then a focused plain control.
+        assert!(page_chord_fires(&["TabRoot", "Button"]));
+        // A closed trigger ("Sign in", a ⋯ menu): gpui-base keys it
+        // `Popover` whether or not it is open. Its chords must still fire.
+        assert!(page_chord_fires(&["TabRoot", "Popover"]));
+        // A closed select: gpui-base keys it `Select` open or not.
+        assert!(page_chord_fires(&["TabRoot", "Select"]));
+        // An open popover, an open select's list (or the field in either), a
+        // dialog or a menu holds them.
+        assert!(!page_chord_fires(&["TabRoot", "Popover", "PopoverContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Popover",
+            "PopoverContent",
+            "Input"
+        ]));
+        assert!(!page_chord_fires(&["TabRoot", "Select", "SelectContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Select",
+            "SelectContent",
+            "Input"
+        ]));
+        assert!(!page_chord_fires(&["TabRoot", "Dialog"]));
+        assert!(!page_chord_fires(&["TabRoot", "Menu"]));
+    }
 
     #[test]
     fn electron_accelerators_read_as_gpui_keystrokes() {

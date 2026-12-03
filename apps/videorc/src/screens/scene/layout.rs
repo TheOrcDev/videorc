@@ -4,7 +4,7 @@
 //! (P505). The view is the core's `layout_section_view`; the stage's phase
 //! gates the layouts and Freeform as it draws.
 
-use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Role, SharedString, Window, div, prelude::*, px};
 use serde_json::{Map, json};
 use videorc_app_core::editor::inspector::copy as inspector_copy;
 use videorc_app_core::nav::PageId;
@@ -165,6 +165,11 @@ impl ScenePage {
             section = section.child(
                 div()
                     .id("scene-switch-status")
+                    .role(Role::Status)
+                    .aria_label(line.title.clone())
+                    .when_some(line.detail.clone(), |row, detail| {
+                        row.aria_description(detail)
+                    })
                     .flex()
                     .flex_wrap()
                     .items_center()

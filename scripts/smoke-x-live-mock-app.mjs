@@ -297,7 +297,11 @@ try {
   await waitFor(
     () =>
       gpui
-        ? native.exists({ id: 'x-category' })
+        ? // The per-destination accordion (P738): X's row starts closed, and
+          // its category is built only once it is open.
+          native
+            .exists({ id: 'x-category' })
+            .then((open) => open || native.exists({ id: 'stream-details-x', role: 'button' }))
         : evaluate(
             `return Boolean(document.querySelector('#x-category')) || [...document.querySelectorAll('[data-slot="accordion-trigger"]')].some(item=>/^X\\b/.test(item.textContent.trim()))`
           ),
@@ -309,10 +313,16 @@ try {
       : evaluate(`return Boolean(document.querySelector('#x-category'))`)))
   ) {
     await (gpui
-      ? native.ui().click({ name: 'X' })
+      ? // Its name carries the summary ("X, Shared title · Announces"): by id.
+        native.ui().click({ id: 'stream-details-x', role: 'button' })
       : evaluate(
           `const trigger=[...document.querySelectorAll('[data-slot="accordion-trigger"]')].find(item=>/^X\\b/.test(item.textContent.trim())); trigger.scrollIntoView({block:'center'}); trigger.click(); return true`
         ))
+  }
+  if (gpui) {
+    // The open row's category sits at the window's bottom edge: bring it up so
+    // its list opens on screen.
+    await native.ui().scroll(null, { dy: 360 })
   }
   await waitFor(
     () =>
@@ -336,6 +346,11 @@ try {
   // Go Live refuses an untitled stream ("Add a title before you go live").
   await setInput('#stream-title', 'X live mock show')
   await capture('x-live-mock-stream-details-category')
+  if (gpui) {
+    // Save sits in Stream details' header, now above the view and under the
+    // tab strip, where a click lands on the strip: scroll back up first.
+    await native.ui().scroll(null, { dy: -900 })
+  }
   assert.ok(
     await (gpui
       ? native.clickEnabled({ id: 'stream-details-save' })

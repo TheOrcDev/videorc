@@ -231,7 +231,8 @@ pub const fn cpu_route_words() -> &'static str {
 }
 
 /// Plan 220 S4.2c: the words for the backing that shows the CPU frames,
-/// and the named reason when the surface route is the fallback.
+/// and the named reason when it is the fallback (plan 260 P143: Linux's
+/// GPUI image where the window system took no child).
 pub fn cpu_route_message(
     backing: videorc_protocol::PreviewSurfaceBacking,
     fallback_reason: Option<&str>,
@@ -253,7 +254,7 @@ pub fn cpu_route_message(
                 Backing::WlShmSubsurface | Backing::X11ShmChildWindow
             ) =>
         {
-            format!("{base} Texture route fallback: {reason}")
+            format!("{base} No child surface: {reason}")
         }
         _ => base.to_string(),
     }

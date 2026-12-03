@@ -17,6 +17,9 @@ pub const IMAGES_GROUP: &str = "Images";
 pub const ADD_IMAGE: &str = "Add image…";
 pub const RESTORE_DEFAULT: &str = "Restore default";
 pub const ADJUST_STYLE: &str = "Adjust style";
+/// A live background's Adjust style: its look and its motion (plan 190 D8).
+pub const LIVE_LOOK: &str = "Look";
+pub const LIVE_MOTION: &str = "Motion";
 pub const FIT: &str = "Fit";
 pub const FIT_FILL: &str = "Fill";
 pub const FIT_FIT: &str = "Fit";

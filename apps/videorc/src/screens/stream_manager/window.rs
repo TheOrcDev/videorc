@@ -38,6 +38,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::{
     theme::{self, hsla, with_alpha},
+    toast::{ToastData, ToastKind},
     tokens::{Shadow, Theme, radius, size as token_size},
     window,
     window_frame::{WindowFrame, WindowHeader},
@@ -83,6 +84,10 @@ struct Open {
     /// Viewers really don't see the open window (the remotes' Hidden
     /// title, `streamManagerHiddenFromViewers`).
     hidden_from_viewers: bool,
+    /// Hide from stream, remembered while the window is closed too (main's
+    /// `commentsWindowHiddenFromStream`): read from the frame file at launch,
+    /// kept here so it holds when the file is off (a smoke run).
+    hidden_from_stream: bool,
     place: RemoteStreamManager,
 }
 
@@ -106,6 +111,7 @@ pub fn install(
     cohost::bind_keys(cx);
     chat::bind_list_keys(cx);
     let reopens = frame.reopens();
+    let hidden_from_stream = frame.hidden_from_stream();
     cx.set_global(Open {
         frame,
         app_id,
@@ -115,6 +121,7 @@ pub fn install(
         window: None,
         quitting: false,
         hidden_from_viewers: false,
+        hidden_from_stream,
         place: RemoteStreamManager::default(),
     });
     cx.on_action(|_: &ToggleStreamManager, cx| cx.defer(toggle));
@@ -150,6 +157,40 @@ pub fn handle(cx: &App) -> Option<gpui::AnyWindowHandle> {
     cx.try_global::<Open>()
         .and_then(|open| open.window)
         .map(Into::into)
+}
+
+/// Hide from stream as ⌘K reads it (P100, plan 215 D6): the remembered
+/// switch, with the window open or closed, and how this platform hides a
+/// window. None before [`install`].
+pub fn hidden_from_stream(cx: &App) -> Option<(bool, HideMethod)> {
+    let open = cx.try_global::<Open>()?;
+    Some((
+        open.hidden_from_stream,
+        stream_manager_hide_method(PermissionPlatform::current().as_str()),
+    ))
+}
+
+/// ⌘K's Hide/Show Stream Manager from stream
+/// (`setCommentsWindowHiddenFromStream`): the open window's own switch, or,
+/// while it is closed, the remembered one its next opening applies. Nothing
+/// where a window can't be hidden.
+pub fn set_hidden_from_stream(hidden: bool, cx: &mut App) {
+    let Some(open) = cx.try_global::<Open>() else {
+        return;
+    };
+    if stream_manager_hide_method(PermissionPlatform::current().as_str()) == HideMethod::Unsupported
+    {
+        return;
+    }
+    match open.window {
+        Some(window) => {
+            let _ = window.update(cx, |sm, window, cx| sm.set_hidden(hidden, window, cx));
+        }
+        None => {
+            open.frame.set_hidden_from_stream(hidden);
+            cx.global_mut::<Open>().hidden_from_stream = hidden;
+        }
+    }
 }
 
 /// Closes the window when it is open, opens it otherwise
@@ -573,7 +614,10 @@ impl StreamManager {
             .observe_window_display(|window, cx| note_place(window, cx))
             .detach();
         let pinned = frame.always_on_top();
-        let hidden = frame.hidden_from_stream();
+        let hidden = cx.try_global::<Open>().map_or_else(
+            || frame.hidden_from_stream(),
+            |open| open.hidden_from_stream,
+        );
         let hide_method = stream_manager_hide_method(PermissionPlatform::current().as_str());
         let _ = platform::current().set_keep_on_top(window, pinned);
         if hide_method != HideMethod::Unsupported {
@@ -782,6 +826,15 @@ impl StreamManager {
                 let ids = ids.clone();
                 self.chat
                     .update(cx, |chat, cx| chat.set_question_messages(ids, cx));
+            }
+            SidekickEvent::Toasts(toasts) => {
+                // Plain, never tinted; keyed, so a newer one replaces the
+                // one shown (`toast(text, { id })`).
+                let toaster = self.notices.read(cx).toasts();
+                for toast in toasts {
+                    let data = ToastData::new(ToastKind::Plain, toast.message.clone());
+                    toaster.update(cx, |toaster, cx| toaster.show(toast.id, data, window, cx));
+                }
             }
         }
         cx.notify();
@@ -1013,6 +1066,9 @@ impl StreamManager {
         }
         self.hidden = hidden;
         self.frame.set_hidden_from_stream(hidden);
+        if cx.has_global::<Open>() {
+            cx.global_mut::<Open>().hidden_from_stream = hidden;
+        }
         let _ = HideFromStream::apply(window, WindowRole::Comments, hidden, cx);
         note_hidden_from_viewers(hidden, self.hide_method, cx);
         cx.notify();

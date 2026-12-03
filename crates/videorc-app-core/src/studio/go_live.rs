@@ -126,6 +126,18 @@ pub struct GoLiveState {
     /// while Live captions are on (`runGoLivePreflight`'s `capabilities`):
     /// the captions' readiness reads it. `None` while unknown or unread.
     pub ai_capabilities: Option<Value>,
+    /// The output check's answer for what this Go Live sends
+    /// (`streamOutputTopologyPreflight.result` once it is `ready`): its
+    /// bridge output says whether the vertical leg can run
+    /// (`verticalLegUnsupported`), and its stream profile, encode backend
+    /// and roles feed the output advice. `None` until the check settled.
+    pub output_check: Option<Value>,
+    /// `overlays.layout.get`'s answer, read beside the destinations' check:
+    /// "Overlays this time" names the switch pairs this session can't
+    /// honour (P834). `None` while unread or when the read failed.
+    pub overlay_layout: Option<Value>,
+    /// The showing banners' "Appears in" switches (`banners.list`).
+    pub banners: Vec<crate::livestream::start_notices::Switches>,
 }
 
 /// One prepared answer's fields (`Prepared*` in `shared/capture-state.ts`).
@@ -210,6 +222,12 @@ impl<B: StudioBackend> Studio<B> {
     /// The output check settled for what this Go Live sends; the reason it
     /// can't go live, if any (`streamOutputTopologyBlockReason`).
     pub(super) async fn settle_output_check(&self, sent: &Value) -> Option<String> {
+        self.settle_output_check_kept(sent).await.0
+    }
+
+    /// [`Self::settle_output_check`], with the check's answer when it is
+    /// ready (the Go Live dialog keeps it on [`GoLiveState::output_check`]).
+    async fn settle_output_check_kept(&self, sent: &Value) -> (Option<String>, Option<Value>) {
         let snapshot = self.snapshot();
         let mut capture = snapshot.settings.capture_doc;
         capture["streaming"] = sent.clone();
@@ -219,7 +237,9 @@ impl<B: StudioBackend> Studio<B> {
             snapshot.captions_suppressed_for_session,
             captions_platform_unavailable(),
         );
-        let params = plan::probe_params(&capture, suppress_captions, false)?;
+        let Some(params) = plan::probe_params(&capture, suppress_captions, false) else {
+            return (None, None);
+        };
         // A check already running for this request is joined; one that
         // couldn't settle is no pass.
         match self.check_stream_output(params, false).await {
@@ -228,14 +248,20 @@ impl<B: StudioBackend> Studio<B> {
                     .as_array()
                     .is_some_and(|roles| roles.iter().any(|r| r == "stream"))
                     && result["effectiveBridgeOutput"].as_str() == Some("raw-yuv420p");
-                split_rejected.then(|| go_live_copy::SPLIT_UNAVAILABLE.to_string())
+                (
+                    split_rejected.then(|| go_live_copy::SPLIT_UNAVAILABLE.to_string()),
+                    Some(result),
+                )
             }
             Some(Topology::Failed { message, .. }) => {
-                Some(go_live_copy::output_check_failed(&message))
+                (Some(go_live_copy::output_check_failed(&message)), None)
             }
-            _ => Some(go_live_copy::output_check_failed(
-                go_live_copy::OUTPUT_CHECK_UNSETTLED,
-            )),
+            _ => (
+                Some(go_live_copy::output_check_failed(
+                    go_live_copy::OUTPUT_CHECK_UNSETTLED,
+                )),
+                None,
+            ),
         }
     }
 
@@ -258,24 +284,43 @@ impl<B: StudioBackend> Studio<B> {
     /// on [`GoLiveState::ai_capabilities`]; a read that fails leaves none).
     pub(super) async fn go_live_preflight(&self, excluded: &[String]) -> Result<Preflight, String> {
         let sent = self.sent_streaming(excluded);
-        if let Some(reason) = self.settle_output_check(&sent).await {
+        let (blocked, output_check) = self.settle_output_check_kept(&sent).await;
+        self.edit_go_live(|state| state.output_check = output_check);
+        if let Some(reason) = blocked {
             return Err(reason);
         }
         self.save_draft_for_go_live()
             .await
             .map_err(|error| error.message)?;
         let captions_on = self.snapshot().settings.capture.captions.enabled;
-        let (preflight, capabilities) = tokio::join!(self.validate_go_live(&sent), async {
-            if !captions_on {
-                return None;
-            }
-            self.backend
-                .captions_request(AI_CAPABILITIES_GET, json!({}))
-                .await
-                .ok()
-                .filter(Value::is_object)
+        let (preflight, capabilities, overlay_layout, banners) = tokio::join!(
+            self.validate_go_live(&sent),
+            async {
+                if !captions_on {
+                    return None;
+                }
+                self.backend
+                    .captions_request(AI_CAPABILITIES_GET, json!({}))
+                    .await
+                    .ok()
+                    .filter(Value::is_object)
+            },
+            // "Overlays this time" (P834): what each overlay and banner shows
+            // on the stream and in the recording. A read that fails says
+            // nothing, as Electron's dialog with no layout yet.
+            async { self.overlay_layout().await.ok().filter(Value::is_object) },
+            async {
+                self.banners()
+                    .await
+                    .map(|list| crate::livestream::start_notices::shown_banner_switches(&list))
+                    .unwrap_or_default()
+            },
+        );
+        self.edit_go_live(|state| {
+            state.ai_capabilities = capabilities;
+            state.overlay_layout = overlay_layout;
+            state.banners = banners;
         });
-        self.edit_go_live(|state| state.ai_capabilities = capabilities);
         preflight.map_err(|error| error.message)
     }
 
@@ -381,6 +426,39 @@ impl<B: StudioBackend> Studio<B> {
             _ => return,
         }
         self.recheck_go_live().await;
+    }
+
+    /// Debug-only smoke seam (`studio-go-live {action: "seed"}`): the dialog
+    /// open on `preflight`, the output check's answer, the overlay layout
+    /// and the banners, as an opening that settled, with nothing asked of
+    /// the backend or a platform.
+    #[cfg(debug_assertions)]
+    pub fn seed_go_live_for_smoke(
+        &self,
+        preflight: Preflight,
+        output_check: Option<Value>,
+        overlay_layout: Option<Value>,
+        banners: Option<&Value>,
+        performance: Option<videorc_protocol::PerformanceCheckState>,
+    ) {
+        // A fake measurement for the output advice (P833), as the check's
+        // `completed` event would leave it.
+        if let Some(performance) = performance {
+            self.lock().performance.state = Some(performance);
+            self.publish();
+        }
+        self.edit_go_live(|state| {
+            *state = GoLiveState {
+                open: true,
+                preflight: Some(preflight),
+                output_check,
+                overlay_layout,
+                banners: banners
+                    .map(crate::livestream::start_notices::shown_banner_switches)
+                    .unwrap_or_default(),
+                ..GoLiveState::default()
+            };
+        });
     }
 
     /// The streamer was sent to sign the platform in again.

@@ -11,8 +11,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, Global, Pixels, ScrollHandle, Subscription, Window,
-    WindowBounds, WindowHandle, div, prelude::*, px,
+    App, AppContext, Bounds, Context, Entity, Global, Pixels, Role, ScrollHandle, Subscription,
+    Window, WindowBounds, WindowHandle, div, prelude::*, px,
 };
 use serde_json::{Map, Value};
 use videorc_app_core::captions::{self as c, Tone};
@@ -23,6 +23,7 @@ use videorc_app_core::desktop::window_frames::{
 use videorc_app_core::{Level, Logger};
 use videorc_kit::{
     icon::{IconName, icon},
+    label::static_text_with_id,
     pin_window_button::PinWindowButton,
     status_dot::{StatusDot, StatusTone},
     theme::{self, FONT, TypeScale, hsla},
@@ -370,6 +371,12 @@ impl Render for CaptionsReader {
         if let Some(notice) = notice {
             let mut line = div()
                 .id("captions-reader-notice")
+                .role(if notice.failed {
+                    Role::Alert
+                } else {
+                    Role::Status
+                })
+                .aria_label(notice.text.clone())
                 .flex()
                 .items_start()
                 .gap(px(8.))
@@ -419,7 +426,7 @@ impl Render for CaptionsReader {
                     .font_weight(gpui::FontWeight::NORMAL)
                     .text_color(hsla(t.muted_foreground))
             };
-            body = body.child(row.child(line.text));
+            body = body.child(row.child(static_text_with_id("text", line.text)));
         }
 
         let pinned = self.pinned;
@@ -449,15 +456,12 @@ impl Render for CaptionsReader {
                     )),
             ))
             .child(body)
-            // Screen readers hear settled lines only.
+            // Only settled lines go in the live announcement.
             .children(latest_final.map(|text| {
-                div()
-                    .id("captions-reader-announcement")
-                    .absolute()
-                    .w(px(1.))
-                    .h(px(1.))
-                    .overflow_hidden()
-                    .child(format!("Final caption: {text}"))
+                super::caption_announcement(
+                    "captions-reader-announcement",
+                    format!("Final caption: {text}"),
+                )
             }));
         div()
             .size_full()

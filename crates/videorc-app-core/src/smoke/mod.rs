@@ -39,6 +39,7 @@ pub mod capture;
 pub mod commands;
 pub mod comments;
 pub mod gpui_tree;
+pub mod ownership;
 pub mod security;
 pub mod server;
 pub mod studio;
