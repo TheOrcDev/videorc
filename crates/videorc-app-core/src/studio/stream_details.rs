@@ -172,23 +172,8 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `patchStreamTargetMetadataDraft`.
     pub fn patch_target_metadata_draft(&self, platform: &str, edit: impl FnOnce(&mut TargetDraft)) {
-        let platform = platform.to_string();
         self.patch_metadata_draft(|draft| {
-            if let Some(target) = draft
-                .target_overrides
-                .iter_mut()
-                .find(|t| t.platform == platform)
-            {
-                edit(target);
-            } else {
-                let mut target = TargetDraft {
-                    platform,
-                    privacy: draft.default_privacy,
-                    ..TargetDraft::default()
-                };
-                edit(&mut target);
-                draft.target_overrides.push(target);
-            }
+            crate::livestream::details::patch_target(draft, platform, edit)
         });
     }
 

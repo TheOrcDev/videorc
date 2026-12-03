@@ -297,7 +297,11 @@ try {
   await waitFor(
     () =>
       gpui
-        ? native.exists({ id: 'x-category' })
+        ? // The per-destination accordion (P738): X's row starts closed, and
+          // its category is built only once it is open.
+          native
+            .exists({ id: 'x-category' })
+            .then((open) => open || native.exists({ id: 'stream-details-x', role: 'button' }))
         : evaluate(
             `return Boolean(document.querySelector('#x-category')) || [...document.querySelectorAll('[data-slot="accordion-trigger"]')].some(item=>/^X\\b/.test(item.textContent.trim()))`
           ),
@@ -309,7 +313,8 @@ try {
       : evaluate(`return Boolean(document.querySelector('#x-category'))`)))
   ) {
     await (gpui
-      ? native.ui().click({ name: 'X' })
+      ? // Its name carries the summary ("X, Shared title · Announces"): by id.
+        native.ui().click({ id: 'stream-details-x', role: 'button' })
       : evaluate(
           `const trigger=[...document.querySelectorAll('[data-slot="accordion-trigger"]')].find(item=>/^X\\b/.test(item.textContent.trim())); trigger.scrollIntoView({block:'center'}); trigger.click(); return true`
         ))

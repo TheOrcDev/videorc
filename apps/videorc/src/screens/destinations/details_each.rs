@@ -33,6 +33,10 @@ use crate::screens::broadcast_fields::{privacy_from_value, privacy_value};
 pub(super) struct OverrideInputs {
     title: Entity<InputState>,
     description: Entity<TextareaState>,
+    /// The placeholders last set (the shared title and description), so a
+    /// render sets them only when they change.
+    title_placeholder: String,
+    description_placeholder: String,
 }
 
 /// Which rows are open: the ones the streamer opened, and every row whose
@@ -234,8 +238,15 @@ impl DestinationsPanel {
                 }
             })
             .detach();
-            self.override_inputs
-                .insert(platform.clone(), OverrideInputs { title, description });
+            self.override_inputs.insert(
+                platform.clone(),
+                OverrideInputs {
+                    title,
+                    description,
+                    title_placeholder: String::new(),
+                    description_placeholder: String::new(),
+                },
+            );
         }
         let inputs = &self.override_inputs[&platform];
         let (title, description) = (inputs.title.clone(), inputs.description.clone());
@@ -314,9 +325,14 @@ impl DestinationsPanel {
             } else {
                 draft.title.clone()
             };
-            title.update(cx, |state, cx| {
-                state.set_placeholder(placeholder, window, cx)
-            });
+            if let Some(inputs) = self.override_inputs.get_mut(&platform)
+                && inputs.title_placeholder != placeholder
+            {
+                inputs.title_placeholder = placeholder.clone();
+                title.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder, window, cx)
+                });
+            }
             let mut field = Field::new(SharedString::from(format!(
                 "{platform}-metadata-title-field"
             )))
@@ -343,9 +359,14 @@ impl DestinationsPanel {
                 } else {
                     draft.description.clone()
                 };
-                description.update(cx, |state, cx| {
-                    state.set_placeholder(placeholder, window, cx)
-                });
+                if let Some(inputs) = self.override_inputs.get_mut(&platform)
+                    && inputs.description_placeholder != placeholder
+                {
+                    inputs.description_placeholder = placeholder.clone();
+                    description.update(cx, |state, cx| {
+                        state.set_placeholder(placeholder, window, cx)
+                    });
+                }
                 body = body.child(
                     Field::new("youtube-metadata-description-field")
                         .label(page_copy::DESCRIPTION)
