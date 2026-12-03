@@ -50,7 +50,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::channel_toggle::{ChannelToggle, ChannelToggleSize, mute_toggle};
 use videorc_kit::icon::{IconName, icon};
-use videorc_kit::label::static_text;
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
@@ -1912,7 +1912,11 @@ impl Render for SourcesPanel {
             .children(audio.room_microphone.as_ref().map(|room| {
                 Alert::new(ROOM_MICROPHONE_ALERT_ID)
                     .title(room.title)
-                    .description(room.detail)
+                    // Named words, not raw text: a screen reader reads them.
+                    .description(static_text_with_id(
+                        "sources-room-microphone-text",
+                        room.detail,
+                    ))
             }))
             .child(channels);
 
