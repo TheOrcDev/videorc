@@ -121,10 +121,14 @@ impl DestinationsPanel {
         section.child(list).into_any_element()
     }
 
+    /// The readiness list's Open and a destination named by the Stream
+    /// Manager (P691): its card opens, scrolls into view and takes focus.
     pub(crate) fn open_destination(&mut self, id: String, cx: &mut Context<Self>) {
+        *self.reveal.borrow_mut() = Some(super::destination_card_id(&id).to_string());
         self.memory.expanded.insert(id, true);
         self.tab = super::DestinationsTab::Setup;
         self.rebuild(cx);
+        cx.notify();
     }
 
     fn retry_output_check(&self) {
