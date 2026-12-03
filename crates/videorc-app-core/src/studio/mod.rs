@@ -1181,6 +1181,10 @@ pub struct Studio<B: StudioBackend> {
     agent_intent_kick: Notify,
     /// A new connection wants `agent.intent.listen` and `agents.status`.
     agent_connect_kick: Notify,
+    /// The last `replay.state` the snapshot was published for: the backend
+    /// re-sends an unchanged one every second, and each publish wakes every
+    /// snapshot subscriber (Sidekick redraws the whole window for it).
+    last_replay_state: Mutex<Option<Value>>,
 }
 
 impl<B: StudioBackend> Studio<B> {
@@ -1346,6 +1350,7 @@ impl<B: StudioBackend> Studio<B> {
             agent_publish_kick: Notify::new(),
             agent_intent_kick: Notify::new(),
             agent_connect_kick: Notify::new(),
+            last_replay_state: Mutex::new(None),
         }
     }
 
@@ -1805,7 +1810,19 @@ impl<B: StudioBackend> Studio<B> {
                 {
                     self.clips_preview_status(&event, &payload);
                 }
-                let replay = event == crate::client::names::REPLAY_STATE;
+                // An unchanged `replay.state` (sent every second) still reaches
+                // the notices and the ring, but publishes nothing new.
+                let replay = event == crate::client::names::REPLAY_STATE && {
+                    let mut last = self
+                        .last_replay_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let changed = last.as_ref() != Some(&payload);
+                    if changed {
+                        *last = Some(payload.clone());
+                    }
+                    changed
+                };
                 let commands = self.untyped_notices(&event, payload);
                 if !commands.is_empty() {
                     self.post(commands);

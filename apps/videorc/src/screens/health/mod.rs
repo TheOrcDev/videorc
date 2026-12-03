@@ -101,25 +101,30 @@ impl HealthScreen {
                     changed = cloud.changed() => { if changed.is_err() { break; } None },
                     event = events.recv() => match event { Ok(event) => Some(event), Err(tokio::sync::broadcast::error::RecvError::Closed) => break, Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => Some(BackendEvent::ClientLagged { skipped }) },
                 };
-                let snapshot = snapshots.borrow_and_update().clone();
+                // Every backend event lands here (~70 a second with a live
+                // preview): read only what the log bookkeeping needs, not a
+                // clone of the whole snapshot; the page itself rebuilds only
+                // while it shows (`set_active` reads it afresh).
+                let (generation, session_id, phase) = {
+                    let snapshot = snapshots.borrow_and_update();
+                    (snapshot.connection_generation, snapshot.session.status.session_id.clone(), snapshot.session.phase)
+                };
                 telemetry.borrow_and_update();
-                let cloud_state = cloud.borrow_and_update().clone();
-                let next = (snapshot.connection_generation, snapshot.session.status.session_id.clone(), snapshot.session.phase);
-                let next_log = (snapshot.connection_generation, snapshot.session.status.session_id.clone());
+                cloud.borrow_and_update();
+                let next = (generation, session_id.clone(), phase);
+                let next_log = (generation, session_id.clone());
                 let log_changed = log_identity.as_ref() != Some(&next_log);
                 log_identity = Some(next_log);
                 let changed = identity.as_ref() != Some(&next);
                 identity = Some(next);
                 if entity.update(cx, |this, cx| {
-                    this.cloud_room = cloud_state
-                        .status
-                        .as_ref()
-                        .and_then(|status| cloud_health::ProgramHealthInput::from_cloud(status, None))
-                        .map(|input| cloud_health::program_health_rows(&input));
+                    if this.active {
+                        this.read_cloud_room();
+                    }
                     if log_changed {
                         this.recording_log = RecordingLog {
-                            session_id: snapshot.session.status.session_id.clone(),
-                            current: snapshot.session.status.session_id.is_some(),
+                            session_id: session_id.clone(),
+                            current: session_id.is_some(),
                             ..Default::default()
                         };
                         this.camera_status = None;
@@ -146,7 +151,7 @@ impl HealthScreen {
                                     this.recording_log.entries.push(entry);
                                     trim_log(&mut this.recording_log.entries);
                                 } else if this.recording_log.session_id.is_none()
-                                    && snapshot.session.status.session_id.is_none() {
+                                    && session_id.is_none() {
                                     // The last recording may still be finalizing
                                     // while its first log read is in flight.
                                     reread = true;
@@ -197,9 +202,21 @@ impl HealthScreen {
             cloud_room: None,
         }
     }
+    /// The Videorc Cloud rows, from the Studio's cloud state now.
+    fn read_cloud_room(&mut self) {
+        self.cloud_room = self
+            .studio
+            .cloud_now()
+            .status
+            .as_ref()
+            .and_then(|status| cloud_health::ProgramHealthInput::from_cloud(status, None))
+            .map(|input| cloud_health::program_health_rows(&input));
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if active {
+            self.read_cloud_room();
             self.permissions.recheck();
             self.refresh(cx);
             self.rebuild(cx);

@@ -519,6 +519,11 @@ pub struct SourcesPanel {
     mic_focus: FocusHandle,
     sys_focus: FocusHandle,
     sounds_focus: FocusHandle,
+    /// The page shows ([`Self::set_active`]). Hidden, it neither rebuilds
+    /// nor steps its meters: the telemetry (~12 a second) and a live
+    /// microphone's `audio.levels` (~20) would rebuild a page nobody sees,
+    /// and the Shell redraws the whole window on its notify.
+    active: bool,
 }
 
 impl Focusable for SourcesPanel {
@@ -663,7 +668,6 @@ impl SourcesPanel {
         .detach();
 
         let studio_watch = studio.clone();
-        let permissions_watch = permissions.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
             let mut telemetry_rx = studio_watch.telemetry();
@@ -676,14 +680,14 @@ impl SourcesPanel {
                     changed = levels_rx.changed() => if changed.is_err() { break },
                     changed = cloud_rx.changed() => if changed.is_err() { break },
                 }
-                let snapshot = studio_rx.borrow().clone();
-                let telemetry = telemetry_rx.borrow().clone();
-                let levels = levels_rx.borrow().clone();
                 let room_open = talk_show_room(cloud_rx.borrow_and_update().status.as_ref()).open;
-                let media = permissions_watch.snapshot();
+                // Hidden, the page waits: `set_active` rebuilds it from the
+                // Studio as it shows.
                 let _ = this.update(cx, |panel, cx| {
                     panel.room_open = room_open;
-                    panel.rebuild(&snapshot, &telemetry, &levels, &media, cx);
+                    if panel.active {
+                        panel.push_model(cx);
+                    }
                 });
             }
         })
@@ -709,6 +713,7 @@ impl SourcesPanel {
             mic_focus: cx.focus_handle(),
             sys_focus: cx.focus_handle(),
             sounds_focus: cx.focus_handle(),
+            active: false,
         };
         panel.load_board(cx);
         panel
@@ -716,6 +721,18 @@ impl SourcesPanel {
 
     pub fn bind_shell(&mut self, shell: WeakEntity<Shell>) {
         self.shell = Some(shell);
+    }
+
+    /// The Shell says whether the page shows. Shown, it reads the Studio
+    /// afresh (it skipped every change while hidden).
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.push_model(cx);
+        }
     }
 
     fn load_board(&mut self, cx: &mut Context<Self>) {
@@ -867,6 +884,9 @@ impl SourcesPanel {
                 cx.background_executor().timer(METER_TICK).await;
                 let done = this
                     .update(cx, |panel, cx| {
+                        if !panel.active {
+                            return true;
+                        }
                         let snapshot = panel.studio.watch().borrow().clone();
                         let levels = panel.studio.mic_levels().borrow().clone();
                         panel.meters_view = panel.meters.step(&snapshot, &levels, Instant::now());

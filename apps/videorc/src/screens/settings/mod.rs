@@ -262,6 +262,9 @@ impl SettingsScreen {
                 }
                 if entity
                     .update(cx, |this, cx| {
+                        // Every backend event lands here (~70 a second with a
+                        // live preview); only the ones the page reads notify.
+                        let mut changed = true;
                         match event {
                             Ok(BackendEvent::Untyped { event, payload })
                                 if EVENTS.contains(&event.as_str()) =>
@@ -341,9 +344,11 @@ impl SettingsScreen {
                                 this.activity = None;
                                 this.refresh(cx);
                             }
-                            _ => {}
+                            _ => changed = false,
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {

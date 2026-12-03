@@ -1998,6 +1998,12 @@ impl Shell {
             self.output.update(cx, |output, cx| {
                 output.set_active(page == PageId::Recording, cx)
             });
+            self.sources.update(cx, |sources, cx| {
+                sources.set_active(page == PageId::Sources, cx)
+            });
+            self.destinations.update(cx, |destinations, cx| {
+                destinations.set_active(page == PageId::Live, cx)
+            });
             self.avatar.update(cx, |avatar, cx| {
                 avatar.set_active(page == PageId::Avatar, cx)
             });
