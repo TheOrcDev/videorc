@@ -181,20 +181,24 @@ impl SessionSection {
                 if !open {
                     break;
                 }
-                let snap = snapshot.borrow_and_update().clone();
+                // The telemetry wakes this ~12 times a second at idle: the
+                // snapshot is read through a borrow, not deep-cloned.
                 let cloud_status = cloud.borrow_and_update().status.clone();
-                let telemetry_now = telemetry.borrow_and_update().clone();
-                let alerts_now = alerts.borrow_and_update().clone();
                 let guests = guests_session_row(cloud_status.as_ref());
                 let alive = this.update(cx, |section, cx| {
-                    let next = section_view(
-                        &snap,
-                        &telemetry_now,
-                        &alerts_now,
-                        cloud_status.as_ref(),
-                        section.cohost.as_ref(),
-                    );
-                    section.arm_sidekick_tick(snap.session.phase.is_active(), cx);
+                    // The borrows end before anything else runs on the section.
+                    let (next, live) = {
+                        let snap = snapshot.borrow_and_update();
+                        let next = section_view(
+                            &snap,
+                            &telemetry.borrow_and_update(),
+                            &alerts.borrow_and_update(),
+                            cloud_status.as_ref(),
+                            section.cohost.as_ref(),
+                        );
+                        (next, snap.session.phase.is_active())
+                    };
+                    section.arm_sidekick_tick(live, cx);
                     if section.view != next || section.guests != guests {
                         section.view = next;
                         section.guests = guests;

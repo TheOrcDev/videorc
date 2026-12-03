@@ -191,9 +191,13 @@ impl AudioSection {
                 let alive = this.update(cx, |section, cx| {
                     section.room_open =
                         talk_show_room(cloud.borrow_and_update().status.as_ref()).open;
-                    let snap = snapshot.borrow_and_update().clone();
-                    let levels_now = levels.borrow_and_update().clone();
-                    section.apply_snapshot(&snap, &levels_now, cx);
+                    // `audio.levels` wakes this ~20 times a second: borrows,
+                    // not deep clones of the snapshot.
+                    section.apply_snapshot(
+                        &snapshot.borrow_and_update(),
+                        &levels.borrow_and_update(),
+                        cx,
+                    );
                 });
                 if alive.is_err() {
                     break;
