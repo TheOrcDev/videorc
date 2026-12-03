@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use crate::screens::dialogs::after_open_change;
 use gpui::{
-    Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div, point,
-    prelude::*, px, relative,
+    App, ClickEvent, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div,
+    point, prelude::*, px, relative,
 };
 use serde_json::json;
 use videorc_app_core::livestream::DetailsState;
@@ -1569,6 +1569,35 @@ impl DestinationsPanel {
     }
 }
 
+fn destination_failure_alert(
+    description: String,
+    end_livestream: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    continue_streaming: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Alert {
+    Alert::new("dest-failure")
+        .variant(AlertVariant::Destructive)
+        .title(page_copy::FAILURE_TITLE)
+        .description(description)
+        .action(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    Button::new("dest-end-live")
+                        .label(page_copy::END_LIVESTREAM)
+                        .variant(ButtonVariant::Destructive)
+                        .on_click(end_livestream),
+                )
+                .child(
+                    Button::new("dest-continue")
+                        .label(page_copy::CONTINUE_STREAMING)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(continue_streaming),
+                ),
+        )
+}
+
 impl Render for DestinationsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Escape can close the kit handle before Cancel's owner cleanup runs.
@@ -1632,33 +1661,18 @@ impl Render for DestinationsPanel {
                 if let Some(failure) = &setup.notices.failure {
                     let key = failure.key.clone();
                     let entity = cx.entity();
-                    notices = notices.child(
-                        Alert::new("dest-failure")
-                            .variant(AlertVariant::Destructive)
-                            .title(page_copy::FAILURE_TITLE)
-                            .description(failure.lines.join("\n"))
-                            .action(
-                                Button::new("dest-end-live")
-                                    .label(page_copy::END_LIVESTREAM)
-                                    .variant(ButtonVariant::Destructive)
-                                    .on_click({
-                                        let entity = entity.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |this, _| this.end_livestream());
-                                        }
-                                    }),
-                            )
-                            .action(
-                                Button::new("dest-continue")
-                                    .label(page_copy::CONTINUE_STREAMING)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_click(move |_, _, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.dismiss_failure(key.clone(), cx)
-                                        })
-                                    }),
-                            ),
-                    );
+                    notices = notices.child(destination_failure_alert(
+                        failure.lines.join("\n"),
+                        {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, _| this.end_livestream());
+                            }
+                        },
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.dismiss_failure(key.clone(), cx));
+                        },
+                    ));
                 }
                 for (target_id, line) in &setup.notices.scheduled {
                     let id = target_id.clone();
@@ -1930,5 +1944,46 @@ mod cloud_focus_tests {
             cloud_reveal_offset((0.0, 600.0), (900.0, 1200.0), 0.0, 400.0),
             Some(-400.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    struct FailureBanner;
+
+    impl Render for FailureBanner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            destination_failure_alert(
+                "A destination went off air.".into(),
+                |_, _, _| {},
+                |_, _, _| {},
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn destination_failure_alert_renders_both_actions(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| FailureBanner);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let tree = window.update(|window, _| {
+            window
+                .debug_a11y_tree_json()
+                .expect("the banner produced an accessibility tree")
+        });
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        for label in [page_copy::END_LIVESTREAM, page_copy::CONTINUE_STREAMING] {
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["role"] == "Button" && node["aria"]["label"] == label
+                }),
+                "missing rendered button: {label}"
+            );
+        }
     }
 }
