@@ -6973,11 +6973,18 @@ async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it(
     assert_eq!(started.len(), 1);
     let at_720 = |params: &videorc_protocol::StartSessionParams| {
         let video = &params.output.video;
+        // The Studio's saved streaming also lists its default (off)
+        // destinations: the Twitch one is the one going live.
         let streaming = serde_json::to_value(&params.streaming).unwrap();
+        let twitch = streaming["targets"]
+            .as_array()
+            .and_then(|targets| targets.iter().find(|t| t["id"] == "twitch"))
+            .cloned()
+            .expect("the Twitch destination");
         (
             (video.width, video.height, video.bitrate_kbps),
-            streaming["targets"][0]["outputPreset"].clone(),
-            streaming["targets"][0]["outputBitrateKbps"].clone(),
+            twitch["outputPreset"].clone(),
+            twitch["outputBitrateKbps"].clone(),
         )
     };
     assert_eq!(
