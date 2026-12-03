@@ -65,11 +65,7 @@ export const SCENARIOS = [
     // P100's effect: the row hides the (closed) Stream Manager from stream, then says Show.
     id: 'a-palette-sm-hidden',
     open: STUDIO,
-    steps: [
-      PALETTE,
-      { click: { name: 'Hide Stream Manager from stream' }, wait: 900 },
-      PALETTE
-    ],
+    steps: [PALETTE, { click: { name: 'Hide Stream Manager from stream' }, wait: 900 }, PALETTE],
     expect: ['Show Stream Manager on stream'],
     close: [ESC],
     finally: [ESC, PALETTE, { click: { name: 'Show Stream Manager on stream' }, opt: true }, ESC]
