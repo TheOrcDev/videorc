@@ -5999,6 +5999,20 @@ fn cancel_drain_observation(observe: &mut Option<OutputObservation>) {
     }
 }
 
+/// Retires a microphone owner: it closes on its own thread and holds its
+/// pool slot until then. Its receipt goes to `retiring`, so the next switch
+/// waits for it, and to the bus's retired list.
+fn retire_microphone(
+    owner: ManagedProducer,
+    retiring: &mut Vec<(String, tokio::sync::watch::Receiver<ProducerCompletion>)>,
+    retired: &mut Vec<CompletionTicket>,
+) {
+    let id = owner.device_id.clone();
+    let completion = owner.retire();
+    retiring.push((id, completion.state.clone()));
+    retired.push(completion);
+}
+
 fn retire_draining_sources(
     producer: &mut Option<ManagedProducer>,
     receiver: &mut Option<mpsc::Receiver<AudioFrame>>,
@@ -6008,14 +6022,8 @@ fn retire_draining_sources(
     retired: &mut Vec<CompletionTicket>,
 ) {
     let mut retire = |owner: ManagedProducer| {
-        let id = owner.device_id.clone();
-        let completion = owner.retire();
-        shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retiring
-            .push((id, completion.state.clone()));
-        retired.push(completion);
+        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+        retire_microphone(owner, &mut shared.retiring, retired);
     };
     // A silent drain ends capture here; a carried microphone (#1068) leaves
     // with its receiver for the next session instead.
@@ -6324,10 +6332,7 @@ fn run_bus_owned(
                     let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                     shared.owner_present = false;
                     if let Some(old) = producer.take() {
-                        let id = old.device_id.clone();
-                        let completion = old.retire();
-                        shared.retiring.push((id, completion.state.clone()));
-                        retired.push(completion);
+                        retire_microphone(old, &mut shared.retiring, retired);
                     }
                     stats.mark_source_lost_at(Instant::now());
                 }
@@ -6465,14 +6470,8 @@ fn run_bus_owned(
                     // Its receipt goes to `retiring` so the next switch waits
                     // for it instead of failing "still opening or closing".
                     if let Some(owner) = handoff.command.candidate.take() {
-                        let id = owner.device_id.clone();
-                        let completion = owner.retire();
-                        shared
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .retiring
-                            .push((id, completion.state.clone()));
-                        retired.push(completion);
+                        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        retire_microphone(owner, &mut shared.retiring, retired);
                     }
                     let _ = handoff.command.acknowledgement.send(Err(anyhow::anyhow!("The prepared microphone became unavailable or the source change was cancelled before cutover.")));
                 }
@@ -6503,14 +6502,8 @@ fn run_bus_owned(
                         ramp_in = handoff.old_ramped_down;
                         // A superseded candidate closes like a cancelled one.
                         if let Some(owner) = handoff.command.candidate.take() {
-                            let id = owner.device_id.clone();
-                            let completion = owner.retire();
-                            shared
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .retiring
-                                .push((id, completion.state.clone()));
-                            retired.push(completion);
+                            let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            retire_microphone(owner, &mut shared.retiring, retired);
                         }
                         let _ = handoff
                             .command
@@ -6520,10 +6513,7 @@ fn run_bus_owned(
                         let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                         if draining.load(Ordering::Acquire) {
                             if let Some(owner) = handoff.command.candidate.take() {
-                                let id = owner.device_id.clone();
-                                let completion = owner.retire();
-                                shared.retiring.push((id, completion.state.clone()));
-                                retired.push(completion);
+                                retire_microphone(owner, &mut shared.retiring, retired);
                             }
                             let _ = handoff.command.acknowledgement.send(Err(anyhow::anyhow!(
                                 "Session audio is draining after Stop."
@@ -6546,10 +6536,7 @@ fn run_bus_owned(
                             *completion.borrow() != ProducerCompletion::Closed
                         });
                         if let Some(old) = producer.take() {
-                            let id = old.device_id.clone();
-                            let completion = old.retire();
-                            shared.retiring.push((id, completion.state.clone()));
-                            retired.push(completion);
+                            retire_microphone(old, &mut shared.retiring, retired);
                         }
                         *producer = handoff.command.candidate.take();
                         *receiver = producer
