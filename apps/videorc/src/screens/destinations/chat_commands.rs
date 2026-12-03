@@ -391,9 +391,18 @@ impl DestinationsPanel {
         self.command_delete_pending = true;
         cx.notify();
         let studio = self.studio.clone();
-        let job = self
-            .runtime
-            .spawn(async move { studio.delete_chat_command(&id, &name).await });
+        // A debug build's parity seed can hold the delete, so "Deleting…"
+        // stays up long enough to be proven (never in a release build).
+        #[cfg(debug_assertions)]
+        let delay_ms = self.chat_commands.smoke_delete_delay_ms;
+        #[cfg(not(debug_assertions))]
+        let delay_ms = 0u64;
+        let job = self.runtime.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            studio.delete_chat_command(&id, &name).await
+        });
         cx.spawn_in(window, async move |this, cx| {
             let _ = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
