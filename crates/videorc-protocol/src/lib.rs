@@ -1656,8 +1656,9 @@ pub enum ReplayBufferState {
     Error,
 }
 
-/// `replay.state`: emitted on every change and once a second while the
-/// buffer is on, with how much it holds.
+/// `replay.state`: emitted on every change, with how much the buffer holds.
+/// While the buffer is on, the backend checks its fill once a second and
+/// sends it only when something moved (a full ring stays quiet).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayStateEvent {

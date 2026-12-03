@@ -11411,6 +11411,7 @@ async fn stream_audio_levels_during_recording(state: AppState, session_id: Strin
     let mut ticker = tokio::time::interval(AUDIO_LEVELS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ticks: u32 = 0;
+    let mut floor_sent_at: Option<Instant> = None;
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
@@ -11442,10 +11443,50 @@ async fn stream_audio_levels_during_recording(state: AppState, session_id: Strin
                 crate::watchdog::session_ended(&state, &session_id);
             }
         }
-        if let Some(event) = audio_levels_event(&session_id, levels) {
+        if let Some(event) = audio_levels_event(&session_id, levels)
+            && audio_levels_due(&event, &mut floor_sent_at, Instant::now())
+        {
             state.emit_event("audio.levels", event);
         }
     }
+}
+
+/// How often a bus that reads only silence (the microphone off, no system
+/// audio or sounds: the Clips ring at idle) still reports it. Both clients
+/// call the bus stopped after 1000 ms without a reading
+/// (`BACKEND_AUDIO_LEVELS_STALE_MS`, app-core `LEVELS_STALE`); a quarter of
+/// that keeps them live with room for a loaded Mac.
+const AUDIO_LEVELS_FLOOR_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether this reading goes out. Any level above the floor (or a clipped
+/// sample) always does, 20 times a second, so a meter never stalls. A reading
+/// that is all floor goes out at once (the meters drop) and then every
+/// [`AUDIO_LEVELS_FLOOR_HEARTBEAT`]: 20 identical events a second told every
+/// client nothing new.
+fn audio_levels_due(
+    event: &crate::protocol::AudioLevelsEvent,
+    floor_sent_at: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let at_floor = event.master_clipped_samples == 0
+        && [
+            event.microphone,
+            event.system_audio,
+            event.sounds,
+            event.master,
+        ]
+        .iter()
+        .flatten()
+        .all(|reading| reading.peak_db <= crate::protocol::AUDIO_LEVEL_FLOOR_DB);
+    if !at_floor {
+        *floor_sent_at = None;
+        return true;
+    }
+    if floor_sent_at.is_some_and(|sent| now.duration_since(sent) < AUDIO_LEVELS_FLOOR_HEARTBEAT) {
+        return false;
+    }
+    *floor_sent_at = Some(now);
+    true
 }
 
 /// Plan 223 A1: once a second while the session streams, with the facts the
@@ -32210,6 +32251,43 @@ mod tests {
         assert_eq!(event.system_audio, None);
         assert_eq!(event.master_clipped_samples, 3);
         assert!(event.microphone_silent);
+    }
+
+    #[test]
+    fn audio_levels_at_the_floor_go_out_at_once_then_on_a_heartbeat() {
+        let floor = crate::protocol::AudioLevelReading {
+            peak_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+            rms_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+        };
+        let voice = crate::protocol::AudioLevelReading {
+            peak_db: -12.0,
+            rms_db: -20.0,
+        };
+        let event = |master| crate::protocol::AudioLevelsEvent {
+            session_id: Some("s".to_string()),
+            microphone: None,
+            system_audio: None,
+            sounds: None,
+            master: Some(master),
+            master_clipped_samples: 0,
+            microphone_silent: false,
+        };
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut sent = None;
+        // Silence: the first reading goes out, the next ones wait for the heartbeat.
+        assert!(audio_levels_due(&event(floor), &mut sent, at(0)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(50)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(200)));
+        assert!(audio_levels_due(&event(floor), &mut sent, at(250)));
+        // A level always goes out, and the next silence goes out at once.
+        assert!(audio_levels_due(&event(voice), &mut sent, at(300)));
+        assert!(audio_levels_due(&event(voice), &mut sent, at(350)));
+        assert!(audio_levels_due(&event(floor), &mut sent, at(400)));
+        // A clipped sample is news even at the floor.
+        let mut clipped = event(floor);
+        clipped.master_clipped_samples = 1;
+        assert!(audio_levels_due(&clipped, &mut sent, at(450)));
     }
 
     #[tokio::test(flavor = "current_thread")]

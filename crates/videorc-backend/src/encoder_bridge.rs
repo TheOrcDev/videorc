@@ -477,7 +477,19 @@ fn run_encoder_bridge_lifecycle_persistence_worker<F>(
     let mut last_state = None;
     loop {
         let mut disconnected = false;
-        match receiver.recv_timeout(Duration::from_millis(20)) {
+        // Nothing waits on a gate and no overflow is owed: sleep until the
+        // next transition instead of waking 50 times a second for the life
+        // of the backend. Otherwise poll, so a gate that opens is persisted
+        // within 20 ms.
+        let idle = pending.is_empty() && overflow.dropped.load(Ordering::Acquire) == 0;
+        let received = if idle {
+            receiver
+                .recv()
+                .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(Duration::from_millis(20))
+        };
+        match received {
             Ok(envelope) => {
                 if envelope.state.is_some() {
                     last_state = envelope.state.clone();
