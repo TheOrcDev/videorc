@@ -65,6 +65,57 @@ pub const PARKED_REASON: &str = "The Preview is closed: no surface until it open
 /// the feed.
 pub const REST_AFTER: Duration = Duration::from_secs(1);
 
+/// Rests the feed once no Preview has been on screen for [`REST_AFTER`]:
+/// the host says its pages are away ([`PreviewElement::rest`]), or (Wayland)
+/// the compositor stopped showing the child (the presenter's frame-callback
+/// probe). Back at once when either shows again. Any change during the hold
+/// starts the decision again.
+async fn rest_controller(
+    mut host_away: watch::Receiver<bool>,
+    mut occluded: watch::Receiver<bool>,
+    feed: tokio::sync::mpsc::UnboundedSender<FeedCommand>,
+    logger: Logger,
+) {
+    let mut resting = false;
+    loop {
+        let away = *host_away.borrow_and_update();
+        let hidden = *occluded.borrow_and_update();
+        let want = away || hidden;
+        if want && !resting {
+            tokio::select! {
+                _ = tokio::time::sleep(REST_AFTER) => {
+                    resting = true;
+                    logger.log(
+                        Level::Info,
+                        &format!(
+                            "[preview] no Preview on screen for {} ms ({}): the feed rests",
+                            REST_AFTER.as_millis(),
+                            if away { "its page is away" } else { "the compositor stopped showing it" }
+                        ),
+                    );
+                    if feed.send(FeedCommand::Rest(true)).is_err() {
+                        return;
+                    }
+                }
+                changed = host_away.changed() => if changed.is_err() { return },
+                changed = occluded.changed() => if changed.is_err() { return },
+            }
+            continue;
+        }
+        if !want && resting {
+            resting = false;
+            logger.log(Level::Info, "[preview] a Preview shows again: the feed is back");
+            if feed.send(FeedCommand::Rest(false)).is_err() {
+                return;
+            }
+        }
+        tokio::select! {
+            changed = host_away.changed() => if changed.is_err() { return },
+            changed = occluded.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
 /// S2.3c: a route handover that has not settled by then settles anyway, with
 /// a warning (the new sink shows nothing, so the old one must not hold on).
 pub const HANDOVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -581,10 +632,13 @@ pub struct PreviewElement {
     /// Retry preview's count: the watchdog starts the first-frame contract
     /// again, with a fresh budget, whenever it moves.
     rearm: Arc<AtomicU64>,
-    /// [`Self::rest`]: what the host last said, and the count that cancels a
-    /// rest still in its hold.
-    rest_wanted: bool,
-    rest_generation: Arc<AtomicU64>,
+    /// [`Self::rest`]'s say (no Preview on screen), the presenter's (the
+    /// compositor stopped showing the child) and the task that rests the
+    /// feed on either ([`rest_controller`]).
+    host_away: watch::Sender<bool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    occluded: watch::Sender<bool>,
+    rest: Option<JoinHandle<()>>,
     logger: Logger,
 }
 
@@ -610,6 +664,14 @@ impl PreviewElement {
         let route = Route::Layer;
         let (status_tx, status) = watch::channel(PreviewStatus::initial());
         let rearm = Arc::new(AtomicU64::new(0));
+        let (host_away, host_away_rx) = watch::channel(false);
+        let (occluded, occluded_rx) = watch::channel(false);
+        let rest = handle.spawn(rest_controller(
+            host_away_rx,
+            occluded_rx,
+            feed.sender(),
+            config.logger.clone(),
+        ));
         let watchdog = handle.spawn(watchdog(
             feed.telemetry_handle(),
             feed.sender(),
@@ -634,8 +696,9 @@ impl PreviewElement {
             watchdog: Some(watchdog),
             status,
             rearm,
-            rest_wanted: false,
-            rest_generation: Arc::new(AtomicU64::new(0)),
+            host_away,
+            occluded,
+            rest: Some(rest),
             logger: config.logger,
         };
         if route == Route::Texture {
@@ -885,6 +948,9 @@ impl PreviewElement {
         self.native.image.attached = false;
         let mut presenter = LinuxPresenter::attach_with(window, self.native.stacking)?;
         presenter.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        // A new child: shown until its own probes say otherwise.
+        self.occluded.send_replace(false);
+        presenter.watch_occlusion(self.occluded.clone());
         self.logger.log(
             Level::Info,
             &format!(
@@ -1353,26 +1419,10 @@ impl PreviewElement {
     /// never left (no "opening" words while the first frame returns). The
     /// host may say it on every visibility pass: only a change acts.
     pub fn rest(&mut self, on: bool) {
-        if self.rest_wanted == on {
-            return;
-        }
-        self.rest_wanted = on;
-        // Any change cancels a rest still in its hold.
-        let generation = self.rest_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(feed) = &self.feed else {
-            return;
-        };
-        if !on {
-            feed.send(FeedCommand::Rest(false));
-            return;
-        }
-        let sender = feed.sender();
-        let current = self.rest_generation.clone();
-        self.handle.spawn(async move {
-            tokio::time::sleep(REST_AFTER).await;
-            if current.load(Ordering::SeqCst) == generation {
-                let _ = sender.send(FeedCommand::Rest(true));
-            }
+        self.host_away.send_if_modified(|away| {
+            let changed = *away != on;
+            *away = on;
+            changed
         });
     }
 
@@ -1424,6 +1474,9 @@ impl PreviewElement {
     pub fn stop(mut self) {
         if let Some(watchdog) = self.watchdog.take() {
             watchdog.abort();
+        }
+        if let Some(rest) = self.rest.take() {
+            rest.abort();
         }
         if let Some(feed) = self.feed.take() {
             self.handle.block_on(feed.stop());
