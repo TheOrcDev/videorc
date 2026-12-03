@@ -2023,10 +2023,13 @@ impl SmokeCommandHandler for StudioSmoke {
                         }
                         "state" => {}
                         _ => {
-                            return Err(
-                                "studio-go-live action must be open, confirm, cancel, seed or state."
-                                    .into(),
-                            );
+                            // `seed` is a debug build's only.
+                            let actions = if cfg!(debug_assertions) {
+                                "open, confirm, cancel, seed or state"
+                            } else {
+                                "open, confirm, cancel or state"
+                            };
+                            return Err(format!("studio-go-live action must be {actions}."));
                         }
                     }
                     let state = self.studio.go_live_now();
