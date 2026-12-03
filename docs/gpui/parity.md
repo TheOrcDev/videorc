@@ -1322,17 +1322,17 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [x] | [ ] | [ ] |
-| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [x] | [ ] | [ ] |
-| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [x] | [ ] | [ ] |
+| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [x] | [ ] | [x] |
+| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [x] | [ ] | [x] |
+| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [x] | [ ] | [x] |
 | P863 | Title / Description / Privacy (YouTube) | Broadcast info fields | `renderer/components/schedule-stream-dialog.tsx:417` | [x] | [ ] | [x] |
 | P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [x] | [ ] | [ ] |
-| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [ ] | [ ] |
-| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [ ] | [ ] |
+| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [ ] | [x] |
+| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [ ] | [x] |
 | P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [ ] | [ ] |
-| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [ ] | [ ] |
-| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [ ] | [ ] |
-| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [ ] | [ ] |
+| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [ ] | [x] |
+| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [ ] | [x] |
+| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [ ] | [x] |
 | P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [ ] | [ ] |
 | P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [ ] | [ ] |
 | P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [ ] | [ ] |
