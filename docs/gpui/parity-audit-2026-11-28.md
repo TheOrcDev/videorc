@@ -41,9 +41,9 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Thumbnail field (thumbnail-field.tsx) | 6 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Chat command dialog (chat-command-dialog.tsx) | 6 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Upcoming view (scheduled-streams.tsx) | 19 | 0 | 0 |
-| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx) | 1 | 6 | 10 |
+| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx) | 17 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Discord view (discord-section.tsx) | 19 | 0 | 0 |
-| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566) | 6 | 0 | 1 |
+| Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566) | 7 | 0 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - stats bar (stats-bar.tsx) | 6 | 1 | 0 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - panes and shortcuts (stream-manager.tsx) | 2 | 2 | 1 |
 | Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Stream Manager - chat pane filters and list (chat-pane.tsx) | 4 | 7 | 3 |
@@ -73,33 +73,6 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 | --- | --- | --- | --- | --- |
 | P604 | HTML overlay status line | missing | apps/videorc/src/screens/scene/banners.rs:238-239 (comment: waits for HTML overlay statuses); app-core editor/ | The core computes the line (Loading the page…, stopped, network blocked) but the banner inspector never reads statuses or draws it (awaits videorc-page-host). |
 
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › Schedule dialog (schedule-stream-dialog.tsx)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P861 | "YouTube channel"/"X account" select | partial | apps/videorc/src/screens/destinations/schedule.rs:142-172 | Account select present and locked when editing, but label is 'Channel'/'Account', not 'YouTube channel'/'X account' |
-| P862 | "Sign in to … first." + "Open Setup" | missing | apps/videorc/src/screens/destinations/schedule.rs:134-141 | No 'Sign in to ... first.' / Open Setup state when no account |
-| P863 | Title / Description / Privacy (YouTube) | partial | apps/videorc/src/screens/destinations/schedule.rs:175-188 | Title and Description only; no Privacy (YouTube); privacy hard-coded public at :282 |
-| P864 | "Date and time" (datetime-local) + summary | partial | apps/videorc/src/screens/destinations/schedule.rs:189-195 | Plain text input (YYYY-MM-DDTHH:MM), not a datetime picker; no summary |
-| P865 | "Planned end" | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No Planned end field |
-| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | missing | apps/videorc/src/screens/destinations/schedule.rs:63 | No time zone picker; zone hard-coded Etc/UTC |
-| P867 | "This time happens twice" select | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No DST ambiguity select |
-| P868 | "Keep replay available" switch | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No Keep replay available switch |
-| P869 | "Made for kids" select | missing | apps/videorc/src/screens/destinations/schedule.rs:282 | No Made for kids select; hard-coded false |
-| P870 | Thumbnail field | missing | apps/videorc/src/screens/destinations/schedule.rs:189 | No thumbnail field in the schedule dialog |
-| P871 | "Event created." + "Open event on {platform}" | missing | apps/videorc/src/screens/destinations/schedule.rs:293 | Success just closes the dialog; no Event created. / Open event link |
-| P872 | "This event changed while you were editing" + "Reload latest changes" | missing | apps/videorc/src/screens/destinations/schedule.rs:298 | No revision-conflict alert or Reload latest changes |
-| P873 | Error / capability warning alerts | partial | apps/videorc/src/screens/destinations/schedule.rs:201 | Save error line shown; no capability warning alerts |
-| P874 | "Cancel" / "Save draft" | partial | apps/videorc/src/screens/destinations/schedule.rs:227 | Cancel present; no Save draft |
-| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | partial | apps/videorc/src/screens/destinations/schedule.rs:209,239 | Schedule on / Update labels present; no Cmd+Enter shortcut or kbd hint |
-| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | missing | apps/videorc/src/screens/destinations/schedule.rs:216 | Escape/Cancel closes immediately; no Discard changes? guard |
-
-### Destinations ⌘6, Guests ⌘7, Stream Manager and Notes › X live categories and edit (P1560 to P1566)
-
-| # | Control | Status | In GPUI | What is missing |
-| --- | --- | --- | --- | --- |
-| P1562 | Category select in Go Live and Schedule dialogs (X) | partial | apps/videorc/src/screens/go_live/mod.rs; apps/videorc/src/screens/destinations/schedule.rs | Go Live X Category select is wired and proven on macOS; Schedule dialog X Category in schedule.rs remains for #2651. |
-
 ### Dialogs › Global dialogs (not owned by one page)
 
 | # | Control | Status | In GPUI | What is missing |
@@ -108,7 +81,7 @@ Line numbers in the evidence column are approximate where marked with `~`; the f
 
 ## Lines added by S5.0 (P1560 to P1566)
 
-X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category"), `screens/destinations/x_live.rs` ("Update X"), and `screens/go_live/mod.rs` (Go Live X Category select) over `app-core/livestream/x_categories.rs` and `x_live_edit.rs`. `P1560`, `P1561`, `P1563`, `P1564`, `P1565`, and `P1566` are built and proven on macOS; `P1562` is narrowed to `partial` above (Go Live half proven; Schedule dialog half in `schedule.rs` remains for #2651).
+X's live categories and the live edit: GPUI has `screens/destinations/x_details.rs` (the Category select, accessible name "X category"), `screens/destinations/x_live.rs` ("Update X"), and `screens/go_live/mod.rs` (Go Live X Category select) over `app-core/livestream/x_categories.rs` and `x_live_edit.rs` (Electron's Schedule dialog has no X category select; scheduled shows use the X destination's category from Stream details). `P1560` through `P1566` are all built and proven on macOS.
 
 ## Re-audited on 2026-11-29 (partial to present)
 
@@ -135,6 +108,7 @@ Synced after the screen, dialog, destination, room, stage, and OS parity waves (
 - Go Live X Category (`P1562` Go Live half), Stream Manager `stats.rs` (`P946`, `P949`, plus `P945` ON AIR/Recording and `StatsView::apply_history`), and `activity.rs` (`P988` Show on stream/Take off stream + `thank_you_draft` + `ActivityEvent::PrefillChat`, `P985` narrow trigger polish): `P946` and `P949` are proven `[x]` on macOS and removed from the gaps table; `P1562` narrowed from `missing` to `partial` (Schedule dialog half remains in `schedule.rs` for `#2651`); `P988` narrowed to its 2-line `ActivityEvent::PrefillChat` subscription in `stream_manager/window.rs` (`#2647`).
 - Stream Manager Chat Filters, List & Cross-Pane Hooks (`feat/gpui-sm-chat-filters-list-parity`): built and proven on macOS across all 17 remaining Stream Manager rows (`P945`, `P957` to `P970`, `P985`, `P988`) with 17/17 `--keywalk` and 13/13 interactive smoke passes, ticking all 17 `[x]` on macOS and removing the remaining 11 Chat & Activity rows (`P957`, `P958`, `P960`, `P961`, `P963`, `P965` to `P969`, `P988`) from the gaps table.
 - Stream Manager final 2 in-scope macOS rows (`feat/gpui-sm-p1004-p1021-complete`): wired and proven `P1004` ("Let {name} post as you?" posting-consent dialog with persona name sync on live settings updates, no close button, deferred close handling without re-entrant borrow, Escape / Not now / Allow proof) and `P1021` ("Show or hide stats" submenu inside the Narrow More menu wired to `StreamManager.stats_layout`), ticking both `[x]` on macOS (100% Stream Manager, 1,474/1,495 = 98.6% total macOS) and removing `P1021` from the gaps table.
+- Schedule dialog parity (`feat/gpui-schedule-dialog-parity`, `#2796`): built and proven all 17 Schedule dialog macOS lines (`P860` to `P876`) and aligned `P1562` to Go Live (Electron's Schedule dialog has no X category select), removing them from the gaps table and updating the Schedule dialog (`17 / 0 / 0`) and X live categories (`7 / 0 / 0`) section counts above. Only the two D15 (`videorc-page-host`) lines (`P604` and `P1453`) remain in the gaps table.
 
 ## P1557: the Windows pilot gating is not ported, on purpose (2026-11-29)
 

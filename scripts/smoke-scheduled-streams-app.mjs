@@ -243,7 +243,7 @@ try {
         `${theme} theme`
       )
       await (gpui
-        ? native.ui().waitFor({ id: 'schedule-stream', role: 'dialog' })
+        ? native.ui().waitFor({ name: 'Schedule on YouTube', role: 'dialog' })
         : evaluate(
             `await new Promise(resolve=>setTimeout(resolve,350)); await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))); return getComputedStyle(document.querySelector('[role="dialog"]')).backgroundColor`
           ))

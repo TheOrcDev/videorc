@@ -161,6 +161,8 @@ pub struct DestinationsPanel {
     thumbnail_field: thumbnail::Field,
     thumbnail_probe: Option<thumbnail::ThumbnailProbe>,
     schedule: Option<schedule::ScheduleEditor>,
+    schedule_youtube_focus: FocusHandle,
+    schedule_x_focus: FocusHandle,
     /// Live on X while an X broadcast is on air (plan 260 L2).
     x_live_edit: Option<x_live::XLiveEdit>,
     /// Tracks X live category loads so `rebuild` notifies when `platforms_rx`
@@ -338,6 +340,8 @@ impl DestinationsPanel {
             thumbnail_field: thumbnail::Field::default(),
             thumbnail_probe: None,
             schedule: None,
+            schedule_youtube_focus: cx.focus_handle().tab_stop(true),
+            schedule_x_focus: cx.focus_handle().tab_stop(true),
             x_live_edit: None,
             x_live_categories: Vec::new(),
             x_live_categories_status:
@@ -1600,8 +1604,11 @@ fn destination_failure_alert(
 
 impl Render for DestinationsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Escape can close the kit handle before Cancel's owner cleanup runs.
-        if self.schedule.as_ref().is_some_and(|e| !e.dialog.is_open()) {
+        // Escape can close the kit handle before Cancel's owner cleanup runs;
+        // never drop a dirty or saving editor before its guard/confirm runs.
+        if self.schedule.as_ref().is_some_and(|e| {
+            !e.dialog.is_open() && !e.discard_dialog.is_open() && !e.dirty && !e.saving
+        }) {
             self.schedule = None;
         }
         self.ensure_details_inputs(window, cx);
@@ -1838,6 +1845,7 @@ impl Render for DestinationsPanel {
         let clear_key = self.clear_key_dialog(cx);
         let discord_remove = self.discord_remove_dialog(cx);
         let schedule = self.schedule_dialog(window, cx);
+        let schedule_discard = self.schedule_discard_dialog(window, cx);
         let cancel_event = self.cancel_dialog_element(cx);
         let recover_event = self.recover_dialog_element(cx);
         let start_event = self.start_dialog_element(window, cx);
@@ -1861,6 +1869,7 @@ impl Render for DestinationsPanel {
             .child(clear_key)
             .child(discord_remove)
             .child(schedule)
+            .child(schedule_discard)
             .child(cancel_event)
             .child(recover_event)
             .child(start_event)

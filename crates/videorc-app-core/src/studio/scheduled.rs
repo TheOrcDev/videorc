@@ -48,6 +48,32 @@ pub fn scheduled_user_error(error: &RpcError, verb: &'static str, object: &'stat
     ))
 }
 
+/// What the Schedule dialog sends. A new event gets its id when the dialog
+/// opens, so a retry after a failed schedule saves the same draft again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmission {
+    pub provider: String,
+    pub account_id: String,
+    pub event_id: String,
+    pub expected_revision: u64,
+    pub published: bool,
+    /// `true` publishes/updates on the platform; `false` saves a local draft.
+    pub publish: bool,
+    pub metadata: scheduled::Requested,
+}
+
+/// A failed Schedule dialog submit (`schedule-stream-dialog.tsx:339-353`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSubmitFailure {
+    pub message: String,
+    /// Another session or provider update changed the event while editing.
+    pub conflict: bool,
+    /// When the operation itself failed (not a revision conflict), the latest
+    /// backend event so a retry carries forward the saved draft revision and
+    /// any `watch_url` already created on the platform.
+    pub latest: Option<Box<Event>>,
+}
+
 /// Upcoming's state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScheduledState {
@@ -112,6 +138,7 @@ pub(crate) fn scheduled_method(name: &str) -> Option<&'static str> {
         "operation" => methods::SCHEDULED_OPERATION,
         "candidates" => "scheduledStreams.candidates",
         "resolveTime" => "scheduledStreams.resolveTime",
+        "zoneOffsets" => "scheduledStreams.zoneOffsets",
         "saveDraft" => "scheduledStreams.saveDraft",
         "update" => "scheduledStreams.update",
         "schedule" => "scheduledStreams.schedule",
@@ -450,5 +477,328 @@ impl<B: StudioBackend> Studio<B> {
         })
         .await
         .map_err(|error| error.message)
+    }
+
+    /// `request('get', { eventId })`: one saved event.
+    pub async fn scheduled_event(&self, event_id: &str) -> Result<Event, RpcError> {
+        let value = self
+            .scheduled_request("get", json!({ "eventId": event_id }))
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            RpcError::new(methods::SCHEDULED_GET, "invalid-event", error.to_string())
+        })
+    }
+
+    /// `request('resolveTime', ...)`: backend authoritative time resolution.
+    pub async fn scheduled_resolve_time(
+        &self,
+        local_start: &str,
+        time_zone: &str,
+        offset_choice: Option<&str>,
+        planned_end_local: Option<&str>,
+    ) -> Result<scheduled::TimeResolution, RpcError> {
+        let value = self
+            .scheduled_request(
+                "resolveTime",
+                json!({
+                    "localStart": local_start,
+                    "timeZone": time_zone,
+                    "offsetChoice": offset_choice,
+                    "plannedEndLocal": planned_end_local,
+                }),
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            RpcError::new(
+                "scheduledStreams.resolveTime",
+                "invalid-time-resolution",
+                error.to_string(),
+            )
+        })
+    }
+
+    /// `ScheduleStreamDialog.submit(publish)`: saves a draft (or updates a
+    /// published event), reads it back, and when `publish` is true schedules it
+    /// on the platform if not yet published. On failure, checks `get` and
+    /// `operation` to distinguish a revision conflict from an owned failure.
+    pub async fn scheduled_submit(
+        &self,
+        submission: ScheduleSubmission,
+    ) -> Result<(), ScheduleSubmitFailure> {
+        let ScheduleSubmission {
+            provider,
+            account_id,
+            event_id,
+            expected_revision,
+            published,
+            publish,
+            metadata,
+        } = submission;
+        let (action, mut params) = scheduled::save_params(
+            &provider,
+            &account_id,
+            &event_id,
+            expected_revision,
+            published,
+            scheduled::submission_metadata(&provider, &metadata),
+        );
+        let mut operation_id = uuid::Uuid::new_v4().to_string();
+        params["operationId"] = Value::String(operation_id.clone());
+        let save_revision = expected_revision.saturating_add(1);
+        let mut active_expected_revision = expected_revision;
+        let mut save_committed_revision: Option<u64> = None;
+
+        let result: Result<(), RpcError> = async {
+            self.scheduled_mutate(action, params).await?;
+            save_committed_revision = Some(save_revision);
+            let saved = self.scheduled_event(&event_id).await?;
+            if saved.revision.as_u64() != Some(save_revision) {
+                return Err(RpcError::new(
+                    scheduled_method("schedule").unwrap_or(methods::SCHEDULED_OPERATION),
+                    "external-change",
+                    "Event changed. Reload before editing.",
+                ));
+            }
+            if publish && !published && saved.provider_event_id.is_none() {
+                operation_id = uuid::Uuid::new_v4().to_string();
+                active_expected_revision = save_revision;
+                self.scheduled_mutate(
+                    "schedule",
+                    json!({
+                        "operationId": operation_id,
+                        "eventId": saved.id,
+                        "expectedRevision": save_revision,
+                    }),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let latest = self.scheduled_event(&event_id).await.ok();
+                let operation = self
+                    .scheduled_request("operation", json!({ "operationId": operation_id }))
+                    .await
+                    .ok()
+                    .filter(|value| !value.is_null());
+                let (conflict, adopt) = classify_submit_failure(
+                    &event_id,
+                    active_expected_revision,
+                    save_committed_revision,
+                    error.code == "external-change",
+                    latest,
+                    operation.as_ref(),
+                );
+                Err(ScheduleSubmitFailure {
+                    message: scheduled_user_error(
+                        &error,
+                        if published { "update" } else { "save" },
+                        "the event",
+                    ),
+                    conflict,
+                    latest: adopt.map(Box::new),
+                })
+            }
+        }
+    }
+
+    /// `ScheduleStreamDialog.reloadConflict`: reloads the latest backend event
+    /// (and refreshes from the platform when already published).
+    pub async fn scheduled_reload_conflict(&self, event_id: &str) -> Result<Event, String> {
+        let mut latest = self
+            .scheduled_event(event_id)
+            .await
+            .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+        if latest.provider_event_id.is_some() {
+            self.scheduled_mutate(
+                "refresh",
+                json!({ "eventId": latest.id, "expectedRevision": latest.revision }),
+            )
+            .await
+            .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+            latest = self
+                .scheduled_event(event_id)
+                .await
+                .map_err(|error| scheduled_user_error(&error, "reload", "the event"))?;
+        }
+        Ok(latest)
+    }
+}
+
+/// Classifies a failed `scheduled_submit` into `(conflict, adopt_latest)`.
+///
+/// Every backend `begin_scheduled_operation` advances `revision` by exactly 1
+/// (`expected_revision + 1`). Therefore:
+/// - If our failed operation was recorded and not an `external-change`, it
+///   produced `owned_revision = active_expected_revision + 1`. We only adopt
+///   `latest` when its revision matches `owned_revision`; if `latest` moved
+///   beyond `owned_revision`, another writer intervened and we report conflict.
+/// - If our operation was never recorded (`operation == None`), an unrecorded
+///   failure is NOT a conflict on its own: conflict requires evidence that
+///   `latest.revision != active_expected_revision`. If our earlier save step
+///   already committed `active_expected_revision` and `latest` still sits at
+///   that exact revision, we adopt it so a retry carries the saved revision.
+fn classify_submit_failure(
+    event_id: &str,
+    active_expected_revision: u64,
+    save_committed_revision: Option<u64>,
+    explicit_conflict: bool,
+    latest: Option<Event>,
+    operation: Option<&Value>,
+) -> (bool, Option<Event>) {
+    if explicit_conflict {
+        return (true, None);
+    }
+    let latest_rev = latest.as_ref().and_then(|e| e.revision.as_u64());
+    if let Some(op) = operation.filter(|value| !value.is_null()) {
+        let same_event = op.get("eventId").and_then(Value::as_str) == Some(event_id);
+        let external_change =
+            op.pointer("/error/code").and_then(Value::as_str) == Some("external-change");
+        if same_event && !external_change {
+            let owned_revision = active_expected_revision.saturating_add(1);
+            return match latest {
+                Some(ev) if ev.revision.as_u64() == Some(owned_revision) => (false, Some(ev)),
+                Some(_) => (true, None),
+                None => (false, None),
+            };
+        }
+        return (true, None);
+    }
+    // No recorded operation for this attempt.
+    match (latest, latest_rev) {
+        (Some(ev), Some(rev)) if rev == active_expected_revision => {
+            if save_committed_revision == Some(rev) {
+                (false, Some(ev))
+            } else {
+                (false, None)
+            }
+        }
+        (Some(_), _) => (true, None),
+        (None, _) => (false, None),
+    }
+}
+
+#[cfg(test)]
+mod submit_failure_tests {
+    use super::*;
+
+    fn event_at(id: &str, rev: u64) -> Event {
+        serde_json::from_value(json!({
+            "id": id,
+            "revision": rev,
+            "provider": "youtube",
+            "lifecycle": "draft",
+            "requested": {
+                "title": "Test",
+                "localStart": "2035-01-01T12:00",
+                "timeZone": "UTC"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unrecorded_rpc_failure_without_revision_drift_is_not_conflict() {
+        // Save failed before backend recorded op on existing rev 3.
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 3, None, false, Some(event_at("e1", 3)), None);
+        assert!(!conflict);
+        assert!(adopt.is_none());
+
+        // Save committed rev 1, then schedule RPC failed before recording.
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 1)), None);
+        assert!(!conflict);
+        assert_eq!(adopt.and_then(|e| e.revision.as_u64()), Some(1));
+    }
+
+    #[test]
+    fn intervening_writer_with_missing_op_reports_conflict() {
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 2)), None);
+        assert!(conflict);
+        assert!(adopt.is_none());
+    }
+
+    #[test]
+    fn owned_failed_publish_adopts_only_its_own_revision() {
+        let op = json!({
+            "id": "op-1",
+            "eventId": "e1",
+            "error": { "code": "provider", "message": "API down" }
+        });
+        // Owned publish (expected 1 -> produced 2), latest still at 2 -> adopt.
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 2)), Some(&op));
+        assert!(!conflict);
+        assert_eq!(adopt.and_then(|e| e.revision.as_u64()), Some(2));
+
+        // Another session moved event to rev 3 before failure-path get -> conflict!
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 3)), Some(&op));
+        assert!(conflict);
+        assert!(adopt.is_none());
+    }
+
+    #[test]
+    fn json_null_operation_is_treated_as_missing_not_conflict() {
+        // New event rejected before backend records an operation: RPC returns JSON `null`.
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 0, None, false, None, Some(&Value::Null));
+        assert!(!conflict);
+        assert!(adopt.is_none());
+
+        // Existing published event at rev 3 rejected before recording: not a conflict.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            3,
+            None,
+            false,
+            Some(event_at("e1", 3)),
+            Some(&Value::Null),
+        );
+        assert!(!conflict);
+        assert!(adopt.is_none());
+
+        // Save committed rev 1, then schedule rejected with JSON `null` before recording.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            1,
+            Some(1),
+            false,
+            Some(event_at("e1", 1)),
+            Some(&Value::Null),
+        );
+        assert!(!conflict);
+        assert_eq!(adopt.and_then(|e| e.revision.as_u64()), Some(1));
+
+        // JSON `null` when another writer actually advanced rev 3 -> 4 is still a conflict.
+        let (conflict, adopt) = classify_submit_failure(
+            "e1",
+            3,
+            None,
+            false,
+            Some(event_at("e1", 4)),
+            Some(&Value::Null),
+        );
+        assert!(conflict);
+        assert!(adopt.is_none());
+    }
+
+    #[test]
+    fn external_change_operation_reports_conflict() {
+        let op = json!({
+            "id": "op-2",
+            "eventId": "e1",
+            "error": { "code": "external-change", "message": "Changed" }
+        });
+        let (conflict, adopt) =
+            classify_submit_failure("e1", 1, Some(1), false, Some(event_at("e1", 2)), Some(&op));
+        assert!(conflict);
+        assert!(adopt.is_none());
     }
 }

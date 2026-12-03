@@ -1302,23 +1302,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [ ] | [ ] | [ ] |
-| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [ ] | [ ] | [ ] |
-| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [ ] | [ ] | [ ] |
-| P863 | Title / Description / Privacy (YouTube) | Broadcast info fields | `renderer/components/schedule-stream-dialog.tsx:417` | [ ] | [ ] | [ ] |
-| P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [ ] | [ ] | [ ] |
-| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [ ] | [ ] | [ ] |
-| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [ ] | [ ] | [ ] |
-| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [ ] | [ ] | [ ] |
-| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [ ] | [ ] | [ ] |
-| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [ ] | [ ] | [ ] |
-| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [ ] | [ ] | [ ] |
-| P871 | "Event created." + "Open event on {platform}" | Success link | `renderer/components/schedule-stream-dialog.tsx:589` | [ ] | [ ] | [ ] |
-| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [ ] | [ ] | [ ] |
-| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [ ] | [ ] | [ ] |
-| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [ ] | [ ] | [ ] |
-| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [ ] | [ ] | [ ] |
-| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [ ] | [ ] | [ ] |
+| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [x] | [ ] | [ ] |
+| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [x] | [ ] | [ ] |
+| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [x] | [ ] | [ ] |
+| P863 | Title / Description / Privacy (YouTube) | Broadcast info fields | `renderer/components/schedule-stream-dialog.tsx:417` | [x] | [ ] | [ ] |
+| P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [x] | [ ] | [ ] |
+| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [ ] | [ ] |
+| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [ ] | [ ] |
+| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [ ] | [ ] |
+| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [ ] | [ ] |
+| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [ ] | [ ] |
+| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [ ] | [ ] |
+| P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [ ] | [ ] |
+| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [ ] | [ ] |
+| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [ ] | [ ] |
+| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [x] | [ ] | [ ] |
+| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [x] | [ ] | [ ] |
+| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [x] | [ ] | [ ] |
 
 ### Discord view (discord-section.tsx)
 
@@ -2351,7 +2351,7 @@ shows, and the edit of a live X broadcast.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1560 | Stream details → X destination: "Category" select (accessible name "X category") | X's own short list of live categories; placeholder "No category", or the loading line while it loads; the picked category goes with the start | `renderer/components/streaming/x-category-field.tsx:27` | [x] | [ ] | [x] |
 | P1561 | X category note and "Try again" | A note under the select when the list is empty or failed; an outline "Try again" button reloads it when it failed | `renderer/components/streaming/x-category-field.tsx:70` | [x] | [ ] | [x] |
-| P1562 | Go Live and scheduled shows: X Category | The same select on the Go Live sheet and in the schedule dialog's X details | `renderer/lib/x-live-categories.ts:1` | [ ] | [ ] | [ ] |
+| P1562 | Go Live: X Category | The same select on the Go Live sheet (Electron's Schedule dialog has no X category select; scheduled shows use the X destination's category from Stream details) | `renderer/lib/x-live-categories.ts:1` | [x] | [ ] | [ ] |
 | P1563 | Destinations → live X broadcast: "Update X" section | A panel section while X is live, with its description; "Update X" (secondary, "Updating…" while it runs) is disabled until the title or category changed | `renderer/components/streaming/x-live-edit-section.tsx:78` | [x] | [ ] | [x] |
 | P1564 | Live edit "Title" input | Edits the live X title; "X needs a title." when empty | `renderer/components/streaming/x-live-edit-section.tsx:87` | [x] | [ ] | [x] |
 | P1565 | Live edit "Category" select | Edits the live category (the same select as P1560) | `renderer/components/streaming/x-live-edit-section.tsx:99` | [x] | [ ] | [x] |
