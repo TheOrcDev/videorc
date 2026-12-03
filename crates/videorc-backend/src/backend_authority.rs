@@ -196,6 +196,9 @@ fn renderer_only_method(method: &str) -> bool {
             | "cloud.room.latency.report"
             // Plan 249 S11: only the room renderer asks for room HTML layers.
             | "cloud.htmlLayers.want"
+            // Plan 260 S1.8 (P391): the room's avatar content, for the
+            // Studio's Program preview.
+            | "cloud.room.avatar.get"
     )
 }
 

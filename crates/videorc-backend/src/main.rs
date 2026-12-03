@@ -6822,6 +6822,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cloud.graphics.snapshot"
         // The backend room's last published presentation (`room_presentation`).
         | "cloud.room.presentation.get"
+        // The avatar content the backend's room sends (public layers only).
+        | "cloud.room.avatar.get"
         | "cloud.archive.status"
         | "cloud.recordings.downloads"
         | "cloud.iso.imports"
@@ -11306,6 +11308,23 @@ fn publish_stream_screen_list(state: &AppState) -> anyhow::Result<Vec<protocol::
 
 // Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
 #[allow(deprecated)]
+/// `cloud.room.avatar.get`'s answer: whether the backend holds the seat, and
+/// the avatar content its room sends (`null` without a seat, or without an
+/// avatar). Only what the program pages already receive: the public layers.
+fn room_avatar_answer(held: bool) -> serde_json::Value {
+    #[cfg(backend_room)]
+    let content = held
+        .then(room_content::avatar)
+        .flatten()
+        .and_then(|avatar| avatar.content);
+    #[cfg(not(backend_room))]
+    let content: Option<serde_json::Value> = {
+        let _ = held;
+        None
+    };
+    serde_json::json!({ "held": held, "content": content })
+}
+
 async fn handle_text_message_with_role(
     state: &AppState,
     text: &str,
@@ -14474,6 +14493,18 @@ async fn handle_text_message_with_role(
         // per part (`room_presentation`): what the Studio heard as
         // `cloud.room.presentation`, read at once (the cloud-parity smokes on
         // the GPUI app, where no renderer holds the room's snapshot).
+        // Plan 260 S1.8 (P391): the avatar content the backend's room sends
+        // its program pages (the public avatar and bubble layers it built or
+        // was given), for the Studio's own Program preview: nobody else
+        // hands the GPUI app that preview. Read-only, the room renderer's
+        // only, and nothing while the backend holds no seat.
+        "cloud.room.avatar.get" => {
+            #[cfg(backend_room)]
+            let held = room_host::holds_seat();
+            #[cfg(not(backend_room))]
+            let held = false;
+            ServerResponse::ok(command.id, room_avatar_answer(held))
+        }
         "cloud.room.presentation.get" => {
             #[cfg(backend_room)]
             let held = room_host::holds_seat();
@@ -23163,6 +23194,7 @@ mod tests {
             "cloud.iso.imports",
             "cloud.graphics.snapshot",
             "cloud.room.presentation.get",
+            "cloud.room.avatar.get",
             CAPTURE_RECOVERY_SMOKE_CAMERA_CADENCE_EVIDENCE_METHOD,
             CAPTURE_RECOVERY_SMOKE_SCREEN_CADENCE_EVIDENCE_METHOD,
         ] {
@@ -23189,6 +23221,31 @@ mod tests {
                 "{method} can change authoritative takeover state and must use mutation execution"
             );
         }
+    }
+
+    /// Plan 260 S1.8 (P391): the avatar read is the room renderer's only,
+    /// answers without a seat with no content, and never changes the room.
+    #[tokio::test]
+    async fn the_room_avatar_read_is_the_renderers_and_holds_nothing_without_a_seat() {
+        let state = test_state();
+        let request =
+            json!({ "id": "avatar", "method": "cloud.room.avatar.get", "params": {} }).to_string();
+        for role in [BackendRole::Admin, BackendRole::Agent, BackendRole::Remote] {
+            let response = handle_text_message_with_role(&state, &request, role).await;
+            assert!(!response.ok, "{role:?}");
+            assert_eq!(response.error.unwrap().code, "forbidden-method");
+        }
+        let response = handle_text_message_with_role(&state, &request, BackendRole::Renderer).await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.payload.unwrap(),
+            json!({ "held": false, "content": null })
+        );
+        // No seat: the answer is empty even if content is held from before.
+        assert_eq!(
+            room_avatar_answer(false),
+            json!({ "held": false, "content": null })
+        );
     }
 
     #[tokio::test]
