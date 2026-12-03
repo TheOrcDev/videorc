@@ -136,8 +136,9 @@ export const SCENARIOS = [
       OPEN_STEP,
       { click: { name: 'Authorize X Live…' }, wait: 2500 }
     ],
-    // The approval page (the seed's fake one, captured, never opened) and its toast.
-    expect: ['Approve X Live in your browser'],
+    // Its effect isn't in the main window's tree: the page goes to the capture
+    // (`os-integration-parity-seed` answers `openedUrls`) and "Approve X Live in your browser"
+    // to the notifications list (`notifications-state`); see Q/p1483-authorize-x-live-effect.md.
     close: LEAVE,
     finally: CLEAR
   }
