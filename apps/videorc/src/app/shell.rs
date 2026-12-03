@@ -1126,6 +1126,18 @@ impl Shell {
         }))
     }
 
+    /// Debug-only parity seed (`health-alerts-parity-seed`) for Health's
+    /// Alerts group (`P082`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_health_alerts_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.health
+            .update(cx, |health, cx| health.smoke_seed_alerts(params, cx))
+    }
+
     /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
     /// Destinations -> Upcoming (`P842`, `P844`, `P846`-`P859`).
     #[cfg(debug_assertions)]

@@ -197,6 +197,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "global-shortcuts-fire",
     "global-shortcuts-recorder",
     "global-shortcuts-state",
+    #[cfg(debug_assertions)]
+    "health-alerts-parity-seed",
     "inspect-native-preview-bootstrap",
     "inspect-native-preview-live-background",
     "inspect-native-preview-runtime",
@@ -1290,6 +1292,23 @@ mod tests {
         assert!(security::is_smoke_command(name));
         assert!(APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn health_alerts_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "health-alerts-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_health_alerts_parity_seed_command() {
+        let name = "health-alerts-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
     }
 
     #[cfg(not(debug_assertions))]

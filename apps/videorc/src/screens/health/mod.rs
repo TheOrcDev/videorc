@@ -13,10 +13,13 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use videorc_app_core::client::methods::{CompositorStatusGet, SessionLogsList, SessionsList};
+use videorc_app_core::client::methods::{
+    CompositorStatusGet, SessionHealthEventsList, SessionLogsList, SessionsList,
+};
+use videorc_app_core::notices::SESSION_DETAIL_BUFFER_LIMIT;
 use videorc_app_core::protocol::{
-    CompositorFramePipelineStatus, SessionDetailListParams, SessionListParams, SessionLogEntry,
-    VirtualCameraStatus,
+    CompositorFramePipelineStatus, HealthEvent, SessionDetailListParams, SessionListParams,
+    SessionLogEntry, VirtualCameraStatus,
 };
 use videorc_app_core::studio::cloud_program_health::{self as cloud_health, ProgramHealthRow};
 use videorc_app_core::studio::health_page::{
@@ -156,6 +159,17 @@ impl HealthScreen {
                                     // while its first log read is in flight.
                                     reread = true;
                                 }
+                            }
+                        }
+                        // P082: a watchdog alert of the log's session joins
+                        // the Alerts group as it opens or clears.
+                        Some(BackendEvent::HealthEvent(event)) => {
+                            if event.code.starts_with("watchdog-")
+                                && event.session_id.is_some()
+                                && event.session_id == this.recording_log.session_id
+                            {
+                                this.recording_log.health_events.push(*event);
+                                trim_health_events(&mut this.recording_log.health_events);
                             }
                         }
                         Some(BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. }) => reread = true,
@@ -318,14 +332,28 @@ impl HealthScreen {
                         log.session_id = Some(id.clone());
                         log.title = matching.map(|s| s.title.clone());
                         log.log_count = matching.map_or(0, |s| s.session_log_count);
-                        match client
-                            .call::<SessionLogsList>(&SessionDetailListParams {
-                                session_id: id,
-                                cursor: None,
-                                limit: h::RECORDING_LOG_LIMIT,
-                            })
-                            .await
-                        {
+                        // P082: the session's health events, for the Alerts
+                        // group (`sessions.healthEvents.list`, as the
+                        // Library's details read them); a failed read
+                        // leaves the group out.
+                        let logs_params = SessionDetailListParams {
+                            session_id: id.clone(),
+                            cursor: None,
+                            limit: h::RECORDING_LOG_LIMIT,
+                        };
+                        let health_params = SessionDetailListParams {
+                            session_id: id,
+                            cursor: None,
+                            limit: SESSION_DETAIL_BUFFER_LIMIT,
+                        };
+                        let (logs, health) = tokio::join!(
+                            client.call::<SessionLogsList>(&logs_params),
+                            client.call::<SessionHealthEventsList>(&health_params)
+                        );
+                        if let Ok(page) = health {
+                            log.health_events = page.events;
+                        }
+                        match logs {
                             // The backend selects the newest 120 DESC, then
                             // reverses that page for display. Its cursor is for
                             // older entries; do not walk it for the live tail.
@@ -370,6 +398,9 @@ impl HealthScreen {
                             log.entries
                                 .extend(this.recording_log.entries.iter().cloned());
                             trim_log(&mut log.entries);
+                            log.health_events
+                                .extend(this.recording_log.health_events.iter().cloned());
+                            trim_health_events(&mut log.health_events);
                         }
                         this.recording_log = log;
                         if this.camera_revision == camera_revision {
@@ -397,6 +428,72 @@ impl HealthScreen {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(debug_assertions)]
+impl HealthScreen {
+    /// `health-alerts-parity-seed` (P082): fake `watchdog-*` health events
+    /// for the log's session (`smoke-alerts-session` when there is none), as
+    /// `sessions.healthEvents.list` would answer them. `{events: [{code,
+    /// message, createdAt}], title?}`; `{clear: true}` empties them. Answers
+    /// the Alerts group as the page shows it.
+    pub fn smoke_seed_alerts(
+        &mut self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if params.get("clear") == Some(&Value::Bool(true)) {
+            self.recording_log.health_events.clear();
+        }
+        if let Some(events) = params.get("events") {
+            let events = events
+                .as_array()
+                .ok_or("health-alerts-parity-seed: events must be an array.")?;
+            let session_id = self
+                .recording_log
+                .session_id
+                .get_or_insert_with(|| "smoke-alerts-session".to_string())
+                .clone();
+            for (index, event) in events.iter().enumerate() {
+                let text = |key: &str| {
+                    event
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .ok_or(format!(
+                            "health-alerts-parity-seed: events[{index}].{key} must be a string."
+                        ))
+                };
+                self.recording_log.health_events.push(HealthEvent {
+                    id: format!("smoke-alert-{index}-{}", text("createdAt")?),
+                    session_id: Some(session_id.clone()),
+                    level: videorc_app_core::protocol::HealthLevel::Warn,
+                    code: text("code")?,
+                    message: text("message")?,
+                    permission_pane: None,
+                    created_at: text("createdAt")?,
+                });
+            }
+            trim_health_events(&mut self.recording_log.health_events);
+        }
+        if let Some(title) = params.get("title").and_then(Value::as_str) {
+            self.recording_log.title = Some(title.to_string());
+        }
+        self.rebuild(cx);
+        cx.notify();
+        let group = self.view.groups.iter().find(|group| group.id == "alerts");
+        Ok(json!({
+            "sessionId": self.recording_log.session_id,
+            "alerts": group.map(|group| json!({
+                "title": group.title,
+                "meta": group.meta,
+                "rows": group.history.iter().map(|(title, span)| json!({
+                    "title": title,
+                    "span": span,
+                })).collect::<Vec<_>>(),
+            })),
+        }))
     }
 }
 
@@ -440,6 +537,15 @@ fn page_view(
         linux_desktop,
         now: Instant::now(),
     })
+}
+
+/// A session's health events in (created_at, id) order, each once, the
+/// newest [`SESSION_DETAIL_BUFFER_LIMIT`] kept (`capSessionDetailBuffer`).
+fn trim_health_events(events: &mut Vec<HealthEvent>) {
+    events.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+    events.dedup_by(|a, b| a.id == b.id);
+    let discard = events.len().saturating_sub(SESSION_DETAIL_BUFFER_LIMIT);
+    events.drain(..discard);
 }
 
 /// Match the database's (created_at, id) ordering and retain only the tail.

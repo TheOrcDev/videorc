@@ -155,6 +155,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only parity seed (`health-alerts-parity-seed`) for Health's
+    /// Alerts group (`P082`): fake `watchdog-*` events for the log's session.
+    #[cfg(debug_assertions)]
+    fn health_alerts_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
 }
 
 /// The preview's commands on the GPUI app. The preview draws in the main
@@ -280,6 +288,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
+            || (cfg!(debug_assertions) && command == "health-alerts-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -394,6 +403,13 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "health-alerts-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.health_alerts_parity_seed(&params, cx))
                     .await?;
             }
             #[cfg(debug_assertions)]

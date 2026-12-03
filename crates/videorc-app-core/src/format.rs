@@ -155,10 +155,34 @@ pub fn day_label(timestamp: &str) -> String {
         .unwrap_or_else(|_| timestamp.to_string())
 }
 
+/// `formatLocal(ms, { hour: '2-digit', minute: '2-digit' })`: the clock time
+/// alone, in this computer's time zone and its 12/24-hour style: "02:04 PM"
+/// in the US, "14:04" in the UK. The stamp itself when it does not read.
+pub fn clock_time_label(timestamp: &str) -> String {
+    DateTime::parse_from_rfc3339(timestamp)
+        .map(|at| clock_time_at(at.with_timezone(&Local).naive_local(), date_style()))
+        .unwrap_or_else(|_| timestamp.to_string())
+}
+
+/// [`clock_time_label`] for a wall-clock time, in `style`: the time half of
+/// its pattern (from its first hour field on).
+pub fn clock_time_at(at: NaiveDateTime, style: &DateStyle) -> String {
+    let time = style
+        .pattern
+        .find(['h', 'H', 'k', 'K'])
+        .map_or("HH:mm", |start| &style.pattern[start..]);
+    format_pattern(time, at, style)
+}
+
 /// [`day_label`] for a wall-clock time, in `style`.
 pub fn day_label_at(at: NaiveDateTime, style: &DateStyle) -> String {
+    format_pattern(&style.pattern, at, style)
+}
+
+/// An ICU pattern written out for `at`, with `style`'s words.
+fn format_pattern(pattern: &str, at: NaiveDateTime, style: &DateStyle) -> String {
     let mut out = String::new();
-    let mut chars = style.pattern.chars().peekable();
+    let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\'' {
             // ICU quoting: `''` is a quote; `'at'` is the word "at".
@@ -467,6 +491,24 @@ mod tests {
                 "{locale:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_clock_time_is_the_day_labels_time_half() {
+        let evening = wall("2026-11-26 16:05");
+        let us = DateStyle::for_locale("en_US.UTF-8", None);
+        assert_eq!(clock_time_at(evening, &us), "04:05 PM");
+        let gb = DateStyle::for_locale("en_GB.UTF-8", None);
+        assert_eq!(clock_time_at(evening, &gb), "16:05");
+        let us_24 = DateStyle::for_locale("en_US", Some(true));
+        assert_eq!(clock_time_at(evening, &us_24), "16:05");
+        // A pattern with no hour field reads as a 24-hour clock.
+        let dateless = DateStyle {
+            pattern: "MMM d".into(),
+            ..us
+        };
+        assert_eq!(clock_time_at(evening, &dateless), "16:05");
+        assert_eq!(clock_time_label("nope"), "nope");
     }
 
     #[test]
