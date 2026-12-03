@@ -439,7 +439,14 @@ impl<B: StudioBackend> Studio<B> {
         output_check: Option<Value>,
         overlay_layout: Option<Value>,
         banners: Option<&Value>,
+        performance: Option<videorc_protocol::PerformanceCheckState>,
     ) {
+        // A fake measurement for the output advice (P833), as the check's
+        // `completed` event would leave it.
+        if let Some(performance) = performance {
+            self.lock().performance.state = Some(performance);
+            self.publish();
+        }
         self.edit_go_live(|state| {
             *state = GoLiveState {
                 open: true,

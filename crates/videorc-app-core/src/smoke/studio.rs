@@ -2009,6 +2009,16 @@ impl SmokeCommandHandler for StudioSmoke {
                                     .cloned()
                                     .filter(|v| !v.is_null()),
                                 params.get("banners").filter(|v| !v.is_null()),
+                                match params.get("performance").filter(|v| !v.is_null()) {
+                                    Some(state) => Some(
+                                        serde_json::from_value(state.clone()).map_err(|error| {
+                                            format!(
+                                                "studio-go-live seed performance did not read: {error}"
+                                            )
+                                        })?,
+                                    ),
+                                    None => None,
+                                },
                             );
                         }
                         "state" => {}
