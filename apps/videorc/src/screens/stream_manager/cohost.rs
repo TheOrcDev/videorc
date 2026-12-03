@@ -178,7 +178,7 @@ pub struct Cohost {
     /// Turn on or Not now on the listening card, in this window's life.
     listen_answered: bool,
     /// The last question toast's time and the last dead-air key toasted.
-    toasts: SidekickToastMemory,
+    pub(super) toasts: SidekickToastMemory,
     _say: Subscription,
 }
 

@@ -314,6 +314,7 @@ impl SidekickPane {
             self.seed_force_nudge = false;
             self.seed_reconnect_platforms.clear();
             self.state = CohostState::default();
+            self.cohost.toasts = Default::default();
             self.cards.operations.clear();
             self.cohost.selected = None;
             self.cohost.gate = None;
