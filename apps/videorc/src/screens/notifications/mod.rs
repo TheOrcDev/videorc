@@ -698,7 +698,7 @@ pub fn install_keys(cx: &mut gpui::App) {
     cx.bind_keys([KeyBinding::new(
         secondary!("shift-b"),
         ToggleNotifications,
-        Some("!Dialog && !Menu && !Select"),
+        Some("!Dialog && !Menu && !SelectContent"),
     )]);
 }
 /// `toast.error`'s Copy (`lib/toast.ts`, as `ToastRequest::finish` ports it):
