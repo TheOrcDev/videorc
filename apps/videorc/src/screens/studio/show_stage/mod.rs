@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, ObjectFit, RenderImage, Role, SharedString,
-    Window, div, img, prelude::*, px, relative,
+    Task, Window, div, img, prelude::*, px, relative,
 };
 use videorc_app_core::guests::layout::{
     StageCanvas, StageTile, StageTileKind, plan_stage, show_stage_input, stage_rect_fraction,
 };
 use videorc_app_core::guests::program::{
-    ProgramMonitorView, ProgramPreviewState, StageMonitorState, is_managed_show,
+    ProgramMonitorView, ProgramStateClock, StageMonitorState, is_managed_show,
     managed_program_stage_input,
 };
 use videorc_app_core::guests::session::PROGRAM_MONITOR_EMPTY;
@@ -263,8 +263,11 @@ pub struct ShowStage {
     takeover_revision: u64,
     /// Each person's portrait state and blurred fill (plan 254 S2, P365).
     portraits: PortraitFills,
-    /// The Program state badge's last state the refresh saw (P386).
-    program_state_seen: Option<ProgramPreviewState>,
+    /// The Studio page is shown (the Shell's `set_active`).
+    page_shown: bool,
+    /// The Program state badge's clock task, while it runs (P386).
+    program_clock: Option<Task<()>>,
+    program_clock_state: ProgramStateClock,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -278,6 +281,7 @@ impl ShowStage {
     ) -> Self {
         cx.observe(&talk_show, |stage, _, cx| {
             stage.sync_monitor(cx);
+            stage.sync_program_clock(cx);
             cx.notify();
         })
         .detach();
@@ -298,6 +302,7 @@ impl ShowStage {
                         stage.facts = facts;
                         stage.show_node_id = show_node_id;
                         stage.sync_monitor(cx);
+                        stage.sync_program_clock(cx);
                         cx.notify();
                     }
                 })
@@ -316,7 +321,10 @@ impl ShowStage {
             takeover_on_air: false,
             takeover_revision: 0,
             portraits: PortraitFills::default(),
-            program_state_seen: None,
+            // The Shell opens on the Studio page.
+            page_shown: true,
+            program_clock: None,
+            program_clock_state: ProgramStateClock::default(),
             moderation,
             studio,
             runtime,
@@ -332,7 +340,6 @@ impl ShowStage {
         };
         stage.watch_privacy(cx);
         stage.watch_takeover(cx);
-        stage.watch_program_state(cx);
         stage
     }
 
@@ -1445,14 +1452,20 @@ impl ShowStage {
         )
     }
 
-    fn program_monitor(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The Program monitor's view, from the talk show and the cloud facts.
+    fn program_view(&self, cx: &App) -> ProgramMonitorView {
         let talk = self.talk_show.read(cx).value();
-        let view = program_monitor_view_simple(
+        program_monitor_view_simple(
             talk.live,
             talk.recording,
             self.show_node_id.as_deref(),
             self.room(),
-        );
+        )
+    }
+
+    fn program_monitor(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let talk = self.talk_show.read(cx).value();
+        let view = self.program_view(cx);
         let title = match view {
             ProgramMonitorView::Return => PROGRAM,
             ProgramMonitorView::Stage(_) => PROGRAM_PREVIEW,
@@ -1553,9 +1566,7 @@ impl ShowStage {
             .gap(px(6.))
             .px(px(4.))
             .child(SectionLabel::new(title))
-            .children(
-                self.program_state_badge(self.program_state(view, talk.live || talk.recording)),
-            )
+            .children(self.program_state_badge(self.program_state(view)))
             .children(self.program_muted_badge(view))
             .child(div().flex_1());
 

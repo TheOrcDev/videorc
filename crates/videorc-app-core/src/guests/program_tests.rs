@@ -320,3 +320,44 @@ fn the_program_state_badge_matches_electrons_words_and_tones() {
         assert!(!warning.confirmed, "{label} is a warning");
     }
 }
+
+/// P386: the badge's clock ticks only while the Show stage is shown on a live
+/// managed show, and a tick that sees the same state never asks for a redraw.
+#[test]
+fn the_program_state_clock_runs_only_when_shown_and_redraws_only_on_change() {
+    assert!(ProgramStateClock::runs(true, true, true));
+    assert!(!ProgramStateClock::runs(false, true, true), "page hidden");
+    assert!(
+        !ProgramStateClock::runs(true, false, true),
+        "a node show's return"
+    );
+    assert!(
+        !ProgramStateClock::runs(true, true, false),
+        "nothing live or recording"
+    );
+    assert_eq!(
+        ProgramStateClock::INTERVAL,
+        std::time::Duration::from_secs(5)
+    );
+
+    let mut clock = ProgramStateClock::default();
+    assert!(!clock.tick(None), "no badge, nothing seen: no redraw");
+    assert!(clock.tick(Some(ProgramPreviewState::Applied)));
+    for _ in 0..10 {
+        assert!(
+            !clock.tick(Some(ProgramPreviewState::Applied)),
+            "an unchanged state never redraws"
+        );
+    }
+    assert!(
+        clock.tick(Some(ProgramPreviewState::Stale)),
+        "the report aged out"
+    );
+    assert!(!clock.tick(Some(ProgramPreviewState::Stale)));
+    assert!(clock.tick(None), "the badge goes away");
+
+    // A clock started over a drawn badge: its first tick redraws nothing.
+    let mut clock = ProgramStateClock::seeing(Some(ProgramPreviewState::Updating));
+    assert!(!clock.tick(Some(ProgramPreviewState::Updating)));
+    assert!(clock.tick(Some(ProgramPreviewState::Applied)));
+}

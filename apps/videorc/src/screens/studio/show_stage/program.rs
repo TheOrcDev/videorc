@@ -14,8 +14,8 @@ use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::BackendEvent;
 use videorc_app_core::guests::presentation::managed_program_preview_of;
 use videorc_app_core::guests::program::{
-    OptInChip, ProgramMonitorView, ProgramPreviewState, StageMonitorState, program_state_badge,
-    room_program_chips, room_program_summary,
+    OptInChip, ProgramMonitorView, ProgramPreviewState, ProgramStateClock, StageMonitorState,
+    is_managed_show, program_state_badge, room_program_chips, room_program_summary,
 };
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::room_presentation::{RoomPresentation, program_lines};
@@ -34,9 +34,6 @@ use super::ShowStage;
 
 /// `show-stage-program-state`: the Program state badge's ui-driver id (P386).
 pub(super) const PROGRAM_STATE_ID: &str = "show-stage-program-state";
-/// Electron's `usePreviewClock`: how often a live managed Program re-reads
-/// its report's age, so "Out of date" shows without a new report.
-pub(super) const PROGRAM_STATE_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 /// `show-stage-program-muted`: the badge's ui-driver id.
 pub(super) const PROGRAM_MUTED_ID: &str = "show-stage-program-muted";
 /// `show-stage-program-opt-ins`: the chips' ui-driver id.
@@ -74,15 +71,24 @@ fn now_ms() -> i64 {
 }
 
 impl ShowStage {
+    /// The show is live or recording, as Electron's `live`
+    /// (`room.live || recording.active`) from the cloud facts.
+    pub(super) fn program_running(&self) -> bool {
+        self.facts.as_ref().is_some_and(|facts| {
+            facts.room.as_ref().is_some_and(|room| room.live)
+                || facts
+                    .recording
+                    .as_ref()
+                    .is_some_and(|recording| recording.active)
+        })
+    }
+
     /// What the program page reports about the managed stage (plan 249 S6),
     /// or `None` for a node show's return, which has no report.
-    pub(super) fn program_state(
-        &self,
-        view: ProgramMonitorView,
-        running: bool,
-    ) -> Option<ProgramPreviewState> {
-        program_reports(view)
-            .then(|| managed_program_preview_of(self.room(), running, now_ms()).state)
+    pub(super) fn program_state(&self, view: ProgramMonitorView) -> Option<ProgramPreviewState> {
+        program_reports(view).then(|| {
+            managed_program_preview_of(self.room(), self.program_running(), now_ms()).state
+        })
     }
 
     /// `show-stage-program-state` (P386): the report's state as one word
@@ -113,33 +119,52 @@ impl ShowStage {
         )
     }
 
-    /// Re-reads the report's age every [`PROGRAM_STATE_REFRESH`] and redraws
-    /// only when the badge's state changed (a report that ages past 25 s
-    /// turns "Out of date" with no new event).
-    pub(super) fn watch_program_state(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PROGRAM_STATE_REFRESH).await;
-                let alive = this.update(cx, |stage, cx| {
-                    let talk = stage.talk_show.read(cx).value();
-                    let view = super::program_monitor_view_simple(
-                        talk.live,
-                        talk.recording,
-                        stage.show_node_id.as_deref(),
-                        stage.room(),
-                    );
-                    let state = stage.program_state(view, talk.live || talk.recording);
-                    if stage.program_state_seen != state {
-                        stage.program_state_seen = state;
-                        cx.notify();
+    /// The Shell's page switch: the Program state clock runs only while the
+    /// Studio page (and so the Show stage) is shown.
+    pub fn set_page_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.page_shown != shown {
+            self.page_shown = shown;
+            self.sync_program_clock(cx);
+        }
+    }
+
+    /// Starts or stops the Program state clock ([`ProgramStateClock`]): it
+    /// exists only while the Show stage is shown on a managed show that is
+    /// live or recording, ticks every 5 s, and redraws only when the badge's
+    /// state changed (a report that ages past 25 s turns "Out of date" with
+    /// no new event). Cloud and talk-show changes redraw on their own.
+    pub(super) fn sync_program_clock(&mut self, cx: &mut Context<Self>) {
+        let runs = ProgramStateClock::runs(
+            self.page_shown,
+            is_managed_show(self.show_node_id.as_deref()),
+            self.program_running(),
+        );
+        match (runs, self.program_clock.is_some()) {
+            (true, false) => {
+                let drawn = self.program_state(self.program_view(cx));
+                self.program_clock_state = ProgramStateClock::seeing(drawn);
+                self.program_clock = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(ProgramStateClock::INTERVAL)
+                            .await;
+                        let alive = this.update(cx, |stage, cx| {
+                            let view = stage.program_view(cx);
+                            let state = stage.program_state(view);
+                            if stage.program_clock_state.tick(state) {
+                                cx.notify();
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
                     }
-                });
-                if alive.is_err() {
-                    break;
-                }
+                }));
             }
-        })
-        .detach();
+            // Dropping the task stops it.
+            (false, true) => self.program_clock = None,
+            _ => {}
+        }
     }
 
     /// The takeover on air, read now and on every connection, heard on every

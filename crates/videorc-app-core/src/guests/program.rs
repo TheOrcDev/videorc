@@ -178,6 +178,43 @@ pub fn program_state_badge(state: ProgramPreviewState) -> Option<ProgramStateBad
     })
 }
 
+/// P386: the Program state badge's clock, as Electron's `usePreviewClock`
+/// (`show-stage.tsx`): a 5 s tick so a report can go out of date on screen,
+/// running only while the Show stage is on screen and a managed show is live
+/// or recording (`view.source === 'stage' && live`). Unlike React, a tick
+/// redraws only when the badge's state (and so its word and sentence)
+/// changed: every redraw is the whole window.
+#[derive(Debug, Default)]
+pub struct ProgramStateClock {
+    seen: Option<ProgramPreviewState>,
+}
+
+impl ProgramStateClock {
+    pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A clock that starts from the state already drawn, so its first tick
+    /// redraws nothing unless the state moved.
+    pub fn seeing(state: Option<ProgramPreviewState>) -> Self {
+        Self { seen: state }
+    }
+
+    /// Whether the clock runs: the Show stage shown, a managed stage, and a
+    /// show live or recording.
+    pub fn runs(shown: bool, managed: bool, running: bool) -> bool {
+        shown && managed && running
+    }
+
+    /// One tick's state; `true` only when it differs from the last one seen,
+    /// which is when the badge must be redrawn.
+    pub fn tick(&mut self, state: Option<ProgramPreviewState>) -> bool {
+        if self.seen == state {
+            return false;
+        }
+        self.seen = state;
+        true
+    }
+}
+
 /// Which output a guest-facing state belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
