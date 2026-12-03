@@ -26,9 +26,12 @@ use videorc_app_core::protocol::SoundboardSettingsParams;
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::audio_levels::MicLevels;
 use videorc_app_core::studio::audio_mixer;
-use videorc_app_core::studio::audio_section::{AudioMeters, AudioMetersView, IssueAction};
+use videorc_app_core::studio::audio_section::{
+    AudioInputs, AudioMeters, AudioMetersView, IssueAction,
+};
 use videorc_app_core::studio::health::HealthTelemetry;
 use videorc_app_core::studio::health_page::OPEN_HEALTH_LABEL;
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::source_selection::{PICKER_NONE_VALUE, PickerView, SourceKind};
 use videorc_app_core::studio::sources;
 use videorc_app_core::studio::sources_audio::{
@@ -69,6 +72,10 @@ actions!(sources_audio, [FocusPreviousStrip, FocusNextStrip]);
 
 /// Key context while focus is inside the Sources Audio mixer (P429).
 pub const KEY_CONTEXT: &str = "SourcesAudio";
+
+/// The "Room microphone" Alert's element id (P427), found by `ui-find`
+/// through its title.
+const ROOM_MICROPHONE_ALERT_ID: &str = "sources-room-microphone";
 
 /// How often a falling meter redraws while nothing new arrives.
 const METER_TICK: Duration = Duration::from_millis(33);
@@ -448,6 +455,7 @@ impl SourcesModel {
         media: &MediaAccessSnapshot,
         refreshing: bool,
         board: Option<SoundsBoard>,
+        room_open: bool,
     ) -> Self {
         let permissions = permission_inputs(snapshot, Some(media));
         Self {
@@ -464,7 +472,12 @@ impl SourcesModel {
                 Instant::now(),
                 &SourcesAudioInputs {
                     platform: runtime_platform(),
-                    audio: Default::default(),
+                    // The takeover isn't known here yet; the room is
+                    // (`cloudStatus.room.phase === 'open'`).
+                    audio: AudioInputs {
+                        takeover_active: false,
+                        room_open,
+                    },
                     board,
                     warm_microphone_armed: None,
                     warm_microphone_open_failed: false,
@@ -495,6 +508,9 @@ pub struct SourcesPanel {
     refreshing: bool,
     board: Option<SoundsBoard>,
     board_loading: bool,
+    /// The talk-show room is open: the Audio column leads with the "Room
+    /// microphone" Alert.
+    room_open: bool,
     meters: AudioMeters,
     meters_view: AudioMetersView,
     settling: bool,
@@ -522,6 +538,7 @@ impl SourcesPanel {
     ) -> Self {
         let snap = studio.watch().borrow().clone();
         let levels_now = studio.mic_levels().borrow().clone();
+        let room_open = talk_show_room(studio.cloud_now().status.as_ref()).open;
         let model = SourcesModel::of(
             &snap,
             &studio.telemetry_now(),
@@ -529,6 +546,7 @@ impl SourcesPanel {
             &permissions.snapshot(),
             false,
             None,
+            room_open,
         );
         let mut meters = AudioMeters::default();
         let meters_view = meters.step(&snap, &levels_now, Instant::now());
@@ -652,17 +670,21 @@ impl SourcesPanel {
             let mut studio_rx = studio_watch.watch();
             let mut telemetry_rx = studio_watch.telemetry();
             let mut levels_rx = studio_watch.mic_levels();
+            let mut cloud_rx = studio_watch.cloud();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
                     changed = telemetry_rx.changed() => if changed.is_err() { break },
                     changed = levels_rx.changed() => if changed.is_err() { break },
+                    changed = cloud_rx.changed() => if changed.is_err() { break },
                 }
                 let snapshot = studio_rx.borrow().clone();
                 let telemetry = telemetry_rx.borrow().clone();
                 let levels = levels_rx.borrow().clone();
+                let room_open = talk_show_room(cloud_rx.borrow_and_update().status.as_ref()).open;
                 let media = permissions_watch.snapshot();
                 let _ = this.update(cx, |panel, cx| {
+                    panel.room_open = room_open;
                     panel.rebuild(&snapshot, &telemetry, &levels, &media, cx);
                 });
             }
@@ -678,6 +700,7 @@ impl SourcesPanel {
             refreshing: false,
             board: None,
             board_loading: false,
+            room_open,
             meters,
             meters_view,
             settling: false,
@@ -822,6 +845,7 @@ impl SourcesPanel {
             media,
             self.refreshing,
             self.board,
+            self.room_open,
         );
         if self.model != next {
             self.model = next;
@@ -1883,6 +1907,13 @@ impl Render for SourcesPanel {
             .title(audio_copy::AUDIO)
             .description(audio.description)
             .last(true)
+            // `microphone.processingDetail ? <Alert>…` above the mixer: the
+            // room is open. A polite status line named by its title.
+            .children(audio.room_microphone.as_ref().map(|room| {
+                Alert::new(ROOM_MICROPHONE_ALERT_ID)
+                    .title(room.title)
+                    .description(room.detail)
+            }))
             .child(channels);
 
         let audio_mixer = div()
