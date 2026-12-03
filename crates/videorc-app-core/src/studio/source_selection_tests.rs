@@ -505,6 +505,40 @@ fn the_smoke_harness_withholds_the_first_devices_but_finds_a_remembered_pick() {
 }
 
 #[test]
+fn a_withheld_run_that_allows_the_default_screen_takes_only_the_first_display() {
+    // #2786: a Windows smoke profile. The D3D11 session draws the scene the
+    // Studio committed, so a screenless first scene records black.
+    let windows_devices = vec![
+        device("window:screencapturekit:111", "Editor", DeviceKind::Window),
+        device(
+            "screen:dxgi:0000000000012d99:0",
+            "Display 2",
+            DeviceKind::Screen,
+        ),
+        device(
+            "camera:windows-dshow:43616d",
+            "Cam Link 4K",
+            DeviceKind::Camera,
+        ),
+        device(
+            "microphone:windows-dshow:6d6963",
+            "Desk Mic",
+            DeviceKind::Microphone,
+        ),
+    ];
+    let options = ReconcileOptions {
+        withhold_defaults: true,
+        allow_default_screen: true,
+        ..ReconcileOptions::default()
+    };
+    let next = reconcile_source_selection(&json!({}), &windows_devices, &options);
+    assert_eq!(next["screenId"], json!("screen:dxgi:0000000000012d99:0"));
+    assert_eq!(next.get("windowId"), None);
+    assert_eq!(next.get("cameraId"), None);
+    assert_eq!(next.get("microphoneId"), None);
+}
+
+#[test]
 fn a_reopened_window_is_found_again_at_record_and_never_becomes_another() {
     let sources = json!({ "windowId": "window:screencapturekit:111", "windowName": "Editor" });
     // Live on that id: no read.

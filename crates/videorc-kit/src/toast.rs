@@ -274,10 +274,12 @@ fn toast_action_chip(
     handler: ActionHandler,
     t: &Theme,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
+    let ring = gpui::BoxShadow {
+        inset: false,
+        ..crate::chrome::focus_ring(t)
+    };
+    gpui_base::Button::new(id)
+        .accessibility_label(label.clone())
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
@@ -291,6 +293,9 @@ fn toast_action_chip(
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
+        // A pointer press should leave the current editor or control focused.
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .focus_visible(move |style| style.shadow(vec![ring]))
         .on_click(move |_, window, cx| handler(window, cx))
         .child(label)
         .into_any_element()
@@ -484,9 +489,15 @@ impl Render for Toaster {
                 if let Some((label, action)) = data.action.take() {
                     let entity = cx.entity().downgrade();
                     let action_id = id.clone();
+                    let focus = self.focus.clone();
                     data.action = Some((
                         label,
                         Rc::new(move |window, cx| {
+                            // Leave the toast's tab stop before it is dismissed.
+                            // The action can still move focus to its own control.
+                            if focus.contains_focused(window, cx) {
+                                window.focus_prev(cx);
+                            }
                             let _ = entity
                                 .update(cx, |toaster, cx| toaster.dismiss(&action_id, window, cx));
                             action(window, cx);

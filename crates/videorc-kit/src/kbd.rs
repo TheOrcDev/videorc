@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::{
     chrome::box_shadow,
+    label::static_text,
     theme::{Appearance, FONT, hsla, resolve, with_alpha},
     tokens::{Color, Shadow, radius},
 };
@@ -61,7 +62,7 @@ impl RenderOnce for Kbd {
             .font_family(FONT)
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
-            .child(self.label);
+            .child(static_text(self.label));
         match self.on_filled {
             Some(ink) => chip
                 .border_color(hsla(with_alpha(ink, 0.3)))

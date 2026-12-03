@@ -1084,6 +1084,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         let options = ReconcileOptions {
             withhold_defaults: self.config.withhold_device_defaults,
+            allow_default_screen: self.config.allow_default_screen,
             disconnected_camera_id,
             ..ReconcileOptions::default()
         };

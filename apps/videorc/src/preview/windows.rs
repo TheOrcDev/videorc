@@ -21,6 +21,10 @@
 //! window of its own that paints the same image; docking back, or closing
 //! that window, paints it in the Studio slot again. Closing the window
 //! closes the Preview (P131), as on macOS and Linux.
+//!
+//! Linux runs this route too where the window system takes no child (plan
+//! 260 P143, `linux.rs`): the same element, its frames on GPUI's image
+//! instead, held in the Preview's `cpu` half ([`Preview::cpu_native`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,21 +34,35 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
     canvas, div, img, prelude::*, px, size,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 use videorc_app_core::{Level, Logger};
 use videorc_kit::theme::hsla;
 use videorc_kit::tokens::DARK;
 use videorc_preview::LayerRect;
 use videorc_preview::bounds::WindowGeometry;
-use videorc_preview::element::{ElementConfig, Phase, PreviewElement, UiRequest};
+#[cfg(not(target_os = "linux"))]
+use videorc_preview::element::{ElementConfig, Phase};
+use videorc_preview::element::{PreviewElement, UiRequest};
+#[cfg(not(target_os = "linux"))]
 use videorc_preview::feed::{FeedConfig, FrameSource};
 use videorc_preview::gpui_image::ImageFrame;
 use videorc_preview::lifecycle::WindowMode;
+#[cfg(not(target_os = "linux"))]
 use videorc_protocol::PreviewSurfaceSource;
 
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
-use super::{Preview, PreviewSetup, SLOT_RADIUS, scene, words_card};
+use super::{Preview, words_card};
+#[cfg(not(target_os = "linux"))]
+use super::{PreviewSetup, SLOT_RADIUS, scene};
 
+#[cfg(not(target_os = "linux"))]
 type AppStudio = videorc_app_core::Studio<videorc_app_core::BackendClient>;
+
+/// The presenter's name in the log: Windows' own, or Linux's CPU route.
+#[cfg(not(target_os = "linux"))]
+const PRESENTER: &str = "Windows";
+#[cfg(target_os = "linux")]
+const PRESENTER: &str = "CPU";
 
 /// Where the image is painted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +135,7 @@ fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
         .map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
     Preview {
         phase: Phase::Fallback,
@@ -137,6 +156,7 @@ fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
 /// reason in the log, never a silent downgrade; the app's scene follower
 /// commits the Studio's scene then (`Preview::element_started`), as the
 /// feed would have.
+#[cfg(not(target_os = "linux"))]
 pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
     let PreviewSetup {
         runtime,
@@ -149,7 +169,7 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
         Level::Info,
         &format!("[preview] the preview shows {}", choice.described),
     );
-    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<UiRequest>();
+    let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<UiRequest>();
     let notify: Arc<dyn Fn(UiRequest) + Send + Sync> = Arc::new(move |request| {
         let _ = requests_tx.send(request);
     });
@@ -181,27 +201,10 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
             return cx.new(|_| failed(logger, studio));
         }
     };
-    // The waker first, so the first frame finds it.
-    let gate = Arc::new(WakeGate::default());
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let arming = gate.clone();
-    element.image_presenter().set_waker(Some(Arc::new(move || {
-        if arming.arm() {
-            let _ = wake_tx.send(());
-        }
-    })));
-    if let Err(error) = element.attach() {
-        // The element names the fallback in its status; the slot says the
-        // preview failed until a reset attaches the presenter.
-        logger.log(
-            Level::Error,
-            &format!("[preview] the Windows presenter could not attach: {error}"),
-        );
-    }
+    let wakes = attach_image(&mut element, &logger);
     let phase = element.status().phase;
     let mut snapshots = studio.watch();
     cx.new(|cx: &mut Context<Preview>| {
-        let image = cx.new(|_| PreviewImage::default());
         // A performance check holds the picture: the watchdog stands down.
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while snapshots.changed().await.is_ok() {
@@ -215,46 +218,12 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
             }
         })
         .detach();
-        // The watchdog's requests for the UI thread (including status phase
-        // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
-        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
-            while let Some(request) = requests_rx.recv().await {
-                if this
-                    .update(cx, |preview, cx| preview.on_windows_request(request, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        // The reader's wakes: paint the mailbox's newest frame. The channel
-        // closes when the presenter goes (stop), and the loop with it.
-        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
-            while wake_rx.recv().await.is_some() {
-                gate.clear();
-                if this
-                    .update(cx, |preview, cx| preview.paint_latest(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         Preview {
             phase,
             mode: WindowMode::Docked,
             docked_shown: true,
             logger,
-            native: Some(Native {
-                element,
-                image,
-                placed: None,
-                floating: None,
-                opening: false,
-                undrawable_logged: false,
-            }),
+            native: Some(cpu_half(element, wakes, requests_rx, cx)),
             frame: None,
             closed: false,
             closed_from: WindowMode::Docked,
@@ -262,6 +231,84 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
             smoke_slots: [None, None],
         }
     })
+}
+
+/// The reader's wakes for the UI: at most one in flight ([`WakeGate`]).
+pub(super) struct Wakes {
+    gate: Arc<WakeGate>,
+    rx: UnboundedReceiver<()>,
+}
+
+/// Hands a started element's frames to its image presenter: the waker
+/// first, so the first frame finds it, then the attach. A refused attach
+/// is the log's; the element names the fallback in its status and the slot
+/// says the preview failed until a reset attaches the presenter.
+pub(super) fn attach_image(element: &mut PreviewElement, logger: &Logger) -> Wakes {
+    let gate = Arc::new(WakeGate::default());
+    let (wake_tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let arming = gate.clone();
+    element.image_presenter().set_waker(Some(Arc::new(move || {
+        if arming.arm() {
+            let _ = wake_tx.send(());
+        }
+    })));
+    if let Err(error) = element.attach_image() {
+        logger.log(
+            Level::Error,
+            &format!("[preview] the {PRESENTER} presenter could not attach: {error}"),
+        );
+    }
+    Wakes { gate, rx }
+}
+
+/// The route's UI half, built in the Preview's entity: the image, the
+/// watchdog's requests and the reader's wakes.
+pub(super) fn cpu_half(
+    element: PreviewElement,
+    wakes: Wakes,
+    mut requests_rx: UnboundedReceiver<UiRequest>,
+    cx: &mut Context<Preview>,
+) -> Native {
+    let Wakes {
+        gate,
+        rx: mut wake_rx,
+    } = wakes;
+    let image = cx.new(|_| PreviewImage::default());
+    // The watchdog's requests for the UI thread (including status phase
+    // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
+    cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+        while let Some(request) = requests_rx.recv().await {
+            if this
+                .update(cx, |preview, cx| preview.on_windows_request(request, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+    // The reader's wakes: paint the mailbox's newest frame. The channel
+    // closes when the presenter goes (stop), and the loop with it.
+    cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+        while wake_rx.recv().await.is_some() {
+            gate.clear();
+            if this
+                .update(cx, |preview, cx| preview.paint_latest(cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+    Native {
+        element,
+        image,
+        placed: None,
+        floating: None,
+        opening: false,
+        undrawable_logged: false,
+    }
 }
 
 /// The slot's place for the surface's record: its window's content origin
@@ -312,7 +359,7 @@ impl Preview {
         if Host::of(self.mode) != host {
             return;
         }
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         let rect = slot_rect(slot);
@@ -327,14 +374,14 @@ impl Preview {
     /// presenter is handed over again (harmless when it already presents),
     /// and that host's next layout places it.
     fn attach_windows(&mut self) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         native.placed = None;
-        if let Err(error) = native.element.attach() {
+        if let Err(error) = native.element.attach_image() {
             self.logger.log(
                 Level::Error,
-                &format!("[preview] the Windows presenter could not move: {error}"),
+                &format!("[preview] the {PRESENTER} presenter could not move: {error}"),
             );
         }
     }
@@ -343,7 +390,7 @@ impl Preview {
     /// mailbox's newest frame becomes the image. Only the image's entity
     /// notifies.
     fn paint_latest(&mut self, cx: &mut Context<Self>) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         let image = native.image.clone();
@@ -380,18 +427,19 @@ impl Preview {
             self.mode == WindowMode::Floating,
             self.docked_shown,
         );
-        if let Some(native) = self.native.as_mut() {
+        let closed = self.closed;
+        if let Some(native) = self.cpu_slot().as_mut() {
             native.element.set_visible(visible);
             // A closed Preview presents nothing and the backend renders no
             // preview frames (Electron destroys its host on close).
-            native.element.park(self.closed);
+            native.element.park(closed);
         }
     }
 
     /// Pop out: the window opens once this update has ended (its first draw
     /// places through this entity).
     pub(super) fn float_windows(&mut self, cx: &mut Context<Self>) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         if native.floating.is_some() || native.opening {
@@ -408,7 +456,7 @@ impl Preview {
         opened: anyhow::Result<WindowHandle<FloatingPreview>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             // Stopped while the window opened (quit): nothing to show in it.
             if let Ok(handle) = opened {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -427,6 +475,9 @@ impl Preview {
                 // Its first draw happened while the image was docked: draw
                 // again to place and paint it.
                 let _ = handle.update(cx, |_, window, _| window.refresh());
+                // `applyPreviewWindowAspect` on open, as Linux's child window.
+                #[cfg(target_os = "linux")]
+                self.conform_floating_linux(cx);
             }
             Err(error) => self.logger.log(
                 Level::Error,
@@ -440,7 +491,7 @@ impl Preview {
     pub(super) fn dock_windows(&mut self, cx: &mut Context<Self>) {
         self.return_to_dock_windows();
         if let Some(handle) = self
-            .native
+            .cpu_slot()
             .as_mut()
             .and_then(|native| native.floating.take())
         {
@@ -456,7 +507,7 @@ impl Preview {
     /// Preview is closed (P131), as on macOS and Linux; it opens in its own
     /// window again.
     pub(super) fn floating_closed_windows(&mut self, cx: &mut Context<Self>) {
-        if let Some(native) = self.native.as_mut() {
+        if let Some(native) = self.cpu_slot().as_mut() {
             native.floating = None;
         }
         self.return_to_dock_windows();
@@ -488,27 +539,37 @@ impl Preview {
     /// window to wait for). The held image goes, so the slot says what the
     /// phase says until the new surface's first frame.
     pub(super) fn reset_windows(&mut self, cx: &mut Context<Self>) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         native.placed = None;
-        if let Err(error) = native.element.reset_native_path() {
+        let reset = native.element.reset_image_path();
+        let image = native.image.clone();
+        if let Err(error) = reset {
             self.logger.log(
                 Level::Error,
                 &format!("[preview] reset-native-path failed: {error}"),
             );
         }
-        native
-            .image
-            .clone()
-            .update(cx, |image, cx| image.show(None, cx));
+        image.update(cx, |image, cx| image.show(None, cx));
         cx.notify();
+    }
+
+    /// Retry preview on this route: the contract re-armed and the path
+    /// rebuilt now (no window to wait for). False without the route.
+    pub(super) fn retry_cpu(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(native) = self.cpu_slot().as_mut() else {
+            return false;
+        };
+        native.element.rearm();
+        self.reset_windows(cx);
+        true
     }
 
     /// The watchdog's UI half: paint again (`present-kick`), or rebuild the
     /// path (`reset-native-path`).
     fn on_windows_request(&mut self, request: UiRequest, cx: &mut Context<Self>) {
-        let Some(native) = self.native.as_mut() else {
+        let Some(native) = self.cpu_slot().as_mut() else {
             return;
         };
         match request {
@@ -528,7 +589,7 @@ impl Preview {
     /// Stops the feed, the watchdog and the presenter, lets the image go,
     /// and closes the floating window, before the backend stops.
     pub(super) fn stop_windows(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut native) = self.native.take() {
+        if let Some(mut native) = self.cpu_slot().take() {
             if let Some(handle) = native.floating.take() {
                 if let Some(frame) = &self.frame {
                     frame.quitting();
@@ -656,8 +717,7 @@ impl Render for FloatingPreview {
             .map(|preview| {
                 let preview = preview.read(cx);
                 let image = preview
-                    .native
-                    .as_ref()
+                    .cpu_native()
                     .filter(|_| preview.mode == WindowMode::Floating)
                     .map(|native| native.image.clone());
                 (preview.floating_words(), image)
@@ -683,6 +743,22 @@ impl Render for FloatingPreview {
                 .left_0()
                 .size_full(),
             );
+        // Linux: the window's one named node for the smoke driver, as the
+        // child's window has (`linux.rs`): a window with none reads as "not
+        // drawn yet". The video itself is not an a11y element.
+        #[cfg(target_os = "linux")]
+        {
+            slot = slot.child(
+                div()
+                    .id("preview-window-video")
+                    .role(gpui::Role::Group)
+                    .aria_label("Preview")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
+        }
         if let Some(words) = words {
             slot = slot.child(words_card(words));
         }

@@ -1222,7 +1222,10 @@ impl DestinationsPanel {
             Alert::new("schedule-conflict-alert")
                 .variant(AlertVariant::Warning)
                 .title(copy::CHANGED_WHILE_EDITING)
-                .description(copy::CHANGED_DESCRIPTION)
+                .description(static_text_with_id(
+                    "schedule-conflict-summary",
+                    copy::CHANGED_DESCRIPTION,
+                ))
                 .action(
                     Button::new("schedule-reload-conflict")
                         .label(copy::RELOAD_LATEST)

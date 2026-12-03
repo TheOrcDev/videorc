@@ -1,6 +1,6 @@
 //! Ready to go live checklist (`ReadyToGoLive`, P766–P776).
 
-use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Role, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::plan;
 use videorc_app_core::livestream::ready::{self, ReadyInput, ReadyRow, ReadyView, RowState};
@@ -11,6 +11,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
@@ -69,11 +70,7 @@ impl DestinationsPanel {
                 .p(px(size::GUTTER))
                 .border_b_1()
                 .border_color(hsla(t.border))
-                .child(
-                    Alert::new("destinations-compatibility")
-                        .variant(AlertVariant::Warning)
-                        .description(SharedString::from(warning)),
-                )
+                .child(compatibility_warning(warning))
                 .into_any_element(),
         )
     }
@@ -160,6 +157,16 @@ impl DestinationsPanel {
     }
 }
 
+fn compatibility_warning(warning: impl Into<SharedString>) -> Alert {
+    Alert::new("destinations-compatibility")
+        .variant(AlertVariant::Warning)
+        .role(Role::Alert)
+        .description(static_text_with_id(
+            "destinations-compatibility-text",
+            warning,
+        ))
+}
+
 /// A checklist row's stable id, from its label: `ready-row-captions`,
 /// `ready-row-ffmpeg` (the ui-driver finds a row by it).
 fn ready_row_id(label: &str) -> String {
@@ -232,6 +239,38 @@ fn ready_row(row: &ReadyRow, t: &videorc_kit::tokens::Theme) -> impl IntoElement
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    const WARNING: &str = "One destination needs a different video profile.";
+
+    struct CompatibilityWarning;
+
+    impl Render for CompatibilityWarning {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            compatibility_warning(WARNING)
+        }
+    }
+
+    #[gpui::test]
+    fn the_compatibility_alert_exposes_its_description(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| CompatibilityWarning);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let alert = UiSelector {
+            id: Some("destinations-compatibility".into()),
+            ..Default::default()
+        }
+        .find(&tree)
+        .unwrap();
+        assert_eq!(alert.role, "alert");
+        assert!(alert.label.is_empty());
+        let words = UiSelector::label(WARNING).find(alert).unwrap();
+        assert_eq!(words.role, "label");
+    }
 
     fn row(label: &str, detail: &str, state: RowState) -> ReadyRow {
         ReadyRow {

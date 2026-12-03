@@ -19,6 +19,7 @@ use gpui::{
 use videorc_app_core::guests::wire::DrawnStageLayout;
 use videorc_kit::badge::Badge;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::media_card::MediaCard;
 use videorc_kit::theme::{TypeScale, faded_over, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, text};
@@ -284,6 +285,6 @@ pub fn reasons_line(id: &'static str, words: String, t: &Theme) -> AnyElement {
         .px(px(4.))
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words)
+        .child(static_text_with_id("words", words))
         .into_any_element()
 }

@@ -605,6 +605,7 @@ impl AudioSection {
             body = body.child(meta_line(theme, reason.clone()));
         }
         body = body.child(segmented_meter(
+            words::MICROPHONE_LEVEL,
             self.meters_view.microphone,
             muted || mic.takeover_hold.is_some(),
             theme,
@@ -680,7 +681,12 @@ impl AudioSection {
         // then the issue with its one action.
         let mut body = source_body("studio-system-audio-row");
         if row.show_level {
-            body = body.child(segmented_meter(self.meters_view.system_audio, false, theme));
+            body = body.child(segmented_meter(
+                words::SYSTEM_AUDIO_LEVEL,
+                self.meters_view.system_audio,
+                false,
+                theme,
+            ));
         }
         if row.idle_line {
             body = body.child(meta_line(theme, words::IDLE_LINE));

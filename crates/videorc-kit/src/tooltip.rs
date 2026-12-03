@@ -4,7 +4,8 @@
 //! element, or `Button::tooltip`.
 
 use gpui::{
-    Action, AnyView, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px,
+    Action, AnyView, App, Context, IntoElement, Render, Role, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use crate::{
@@ -46,27 +47,31 @@ impl Render for Tooltip {
             ShortcutSource::Keystrokes(keys) => ShortcutKeys::keystrokes_owned(keys.clone()),
             ShortcutSource::Accelerator(accel) => ShortcutKeys::accelerator(accel.clone()),
         });
-        gpui_base::Tooltip::new("tooltip").child(
-            floating(
-                glass,
-                progress,
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().child(self.text.clone()))
-                    .children(chip),
+        div()
+            .id("tooltip")
+            .role(Role::Tooltip)
+            .aria_label(self.text.clone())
+            .child(
+                floating(
+                    glass,
+                    progress,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().child(self.text.clone()))
+                        .children(chip),
+                )
+                .max_w(px(320.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .when(self.shortcut.is_some(), |tip| tip.pr(px(4.0)))
+                .font_family(FONT)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(hsla(t.popover_foreground)),
             )
-            .max_w(px(320.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .when(self.shortcut.is_some(), |tip| tip.pr(px(4.0)))
-            .font_family(FONT)
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .text_color(hsla(t.popover_foreground)),
-        )
     }
 }
 

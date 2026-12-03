@@ -312,8 +312,13 @@ export function entitlementProblems({
  * GPUI's `runtime_shaders` feature compiles the Metal shaders at launch from
  * source in the binary; it is for development only (plan 260: release builds
  * need the Metal Toolchain). The binary then carries the shader source.
+ *
+ * The marker is a struct only GPUI's own `shaders.metal` declares: Videorc's
+ * shaders (live backgrounds, the first-run backdrop, the preview element) are
+ * compiled from source at run time in every build, so a bare
+ * `#include <metal_stdlib>` failed every release build, precompiled or not.
  */
-export const RUNTIME_SHADER_MARKER = '#include <metal_stdlib>'
+export const RUNTIME_SHADER_MARKER = 'struct PreparedBlurredRoundedRect'
 
 export function runtimeShaderProblems({ carriesShaderSource, release }) {
   if (!carriesShaderSource) return []

@@ -14,6 +14,10 @@ pub struct SourcesState {
     /// Whether `devices.list` has answered on this connection; an empty
     /// list before that is not "no devices".
     pub devices_known: bool,
+    /// #2786: whether the working sources met this connection's first
+    /// device list (the bootstrap's last step). Until then the capture
+    /// config holds the stored sources, and the Preview commits no scene.
+    pub working_sources_reconciled: bool,
     /// Counts the device lists read (`deviceList.devices` changing).
     pub devices_revision: u64,
     pub scene: Option<Scene>,
@@ -31,6 +35,7 @@ impl Default for SourcesState {
                 warnings: Vec::new(),
             },
             devices_known: false,
+            working_sources_reconciled: false,
             devices_revision: 0,
             scene: None,
             fixture_devices: Vec::new(),
@@ -87,6 +92,7 @@ impl SourcesState {
     /// The backend is gone: the list is stale until the next read.
     pub fn forget_devices(&mut self) {
         self.devices_known = false;
+        self.working_sources_reconciled = false;
     }
 
     pub fn set_scene(&mut self, scene: Scene) {

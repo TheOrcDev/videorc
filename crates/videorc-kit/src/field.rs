@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use crate::{
     balanced_text::BalancedText,
     icon::{IconName, icon},
+    label::static_text_with_id,
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::{radius, text},
 };
@@ -221,7 +222,7 @@ impl RenderOnce for Field {
                     if horizontal {
                         row.child(BalancedText::new(description_id, description, 12.0, line))
                     } else {
-                        row.child(description)
+                        row.child(static_text_with_id(description_id, description))
                     }
                 })
         });

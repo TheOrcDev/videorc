@@ -12,7 +12,7 @@ pub mod feed;
 pub mod page;
 pub mod reader;
 
-use gpui::{App, AppContext, Entity, Global};
+use gpui::{App, AppContext, Entity, Global, IntoElement, Role, div, prelude::*, px};
 
 /// The backend events the caption feed reads: the main client's include
 /// list must carry them, or the page, the reader and the caption bar on the
@@ -39,4 +39,45 @@ pub fn install(studio: Arc<feed::AppStudio>, runtime: tokio::runtime::Handle, cx
 /// The page, once [`install`] ran.
 pub fn page(cx: &App) -> Option<Entity<page::CaptionsPanel>> {
     cx.try_global::<PageGlobal>().map(|global| global.0.clone())
+}
+
+/// Announce settled captions without drawing a second caption on screen.
+fn caption_announcement(id: &'static str, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(text)
+        .a11y_synthetic_children(|builder| {
+            builder
+                .parent_node()
+                .set_live(gpui::accesskit::Live::Polite);
+        })
+        .absolute()
+        .size(px(1.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext, Window};
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    struct SettledCaption;
+
+    impl Render for SettledCaption {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            caption_announcement("test-announcement", "The last caption.".into())
+        }
+    }
+
+    #[gpui::test]
+    fn a_settled_caption_has_a_named_status_node(cx: &mut TestAppContext) {
+        let (_, window) = cx.add_window_view(|_, _| SettledCaption);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let status = UiSelector::label("The last caption.").find(&tree).unwrap();
+        assert_eq!(status.role, "status");
+    }
 }
