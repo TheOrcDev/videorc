@@ -100,7 +100,7 @@ The Soundboard lines P341 to P346, the Stream Manager Sounds popover lines P1023
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,494 | 1,446 | 1,454 |
+| Controls (P lines) | 1,534 | 1,494 | 1,446 | 1,430 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -153,7 +153,7 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 | P032 | "Settings" | Opens Settings | `renderer/components/account-menu-body.tsx:179` | [x] | [ ] | [x] |
 | P033 | "Sign out" | Signs out; disabled while recording or live | `renderer/components/account-menu-body.tsx:187` | [x] | [ ] | [x] |
 | P034 | "Sign out is locked while you're recording or live." | Reason line under the disabled Sign out | `renderer/components/account-menu-body.tsx:193` | [x] | [ ] | [x] |
-| P035 | Toast "Couldn't open the account menu" | Shown when the lazy menu chunk fails to load | `renderer/components/account-menu.tsx:128` | [x] | [ ] | [ ] |
+| P035 | Toast "Couldn't open the account menu" | Shown when the lazy menu chunk fails to load *(GPUI: the account menu is built in-process (account_menu.rs DropdownMenu), there is no lazy chunk to fail; Linux: n/a)* | `renderer/components/account-menu.tsx:128` | [x] | [ ] | n/a |
 
 ### Shell: status bar and bell
 
@@ -400,15 +400,15 @@ until the runtime, visual and accessibility checks above can run.
 | P206 | Takeover hold hint | Why takeover is silencing the mic | `renderer/components/studio/audio-section.tsx:408` | [x] | [ ] | [ ] |
 | P207 | Microphone "Gain" fader | −24…+24 dB, detent 0; readout resets "Reset to 0 dB" | `renderer/components/audio/gain-faders.tsx:42` | [x] | [ ] | [x] |
 | P208 | Session level unavailable line | Says bus sends no level | `renderer/components/studio/audio-section.tsx:416` | [x] | [ ] | [ ] |
-| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* | `renderer/components/studio/audio-section.tsx:490` | [x] | [ ] | [x] |
-| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [ ] | [x] |
-| P211 | System audio status chip | On/Off/joining state words *(as above)* | `renderer/components/studio/audio-section.tsx:505` | [x] | [ ] | [x] |
-| P212 | System audio meter | Level while recording/live/Clips bus runs *(as above)* | `renderer/components/studio/audio-section.tsx:511` | [x] | [ ] | [ ] |
-| P213 | Clips-off idle line | Says level shows only with Clips/session *(as above)* | `renderer/components/studio/audio-section.tsx:220` | [x] | [ ] | [ ] |
-| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [x] |
+| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:490` | [x] | [ ] | n/a |
+| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [ ] | n/a |
+| P211 | System audio status chip | On/Off/joining state words *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:505` | [x] | [ ] | n/a |
+| P212 | System audio meter | Level while recording/live/Clips bus runs *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:511` | [x] | [ ] | n/a |
+| P213 | Clips-off idle line | Says level shows only with Clips/session *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:220` | [x] | [ ] | n/a |
+| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | n/a |
 | P215 | Alert "System audio needs Screen Recording permission." + "Open Permissions" | Permission missing; opens Settings → Permissions *(macOS (permission))* | `renderer/components/studio/audio-section.tsx:464` | [x] | n/a | n/a |
 | P216 | Issue alert + "Open Permissions" (unavailable) | System audio unavailable fix *(macOS only)* | `renderer/components/studio/audio-section.tsx:470` | [x] | n/a | n/a |
-| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [ ] | [x] |
+| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [ ] | n/a |
 | P218 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/studio/audio-section.tsx:240` | [x] | [ ] | [ ] |
 | P219 | "Open Audio" focus target | Notifications land on mic picker | `renderer/components/studio/audio-section.tsx:82` | [x] | [ ] | [x] |
 
@@ -654,8 +654,8 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P405 | Screen Recording alert | "Screen Recording permission is required for Videorc." *(macOS (not Windows: system-access.ts:285; none on Linux: system-access.ts:254))* | `renderer/lib/source-permissions.ts:110` | [x] | n/a | n/a |
 | P406 | "Reopen Videorc to record your screen." | Grant needs relaunch *(macOS)* | `renderer/lib/source-permissions.ts:114` | [x] | n/a | n/a |
-| P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* | `renderer/lib/source-permissions.ts:63` | [x] | [ ] | [ ] |
-| P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [ ] | [ ] |
+| P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* *(Linux: n/a, no permission rows there (system-access.ts:254; GPUI system_access.rs:332), so no alert)* | `renderer/lib/source-permissions.ts:63` | [x] | [ ] | n/a |
+| P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* *(Linux: n/a, no permission rows there, so no Fix button (system-access.ts:254))* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [ ] | n/a |
 | P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [ ] | [ ] |
 | P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [x] |
 
@@ -702,14 +702,14 @@ until the runtime, visual and accessibility checks above can run.
 | P438 | More: "Microphone sync" slider (reset, input) | Offset voice ± ms vs video | `renderer/components/sources/sources-audio-mixer.tsx:469` | [x] | [ ] | [x] |
 | P439 | More: "Keep microphone ready" switch | Warm mic while Studio visible *(macOS only (CoreAudio ids, :269))* | `renderer/components/sources/sources-audio-mixer.tsx:493` | [x] | n/a | n/a |
 | P440 | More: "Calibrate" (Stimulus, "Import JSON…", "Apply") | A/V sync measurement import *(dev builds only (:256))* | `renderer/components/sources/sources-audio-mixer.tsx:624` | dev | dev | dev |
-| P441 | "System audio" row | "Everything your Mac/PC plays, except Videorc." *(macOS; hidden Linux/older Windows (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* | `renderer/components/sources/sources-audio-mixer.tsx:813` | [x] | [ ] | [ ] |
-| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [ ] | [x] |
-| P443 | System audio meter / idle line | Level while bus runs *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:816` | [x] | [ ] | [ ] |
-| P444 | System audio "Gain" fader | Gain with reset *(as above)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | [x] |
+| P441 | "System audio" row | "Everything your Mac/PC plays, except Videorc." *(macOS; hidden Linux/older Windows (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable there, so the row is hidden)* | `renderer/components/sources/sources-audio-mixer.tsx:813` | [x] | [ ] | n/a |
+| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [ ] | n/a |
+| P443 | System audio meter / idle line | Level while bus runs *(as above)* *(Linux: n/a, hidden with the System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:816` | [x] | [ ] | n/a |
+| P444 | System audio "Gain" fader | Gain with reset *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | n/a |
 | P445 | Issue alert + "Open Permissions" | Unavailable: opens Settings → Permissions *(macOS only)* | `renderer/components/sources/sources-audio-mixer.tsx:748` | [x] | n/a | n/a |
-| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [ ] | [x] |
-| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [ ] | [x] |
-| P448 | More: tips list | Tab capture, headphones; volume note *(volume bullet macOS only (:801))* | `renderer/components/sources/sources-audio-mixer.tsx:795` | [x] | [ ] | [ ] |
+| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [ ] | n/a |
+| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [ ] | n/a |
+| P448 | More: tips list | Tab capture, headphones; volume note *(volume bullet macOS only (:801))* *(Linux: n/a, inside the hidden System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:795` | [x] | [ ] | n/a |
 | P449 | "Sounds" row meter / "Level shows while recording or live." | Soundboard mix level | `renderer/components/sources/sources-audio-mixer.tsx:919` | [x] | [ ] | [x] |
 | P450 | "Level" fader ("Sounds level") | Trims all sounds; saves on release | `renderer/components/sources/sources-audio-mixer.tsx:928` | [x] | [ ] | [x] |
 | P451 | "Hear sounds yourself" switch | Local monitor of sounds | `renderer/components/sources/sources-audio-mixer.tsx:959` | [x] | [ ] | [x] |
@@ -767,7 +767,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [x] | [ ] | [x] |
 | P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [x] | n/a | n/a |
-| P488 | Screen Recording permission alert | Shown when capture permission is missing | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [x] | [ ] | [ ] |
+| P488 | Screen Recording permission alert | Shown when capture permission is missing *(Linux: n/a, no Screen Recording row there (system-access.ts:254))* | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [x] | [ ] | n/a |
 | P489 | Empty "Nothing matches “{q}”." | No search results | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [x] | [ ] | [ ] |
 | P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [x] | n/a | n/a |
 | P491 | Apps loading "Finding your open apps…" | Shown while apps load *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:237-241` | [x] | n/a | n/a |
@@ -963,7 +963,7 @@ until the runtime, visual and accessibility checks above can run.
 | P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [ ] | [x] |
 | P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [ ] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
-| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | [ ] |
+| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | n/a |
 | P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [ ] | [x] |
 | P636 | "Microphone" row → Sources | Shows the mic captions hear | `renderer/components/captions/captions-controls.tsx:301-306` | [x] | [ ] | [x] |
 | P637 | "Placement" row → Scene | Shows the bar position, opens Scene | `renderer/components/captions/captions-controls.tsx:307-315` | [x] | [ ] | [x] |
@@ -1259,7 +1259,7 @@ until the runtime, visual and accessibility checks above can run.
 | P824 | Excluded row "Left out" + "Add back" | Re-includes excluded destination | `renderer/components/go-live-dialog.tsx:875,879` | [x] | [ ] | [x] |
 | P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [ ] | [x] |
 | P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [ ] | [x] |
-| P827 | "Go live without captions" | Skips captions for this livestream | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | [ ] |
+| P827 | "Go live without captions" | Skips captions for this livestream *(Linux: n/a, readiness answers skipped before blocked there (captions-preflight.ts:162), so the button never shows)* | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | n/a |
 | P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [ ] | [ ] |
 | P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [x] |
 | P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [ ] | [x] |
@@ -1572,8 +1572,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1032 | Entry action buttons | Run notification's actions (spinner while busy) | `renderer/components/notifications/notification-entry.tsx:114` | [x] | [ ] | [x] |
 | P1033 | "Clear {title}" X | Clears one entry | `renderer/components/notifications/notification-entry.tsx:136` | [x] | [ ] | [x] |
 | P1034 | Keys ↑/↓, Enter (first action), ⌫/Del (clear) | Keyboard list navigation | `renderer/components/notifications/notification-center.tsx:143` | [x] | [ ] | [x] |
-| P1035 | Footer quiet line + "Settings" (main window) | Quiet-while-live state; opens settings | `renderer/components/notifications/main-notification-center.tsx:30,41` | [x] | [ ] | [ ] |
-| P1036 | Footer quiet line + "Settings" (Stream Manager) | Opens main window settings | `renderer/components/notifications/stream-manager-notification-center.tsx:33,44` | [x] | [ ] | [ ] |
+| P1035 | Footer quiet line + "Settings" (main window) | Quiet-while-live state; opens settings *(Linux: n/a, Electron retired the footer with Quiet while recording or live (#1909))* | `renderer/components/notifications/main-notification-center.tsx:30,41` | [x] | [ ] | n/a |
+| P1036 | Footer quiet line + "Settings" (Stream Manager) | Opens main window settings *(Linux: n/a, Electron retired the footer with Quiet while recording or live (#1909))* | `renderer/components/notifications/stream-manager-notification-center.tsx:33,44` | [x] | [ ] | n/a |
 
 ### Notes window (notes-window.tsx)
 
@@ -2043,7 +2043,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [ ] | [x] |
 | P1387 | "Chat in Studio" switch | Shows chat in Studio while live | `renderer/components/settings/general-settings.tsx:146` | [x] | [ ] | [x] |
 | P1388 | "Open Stream Manager when you go live" switch | Auto-opens the comments window | `renderer/components/settings/general-settings.tsx:159` | [x] | [ ] | [x] |
-| P1389 | "Notifications" → "Quiet while recording or live" switch | Holds notifications back while on air | `renderer/components/settings/general-settings.tsx:181` | [x] | [ ] | [ ] |
+| P1389 | "Notifications" → "Quiet while recording or live" switch | Holds notifications back while on air *(Linux: n/a, Electron removed the switch (#1909, RETIRED_SETTINGS_KEYS in lib/capture.ts); not recreated (docs/gpui/settings-screen.md))* | `renderer/components/settings/general-settings.tsx:181` | [x] | [ ] | n/a |
 | P1390 | "Setup" → "Run setup again…" | Reopens first-run setup | `renderer/components/settings/general-settings.tsx:239` | [x] | [ ] | [x] |
 | P1391 | "Import" → "Import from OBS…" | Opens the OBS import dialog | `renderer/components/settings/general-settings.tsx:208` | [x] | [ ] | [x] |
 | P1392 | OBS dialog "Import from OBS": "Scene collection" and "Profile" selects | Chooses the OBS source | `renderer/components/obs-import-dialog.tsx:270` | [x] | [ ] | [x] |
@@ -2322,7 +2322,7 @@ are in `briefs/gpui-remaining-gaps.md`.
 | P1539 | Camera/Microphone "Allow…" prompt | `askForMediaAccess`; on Windows it only re-reads status *(macOS prompt; Windows status only; Linux none)* | `main/index.ts:16547` | [x] | [ ] | [x] |
 | P1540 | Grant watcher → backend restart | Restarts capture once after a late grant *(macOS / Windows)* | `main/index.ts:12730` | [x] | [ ] | n/a |
 | P1541 | "Reopen Videorc" (relaunch for permission) | `app.relaunch` + quit, refused while capturing *(macOS)* | `main/index.ts:12750; main/permission-relaunch.ts:11` | [x] | n/a | n/a |
-| P1542 | Deferred permission restart | Waits for the recording to stop before restarting | `main/deferred-permission-restart.ts:15` | [x] | [ ] | [ ] |
+| P1542 | Deferred permission restart | Waits for the recording to stop before restarting *(Linux: n/a, Electron's permission restart runs only on macOS and Windows (assertPermissionShortcutSupported); GPUI's media access is NotApplicable there)* | `main/deferred-permission-restart.ts:15` | [x] | [ ] | n/a |
 | P1543 | OS settings deep links | Opens Privacy panes (x-apple.systempreferences / ms-settings) *(macOS / Windows)* | `main/runtime-info.ts:12` | [x] | [ ] | n/a |
 | P1544 | Videorc Camera system extension activate/deactivate | OSSystemExtensionRequest; states include needs-approval and reboot *(macOS only (camera-extension.ts:181))* | `main/camera-extension.ts:181; main/index.ts:18431` | [x] | n/a | n/a |
 | P1545 | Virtual camera setup action | macOS extension; Windows setUp; Linux v4l2loopback module *(per-OS branches (virtual-camera-action.ts:107))* *(Windows: hidden until proven, plan 260 "What parity means")* | `main/virtual-camera-action.ts:91` | [x] | n/a | [x] |
