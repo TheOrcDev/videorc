@@ -22,6 +22,10 @@
 //!   move through `steps` samples to `to`, release — freeform stage gestures.
 //! - `ui-focus {…selector}`: the same pointer click so a row or field takes
 //!   the focus; answers once the tree says it is focused.
+//! - `ui-hover {…selector}` or `ui-hover {x, y}`: the pointer moved to the
+//!   element's centre (or the window point) with no button held, and left
+//!   there, so GPUI's hover delay shows its tooltip (a `tooltip` node the
+//!   next `ui-find {role: "tooltip"}` waits for).
 //! - `ui-type {…selector?, text, clear?}`: focuses the element (a click, then
 //!   a frame for its input handler) or keeps the focus, which must be on a
 //!   text field, and types each character as a keystroke; `clear` selects
@@ -81,6 +85,7 @@ pub const UI_DRIVER_WINDOW_COMMANDS: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
     "ui-scroll",
     "ui-set-value",
@@ -166,6 +171,7 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
         | UiDriverRequest::Find { window, .. }
         | UiDriverRequest::Click { window, .. }
         | UiDriverRequest::Drag { window, .. }
+        | UiDriverRequest::Hover { window, .. }
         | UiDriverRequest::Focus { window, .. }
         | UiDriverRequest::Type { window, .. }
         | UiDriverRequest::Key { window, .. }
@@ -181,6 +187,7 @@ fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
     !matches!(
         request,
         UiDriverRequest::Click { point: Some(_), .. }
+            | UiDriverRequest::Hover { point: Some(_), .. }
             | UiDriverRequest::Drag { .. }
             | UiDriverRequest::Key { selector: None, .. }
     )
@@ -209,6 +216,13 @@ fn dispatch_without_tree(
                 cx,
             );
             Some(json!({ "clicked": true, "x": x, "y": y }))
+        }
+        UiDriverRequest::Hover {
+            point: Some((x, y)),
+            ..
+        } => {
+            pointer_hover(point(px(*x as f32), px(*y as f32)), window, cx);
+            Some(json!({ "hovered": true, "x": x, "y": y }))
         }
         UiDriverRequest::Drag {
             from,
@@ -396,6 +410,25 @@ fn look(
         }
         UiDriverRequest::Drag { .. } => {
             unreachable!("coordinate drags are dispatched before the tree guard")
+        }
+        UiDriverRequest::Hover { selector, .. } => {
+            let selector = selector.as_ref().expect("validated: selector or point");
+            let Some(node) = selector.find(tree) else {
+                return Ok(missing(selector));
+            };
+            let at = centre(node)?;
+            let viewport = window.viewport_size();
+            if at.x < px(0.) || at.y < px(0.) || at.x >= viewport.width || at.y >= viewport.height {
+                return Err(format!(
+                    "{} is outside the window; scroll it into view first.",
+                    describe_node(node)
+                ));
+            }
+            pointer_hover(at, window, cx);
+            Ok(Attempt::Done(json!({
+                "hovered": true,
+                "element": node.json(false, Some(0)),
+            })))
         }
         UiDriverRequest::Focus { selector, .. } => {
             let Some(node) = selector.find(tree) else {
@@ -673,6 +706,32 @@ fn pointer_click(
             position,
             modifiers,
             click_count: 1,
+        }),
+        cx,
+    );
+}
+
+/// The pointer moved to `position` with no button held, and a frame drawn so
+/// the hitboxes under it read as hovered: GPUI's tooltip timer starts from
+/// that move, and the pointer stays there until the next pointer command.
+fn pointer_hover(position: Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        }),
+        cx,
+    );
+    window.refresh();
+    window.draw(cx).clear(cx);
+    // The second move lands on the hitboxes the frame above built (a row
+    // that only became hoverable in it, as a tooltip trigger can).
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
         }),
         cx,
     );
@@ -988,6 +1047,19 @@ mod tests {
         )
         .unwrap();
         assert!(!needs_accessibility_tree(&drag));
+
+        let hover_point = validate_ui_driver_request(
+            "ui-hover",
+            json!({ "x": 40, "y": 12 }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&hover_point));
+        let hover_selector = validate_ui_driver_request(
+            "ui-hover",
+            json!({ "label": "Open Health" }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&hover_selector));
 
         let click_selector = validate_ui_driver_request(
             "ui-click",

@@ -161,6 +161,7 @@ test('the GPUI driver speaks the ui-* commands, each request outliving its wait'
     }),
     'ui-click': { clicked: true },
     'ui-drag': { dragged: true },
+    'ui-hover': { hovered: true },
     'ui-type': { typed: 3 },
     'ui-key': { pressed: 'Escape' },
     'capture-page': { file: '/tmp/videorc-ui-shot.png' },
@@ -188,6 +189,28 @@ test('the GPUI driver speaks the ui-* commands, each request outliving its wait'
     toY: 40,
     steps: 4,
     modifiers: ['alt'],
+    timeoutMs: 8000
+  })
+
+  await ui.click({ name: 'Scene 1', role: 'list-item' }, { button: 'right' })
+  assert.deepEqual(fake.calls.at(-1).params, {
+    label: 'Scene 1',
+    role: 'list-item',
+    timeoutMs: 8000,
+    button: 'right'
+  })
+  await ui.hover({ name: 'Open Health', role: 'button' }, { timeoutMs: 1000 })
+  assert.deepEqual(fake.calls.at(-1).command, 'ui-hover')
+  assert.deepEqual(fake.calls.at(-1).params, {
+    label: 'Open Health',
+    role: 'button',
+    timeoutMs: 1000
+  })
+  await ui.hover({ x: 40, y: 12 }, { window: 'stream-manager' })
+  assert.deepEqual(fake.calls.at(-1).params, {
+    x: 40,
+    y: 12,
+    window: 'stream-manager',
     timeoutMs: 8000
   })
 

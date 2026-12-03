@@ -462,6 +462,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    // The Linux input harness: the pointer over an element with no button
+    // held, so a hover tooltip shows (`scripts/lib/input-harness.mjs`).
+    "ui-hover",
     "ui-key",
     "ui-scroll",
     "ui-set-value",
@@ -477,6 +480,7 @@ pub const UI_DRIVER_COMMAND_NAMES: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
     "ui-scroll",
     "ui-set-value",
@@ -1049,6 +1053,15 @@ pub enum UiDriverRequest {
         modifiers: Vec<UiModifier>,
         timeout_ms: u64,
     },
+    /// The pointer moved over the element's centre (or to `point`) with no
+    /// button held, and left there, so a hover tooltip shows (`ui-hover`).
+    Hover {
+        window: UiWindow,
+        /// Element centre when set; otherwise `point` (window points).
+        selector: Option<super::ui_tree::UiSelector>,
+        point: Option<(f64, f64)>,
+        timeout_ms: u64,
+    },
     /// Pointer-click a row or field so it takes the focus (`ui-focus`).
     Focus {
         window: UiWindow,
@@ -1093,6 +1106,7 @@ impl UiDriverRequest {
             Self::Find { timeout_ms, .. }
             | Self::Click { timeout_ms, .. }
             | Self::Drag { timeout_ms, .. }
+            | Self::Hover { timeout_ms, .. }
             | Self::Focus { timeout_ms, .. }
             | Self::Type { timeout_ms, .. }
             | Self::Key { timeout_ms, .. }
@@ -1334,6 +1348,24 @@ pub fn validate_ui_driver_request(
                 modifiers: ui_modifiers(params)?,
                 timeout_ms: timeout()?,
             })
+        }
+        "ui-hover" => {
+            allow(&["timeoutMs", "x", "y"], true)?;
+            let selector = UiSelector::parse(params)?;
+            let point = ui_point_pair(params, "x", "y")?;
+            match (&selector, point) {
+                (Some(_), Some(_)) => Err("ui-hover takes a selector or x/y, not both.".into()),
+                (None, None) => Err(
+                    "ui-hover needs a label, id, role or value, or x and y in window points."
+                        .into(),
+                ),
+                _ => Ok(UiDriverRequest::Hover {
+                    window,
+                    selector,
+                    point,
+                    timeout_ms: timeout()?,
+                }),
+            }
         }
         "ui-focus" => {
             allow(&["timeoutMs"], true)?;
@@ -2030,6 +2062,40 @@ mod tests {
             }
         ));
         assert!(refused("ui-drag", json!({"fromX": 1})).contains("fromY"));
+
+        assert_eq!(
+            ok(
+                "ui-hover",
+                json!({"label": "Open Health", "role": "button"})
+            ),
+            UiDriverRequest::Hover {
+                window: UiWindow::Main,
+                selector: Some(UiSelector {
+                    label: Some("Open Health".into()),
+                    role: Some("button".into()),
+                    ..UiSelector::default()
+                }),
+                point: None,
+                timeout_ms: DEFAULT_UI_WAIT_MS,
+            }
+        );
+        assert!(matches!(
+            ok(
+                "ui-hover",
+                json!({"x": 12, "y": 34, "window": "stream-manager"})
+            ),
+            UiDriverRequest::Hover {
+                window: UiWindow::StreamManager,
+                selector: None,
+                point: Some((12.0, 34.0)),
+                ..
+            }
+        ));
+        assert!(refused("ui-hover", json!({})).contains("needs a label"));
+        assert!(
+            refused("ui-hover", json!({"label": "x", "x": 1, "y": 2})).contains("selector or x/y")
+        );
+        assert!(refused("ui-hover", json!({"label": "x", "button": "right"})).contains("button"));
         assert!(
             refused(
                 "ui-drag",

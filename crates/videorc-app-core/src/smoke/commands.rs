@@ -278,6 +278,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
     "ui-scroll",
     "ui-set-value",
