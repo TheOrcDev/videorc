@@ -112,7 +112,7 @@ A second read, of G05ul's sweep-ready Linux lines, found six more macOS ticks fr
 #2438) whose control can't do what the line says, unticked: P684 and P828 (the Livestreaming lock alerts are fed
 `None` entitlements, so they never show), P691 and P807 (the card or section opens, but nothing scrolls to it or focuses
 it), P365 (the host circle is drawn, but there is no portrait blurred fill) and P1483 (first run has no "Authorize X
-Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) were read too, and all 12 are built.
+Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) were read too, and all 12 are built. A third read, of the rows #2408, #2414 and #2416 ticked, unticked P1484 (first run's sign-in pending state can't show: its "Sign in…" has no click handler); their other rows are built or proven on Linux line by line.
 
 ## Counts
 
@@ -2197,7 +2197,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [ ] | [x] |
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [ ] | [x] |
 | P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [ ] | [ ] | [ ] |
-| P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [x] | [ ] | [ ] |
+| P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [ ] | [ ] | [ ] |
 | P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [x] |
 | P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [ ] | [x] |
 | P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [ ] | [x] |
