@@ -1,11 +1,13 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render,
-    Subscription, TestAppContext, VisualTestContext, Window, WindowAppearance, div, prelude::*,
+    AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    Render, Subscription, TestAppContext, VisualTestContext, Window, WindowAppearance, div, point,
+    prelude::*, px,
 };
 use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
 use videorc_kit::{
+    button::Button,
     command::{CommandInput, InputState},
     field::Field,
     kbd::Kbd,
@@ -13,8 +15,8 @@ use videorc_kit::{
     settings_row::SettingsRow,
     slider::SliderState,
     status_dot::StatusDot,
-    theme::{AppearanceOverride, current},
-    toast::{ToastData, ToastKind, toast_card},
+    theme::AppearanceOverride,
+    toast::{ToastData, ToastKind, Toaster},
 };
 
 use crate::app::tab_focus::{self, TabRoot};
@@ -86,24 +88,23 @@ fn kit_fields_expose_their_words_in_both_themes(cx: &mut TestAppContext) {
 }
 
 struct RetryToast {
-    data: ToastData,
+    toaster: Entity<Toaster>,
     _tab_from_unfocused: Subscription,
 }
 
 impl Render for RetryToast {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().tab_root(cx).child(toast_card(
-            current(window, cx).theme(),
-            "retry-toast".into(),
-            &self.data,
-            None,
-            None,
-        ))
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .tab_root(cx)
+            .child(Button::new("before-retry").label("Previous control"))
+            .child(self.toaster.clone())
     }
 }
 
 #[gpui::test]
-fn retry_toast_is_reachable_by_tab_and_activated_by_enter(cx: &mut TestAppContext) {
+fn retry_toast_keeps_usable_focus_for_pointer_and_keyboard(cx: &mut TestAppContext) {
     cx.update(|cx| {
         videorc_kit::init(cx);
         tab_focus::init(cx);
@@ -111,20 +112,49 @@ fn retry_toast_is_reachable_by_tab_and_activated_by_enter(cx: &mut TestAppContex
     for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
         cx.update(|cx| cx.set_global(AppearanceOverride(Some(appearance))));
         let retried = Rc::new(Cell::new(false));
-        let (_, window) = cx.add_window_view(|window, cx| RetryToast {
-            data: ToastData::new(ToastKind::Error, "Could not connect").action("Retry", {
-                let retried = retried.clone();
-                move |_, _| retried.set(true)
-            }),
+        let data = ToastData::new(ToastKind::Error, "Could not connect").action("Retry", {
+            let retried = retried.clone();
+            move |_, _| retried.set(true)
+        });
+        let (view, window) = cx.add_window_view(|window, cx| RetryToast {
+            toaster: cx.new(Toaster::new),
             _tab_from_unfocused: tab_focus::install(window, cx),
         });
-        window.update(|window, _| window.activate_a11y_in_process());
+        let toaster = view.read_with(window, |view, _| view.toaster.clone());
+        window.update(|window, cx| {
+            window.activate_a11y_in_process();
+            toaster.update(cx, |toaster, cx| {
+                toaster.show("retry-toast", data.clone(), window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        let previous = UiSelector::label("Previous control");
         let selector = UiSelector::label("Retry");
-        let before = tree(window);
-        let retry = selector.find(&before).unwrap();
+        window.simulate_keystrokes("tab");
+        let initial = tree(window);
+        assert!(previous.find(&initial).unwrap().focused);
+        let retry = selector.find(&initial).unwrap();
         assert_eq!(retry.role, "button");
         assert!(retry.actions.iter().any(|action| action == "focus"));
 
+        let bounds = retry.bounds.as_ref().unwrap();
+        window.simulate_click(
+            point(
+                px((bounds.x + bounds.width / 2.0) as f32),
+                px((bounds.y + bounds.height / 2.0) as f32),
+            ),
+            Modifiers::default(),
+        );
+        assert!(retried.replace(false), "{appearance:?}: pointer activation");
+        assert!(previous.find(&tree(window)).unwrap().focused);
+
+        window.update(|window, cx| {
+            toaster.update(cx, |toaster, cx| {
+                toaster.show("retry-toast", data, window, cx);
+            });
+        });
+        window.run_until_parked();
         window.simulate_keystrokes("tab");
         assert!(selector.find(&tree(window)).unwrap().focused);
         let enter = window
@@ -135,6 +165,7 @@ fn retry_toast_is_reachable_by_tab_and_activated_by_enter(cx: &mut TestAppContex
             prefer_character_input: false,
         });
         window.simulate_event(KeyUpEvent { keystroke: enter });
-        assert!(retried.get(), "{appearance:?}");
+        assert!(retried.get(), "{appearance:?}: keyboard activation");
+        assert!(previous.find(&tree(window)).unwrap().focused);
     }
 }
