@@ -149,6 +149,13 @@ impl Focusable for StudioPage {
 }
 
 impl StudioPage {
+    /// The Studio is (or isn't) the page on screen: what only runs for the
+    /// eye stops off it (the Session's Sidekick clock).
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.session
+            .update(cx, |session, cx| session.set_shown(active, cx));
+    }
+
     /// The page holds the focus from the start, so Space reaches it before
     /// anything else is clicked.
     #[allow(clippy::too_many_arguments)]

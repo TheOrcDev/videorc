@@ -36,6 +36,7 @@ use videorc_app_core::studio::inspector::{
     session_cloud_show,
 };
 use videorc_app_core::studio::screen_views::{GUESTS_ROW_LABEL, guests_session_row};
+use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::studio::watchdog_alerts::WatchdogState;
 use videorc_app_core::studio::{HealthTelemetry, StudioBackend};
 use videorc_app_core::user_error::{UserErrorContext, backend_error_toast};
@@ -66,6 +67,12 @@ use videorc_kit::{
 
 use super::alerts::{StudioRequest, WatchdogCards};
 use super::transport::{AppStudio, OpenPage};
+
+/// The Sidekick row's 5 s clock runs while the row can show (on air) and
+/// the Studio is on screen; a recording alone has no Sidekick row.
+fn sidekick_tick_runs(live: bool, shown: bool) -> bool {
+    live && shown
+}
 
 /// The Electron row's `pl-9.5`: a destination under the Destinations row.
 const NESTED_INDENT_PX: f32 = 38.;
@@ -135,6 +142,10 @@ pub struct SessionSection {
     cohost: Option<CohostState>,
     /// Reads the view again every 5 s while on air (ages, alert expiry).
     _sidekick_tick: Option<gpui::Task<()>>,
+    /// The session is on air (the Sidekick row's own condition).
+    live: bool,
+    /// The Studio is the page on screen.
+    shown: bool,
 }
 
 impl EventEmitter<OpenPage> for SessionSection {}
@@ -196,9 +207,10 @@ impl SessionSection {
                             cloud_status.as_ref(),
                             section.cohost.as_ref(),
                         );
-                        (next, snap.session.phase.is_active())
+                        (next, session_is_live(&snap.session.status))
                     };
-                    section.arm_sidekick_tick(live, cx);
+                    section.live = live;
+                    section.arm_sidekick_tick(cx);
                     if section.view != next || section.guests != guests {
                         section.view = next;
                         section.guests = guests;
@@ -244,9 +256,12 @@ impl SessionSection {
             agents_stopping: false,
             cohost: None,
             _sidekick_tick: None,
+            live: session_is_live(&snap.session.status),
+            shown: true,
         };
         section.read_agents(cx);
         section.read_cohost(cx);
+        section.arm_sidekick_tick(cx);
         section
     }
 
@@ -267,9 +282,22 @@ impl SessionSection {
         }
     }
 
-    /// `CohostSessionRow`'s 5 s clock, only while the row can show (on air).
-    fn arm_sidekick_tick(&mut self, live: bool, cx: &mut Context<Self>) {
-        if !live {
+    /// The Studio page is on screen (`StudioPage::set_active`): the
+    /// Sidekick row's clock runs only while someone can see it.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown != shown {
+            self.shown = shown;
+            self.arm_sidekick_tick(cx);
+            if shown {
+                self.reread_view(cx);
+            }
+        }
+    }
+
+    /// `CohostSessionRow`'s 5 s clock, only while its row shows (on air, not
+    /// a recording alone) and the Studio is the page on screen.
+    fn arm_sidekick_tick(&mut self, cx: &mut Context<Self>) {
+        if !sidekick_tick_runs(self.live, self.shown) {
             self._sidekick_tick = None;
             return;
         }
@@ -658,6 +686,16 @@ mod tests {
         assert_eq!(fact_tone("error"), Some(StatusTone::Error));
         assert_eq!(fact_tone("neutral"), Some(StatusTone::Neutral));
         assert_eq!(fact_tone(""), None);
+    }
+
+    #[test]
+    fn the_sidekick_clock_runs_only_on_air_with_the_studio_shown() {
+        assert!(sidekick_tick_runs(true, true));
+        // A recording alone has no Sidekick row.
+        assert!(!sidekick_tick_runs(false, true));
+        // Another page is on screen.
+        assert!(!sidekick_tick_runs(true, false));
+        assert!(!sidekick_tick_runs(false, false));
     }
 
     #[test]
