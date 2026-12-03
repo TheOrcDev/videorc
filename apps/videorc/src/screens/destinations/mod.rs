@@ -465,6 +465,16 @@ impl DestinationsPanel {
         .size_full()
     }
 
+    /// The plan Setup gates on: the caption feed's, or a debug build's
+    /// parity seed (`livestreamingLocked`).
+    fn plan_entitlements(&self) -> Option<videorc_protocol::EntitlementsSnapshot> {
+        #[cfg(debug_assertions)]
+        if let Some(seeded) = self.studio.details_now().smoke_entitlements {
+            return Some(seeded);
+        }
+        self.entitlements.clone()
+    }
+
     fn build_setup(
         studio: &AppStudio,
         memory: &PageMemory,
@@ -490,7 +500,8 @@ impl DestinationsPanel {
     }
 
     fn rebuild_from_studio(&mut self) {
-        self.setup = Self::build_setup(&self.studio, &self.memory, self.entitlements.as_ref());
+        let entitlements = self.plan_entitlements();
+        self.setup = Self::build_setup(&self.studio, &self.memory, entitlements.as_ref());
         let platforms = self.studio.platforms_now();
         self.x_live_categories = platforms.x_live_categories;
         self.x_live_categories_status = platforms.x_live_categories_status;
