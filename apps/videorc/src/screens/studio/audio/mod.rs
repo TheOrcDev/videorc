@@ -230,10 +230,18 @@ impl AudioSection {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        self.view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
-        self.meters_view = self.meters.step(snapshot, levels, now);
+        let view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
+        let meters_view = self.meters.step(snapshot, levels, now);
+        // `audio.levels` arrives about 20 times a second, also with the
+        // microphone Off; the whole window redraws on a notify, so only a
+        // section that looks different notifies.
+        let changed = view != self.view || meters_view != self.meters_view;
+        self.view = view;
+        self.meters_view = meters_view;
         self.ensure_meter_ticks(cx);
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn sync_gains_on_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {

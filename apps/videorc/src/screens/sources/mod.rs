@@ -444,7 +444,6 @@ fn fill_select(
 struct SourcesModel {
     page: SourcesPageView,
     audio: SourcesAudioView,
-    levels: MicLevels,
 }
 
 impl SourcesModel {
@@ -483,7 +482,6 @@ impl SourcesModel {
                     warm_microphone_open_failed: false,
                 },
             ),
-            levels: levels.clone(),
         }
     }
 }
@@ -833,7 +831,7 @@ impl SourcesPanel {
         media: &MediaAccessSnapshot,
         cx: &mut Context<Self>,
     ) {
-        self.meters_view = self.meters.step(snapshot, levels, Instant::now());
+        let meters_view = self.meters.step(snapshot, levels, Instant::now());
         self.ensure_meter_ticks(cx);
         if self.board.is_none() {
             self.load_board(cx);
@@ -847,10 +845,14 @@ impl SourcesPanel {
             self.board,
             self.room_open,
         );
-        if self.model != next {
-            self.model = next;
-            cx.notify();
-        } else {
+        // The telemetry (about 12 a second) and `audio.levels` (about 20)
+        // land here even while the page is hidden, and the Shell redraws the
+        // whole window on this panel's notify: only a page that looks
+        // different (its model or a meter) notifies.
+        let changed = self.model != next || self.meters_view != meters_view;
+        self.model = next;
+        self.meters_view = meters_view;
+        if changed {
             cx.notify();
         }
     }
