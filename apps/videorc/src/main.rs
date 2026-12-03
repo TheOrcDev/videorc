@@ -1023,6 +1023,8 @@ fn main() -> Result<()> {
                         cx,
                     )
                 });
+                // Guests → Room's "On the program" and the people's pictures.
+                guests.update(cx, |panel, cx| panel.bind_room_host(talk_show_host.clone(), cx));
                 let studio_page = cx.new(|cx| {
                     StudioPage::new(
                         transport.clone(),

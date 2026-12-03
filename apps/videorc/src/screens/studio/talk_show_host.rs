@@ -682,6 +682,14 @@ impl TalkShowRoomHost {
             .map(|(_, image)| image.clone())
     }
 
+    /// A person's camera on their row (`PersonThumb`'s track): the room's
+    /// published picture, or for the host their own camera preview, since a
+    /// backend-held room publishes no track for them ([`Self::own_camera_frame`]).
+    pub fn person_picture(&self, identity: &str, host: bool) -> Option<Arc<RenderImage>> {
+        self.remote_frame(identity, RemoteSource::Camera)
+            .or_else(|| host.then(|| self.own_camera_frame()).flatten())
+    }
+
     /// The host's own camera picture, while the room is open and their camera
     /// is on: the Show stage draws it in the host's tile when the room has no
     /// published track for it (a backend-held room never does).
@@ -1125,6 +1133,10 @@ impl TalkShowRoomHost {
         if avatar.is_some() {
             self.room_avatar = avatar;
         }
+        eprintln!(
+            "[videorc-app] Room presentation switches: graphics {:?}, avatar {:?}",
+            self.room_graphics, self.room_avatar
+        );
         self.sync_room(cx);
         cx.notify();
     }
@@ -1132,6 +1144,7 @@ impl TalkShowRoomHost {
     /// The host's opt-in to show the avatar to guest pages.
     pub fn set_avatar_guests(&mut self, guests: bool, cx: &mut Context<Self>) {
         self.avatar_guests = guests;
+        eprintln!("[videorc-app] Room avatar shown to guests: {guests}");
         self.sync_room(cx);
         cx.notify();
     }

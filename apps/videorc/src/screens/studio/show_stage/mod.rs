@@ -70,6 +70,8 @@ use crate::app::bridge::Mirror;
 use camera_off::{CAMERA_OFF_LABEL, camera_off_avatar};
 use cards::{StageCard, card_columns, reasons_line, screen_thumb, stage_layout_thumb};
 use moderation::GuestModeration;
+/// The person thumb and row height, for the Guests page's rows (P917).
+pub(crate) use room_person::{PERSON_ROW_PX, person_thumb};
 use room_person::{PersonRowParts, count_label, person_row, request_row};
 use videorc_protocol::ScreenPrivacy;
 
