@@ -182,6 +182,9 @@ pub struct TalkShowRoomHost {
     /// leaves the GPU (an `Image` source would keep every frame's decode in
     /// the asset cache and its texture in the atlas for good).
     frames: HashMap<(String, RemoteSource), (FrameCursor, Arc<RenderImage>)>,
+    /// Gallery/smoke only (`kind=portrait`): a synthetic camera picture for
+    /// one identity, drawn when the room has none for them.
+    gallery_frame: Option<(String, Arc<RenderImage>)>,
     /// Each feed's last poll outcome, logged when it changes (a tile that
     /// stays empty names its cause once, not 15 times a second).
     poll_outcomes: HashMap<(String, RemoteSource), String>,
@@ -262,6 +265,7 @@ impl TalkShowRoomHost {
                             state.gallery_room_presentation.clone(),
                             cx,
                         );
+                        host.apply_gallery_portrait(state.gallery_portrait.clone(), cx);
                         host.sync_room(cx);
                     })
                     .is_err()
@@ -471,6 +475,7 @@ impl TalkShowRoomHost {
             room_avatar: None,
             avatar_guests: false,
             frames: HashMap::new(),
+            gallery_frame: None,
             poll_outcomes: HashMap::new(),
             own_camera: None,
             own_camera_outcome: String::new(),
@@ -680,6 +685,32 @@ impl TalkShowRoomHost {
         self.frames
             .get(&(key.to_string(), source))
             .map(|(_, image)| image.clone())
+            .or_else(|| {
+                self.gallery_frame
+                    .as_ref()
+                    .filter(|(identity, _)| source == RemoteSource::Camera && identity == key)
+                    .map(|(_, image)| image.clone())
+            })
+    }
+
+    /// Gallery/smoke seed (`gallery-seed-show-stage kind=portrait`): an
+    /// upright synthetic camera for one identity; another seed takes it away.
+    fn apply_gallery_portrait(&mut self, identity: Option<String>, cx: &mut Context<Self>) {
+        if self.gallery_frame.as_ref().map(|(id, _)| id) == identity.as_ref() {
+            return;
+        }
+        if let Some((_, old)) = self.gallery_frame.take() {
+            cx.drop_image(old, None);
+        }
+        if let Some(identity) = identity {
+            let (w, h, bgra) =
+                videorc_app_core::studio::gallery_show_stage::gallery_portrait_frame();
+            if let Some(pixels) = image::RgbaImage::from_raw(w, h, bgra) {
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                self.gallery_frame = Some((identity, image));
+            }
+        }
+        cx.notify();
     }
 
     /// A person's camera on their row (`PersonThumb`'s track): the room's

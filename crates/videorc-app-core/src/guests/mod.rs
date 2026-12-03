@@ -6,6 +6,7 @@
 
 pub mod iso;
 pub mod layout;
+pub mod picture_fit;
 pub mod presentation;
 pub mod program;
 pub mod program_camera;

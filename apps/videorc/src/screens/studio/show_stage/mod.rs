@@ -8,6 +8,7 @@
 mod camera_off;
 mod cards;
 mod moderation;
+mod portrait;
 mod privacy;
 mod program;
 mod room_person;
@@ -71,9 +72,11 @@ use crate::app::bridge::Mirror;
 use camera_off::{CAMERA_OFF_LABEL, camera_off_avatar};
 use cards::{StageCard, card_columns, reasons_line, screen_thumb, stage_layout_thumb};
 use moderation::GuestModeration;
+use portrait::{PortraitFills, TileDraw, tile_draw};
 /// The person thumb and row height, for the Guests page's rows (P917).
 pub(crate) use room_person::{PERSON_ROW_PX, person_thumb};
 use room_person::{PersonRowParts, count_label, person_row, request_row};
+use videorc_app_core::guests::picture_fit::Size as PictureSize;
 use videorc_protocol::ScreenPrivacy;
 
 const STAGE_CANVAS: StageCanvas = StageCanvas {
@@ -257,6 +260,8 @@ pub struct ShowStage {
     /// "Muted for takeover" badge.
     takeover_on_air: bool,
     takeover_revision: u64,
+    /// Each person's portrait state and blurred fill (plan 254 S2, P365).
+    portraits: PortraitFills,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -307,6 +312,7 @@ impl ShowStage {
             privacy_revision: 0,
             takeover_on_air: false,
             takeover_revision: 0,
+            portraits: PortraitFills::default(),
             moderation,
             studio,
             runtime,
@@ -768,10 +774,42 @@ impl ShowStage {
                 CAMERA_OFF_LABEL,
             ));
         } else if let Some(frame) = frame {
+            // A portrait camera is drawn whole over a blurred fill of itself;
+            // a screen is contained; a landscape camera covers (plan 254 S2).
+            let (portrait, fill) = if tile.kind == StageTileKind::Person {
+                self.portraits.person(
+                    &tile.identity,
+                    &frame,
+                    PictureSize {
+                        w: tile.rect.w as f64,
+                        h: tile.rect.h as f64,
+                    },
+                )
+            } else {
+                (false, None)
+            };
+            if let Some(fill) = fill {
+                body = body.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "show-stage-portrait-fill-{}",
+                            tile.identity
+                        )))
+                        .absolute()
+                        .inset_0()
+                        .child(img(fill).size_full().object_fit(ObjectFit::Fill)),
+                );
+            }
+            let fit = match tile_draw(tile.kind, portrait) {
+                TileDraw::Contain => ObjectFit::Contain,
+                TileDraw::Cover => ObjectFit::Cover,
+            };
             body = body.child(
                 img(frame)
+                    .absolute()
+                    .inset_0()
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(fit)
                     .when(circle, |el| el.rounded_full()),
             );
         } else {
@@ -1702,6 +1740,7 @@ fn layout_card(
 
 impl Render for ShowStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.portraits.begin_render(window, cx);
         let t = theme::resolve(None, window, cx);
         let talk = self.talk_show.read(cx).value().clone();
         let host = talk.host_identity.clone();
