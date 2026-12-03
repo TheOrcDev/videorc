@@ -14,8 +14,11 @@ use videorc_app_core::livestream::accounts::{destination_label, platform_label};
 use videorc_app_core::livestream::copy as dest_copy;
 use videorc_app_core::livestream::details::Privacy;
 use videorc_app_core::livestream::go_live_copy as copy;
-use videorc_app_core::livestream::go_live_privacy;
-use videorc_app_core::livestream::golive::{self, CaptionsStatus, DialogView};
+use videorc_app_core::livestream::go_live_privacy::{self, ConfirmCopy};
+use videorc_app_core::livestream::golive::{
+    self, Advice, CaptionsStatus, DialogView, PrimaryPress, SignInFix,
+};
+use videorc_app_core::livestream::lifecycle::streaming_without_targets;
 use videorc_app_core::livestream::targets::{self, Target};
 use videorc_app_core::livestream::x_categories::{
     self as x, X_CATEGORIES_FAILED, X_CATEGORIES_LOADING, X_CATEGORIES_RETRY,
@@ -68,6 +71,8 @@ pub struct GoLiveDialog {
     title_issue: Option<String>,
     description_issue: Option<String>,
     entitlement: Option<String>,
+    /// View Premium's page, only when the lock's reason sells Premium.
+    entitlement_upgrade: Option<&'static str>,
     captions: CaptionsStatus,
     /// Stream details' title and description, editing the Studio's draft.
     inputs: Option<(Entity<InputState>, Entity<TextareaState>)>,
@@ -84,6 +89,15 @@ pub struct GoLiveDialog {
     /// `nonPublicPrivacyLine` per destination row (instant YouTube only).
     privacy_lines: Vec<(String, String)>,
     title_counter: String,
+    /// "Streaming both orientations" and "Publish in Live Producer", and
+    /// whether the vertical leg can run here, for what this Go Live sends.
+    advice: Advice,
+    /// "Go live unlisted?": its words while a YouTube destination this Go
+    /// Live sends isn't Public (P840).
+    privacy_step: Option<ConfirmCopy>,
+    /// The privacy step, nested over the dialog (layer 1), so Escape and its
+    /// safe answer come back to Go Live.
+    privacy_dialog: DialogHandle,
     /// The dialog's own focus when there is no title to take it (no
     /// destination on, a partial setup): its keys work before any click.
     body_focus: FocusHandle,
@@ -131,6 +145,7 @@ impl GoLiveDialog {
             title_issue: None,
             description_issue: None,
             entitlement: None,
+            entitlement_upgrade: None,
             captions: CaptionsStatus::Hidden,
             inputs: None,
             seeded: false,
@@ -142,6 +157,9 @@ impl GoLiveDialog {
             x_live_categories_status: XLiveCategoriesStatus::Idle,
             privacy_lines: Vec::new(),
             title_counter: String::new(),
+            advice: Advice::default(),
+            privacy_step: None,
+            privacy_dialog: DialogHandle::new(false),
             body_focus: cx.focus_handle(),
         };
         panel.rebuild(cx);
@@ -195,14 +213,25 @@ impl GoLiveDialog {
             state.ai_capabilities.as_ref(),
         );
         let captions = golive::captions_status(&readiness);
+        // The livestream this Go Live sends: the saved destinations minus the
+        // ones left out of it (B-8), so the advice never names a left-out
+        // vertical or Instagram destination.
+        let mut sent_capture = capture.clone();
+        sent_capture["streaming"] =
+            streaming_without_targets(&capture["streaming"], &state.excluded);
+        let advice = golive::advice(&sent_capture, state.output_check.as_ref());
+        // The plan's lock over the saved destinations (P828).
+        let lock = golive::entitlement_lock(snapshot.entitlements.as_ref(), &capture["streaming"]);
+        let entitlement_upgrade = lock.as_ref().and_then(|lock| lock.upgrade_url);
         let gate = golive::confirm_gate(
             state.preflight.as_ref(),
             details.draft.as_ref(),
             &sent,
             readiness.blocks_start,
-            None,
-            false,
+            lock.map(|lock| lock.reason),
+            advice.vertical_leg_unsupported,
         );
+        let privacy_step = go_live_privacy::confirm_step(&gate.non_public_youtube);
         let confirm_label = if state.pending {
             golive::pending_label(state.phase.as_ref(), through_cloud)
         } else if let Some(partial) = &state.partial {
@@ -281,8 +310,13 @@ impl GoLiveDialog {
             || self.title_issue != gate.title_issue
             || self.description_issue != gate.description_issue
             || self.entitlement != gate.entitlement
-            || self.captions != captions;
+            || self.entitlement_upgrade != entitlement_upgrade
+            || self.captions != captions
+            || self.advice != advice
+            || self.privacy_step != privacy_step;
         self.state = state;
+        self.advice = advice;
+        self.privacy_step = privacy_step;
         self.view = gate.view;
         self.gate_blocked = gate.blocked;
         self.confirm_label = confirm_label;
@@ -293,6 +327,7 @@ impl GoLiveDialog {
         self.title_issue = gate.title_issue;
         self.description_issue = gate.description_issue;
         self.entitlement = gate.entitlement;
+        self.entitlement_upgrade = entitlement_upgrade;
         self.captions = captions;
         self.instant_youtube = instant_youtube;
         self.instant_x = instant_x;
@@ -476,6 +511,13 @@ impl GoLiveDialog {
     }
 
     fn sync_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The privacy step stands only while Go Live is open, asks, and the
+        // primary would take a click (`privacyConfirmOpen && canConfirm`).
+        if self.privacy_dialog.is_open()
+            && (!self.state.open || self.privacy_step.is_none() || !self.can_confirm())
+        {
+            self.privacy_dialog.close(window, cx);
+        }
         if self.state.open {
             if self.dismissing {
                 // Kit already closed; studio cancel is in flight.
@@ -532,12 +574,33 @@ impl GoLiveDialog {
         });
     }
 
-    /// ⌘↵ (Electron's `onKeyDown`): the primary, wherever focus is in the
-    /// dialog, only when the button would take a click.
-    fn confirm_by_key(&self) {
-        if self.can_confirm() {
-            self.confirm();
+    /// The primary's click and ⌘↵ (Electron's `confirm` and `onKeyDown`),
+    /// wherever focus is in the dialog, only when the button would take a
+    /// click. A YouTube destination going live Unlisted or Private asks once
+    /// more first (P840); while that step is up, its keys are its own.
+    fn press_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match golive::primary_press(
+            self.can_confirm(),
+            self.state.partial.is_some(),
+            self.privacy_step.is_some(),
+            self.privacy_dialog.is_open(),
+        ) {
+            PrimaryPress::Nothing => {}
+            PrimaryPress::AskPrivacy => {
+                self.privacy_dialog.open(window, cx);
+                cx.notify();
+            }
+            PrimaryPress::ContinuePartial | PrimaryPress::GoLive => self.confirm(),
         }
+    }
+
+    /// The privacy step's "Change privacy" / "Go back" (and Escape): back to
+    /// the dialog.
+    fn close_privacy_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.privacy_dialog.is_open() {
+            self.privacy_dialog.close(window, cx);
+        }
+        cx.notify();
     }
 
     fn can_confirm(&self) -> bool {
@@ -580,6 +643,15 @@ impl GoLiveDialog {
         self.runtime.spawn(async move {
             studio.recheck_go_live().await;
         });
+    }
+
+    /// "Connect/Reconnect {platform}…" (`onReconnect`): the platform signs
+    /// in again in the browser (`connectPlatformAccount` with its connect
+    /// options; a toast keeps the link), and the row offers Check again.
+    fn reconnect(&self, target_id: &str, platform: &str, cx: &mut Context<Self>) {
+        let scopes = videorc_app_core::accounts::connect_scopes(platform);
+        crate::app::accounts::connect_provider(cx, platform, scopes, false, |_, _| {});
+        self.studio.note_go_live_reconnect(target_id);
     }
 
     fn destination_rows(
@@ -640,7 +712,10 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-scheduled-{id}")),
+                            line,
+                        )),
                 );
             }
             // A scheduled row already names its event's privacy above.
@@ -649,11 +724,17 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line.clone()),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-privacy-{id}")),
+                            line.clone(),
+                        )),
                 );
             }
             if let Some(problem) = row.problem.as_ref().filter(|_| !ready) {
-                body = body.child(div().type_scale(text::META).child(problem.clone()));
+                body = body.child(div().type_scale(text::META).child(static_text_with_id(
+                    SharedString::from(format!("go-live-problem-{id}")),
+                    problem.clone(),
+                )));
             }
             let (read_label, read_tone) = golive::read_label(&dest.chat_read);
             let (write_label, write_tone) = golive::write_label(&dest.chat_write);
@@ -680,7 +761,10 @@ impl GoLiveDialog {
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(dest.chat_message.clone()),
+                        .child(static_text_with_id(
+                            SharedString::from(format!("go-live-chat-{id}")),
+                            dest.chat_message.clone(),
+                        )),
                 );
             }
             if dest.chat_read == "needs-videorc-sign-in" {
@@ -695,9 +779,9 @@ impl GoLiveDialog {
             if !ready {
                 let entity = cx.entity();
                 let mut actions = div().flex().flex_wrap().gap(px(8.));
-                if dest.auth_mode == "oauth" {
-                    let reconnected = self.state.reconnected.iter().any(|r| r == &id);
-                    if reconnected {
+                let reconnected = self.state.reconnected.iter().any(|r| r == &id);
+                match golive::sign_in_fix(dest, reconnected) {
+                    Some(SignInFix::CheckAgain) => {
                         actions = actions.child(
                             Button::new(format!("go-live-recheck-{id}"))
                                 .label(dest_copy::CHECK_AGAIN)
@@ -709,6 +793,27 @@ impl GoLiveDialog {
                                 }),
                         );
                     }
+                    Some(SignInFix::Connect(label)) => {
+                        actions = actions.child(
+                            Button::new(format!("go-live-reconnect-{id}"))
+                                .label(label)
+                                .variant(ButtonVariant::Outline)
+                                .disabled(pending)
+                                .on_click({
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    let platform = dest.platform.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.reconnect(&id, &platform, cx)
+                                        })
+                                    }
+                                }),
+                        );
+                    }
+                    None => {}
+                }
+                if dest.auth_mode == "oauth" {
                     actions = actions.child(
                         Button::new(format!("go-live-manual-{id}"))
                             .label(dest_copy::USE_STREAM_KEY)
@@ -820,18 +925,21 @@ impl Render for GoLiveDialog {
         // Sections 20 px apart (`gap-5`).
         let mut body = div().flex().flex_col().gap(px(20.));
 
+        // `LockAlert` (P828): the plan's reason; View Premium only when the
+        // gate sells Premium (a destination cap locks with its reason alone).
         if let Some(entitlement) = &self.entitlement {
-            body = body.child(
-                Alert::new("go-live-entitlement")
-                    .variant(AlertVariant::Locked)
-                    .title(entitlement.clone())
-                    .action(
-                        Button::new("go-live-view-premium")
-                            .label(dest_copy::VIEW_PREMIUM)
-                            .variant(ButtonVariant::Outline)
-                            .on_click(|_, _, cx| cx.open_url("https://videorc.com/premium")),
-                    ),
-            );
+            let mut alert = Alert::new("go-live-entitlement")
+                .variant(AlertVariant::Locked)
+                .title(entitlement.clone());
+            if let Some(url) = self.entitlement_upgrade {
+                alert = alert.action(
+                    Button::new("go-live-view-premium")
+                        .label(dest_copy::VIEW_PREMIUM)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(move |_, _, cx| crate::app::menus::open_url_or_capture(url, cx)),
+                );
+            }
+            body = body.child(alert);
         }
 
         if self.has_scheduled {
@@ -1012,6 +1120,41 @@ impl Render for GoLiveDialog {
                     .description(self.view.warnings.join("\n")),
             );
         }
+        // Both orientations double the encodes and the upload: advice, never
+        // a block (P831).
+        if let Some(advice) = &self.advice.simulcast {
+            body = body.child(
+                Alert::new("go-live-simulcast")
+                    .title(copy::STREAMING_BOTH)
+                    .description(static_text_with_id(
+                        "go-live-simulcast-advice",
+                        advice.clone(),
+                    )),
+            );
+        }
+        // Facebook (with a stream key) and Instagram publish from their Live
+        // Producer, not from Videorc (P832).
+        if !self.advice.producer_steps.is_empty() {
+            body = body.child(
+                Alert::new("go-live-producer-reminder")
+                    .title(copy::PUBLISH_IN_LIVE_PRODUCER)
+                    .description(
+                        div().flex().flex_col().gap(px(4.)).children(
+                            self.advice
+                                .producer_steps
+                                .iter()
+                                .enumerate()
+                                .map(|(i, step)| {
+                                    static_text_with_id(
+                                        SharedString::from(format!("go-live-producer-step-{i}")),
+                                        *step,
+                                    )
+                                }),
+                        ),
+                    ),
+            );
+        }
+
         if let Some(partial) = &self.state.partial {
             let lines: Vec<String> = partial
                 .failures
@@ -1045,17 +1188,19 @@ impl Render for GoLiveDialog {
         let body = body
             .track_focus(&self.body_focus)
             .on_action(|_: &Confirm, _, cx| cx.stop_propagation())
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
                 if stroke.key == "enter" && (stroke.modifiers.platform || stroke.modifiers.control)
                 {
                     cx.stop_propagation();
-                    keys.update(cx, |this, _| this.confirm_by_key());
+                    if !event.is_held {
+                        keys.update(cx, |this, cx| this.press_primary(window, cx));
+                    }
                 }
             });
 
         let owner = entity.downgrade();
-        Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
+        let dialog = Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
             .size(DialogSize::Xl)
             .description(copy::GO_LIVE_DESCRIPTION)
             .on_open_change(move |open, _, window, cx| {
@@ -1097,7 +1242,69 @@ impl Render for GoLiveDialog {
                         !pending && self.gate_blocked && self.state.partial.is_none(),
                         |b| b.tooltip(copy::GO_LIVE_BLOCKED_REASON),
                     )
-                    .on_click(move |_, _, cx| entity.update(cx, |this, _| this.confirm())),
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.press_primary(window, cx))
+                        }
+                    }),
+            );
+        div()
+            .child(dialog)
+            .child(self.privacy_step_dialog(cx))
+            .into_any_element()
+    }
+}
+
+impl GoLiveDialog {
+    /// "Go live unlisted?" (`ConfirmDialog` nested in the Go Live dialog,
+    /// P840): names each YouTube destination that isn't Public and what its
+    /// privacy means. "Change privacy" (or "Go back" when only scheduled
+    /// events ask) and Escape return to the dialog; a plain Enter is the
+    /// kit's close, so it is the safe answer too. Up only while the primary
+    /// would take a click.
+    fn privacy_step_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(step) = self
+            .privacy_step
+            .clone()
+            .filter(|_| self.privacy_dialog.is_open())
+        else {
+            return div().into_any_element();
+        };
+        let entity = cx.entity();
+        let owner = entity.downgrade();
+        Dialog::new("go-live-privacy", &self.privacy_dialog, step.title)
+            .layer(1)
+            .close_button(false)
+            .description(step.description)
+            .on_open_change(move |open, _, window, cx| {
+                if !open {
+                    after_open_change(&owner, window, cx, |_, _, cx| cx.notify());
+                }
+            })
+            .footer(
+                Button::new("go-live-privacy-cancel")
+                    .label(step.cancel_label)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.close_privacy_step(window, cx))
+                        }
+                    }),
+            )
+            .footer(
+                Button::new("go-live-privacy-confirm")
+                    .label(step.confirm_label)
+                    .variant(ButtonVariant::Default)
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.close_privacy_step(window, cx);
+                            if this.can_confirm() {
+                                this.confirm();
+                            }
+                        })
+                    }),
             )
             .into_any_element()
     }
