@@ -149,9 +149,9 @@ pub fn scene_status_line(status: Option<&PresentationSceneStatus>) -> Option<Str
         PresentationSceneState::Failed => reason
             .unwrap_or("The scene couldn't be sent to the program.")
             .to_string(),
-        PresentationSceneState::Off | PresentationSceneState::Waiting => {
-            reason.unwrap_or("Scene sent · Output unconfirmed").to_string()
-        }
+        PresentationSceneState::Off | PresentationSceneState::Waiting => reason
+            .unwrap_or("Scene sent · Output unconfirmed")
+            .to_string(),
     };
     Some(match background_note(Some(scene)) {
         Some(background) => format!("{line} · {background}"),

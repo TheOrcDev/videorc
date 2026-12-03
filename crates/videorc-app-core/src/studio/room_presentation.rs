@@ -184,7 +184,11 @@ mod tests {
                 .expect("payload");
         assert_eq!(broken.graphics, None);
         assert!(!kept.merge(broken));
-        assert!(kept.graphics.as_ref().is_some_and(|graphics| graphics.enabled));
+        assert!(
+            kept.graphics
+                .as_ref()
+                .is_some_and(|graphics| graphics.enabled)
+        );
     }
 
     #[test]
@@ -227,10 +231,8 @@ mod tests {
     #[test]
     fn the_chips_read_the_parsed_topics() {
         let (_, presentation) = presentation_topics(&payload()).expect("topics");
-        let chips = room_program_chips(
-            presentation.avatar.as_ref(),
-            presentation.graphics.as_ref(),
-        );
+        let chips =
+            room_program_chips(presentation.avatar.as_ref(), presentation.graphics.as_ref());
         assert_eq!(chips[0], (OptInChip::Avatar, "Avatar on".to_string(), true));
         assert_eq!(
             chips[1],

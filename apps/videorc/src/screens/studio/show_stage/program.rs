@@ -52,10 +52,7 @@ pub(super) fn program_reports(view: ProgramMonitorView) -> bool {
 pub(super) fn opt_ins_label(presentation: &RoomPresentation) -> String {
     format!(
         "{}. Open Guests",
-        room_program_summary(
-            presentation.avatar.as_ref(),
-            presentation.graphics.as_ref()
-        )
+        room_program_summary(presentation.avatar.as_ref(), presentation.graphics.as_ref())
     )
 }
 
@@ -180,12 +177,14 @@ impl ShowStage {
 
     /// `show-stage-program-opt-ins`: the room's opt-ins as chips; their one
     /// home is Guests → Room, so the button takes the host there.
-    fn program_opt_ins(&self, presentation: &RoomPresentation, cx: &mut Context<Self>) -> AnyElement {
+    fn program_opt_ins(
+        &self,
+        presentation: &RoomPresentation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entity = cx.entity();
-        let chips = room_program_chips(
-            presentation.avatar.as_ref(),
-            presentation.graphics.as_ref(),
-        );
+        let chips =
+            room_program_chips(presentation.avatar.as_ref(), presentation.graphics.as_ref());
         let mut button = Button::new(PROGRAM_OPT_INS_ID)
             .size(ButtonSize::Xs)
             .variant(ButtonVariant::Ghost)
@@ -199,19 +198,18 @@ impl ShowStage {
                 OptInChip::Graphics => "show-stage-program-opt-in-graphics",
             };
             button = button.child(
-                div().id(id).flex_shrink_0().child(Badge::new(label).variant(if on {
-                    BadgeVariant::Success
-                } else {
-                    BadgeVariant::Neutral
-                })),
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .child(Badge::new(label).variant(if on {
+                        BadgeVariant::Success
+                    } else {
+                        BadgeVariant::Neutral
+                    })),
             );
         }
         // `self-start gap-1`: the chips sit at the start, not stretched.
-        div()
-            .flex()
-            .gap(px(4.))
-            .child(button)
-            .into_any_element()
+        div().flex().gap(px(4.)).child(button).into_any_element()
     }
 }
 

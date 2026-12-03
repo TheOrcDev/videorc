@@ -430,7 +430,10 @@ mod tests {
             ..TalkShowFacts::default()
         };
         assert_eq!(
-            program_monitor_view(Some(&facts), status.show.as_ref().map(|s| s.node_id.as_str())),
+            program_monitor_view(
+                Some(&facts),
+                status.show.as_ref().map(|s| s.node_id.as_str())
+            ),
             ProgramMonitorView::Stage(StageMonitorState::Shown)
         );
         let presentation = gallery_room_presentation(GalleryShowStage::Program).unwrap();
