@@ -75,6 +75,10 @@ pub struct CloudState {
     /// LiveKit room. Cleared when the seed is `closed`. Never set from a
     /// real `cloud.room.presentation`.
     pub gallery_room_media: Option<crate::studio::room_media::RoomMedia>,
+    /// Gallery/smoke only: synthetic presentation topics (the avatar, the
+    /// graphics, the scene) for the `program` seed's Program lines and
+    /// chips. Never set from a real `cloud.room.presentation`.
+    pub gallery_room_presentation: Option<crate::studio::room_presentation::RoomPresentation>,
     /// `heldRoomRef`: the show whose room this app has open, and the
     /// connection (the bootstrap generation) that held it.
     held_room: Option<(String, u64)>,
@@ -736,9 +740,12 @@ impl<B: StudioBackend> Studio<B> {
     ) {
         let status = crate::studio::gallery_show_stage::gallery_cloud_status(kind);
         let media = crate::studio::gallery_show_stage::gallery_room_media(kind);
+        let presentation = crate::studio::gallery_show_stage::gallery_room_presentation(kind);
         self.edit_cloud(|state| {
-            let changed = state.gallery_room_media != media;
+            let changed = state.gallery_room_media != media
+                || state.gallery_room_presentation != presentation;
             state.gallery_room_media = media;
+            state.gallery_room_presentation = presentation;
             changed
         });
         self.commit_cloud(status).await;

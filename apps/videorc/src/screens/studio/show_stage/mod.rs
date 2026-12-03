@@ -9,6 +9,7 @@ mod camera_off;
 mod cards;
 mod moderation;
 mod privacy;
+mod program;
 mod room_person;
 
 use std::rc::Rc;
@@ -249,6 +250,10 @@ pub struct ShowStage {
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
     privacy: ScreenPrivacy,
     privacy_revision: u64,
+    /// A takeover is on air (`screens.active`): the managed Program's
+    /// "Muted for takeover" badge.
+    takeover_on_air: bool,
+    takeover_revision: u64,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -297,6 +302,8 @@ impl ShowStage {
         let mut stage = Self {
             privacy: ScreenPrivacy::default(),
             privacy_revision: 0,
+            takeover_on_air: false,
+            takeover_revision: 0,
             moderation,
             studio,
             runtime,
@@ -311,6 +318,7 @@ impl ShowStage {
             close_confirm: DialogHandle::new(false),
         };
         stage.watch_privacy(cx);
+        stage.watch_takeover(cx);
         stage
     }
 
@@ -1484,6 +1492,7 @@ impl ShowStage {
             .gap(px(6.))
             .px(px(4.))
             .child(SectionLabel::new(title))
+            .children(self.program_muted_badge(view))
             .child(div().flex_1());
 
         if matches!(view, ProgramMonitorView::Return) && self.room_host.is_some() {
@@ -1539,6 +1548,7 @@ impl ShowStage {
                     .overflow_hidden()
                     .child(body),
             )
+            .children(self.program_footer(view, t, cx))
             .into_any_element()
     }
 

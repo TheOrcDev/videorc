@@ -5,8 +5,10 @@
 
 use serde_json::{Value, json};
 
+use crate::guests::program::MANAGED_NODE_ID;
 use crate::livestream::cloud_status::{CloudShow, CloudStatus};
 use crate::studio::room_media::{RoomMedia, RoomPerson, RoomScreen};
+use crate::studio::room_presentation::{RoomPresentation, presentation_topics};
 
 /// Which Show stage look the gallery wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,11 @@ pub enum GalleryShowStage {
     Screens,
     /// Room open, host camera off: the talk-show host camera-off avatar.
     HostCameraOff,
+    /// Room open on a managed show (no runner), live, and the program page
+    /// reporting its stage: the Program preview draws the stage, with the
+    /// avatar refused, the graphics applied and the scene drawn still, so
+    /// every line and chip under it shows (P392, P393).
+    Program,
 }
 
 impl GalleryShowStage {
@@ -34,6 +41,7 @@ impl GalleryShowStage {
             "open" => Some(Self::Open),
             "screens" => Some(Self::Screens),
             "host-camera-off" => Some(Self::HostCameraOff),
+            "program" => Some(Self::Program),
             _ => None,
         }
     }
@@ -45,6 +53,7 @@ impl GalleryShowStage {
             Self::Open => "open",
             Self::Screens => "screens",
             Self::HostCameraOff => "host-camera-off",
+            Self::Program => "program",
         }
     }
 }
@@ -65,7 +74,11 @@ pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
         connected: true,
         show: Some(CloudShow {
             id: SHOW_ID.into(),
-            node_id: "node_gallery".into(),
+            node_id: if kind == GalleryShowStage::Program {
+                MANAGED_NODE_ID.into()
+            } else {
+                "node_gallery".into()
+            },
             kind: Some("talk".into()),
             ..CloudShow::default()
         }),
@@ -76,6 +89,7 @@ pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
         GalleryShowStage::Open => room_open(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
+        GalleryShowStage::Program => room_program(),
     });
     status
 }
@@ -195,6 +209,23 @@ fn room_host_camera_off() -> Value {
     room
 }
 
+/// The open room, live, with the program page reporting the side-by-side
+/// stage it draws.
+fn room_program() -> Value {
+    let mut room = room_open();
+    if let Some(obj) = room.as_object_mut() {
+        obj.insert("live".into(), json!(true));
+        obj.insert(
+            "shown".into(),
+            json!({
+                "onStage": [HOST, "g_ada"],
+                "layout": "side-by-side",
+            }),
+        );
+    }
+    room
+}
+
 fn room_screens() -> Value {
     let mut room = room_open();
     let Some(obj) = room.as_object_mut() else {
@@ -273,6 +304,7 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             people: vec![person("g_ada", "Ada", true, true, false)],
             monitor: None,
         }),
+        GalleryShowStage::Program => gallery_room_media(GalleryShowStage::Open),
         GalleryShowStage::HostCameraOff => Some(RoomMedia {
             camera: false,
             // The gallery profile has no microphone, so the room sends none
@@ -286,6 +318,39 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             monitor: None,
         }),
     }
+}
+
+/// The `program` seed's presentation topics, as `cloud.room.presentation`
+/// would carry them: the avatar refused, the graphics applied on the
+/// stream, and a scene drawn with its background still. The other seeds
+/// carry none.
+pub fn gallery_room_presentation(kind: GalleryShowStage) -> Option<RoomPresentation> {
+    if kind != GalleryShowStage::Program {
+        return None;
+    }
+    let payload = json!({
+        "showId": SHOW_ID,
+        "graphics": {
+            "enabled": true, "state": "applied", "reason": null, "revision": 3,
+            "observed": { "program-h": { "revision": 3, "output": "stream", "orientation": "h" } }
+        },
+        "avatar": {
+            "enabled": true, "state": "failed",
+            "reason": "The avatar couldn't be drawn on the program.",
+            "revision": 2, "observed": {},
+            "guests": { "enabled": false, "capable": 0, "applied": 0 }
+        },
+        "scene": {
+            "enabled": true, "state": "applied", "reason": null, "revision": 5,
+            "observed": {},
+            "background": {
+                "wanted": { "h": "live:aurora", "v": "none" },
+                "drawn": { "h": { "key": "live:aurora", "rendering": "still", "reason": "gpu-budget" } },
+                "unsupported": 0
+            }
+        }
+    });
+    presentation_topics(&payload).map(|(_, presentation)| presentation)
 }
 
 fn person(identity: &str, name: &str, camera: bool, screen: bool, camera_off: bool) -> RoomPerson {
@@ -349,6 +414,36 @@ mod tests {
                 .iter()
                 .any(|p| p.identity == HOST && p.screen)
         );
+    }
+
+    #[test]
+    fn program_is_a_live_managed_show_whose_page_reports_its_stage() {
+        use crate::guests::program::{ProgramMonitorView, StageMonitorState, program_monitor_view};
+        use crate::guests::session::TalkShowFacts;
+        use crate::studio::room_presentation::{ProgramLineKind, program_lines};
+
+        let status = gallery_cloud_status(GalleryShowStage::Program);
+        let room = RoomStatus::from_value(status.room.as_ref().unwrap()).unwrap();
+        assert!(room.live && room.shown.is_some());
+        let facts = TalkShowFacts {
+            room: Some(room),
+            ..TalkShowFacts::default()
+        };
+        assert_eq!(
+            program_monitor_view(Some(&facts), status.show.as_ref().map(|s| s.node_id.as_str())),
+            ProgramMonitorView::Stage(StageMonitorState::Shown)
+        );
+        let presentation = gallery_room_presentation(GalleryShowStage::Program).unwrap();
+        let kinds: Vec<_> = program_lines(&presentation)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [ProgramLineKind::AvatarReason, ProgramLineKind::SceneStatus]
+        );
+        assert!(gallery_room_presentation(GalleryShowStage::Open).is_none());
+        assert!(gallery_room_media(GalleryShowStage::Program).is_some());
     }
 
     #[test]
