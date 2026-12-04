@@ -136,7 +136,7 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,490 | 1,442 | 1,423 |
+| Controls (P lines) | 1,534 | 1,489 | 1,442 | 1,422 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -657,7 +657,7 @@ until the runtime, visual and accessibility checks above can run.
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [ ] | [x] |
 | P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [ ] | [x] |
 | P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [ ] | [x] |
-| P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/show-stage.tsx:1043` | [x] | n/a | [ ] |
+| P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(dev builds only: Electron offers it only when `roomProgramCameraEnabled()` holds, i.e. `ROOM_PROGRAM_CAMERA_PRODUCTION_ENABLED` (false, pinned by `shared/room-program-camera.test.ts:52`) or an unpackaged build with `VIDEORC_ROOM_PROGRAM_CAMERA=1`; GPUI keeps the same gate in `guests/program_camera.rs`)* | `renderer/components/studio/show-stage.tsx:1043` | dev | dev | dev |
 | P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [ ] | [x] |
 | P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [x] | [ ] | [x] |
 | P392 | Reason/status lines | Avatar, animation, graphics, scene, Videorc Camera status | `renderer/components/studio/show-stage.tsx:1178` | [x] | [ ] | [x] |
