@@ -7,7 +7,7 @@
 use super::layout::{StageCanvas, StageTileKind, plan_stage};
 use super::program::{ProgramPreviewState, managed_program_stage_input};
 use super::session::TalkShowFacts;
-use super::wire::{HostShape, Stage, StageLayout};
+use super::wire::{HostShape, RoomStatus, Stage, StageLayout};
 
 /// The stage as the program page reads it from room metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,11 +240,21 @@ fn running(status: &TalkShowFacts) -> bool {
 /// as the program page itself reports it.
 pub fn managed_program_preview(status: Option<&TalkShowFacts>, now_ms: i64) -> ProgramPreviewStage {
     let room = status.and_then(|status| status.room.as_ref());
+    managed_program_preview_of(room, status.is_some_and(running), now_ms)
+}
+
+/// [`managed_program_preview`] from the room alone, for a view that already
+/// knows whether the show is live or recording (the Show stage's facts).
+pub fn managed_program_preview_of(
+    room: Option<&RoomStatus>,
+    running: bool,
+    now_ms: i64,
+) -> ProgramPreviewStage {
     let sent = room.map(|room| KeyedStage::from(&room.stage));
     let shown = room
         .and_then(|room| room.shown.as_ref())
         .map(|shown| (shown.at.as_deref(), shown.stage_key.as_deref()));
-    program_preview_stage(status.is_some_and(running), sent.as_ref(), shown, now_ms)
+    program_preview_stage(running, sent.as_ref(), shown, now_ms)
 }
 
 /// `VIEW_SOURCE['program-preview']`: a page's report, never the encoded program.

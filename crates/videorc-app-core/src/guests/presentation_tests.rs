@@ -212,3 +212,42 @@ fn the_managed_preview_and_the_agents_view_never_claim_more_than_the_page_said()
         ProgramPreviewState::Empty
     );
 }
+
+/// P386: the Show stage judges the preview from its room facts and its own
+/// live/recording flag; that gives the same state as the whole status.
+#[test]
+fn the_preview_from_the_room_alone_matches_the_whole_status() {
+    let at = "2026-11-24T10:00:00Z";
+    let now = parse_rfc3339_ms(at).unwrap() + 1_000;
+    let sent_key = stage_key(&KeyedStage::from(
+        &managed_room(None, true).room.unwrap().stage,
+    ));
+    for (key, age_ms, expected) in [
+        (sent_key.clone(), 1_000, ProgramPreviewState::Applied),
+        ("0badc0de".to_string(), 1_000, ProgramPreviewState::Updating),
+        (
+            sent_key,
+            PROGRAM_PREVIEW_STALE_MS + 1_000,
+            ProgramPreviewState::Stale,
+        ),
+    ] {
+        let shown = RoomShown {
+            stage_key: Some(key),
+            at: Some(at.into()),
+            ..RoomShown::default()
+        };
+        let status = managed_room(Some(shown), true);
+        let now = now - 1_000 + age_ms;
+        let whole = managed_program_preview(Some(&status), now);
+        assert_eq!(whole.state, expected);
+        assert_eq!(
+            managed_program_preview_of(status.room.as_ref(), true, now),
+            whole
+        );
+    }
+    let unreported = managed_room(None, true);
+    assert_eq!(
+        managed_program_preview_of(unreported.room.as_ref(), false, now).state,
+        ProgramPreviewState::Empty
+    );
+}

@@ -1,11 +1,13 @@
 //! Debug/harness fixtures for the screen gallery's Show stage shots
-//! (plan 260 C4). Pure: builds a `CloudStatus` the Studio can commit without
-//! LiveKit, X or YouTube. The smoke command `gallery-seed-show-stage` is the
+//! (plan 260 C4). Builds a `CloudStatus` the Studio can commit without
+//! LiveKit, X or YouTube; pure given the time (`gallery_cloud_status_at`). The smoke command `gallery-seed-show-stage` is the
 //! only caller; release product paths never invoke it.
 
 use serde_json::{Value, json};
 
+use crate::guests::presentation::{KeyedStage, stage_key};
 use crate::guests::program::MANAGED_NODE_ID;
+use crate::guests::wire::Stage;
 use crate::livestream::cloud_status::{CloudShow, CloudStatus};
 use crate::studio::room_media::{RoomMedia, RoomPerson, RoomScreen};
 use crate::studio::room_presentation::{RoomPresentation, presentation_topics};
@@ -29,12 +31,33 @@ pub enum GalleryShowStage {
     /// Room open on a managed show (no runner), live, and the program page
     /// reporting its stage: the Program preview draws the stage, with the
     /// avatar refused, the graphics applied and the scene drawn still, so
-    /// every line and chip under it shows (P392, P393).
+    /// every line and chip under it shows (P392, P393). Its report names no
+    /// stage key or time: the Program state badge reads "Unconfirmed".
     Program,
     /// Room open, Ada sending an upright phone camera (a synthetic 720×1280
     /// picture): her tile draws it whole over its blurred fill (P365).
     Portrait,
+    /// [`Self::Program`] whose page reports, just now, the stage this desktop
+    /// sent: the Program state badge reads "Confirmed" (P386).
+    ProgramConfirmed,
+    /// The page reports, just now, an earlier stage: "Updating" (P386).
+    ProgramUpdating,
+    /// The page last reported a minute ago: "Out of date" (P386).
+    ProgramStale,
 }
+
+/// What a `program*` seed's page reports about the stage it draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgramReport {
+    Undated,
+    Confirmed,
+    Updating,
+    Stale,
+}
+
+/// How long ago the `program-stale` page last reported: past the 25 s the
+/// web keeps a report.
+const STALE_REPORT_AGE_MS: i64 = 60_000;
 
 impl GalleryShowStage {
     pub fn parse(id: &str) -> Option<Self> {
@@ -46,6 +69,9 @@ impl GalleryShowStage {
             "host-camera-off" => Some(Self::HostCameraOff),
             "program" => Some(Self::Program),
             "portrait" => Some(Self::Portrait),
+            "program-confirmed" => Some(Self::ProgramConfirmed),
+            "program-updating" => Some(Self::ProgramUpdating),
+            "program-stale" => Some(Self::ProgramStale),
             _ => None,
         }
     }
@@ -59,16 +85,41 @@ impl GalleryShowStage {
             Self::HostCameraOff => "host-camera-off",
             Self::Program => "program",
             Self::Portrait => "portrait",
+            Self::ProgramConfirmed => "program-confirmed",
+            Self::ProgramUpdating => "program-updating",
+            Self::ProgramStale => "program-stale",
         }
+    }
+
+    fn program_report(self) -> Option<ProgramReport> {
+        match self {
+            Self::Program => Some(ProgramReport::Undated),
+            Self::ProgramConfirmed => Some(ProgramReport::Confirmed),
+            Self::ProgramUpdating => Some(ProgramReport::Updating),
+            Self::ProgramStale => Some(ProgramReport::Stale),
+            _ => None,
+        }
+    }
+
+    /// A live managed show whose page reports its stage (`program*`).
+    pub fn is_program(self) -> bool {
+        self.program_report().is_some()
     }
 }
 
 const SHOW_ID: &str = "sh_gallery_show_stage";
 const HOST: &str = "host:sh_gallery_show_stage";
 
-/// A `CloudStatus` for the gallery's Show stage seed. No network; the room
-/// facts are enough for Show stage, Guests strip and talk-show transport.
+/// A `CloudStatus` for the gallery's Show stage seed, reported now. No
+/// network; the room facts are enough for Show stage, Guests strip and
+/// talk-show transport.
 pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
+    gallery_cloud_status_at(kind, chrono::Utc::now().timestamp_millis())
+}
+
+/// [`gallery_cloud_status`] with the program page's report dated from
+/// `now_ms`.
+pub fn gallery_cloud_status_at(kind: GalleryShowStage, now_ms: i64) -> CloudStatus {
     if kind == GalleryShowStage::None {
         return CloudStatus::default();
     }
@@ -79,7 +130,7 @@ pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
         connected: true,
         show: Some(CloudShow {
             id: SHOW_ID.into(),
-            node_id: if kind == GalleryShowStage::Program {
+            node_id: if kind.is_program() {
                 MANAGED_NODE_ID.into()
             } else {
                 "node_gallery".into()
@@ -94,7 +145,12 @@ pub fn gallery_cloud_status(kind: GalleryShowStage) -> CloudStatus {
         GalleryShowStage::Open | GalleryShowStage::Portrait => room_open(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
-        GalleryShowStage::Program => room_program(),
+        GalleryShowStage::Program
+        | GalleryShowStage::ProgramConfirmed
+        | GalleryShowStage::ProgramUpdating
+        | GalleryShowStage::ProgramStale => {
+            room_program(kind.program_report().expect("a program seed"), now_ms)
+        }
     });
     status
 }
@@ -215,18 +271,46 @@ fn room_host_camera_off() -> Value {
 }
 
 /// The open room, live, with the program page reporting the side-by-side
-/// stage it draws.
-fn room_program() -> Value {
+/// stage it draws; dated and keyed unless the report is undated.
+fn room_program(report: ProgramReport, now_ms: i64) -> Value {
     let mut room = room_open();
+    let sent_key = room
+        .get("stage")
+        .cloned()
+        .and_then(|stage| serde_json::from_value::<Stage>(stage).ok())
+        .map(|stage| stage_key(&KeyedStage::from(&stage)))
+        .expect("the open room has a stage");
+    let mut shown = json!({
+        "onStage": [HOST, "g_ada"],
+        "layout": "side-by-side",
+    });
+    let dated = |age_ms: i64| {
+        chrono::DateTime::from_timestamp_millis(now_ms - age_ms)
+            .expect("a gallery time")
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let reported = match report {
+        ProgramReport::Undated => None,
+        ProgramReport::Confirmed => Some((sent_key, dated(0))),
+        // Any other stage's key: the page still draws an earlier one.
+        ProgramReport::Updating => Some((
+            if sent_key == "00000000" {
+                "00000001"
+            } else {
+                "00000000"
+            }
+            .into(),
+            dated(0),
+        )),
+        ProgramReport::Stale => Some((sent_key, dated(STALE_REPORT_AGE_MS))),
+    };
+    if let (Some((key, at)), Some(obj)) = (reported, shown.as_object_mut()) {
+        obj.insert("stageKey".into(), json!(key));
+        obj.insert("at".into(), json!(at));
+    }
     if let Some(obj) = room.as_object_mut() {
         obj.insert("live".into(), json!(true));
-        obj.insert(
-            "shown".into(),
-            json!({
-                "onStage": [HOST, "g_ada"],
-                "layout": "side-by-side",
-            }),
-        );
+        obj.insert("shown".into(), shown);
     }
     room
 }
@@ -309,8 +393,11 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             people: vec![person("g_ada", "Ada", true, true, false)],
             monitor: None,
         }),
-        GalleryShowStage::Program => gallery_room_media(GalleryShowStage::Open),
         GalleryShowStage::Portrait => gallery_room_media(GalleryShowStage::Open),
+        GalleryShowStage::Program
+        | GalleryShowStage::ProgramConfirmed
+        | GalleryShowStage::ProgramUpdating
+        | GalleryShowStage::ProgramStale => gallery_room_media(GalleryShowStage::Open),
         GalleryShowStage::HostCameraOff => Some(RoomMedia {
             camera: false,
             // The gallery profile has no microphone, so the room sends none
@@ -331,7 +418,7 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
 /// stream, and a scene drawn with its background still. The other seeds
 /// carry none.
 pub fn gallery_room_presentation(kind: GalleryShowStage) -> Option<RoomPresentation> {
-    if kind != GalleryShowStage::Program {
+    if !kind.is_program() {
         return None;
     }
     let payload = json!({
@@ -484,6 +571,57 @@ mod tests {
         );
         assert!(gallery_room_presentation(GalleryShowStage::Open).is_none());
         assert!(gallery_room_media(GalleryShowStage::Program).is_some());
+    }
+
+    /// P386: each `program*` seed is the same live managed show; its page's
+    /// report gives the Program state badge's every state.
+    #[test]
+    fn program_seeds_report_each_program_state() {
+        use crate::guests::presentation::managed_program_preview_of;
+        use crate::guests::program::ProgramPreviewState;
+
+        let now = 1_764_763_200_000; // 2025-12-03T12:00:00Z
+        for (kind, id, state) in [
+            (
+                GalleryShowStage::Program,
+                "program",
+                ProgramPreviewState::Unconfirmed,
+            ),
+            (
+                GalleryShowStage::ProgramConfirmed,
+                "program-confirmed",
+                ProgramPreviewState::Applied,
+            ),
+            (
+                GalleryShowStage::ProgramUpdating,
+                "program-updating",
+                ProgramPreviewState::Updating,
+            ),
+            (
+                GalleryShowStage::ProgramStale,
+                "program-stale",
+                ProgramPreviewState::Stale,
+            ),
+        ] {
+            assert_eq!(GalleryShowStage::parse(id), Some(kind));
+            assert_eq!(kind.as_str(), id);
+            assert!(kind.is_program());
+            let status = gallery_cloud_status_at(kind, now);
+            assert_eq!(
+                status.show.as_ref().map(|show| show.node_id.as_str()),
+                Some(MANAGED_NODE_ID)
+            );
+            let room = RoomStatus::from_value(status.room.as_ref().unwrap()).unwrap();
+            assert!(room.live);
+            assert_eq!(
+                managed_program_preview_of(Some(&room), true, now).state,
+                state,
+                "{id}"
+            );
+            assert!(gallery_room_media(kind).is_some());
+            assert!(gallery_room_presentation(kind).is_some());
+        }
+        assert!(!GalleryShowStage::Open.is_program());
     }
 
     #[test]

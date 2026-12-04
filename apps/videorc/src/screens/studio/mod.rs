@@ -269,6 +269,13 @@ impl StudioPage {
             .update(cx, |scenes, cx| scenes.open_add(window, cx));
     }
 
+    /// The Shell's page switch, as the other pages' `set_active`: the Show
+    /// stage's Program state clock runs only while the Studio is shown.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.show_stage
+            .update(cx, |stage, cx| stage.set_page_shown(active, cx));
+    }
+
     /// Sources' Open Scenes (P283): the Scenes section in view once the
     /// page shows (`scene-presets.tsx:98-105`).
     pub fn reveal_scenes(&mut self, cx: &mut Context<Self>) {

@@ -282,3 +282,82 @@ fn on_the_program_reads_the_rooms_report() {
     assert_eq!(view.avatar.tone, Some(Tone::Error));
     assert_eq!(view.avatar.description, "The avatar is too large.");
 }
+
+/// P386: the Program preview's state badge says what Electron's did: no badge
+/// before a report, "Confirmed" as the only success, every other report a
+/// warning, each with its sentence for the tooltip.
+#[test]
+fn the_program_state_badge_matches_electrons_words_and_tones() {
+    assert_eq!(program_state_badge(ProgramPreviewState::Empty), None);
+    assert_eq!(program_state_badge(ProgramPreviewState::Waiting), None);
+    let badge = |state| program_state_badge(state).expect("a report has a badge");
+    let confirmed = badge(ProgramPreviewState::Applied);
+    assert_eq!(confirmed.label, "Confirmed");
+    assert!(confirmed.confirmed);
+    assert_eq!(
+        confirmed.detail,
+        "The program page reports drawing this stage. This preview is redrawn here."
+    );
+    for (state, label, detail) in [
+        (
+            ProgramPreviewState::Updating,
+            "Updating",
+            "The program page still draws an earlier stage. Your change is on its way.",
+        ),
+        (
+            ProgramPreviewState::Unconfirmed,
+            "Unconfirmed",
+            "The program page didn't say which stage it drew. This preview may differ.",
+        ),
+        (
+            ProgramPreviewState::Stale,
+            "Out of date",
+            "The program page has not reported for a while. This preview may be old.",
+        ),
+    ] {
+        let warning = badge(state);
+        assert_eq!((warning.label, warning.detail), (label, detail));
+        assert!(!warning.confirmed, "{label} is a warning");
+    }
+}
+
+/// P386: the badge's clock ticks only while the Show stage is shown on a live
+/// managed show, and a tick that sees the same state never asks for a redraw.
+#[test]
+fn the_program_state_clock_runs_only_when_shown_and_redraws_only_on_change() {
+    assert!(ProgramStateClock::runs(true, true, true));
+    assert!(!ProgramStateClock::runs(false, true, true), "page hidden");
+    assert!(
+        !ProgramStateClock::runs(true, false, true),
+        "a node show's return"
+    );
+    assert!(
+        !ProgramStateClock::runs(true, true, false),
+        "nothing live or recording"
+    );
+    assert_eq!(
+        ProgramStateClock::INTERVAL,
+        std::time::Duration::from_secs(5)
+    );
+
+    let mut clock = ProgramStateClock::default();
+    assert!(!clock.tick(None), "no badge, nothing seen: no redraw");
+    assert!(clock.tick(Some(ProgramPreviewState::Applied)));
+    for _ in 0..10 {
+        assert!(
+            !clock.tick(Some(ProgramPreviewState::Applied)),
+            "an unchanged state never redraws"
+        );
+    }
+    assert!(
+        clock.tick(Some(ProgramPreviewState::Stale)),
+        "the report aged out"
+    );
+    assert!(!clock.tick(Some(ProgramPreviewState::Stale)));
+    assert!(clock.tick(None), "the badge goes away");
+
+    // A clock started over a drawn badge: its first tick redraws nothing.
+    let mut clock = ProgramStateClock::seeing(Some(ProgramPreviewState::Updating));
+    assert!(!clock.tick(Some(ProgramPreviewState::Updating)));
+    assert!(clock.tick(Some(ProgramPreviewState::Applied)));
+}
