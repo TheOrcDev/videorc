@@ -3,8 +3,10 @@
 //! the comment card, as the room sends them to its program pages. Read from
 //! `cloud.graphics.snapshot` every 500 ms while a managed room is open (the
 //! renderer's pace), narrowed by the room's Graphics switch, each PNG decoded
-//! once off the main thread and drawn at its fraction of the frame. A
-//! replaced picture's texture is handed back (`cx.drop_image`). A broken
+//! once off the main thread and drawn at its fraction of the frame. A poll
+//! whose answer and switch stand changes nothing and draws nothing; a layer's
+//! end is one redraw timed to its `expiresAt`. A replaced picture's texture
+//! is handed back (`cx.drop_image`). A broken
 //! answer or picture says "Graphics preview failed" under the frame, as
 //! Electron's does; nothing is ever drawn from a half-read answer.
 
@@ -12,11 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{AnyElement, Context, ObjectFit, RenderImage, Window, div, img, prelude::*, relative};
+use gpui::{
+    AnyElement, Context, ObjectFit, RenderImage, Task, Window, div, img, prelude::*, relative,
+};
 use videorc_app_core::studio::program_graphics::{
     GRAPHICS_POLL_MS, GRAPHICS_PREVIEW_FAILED, GRAPHICS_SNAPSHOT, GraphicsContent, PreviewLayer,
-    SnapshotAnswer, fading, graphics_opacity, layer_png, preview_layers, read_snapshot_answer,
-    room_graphics_content, snapshot_params,
+    SnapshotAnswer, expiry_wait, fading, graphics_opacity, layer_png, next_expiry, preview_layers,
+    read_snapshot_answer, room_graphics_content, snapshot_params,
 };
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
@@ -52,8 +56,13 @@ pub(super) struct ProgramGraphics {
     show: Option<String>,
     known: Option<String>,
     content: Option<GraphicsContent>,
+    /// The room's Graphics switch the layers were narrowed by.
+    enabled: bool,
     /// The layers drawn now (narrowed by the switch, in the native order).
     layers: Vec<PreviewLayer>,
+    /// The redraw at the next layer's `expiresAt`; replacing it cancels the
+    /// one before.
+    expiry: Option<Task<()>>,
     /// Each picture, by its hash, decoded once.
     images: HashMap<String, Arc<RenderImage>>,
     decoding: HashSet<String>,
@@ -123,8 +132,18 @@ impl ShowStage {
         let open = self
             .room()
             .is_some_and(|room| room.phase == videorc_app_core::guests::wire::RoomPhase::Open);
+        // Read in place: the whole cloud state isn't cloned every poll.
         (managed && open)
-            .then(|| self.studio.cloud_now().status?.show.map(|show| show.id))
+            .then(|| {
+                let cloud = self.studio.cloud();
+                let state = cloud.borrow();
+                state
+                    .status
+                    .as_ref()?
+                    .show
+                    .as_ref()
+                    .map(|show| show.id.clone())
+            })
             .flatten()
     }
 
@@ -147,20 +166,22 @@ impl ShowStage {
         let Some(show) = show else {
             return;
         };
-        // The switch can turn while the answer stands.
-        self.relayer_program_graphics(cx);
-        if self
-            .graphics
-            .layers
-            .iter()
-            .any(|layer| layer.expires_at.is_some())
-        {
-            cx.notify();
+        // The switch can turn while the answer stands; only then is there
+        // anything to lay out again.
+        if self.graphics_enabled(cx) != self.graphics.enabled {
+            self.relayer_program_graphics(cx);
         }
         // The gallery seed hands its content directly (the backend answers
-        // only while it holds a real room).
-        if let Some(content) = self.studio.cloud_now().gallery_room_graphics {
-            if self.graphics.content.as_ref() != Some(&content) {
+        // only while it holds a real room); copied only when it changed.
+        let gallery = {
+            let cloud = self.studio.cloud();
+            let state = cloud.borrow();
+            state.gallery_room_graphics.as_ref().map(|content| {
+                (self.graphics.content.as_ref() != Some(content)).then(|| content.clone())
+            })
+        };
+        if let Some(changed) = gallery {
+            if let Some(content) = changed {
                 self.graphics.content = Some(content);
                 self.graphics.failed = false;
                 self.relayer_program_graphics(cx);
@@ -218,8 +239,8 @@ impl ShowStage {
     /// The layers from the content and the room's switch; pictures no longer
     /// drawn go, new ones are decoded.
     fn relayer_program_graphics(&mut self, cx: &mut Context<Self>) {
-        let narrowed =
-            room_graphics_content(self.graphics.content.as_ref(), self.graphics_enabled(cx));
+        self.graphics.enabled = self.graphics_enabled(cx);
+        let narrowed = room_graphics_content(self.graphics.content.as_ref(), self.graphics.enabled);
         let layers = match preview_layers(narrowed.as_ref()) {
             Ok(layers) => layers,
             Err(why) => {
@@ -238,6 +259,7 @@ impl ShowStage {
             return;
         }
         self.graphics.layers = layers;
+        self.schedule_graphics_expiry(cx);
         let wanted = self.graphics.wanted_hashes();
         let gone: Vec<String> = self
             .graphics
@@ -251,10 +273,19 @@ impl ShowStage {
                 cx.drop_image(image, None);
             }
         }
-        for layer in self.graphics.layers.clone() {
-            if self.graphics.images.contains_key(&layer.hash)
-                || !self.graphics.decoding.insert(layer.hash.clone())
-            {
+        // Only the pictures not yet decoded are copied out for decoding.
+        let new: Vec<PreviewLayer> = self
+            .graphics
+            .layers
+            .iter()
+            .filter(|layer| {
+                !self.graphics.images.contains_key(&layer.hash)
+                    && !self.graphics.decoding.contains(&layer.hash)
+            })
+            .cloned()
+            .collect();
+        for layer in new {
+            if !self.graphics.decoding.insert(layer.hash.clone()) {
                 continue;
             }
             let decode = cx.background_executor().spawn(async move {
@@ -286,6 +317,25 @@ impl ShowStage {
         cx.notify();
     }
 
+    /// One redraw when the next layer expires (a caption's or the card's
+    /// `expiresAt`), instead of a redraw on every poll while any layer can
+    /// expire. Each firing schedules the one after.
+    fn schedule_graphics_expiry(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        self.graphics.expiry = next_expiry(&self.graphics.layers, now).map(|at| {
+            // Clamped: a far-off expiry fires at the bound and waits again.
+            let wait = expiry_wait(at, now);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |stage, cx| {
+                    stage.schedule_graphics_expiry(cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+    }
+
     fn clear_program_graphics(&mut self, cx: &mut Context<Self>) {
         for (_, image) in self.graphics.images.drain() {
             cx.drop_image(image, None);
@@ -293,6 +343,7 @@ impl ShowStage {
         self.graphics.known = None;
         self.graphics.content = None;
         self.graphics.layers.clear();
+        self.graphics.expiry = None;
         self.graphics.failed = false;
         cx.notify();
     }

@@ -12,6 +12,8 @@
 //! an opacity and, for banners, a 200 ms ease-out fade
 //! (`shared/cloud-graphics.ts`).
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,13 +21,6 @@ use crate::captions::decode_base64;
 
 /// `cloud.graphics.snapshot`.
 pub const GRAPHICS_SNAPSHOT: &str = "cloud.graphics.snapshot";
-/// The events after which the renderer asked again at once.
-pub const GRAPHICS_EVENTS: [&str; 4] = [
-    "banners.changed",
-    "comments.highlight.status",
-    "cloud.graphics.changed",
-    "overlays.layout.changed",
-];
 /// The renderer's poll: every 500 ms while the room is open.
 pub const GRAPHICS_POLL_MS: u64 = 500;
 /// `GRAPHICS_MAX_LAYERS`: four banners, caption, curated chat, highlight.
@@ -314,6 +309,32 @@ pub fn fading(layers: &[PreviewLayer], now_ms: f64) -> bool {
         .any(|layer| layer.fade.is_some_and(|fade| now_ms < fade.at + 200.))
 }
 
+/// When the next drawn layer expires: the one redraw a layer's end needs.
+/// `None` when no layer expires after `now_ms`.
+pub fn next_expiry(layers: &[PreviewLayer], now_ms: f64) -> Option<f64> {
+    layers
+        .iter()
+        .filter_map(|layer| layer.expires_at)
+        .filter(|at| *at > now_ms)
+        .min_by(f64::total_cmp)
+}
+
+/// The longest the expiry timer waits: a far-off `expiresAt` (a fixture's
+/// 9e12, a gallery seed's 9e15) would overflow the platform timer's
+/// nanoseconds; the timer fires at this bound and waits again for the same
+/// expiry, once an hour.
+pub const EXPIRY_WAIT_MAX: Duration = Duration::from_secs(3600);
+
+/// How long to wait from `now_ms` for an expiry at `at_ms`: never less
+/// than nothing, never more than [`EXPIRY_WAIT_MAX`].
+pub fn expiry_wait(at_ms: f64, now_ms: f64) -> Duration {
+    let ms = (at_ms - now_ms).ceil();
+    if ms.is_nan() || ms <= 0. {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(ms.min(EXPIRY_WAIT_MAX.as_millis() as f64) as u64)
+}
+
 /// A layer's PNG bytes, checked against its stated size's limit. The caller
 /// decodes and compares the decoded size to `width`×`height`.
 pub fn layer_png(layer: &PreviewLayer) -> Option<Vec<u8>> {
@@ -451,6 +472,38 @@ mod tests {
         assert!(!fading(std::slice::from_ref(&banner), 1300.));
         banner.expires_at = Some(2000.);
         assert_eq!(graphics_opacity(&banner, 2000.), 0.);
+    }
+
+    #[test]
+    fn the_next_redraw_is_at_the_first_expiry_still_ahead() {
+        let mut layers = preview_layers(Some(&content(vec![
+            layer("banner:1", "banner", true),
+            layer("caption", "caption", true),
+            layer("highlight", "highlight", true),
+        ])))
+        .unwrap();
+        // The banner never expires; the caption and the card at 9e12.
+        assert_eq!(next_expiry(&layers, 0.), Some(9e12));
+        layers[1].expires_at = Some(5000.);
+        layers[2].expires_at = Some(3000.);
+        assert_eq!(next_expiry(&layers, 1000.), Some(3000.));
+        // An expiry already past needs no redraw.
+        assert_eq!(next_expiry(&layers, 3000.), Some(5000.));
+        assert_eq!(next_expiry(&layers, 5000.), None);
+        assert_eq!(next_expiry(&[], 0.), None);
+    }
+
+    #[test]
+    fn the_expiry_wait_is_clamped_to_an_hour() {
+        assert_eq!(expiry_wait(1500., 1000.), Duration::from_millis(500));
+        assert_eq!(expiry_wait(1000.4, 1000.), Duration::from_millis(1));
+        // Far-off expiries the fixtures and the gallery seed use.
+        assert_eq!(expiry_wait(9e12, 0.), EXPIRY_WAIT_MAX);
+        assert_eq!(expiry_wait(9e15, 1.7e12), EXPIRY_WAIT_MAX);
+        assert_eq!(expiry_wait(f64::INFINITY, 0.), EXPIRY_WAIT_MAX);
+        // Already past, or not a number: at once.
+        assert_eq!(expiry_wait(1000., 2000.), Duration::ZERO);
+        assert_eq!(expiry_wait(f64::NAN, 0.), Duration::ZERO);
     }
 
     #[test]
