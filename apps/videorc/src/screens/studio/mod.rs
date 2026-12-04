@@ -149,13 +149,6 @@ impl Focusable for StudioPage {
 }
 
 impl StudioPage {
-    /// The Studio is (or isn't) the page on screen: what only runs for the
-    /// eye stops off it (the Session's Sidekick clock).
-    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.session
-            .update(cx, |session, cx| session.set_shown(active, cx));
-    }
-
     /// The page holds the focus from the start, so Space reaches it before
     /// anything else is clicked.
     #[allow(clippy::too_many_arguments)]
@@ -277,10 +270,13 @@ impl StudioPage {
     }
 
     /// The Shell's page switch, as the other pages' `set_active`: the Show
-    /// stage's Program state clock runs only while the Studio is shown.
+    /// stage's Program state clock and the Session's Sidekick clock run only
+    /// while the Studio is shown.
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.show_stage
             .update(cx, |stage, cx| stage.set_page_shown(active, cx));
+        self.session
+            .update(cx, |session, cx| session.set_shown(active, cx));
     }
 
     /// Sources' Open Scenes (P283): the Scenes section in view once the
