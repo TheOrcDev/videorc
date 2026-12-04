@@ -189,9 +189,16 @@ mod tests {
         );
         // No camera frame (camera off or starting): back to the picture.
         assert_eq!(read_camera_poll(404, &[], Vec::new()), FramePoll::Empty);
-        // A refused or failed poll keeps the last frame and is asked again.
-        assert_eq!(read_camera_poll(401, &[], Vec::new()), FramePoll::Unchanged);
-        assert_eq!(read_camera_poll(500, &[], Vec::new()), FramePoll::Unchanged);
+        // A refused or failed poll says so (the viewer keeps its last frame
+        // and asks again; the host's tile slows down).
+        assert_eq!(
+            read_camera_poll(401, &[], Vec::new()),
+            FramePoll::Refused { status: 401 }
+        );
+        assert_eq!(
+            read_camera_poll(500, &[], Vec::new()),
+            FramePoll::Refused { status: 500 }
+        );
         assert_eq!(read_camera_poll(200, &[], vec![1]), FramePoll::Unchanged);
     }
 

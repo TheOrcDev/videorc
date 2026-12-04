@@ -46,6 +46,10 @@ pub enum FramePoll {
     Unchanged,
     /// No picture (not published, or gone): the tile shows none.
     Empty,
+    /// The route said no (`status`: a 401 for a stale token, a 5xx): nothing
+    /// new to draw, and not a picture, so a tile poller slows down
+    /// ([`poll_is_live`]) instead of asking again every 66 ms.
+    Refused { status: u16 },
 }
 
 /// The polling pace: the renderer's 30 fps.
@@ -154,7 +158,8 @@ pub fn read_poll(status: u16, headers: &[(String, String)], body: Vec<u8>) -> Fr
             }
         }
         204 if header("x-videorc-layer-empty").is_some() => FramePoll::Empty,
-        _ => FramePoll::Unchanged,
+        204 | 304 => FramePoll::Unchanged,
+        status => FramePoll::Refused { status },
     }
 }
 
@@ -324,7 +329,27 @@ mod tests {
             read_poll(204, &headers(&[("x-videorc-layer-empty", "1")]), Vec::new()),
             FramePoll::Empty
         );
-        assert_eq!(read_poll(401, &[], Vec::new()), FramePoll::Unchanged);
+        assert_eq!(
+            read_poll(401, &[], Vec::new()),
+            FramePoll::Refused { status: 401 }
+        );
+        assert_eq!(
+            read_poll(500, &[], Vec::new()),
+            FramePoll::Refused { status: 500 }
+        );
+    }
+
+    /// A stale token (401) or a failing route is not a picture: the pace
+    /// steps out instead of asking again every 66 ms.
+    #[test]
+    fn a_refused_poll_slows_the_pace() {
+        let mut pace = TilePace::default();
+        let refused = read_poll(401, &[], Vec::new());
+        assert!(!poll_is_live(&refused));
+        pace.after_round(poll_is_live(&refused));
+        assert_eq!(pace.interval(), Duration::from_millis(250));
+        pace.after_round(poll_is_live(&refused));
+        assert_eq!(pace.interval(), Duration::from_millis(500));
     }
 
     #[test]
