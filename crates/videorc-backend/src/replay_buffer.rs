@@ -564,6 +564,9 @@ pub struct ReplayRegistry {
     /// The last published event, so `replay.status` and a fresh socket get
     /// the same answer the renderer last saw.
     last_event: Option<ReplayStateEvent>,
+    /// The last `replay.state` any path sent: the prune task's once-a-second
+    /// report goes out only when it differs (see `emit_state_if_changed`).
+    last_sent: Option<ReplayStateEvent>,
     /// A buffer-only `session.start` is between admission and its running
     /// session (see `begin_start_in_flight`).
     start_in_flight: bool,
@@ -715,6 +718,7 @@ impl Drop for RingGuard {
                 segment_files: None,
             };
             registry.last_event = Some(event.clone());
+            registry.last_sent = Some(event.clone());
             drop(registry);
             self.state.emit_event("replay.state", event);
         }
@@ -830,7 +834,12 @@ pub fn attach(state: &AppState, mut guard: RingGuard) {
                 };
                 (runtime.dir.clone(), runtime.seconds)
             };
-            let report = prune_tick(&dir, seconds);
+            // Reading the list and unlinking a segment block on the disk
+            // (tens of ms on a busy APFS volume): off the async workers.
+            let Ok(report) = tokio::task::spawn_blocking(move || prune_tick(&dir, seconds)).await
+            else {
+                continue;
+            };
             {
                 let mut registry = lock(&task_state);
                 let Some(runtime) = registry
@@ -844,7 +853,9 @@ pub fn attach(state: &AppState, mut guard: RingGuard) {
                 runtime.segment_files =
                     Some(u32::try_from(report.segment_files).unwrap_or(u32::MAX));
             }
-            emit_state(&task_state);
+            // A full ring reads the same every second: send only a change,
+            // so every client stops re-applying an identical state.
+            emit_state_if_changed(&task_state);
         }
     });
     {
@@ -1062,6 +1073,7 @@ pub fn note_auto_start_refused(state: &AppState, reason: &str) {
             segment_files: None,
         };
         registry.last_event = Some(event.clone());
+        registry.last_sent = Some(event.clone());
         event
     };
     state.emit_event("replay.state", event);
@@ -1074,6 +1086,27 @@ fn emit_state(state: &AppState) {
         if registry.active.is_none() {
             registry.last_event = Some(event.clone());
         }
+        registry.last_sent = Some(event.clone());
+    }
+    state.emit_event("replay.state", event);
+}
+
+/// The prune task's once-a-second report: [`emit_state`], but only when the
+/// state differs from the last `replay.state` any path sent. A full ring
+/// reads the same every second (its fill is capped at the ring's length), so
+/// clients stop re-applying an identical state; a filling ring, a new segment
+/// count or any other change still goes out at once.
+fn emit_state_if_changed(state: &AppState) {
+    let event = snapshot(state);
+    {
+        let mut registry = lock(state);
+        if registry.last_sent.as_ref() == Some(&event) {
+            return;
+        }
+        if registry.active.is_none() {
+            registry.last_event = Some(event.clone());
+        }
+        registry.last_sent = Some(event.clone());
     }
     state.emit_event("replay.state", event);
 }
@@ -1860,6 +1893,30 @@ mod runtime_tests {
         assert_eq!(report.buffered_seconds, 0.0);
         assert_eq!(report.listed, 0);
         assert_eq!(report.segment_files, 0);
+    }
+
+    #[tokio::test]
+    async fn the_prune_report_sends_only_a_change_against_any_sender() {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        emit_state(&state);
+        assert_eq!(events.recv().await.unwrap().event, "replay.state");
+        // The same state a second later: nothing goes out.
+        emit_state_if_changed(&state);
+        assert!(events.try_recv().is_err());
+        // Another path sends a different state; the next report matches it.
+        note_auto_start_refused(&state, "No hardware encoder.");
+        let refused = events.recv().await.unwrap();
+        assert_eq!(refused.payload["reason"], "No hardware encoder.");
+        emit_state_if_changed(&state);
+        assert!(events.try_recv().is_err());
+        // Clients last saw something else: the report goes out again.
+        lock(&state).last_sent = None;
+        emit_state_if_changed(&state);
+        assert_eq!(
+            events.recv().await.unwrap().payload["reason"],
+            "No hardware encoder."
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
