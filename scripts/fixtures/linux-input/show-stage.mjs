@@ -181,8 +181,17 @@ export const scenarios = [
     cleanup: unseed
   },
   {
-    id: 'p376-nothing-to-share',
-    rows: [{ row: 'P376', title: 'Empty "Nothing to share…"', verb: 'click' }],
+    // P376 is n/a on Linux: the backend always lists the two portal entries
+    // (unavailable when no portal answers, as in the lab), so the list is
+    // never empty. This state proves that reason.
+    id: 'p376-linux-never-empty',
+    rows: [
+      {
+        row: 'P376',
+        title: 'n/a on Linux: the share list always holds the portal entries',
+        verb: 'click'
+      }
+    ],
     setup: [seed('open')],
     act: async (_h, { ui, sleep }) => {
       await onStudio(ui, sleep)
@@ -191,12 +200,15 @@ export const scenarios = [
       const tree = await ui.tree()
       const empty = find(tree, idIs('no-screens-to-share'))
       const dialog = find(tree, (n) => n.role === 'dialog' && /Share a screen/.test(n.label ?? ''))
+      const portal = nodes(tree)
+        .filter((n) => n.role === 'button' && /^(Screen|Window) \(portal\)$/.test(n.label ?? ''))
+        .map((n) => n.label)
       return {
         checks: [
           check(
             'P376',
-            empty?.label === 'Nothing to share. Check Screen Recording in System Settings.',
-            `Share screen… in the lab (no screen source): dialog ${said(dialog)}; ${said(empty)}`
+            dialog && portal.length === 2 && !empty,
+            `Share screen… with no portal in the lab: ${said(dialog)} lists [${portal.join(', ')}]; empty line ${said(empty)}`
           )
         ]
       }
