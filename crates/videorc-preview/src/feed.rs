@@ -1260,19 +1260,102 @@ struct FrameReady {
     received_at: Instant,
 }
 
+/// What a [`Lease`] asks of its socket (the backend's lease socket; a
+/// scripted one in the tests).
+trait LeaseSocket {
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl std::future::Future<Output = std::result::Result<Value, RpcError>> + Send;
+    fn close(&self) -> impl std::future::Future<Output = ()> + Send;
+    fn is_open(&self) -> bool;
+}
+
+impl LeaseSocket for BackendSocket {
+    async fn request(&self, method: &str, params: Value) -> std::result::Result<Value, RpcError> {
+        BackendSocket::request(self, method, params).await
+    }
+    async fn close(&self) {
+        BackendSocket::close(self).await;
+    }
+    fn is_open(&self) -> bool {
+        BackendSocket::is_open(self)
+    }
+}
+
 /// The lease socket and its one outstanding lease.
-struct Lease {
-    socket: BackendSocket,
+struct Lease<S: LeaseSocket = BackendSocket> {
+    socket: S,
     outstanding: Option<String>,
     /// This side closed the socket to free a lease whose outcome was lost
     /// (the socket's own state may not say so until its reader ends).
     abandoned: bool,
+    /// The backend takes the presented frame's lease back inside the next
+    /// acquire (`release`), so a frame costs one message pair, not two.
+    /// Cleared at the first acquire that refuses it: an older backend reads
+    /// `release` as an unknown field (`invalid-params`), and one out of step
+    /// answers `preview-frame-busy`. From then on, this socket releases each
+    /// lease separately, as before. A new socket (a new engine, an adopted
+    /// one) tries again.
+    fold_release: bool,
 }
 
-impl Lease {
+/// The backend refused an acquire that carried a `release`, and so did
+/// nothing with it: the carried lease is still held.
+fn refuses_carried_release(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| error.code == "invalid-params" || error.code == "preview-frame-busy")
+}
+
+impl<S: LeaseSocket> Lease<S> {
+    fn new(socket: S) -> Self {
+        Self {
+            socket,
+            outstanding: None,
+            abandoned: false,
+            fold_release: true,
+        }
+    }
+
     /// Retains `ready`'s frame. `Ok(None)`: the backend had no frame for that
-    /// run and scene revision (it moved on).
+    /// run and scene revision (it moved on). A lease the last present kept
+    /// ([`Self::done_presenting`]) goes back with this acquire, or, on a
+    /// backend that cannot take it there, is released first.
     async fn acquire(&mut self, ready: &CompositorFrameReady) -> Result<Option<Leased>> {
+        if let Some(carried) = self.outstanding.take() {
+            if self.fold_release {
+                match self.acquire_once(ready, Some(carried.clone())).await {
+                    Err(error) if refuses_carried_release(&error) => {
+                        self.fold_release = false;
+                        self.outstanding = Some(carried);
+                        self.release().await?;
+                    }
+                    answer => return answer,
+                }
+            } else {
+                self.outstanding = Some(carried);
+                self.release().await?;
+            }
+        }
+        self.acquire_once(ready, None).await
+    }
+
+    /// The end of a present: the frame's lease is kept for the next acquire
+    /// to give back, or released now on a backend that cannot take it there.
+    async fn done_presenting(&mut self) -> Result<()> {
+        if self.fold_release {
+            return Ok(());
+        }
+        self.release().await
+    }
+
+    async fn acquire_once(
+        &mut self,
+        ready: &CompositorFrameReady,
+        release: Option<String>,
+    ) -> Result<Option<Leased>> {
         if let Some(id) = &self.outstanding {
             bail!("lease {id} is still outstanding");
         }
@@ -1281,6 +1364,9 @@ impl Lease {
         params["runId"] = json!(ready.run_id.clone().unwrap_or_default());
         if let Some(revision) = ready.scene_revision {
             params["sceneRevision"] = json!(revision);
+        }
+        if let Some(release) = &release {
+            params["release"] = json!(release);
         }
         // The id is outstanding from the moment the request goes out: when
         // its answer is lost (the reply missed its deadline), the backend may
@@ -1297,9 +1383,17 @@ impl Lease {
             Err(error) => {
                 if error.is_outcome_unknown() {
                     self.give_back_unknown().await;
+                    // It may have given the carried lease back, or not:
+                    // release it by id too (a backend that no longer holds it
+                    // answers so).
+                    if let Some(release) = release {
+                        self.give_back(release).await;
+                    }
                 } else {
-                    // The backend answered: it holds nothing.
-                    self.outstanding = None;
+                    // The backend answered: it did nothing with this acquire,
+                    // so it holds nothing new, and a carried lease is still
+                    // held.
+                    self.outstanding = release;
                 }
                 return Err(error.into());
             }
@@ -1343,6 +1437,12 @@ impl Lease {
         let Some(lease_id) = self.outstanding.take() else {
             return;
         };
+        self.give_back(lease_id).await;
+    }
+
+    /// Releases `lease_id` whatever the backend holds; when that answer is
+    /// lost too, closes the socket (see [`Self::give_back_unknown`]).
+    async fn give_back(&mut self, lease_id: String) {
         let released = self
             .socket
             .request(
@@ -1707,11 +1807,7 @@ async fn session(
         t.parked = carried.parked;
         t.resting = carried.resting;
     }
-    let mut lease = Lease {
-        socket: lease_socket,
-        outstanding: None,
-        abandoned: false,
-    };
+    let mut lease = Lease::new(lease_socket);
 
     // Subscribe before the surface exists so the first frame is not lost.
     let mut events = control.subscribe();
@@ -2607,7 +2703,9 @@ async fn present_one(
         }
     }
     let release_started = Instant::now();
-    lease.release().await?;
+    // The lease goes back with the next acquire (or now, on a backend that
+    // cannot take it there).
+    lease.done_presenting().await?;
     let held_ms = release_started
         .saturating_duration_since(leased.acquired_at)
         .as_secs_f64()
@@ -2836,6 +2934,167 @@ fn finish_present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lease socket that answers like the backend's lease control
+    /// (`handle_preview_frame_lease_control`): one lease per socket, busy
+    /// while it is held. A `new_backend` takes a held lease back inside an
+    /// acquire (`release`); an older one refuses that field as unknown
+    /// (`deny_unknown_fields`: `invalid-params`).
+    struct ScriptedLeaseSocket {
+        new_backend: bool,
+        held: std::sync::Mutex<Option<String>>,
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ScriptedLeaseSocket {
+        fn new(new_backend: bool) -> Self {
+            Self {
+                new_backend,
+                held: std::sync::Mutex::new(None),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    fn leasable_frame() -> CompositorFrameReady {
+        CompositorFrameReady {
+            target_fps: 30,
+            width: 64,
+            height: 36,
+            run_id: Some("run".to_string()),
+            scene_revision: Some(1),
+            frame_scene_revision: None,
+            frames_rendered: 1,
+            frame_age_ms: None,
+            metal_target_iosurface_id: Some(7),
+            metal_target_width: Some(64),
+            metal_target_height: Some(36),
+            updated_at: "now".to_string(),
+        }
+    }
+
+    impl LeaseSocket for ScriptedLeaseSocket {
+        async fn request(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> std::result::Result<Value, RpcError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params.clone()));
+            let mut held = self.held.lock().unwrap();
+            match method {
+                "preview.surface.frame.acquire" => {
+                    if let Some(release) = params.get("release") {
+                        if !self.new_backend {
+                            return Err(RpcError::new(
+                                method,
+                                "invalid-params",
+                                "Invalid preview frame acquire parameters.",
+                            ));
+                        }
+                        if held.as_deref() == release.as_str() {
+                            *held = None;
+                        }
+                    }
+                    if held.is_some() {
+                        return Err(RpcError::new(
+                            method,
+                            "preview-frame-busy",
+                            "Release the outstanding preview frame first.",
+                        ));
+                    }
+                    *held = params["leaseId"].as_str().map(str::to_string);
+                    Ok(serde_json::to_value(leasable_frame()).unwrap())
+                }
+                "preview.surface.frame.release" => {
+                    let matches = held.as_deref() == params["leaseId"].as_str();
+                    if matches {
+                        *held = None;
+                    }
+                    Ok(json!(matches))
+                }
+                _ => Err(RpcError::new(method, "unknown-method", "")),
+            }
+        }
+
+        async fn close(&self) {}
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn methods(calls: &[(String, Value)]) -> Vec<&str> {
+        calls
+            .iter()
+            .map(|(method, params)| match method.as_str() {
+                "preview.surface.frame.acquire" if params.get("release").is_some() => {
+                    "acquire+release"
+                }
+                "preview.surface.frame.acquire" => "acquire",
+                "preview.surface.frame.release" => "release",
+                other => other,
+            })
+            .collect()
+    }
+
+    /// On a backend that takes it, each presented frame's lease goes back
+    /// inside the next acquire: one message per frame, never busy.
+    #[tokio::test]
+    async fn a_new_backend_takes_each_lease_back_inside_the_next_acquire() {
+        let mut lease = Lease::new(ScriptedLeaseSocket::new(true));
+        let ready = leasable_frame();
+        for _ in 0..10 {
+            assert!(lease.acquire(&ready).await.unwrap().is_some());
+            lease.done_presenting().await.unwrap();
+        }
+        let calls = lease.socket.calls();
+        let mut expected = vec!["acquire"];
+        expected.extend(std::iter::repeat_n("acquire+release", 9));
+        assert_eq!(methods(&calls), expected);
+        // Each carried release names the lease the acquire before took.
+        for pair in calls.windows(2) {
+            assert_eq!(pair[1].1["release"], pair[0].1["leaseId"]);
+        }
+        // Stopping gives the last one back the plain way.
+        lease.release().await.unwrap();
+        assert_eq!(lease.socket.held.lock().unwrap().clone(), None);
+        assert!(lease.fold_release);
+    }
+
+    /// An older backend refuses `release` inside an acquire: the lease it
+    /// still holds is released the old way, the acquire goes again, and the
+    /// socket releases each lease separately from then on.
+    #[tokio::test]
+    async fn an_older_backend_gets_a_separate_release_after_the_first_refusal() {
+        let mut lease = Lease::new(ScriptedLeaseSocket::new(false));
+        let ready = leasable_frame();
+        for _ in 0..3 {
+            assert!(lease.acquire(&ready).await.unwrap().is_some());
+            lease.done_presenting().await.unwrap();
+        }
+        assert!(!lease.fold_release);
+        assert_eq!(
+            methods(&lease.socket.calls()),
+            [
+                "acquire",
+                // Refused (`invalid-params`), then the old way.
+                "acquire+release",
+                "release",
+                "acquire",
+                "release",
+                "acquire",
+                "release",
+            ]
+        );
+        assert_eq!(lease.socket.held.lock().unwrap().clone(), None);
+    }
 
     #[test]
     fn telemetry_reports_the_native_route_and_its_cadence() {

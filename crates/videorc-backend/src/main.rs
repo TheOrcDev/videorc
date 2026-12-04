@@ -9469,6 +9469,12 @@ struct PreviewFrameAcquireParams {
     lease_id: String,
     run_id: String,
     scene_revision: Option<u64>,
+    /// The lease this socket holds and gives back with this acquire, so a
+    /// presenter needs one message per frame instead of an acquire and a
+    /// release. Cleared before the busy check, on this socket's own read
+    /// loop, so it is never "busy" with itself; any other id is ignored.
+    #[serde(default)]
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -9984,6 +9990,11 @@ async fn handle_preview_frame_lease_control(
     Some(if command.method == "preview.surface.frame.acquire" {
         match serde_json::from_value::<PreviewFrameAcquireParams>(command.params) {
             Ok(params) if Uuid::parse_str(&params.lease_id).is_ok() => {
+                if let Some(release) = params.release.as_deref()
+                    && lease.as_ref().is_some_and(|(id, _)| id == release)
+                {
+                    *lease = None;
+                }
                 if lease.is_some() {
                     ServerResponse::error(
                         command.id,
@@ -30219,6 +30230,146 @@ mod tests {
         compositor::stop_compositor(&state).await;
         server.abort();
         let _ = server.await;
+    }
+
+    /// An acquire that carries the held lease's id (`release`) gives it back
+    /// first, on the same read loop, so it is never "busy" with itself; a
+    /// `release` naming any other lease is ignored and the acquire is still
+    /// refused as busy; and the separate release still works.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_acquire_that_carries_its_release_is_never_busy() {
+        if metal_compositor::MetalSceneCompositor::new().is_none() {
+            return;
+        }
+        let state = test_state();
+        let status = compositor::start_synthetic_compositor(
+            state.clone(),
+            compositor::CompositorStartParams {
+                benchmark: false,
+                target_fps: 60,
+                width: 64,
+                height: 36,
+                frame_consumer: compositor::CompositorFrameConsumer::NativePreview,
+                stream_output: None,
+                source_iso_output: None,
+                caption_overlay_on_primary: false,
+                caption_overlay_on_aux: false,
+                highlight_overlay_on_primary: false,
+                highlight_overlay_on_aux: false,
+                buddy_overlay_on_primary: false,
+                buddy_overlay_on_aux: false,
+                chat_overlay_on_primary: false,
+                chat_overlay_on_aux: false,
+                replay_only: false,
+                highlight_overlay_on_program: false,
+                buddy_overlay_on_program: false,
+                chat_overlay_on_program: false,
+            },
+        )
+        .await;
+        let run_id = status.run_id.unwrap();
+        let acquire = |lease_id: &str, release: Option<&str>| {
+            let mut params = json!({"leaseId": lease_id, "runId": run_id});
+            if let Some(release) = release {
+                params["release"] = json!(release);
+            }
+            json!({"id": "acquire", "method": "preview.surface.frame.acquire", "params": params})
+                .to_string()
+        };
+        // A frame is leasable only while its evidence is the latest (see the
+        // test above), so an acquire may answer `null`: hold one by polling.
+        async fn hold(
+            state: &AppState,
+            held: &mut Option<(String, compositor::CompositorPreviewFrameLease)>,
+            request: &str,
+        ) {
+            timeout(Duration::from_secs(5), async {
+                while held.is_none() {
+                    let response = handle_preview_frame_lease_control(
+                        state,
+                        BackendRole::Admin,
+                        held,
+                        request,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(response.ok, "{:?}", response.error.map(|e| e.code));
+                    if held.is_none() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            })
+            .await
+            .expect("a leased frame within 5 s");
+        }
+        let first = Uuid::new_v4().to_string();
+        let mut held = None;
+        hold(&state, &mut held, &acquire(&first, None)).await;
+
+        // A release naming another lease is ignored: still busy.
+        let response = handle_preview_frame_lease_control(
+            &state,
+            BackendRole::Admin,
+            &mut held,
+            &acquire(
+                &Uuid::new_v4().to_string(),
+                Some(&Uuid::new_v4().to_string()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.error.unwrap().code, "preview-frame-busy");
+        assert_eq!(
+            held.as_ref().map(|(id, _)| id.as_str()),
+            Some(first.as_str())
+        );
+
+        // The held lease given back inside the next acquire: never busy, many
+        // times over.
+        let mut current = first;
+        for _ in 0..20 {
+            let next = Uuid::new_v4().to_string();
+            let response = handle_preview_frame_lease_control(
+                &state,
+                BackendRole::Admin,
+                &mut held,
+                &acquire(&next, Some(&current)),
+            )
+            .await
+            .unwrap();
+            assert!(response.ok, "{:?}", response.error.map(|e| e.code));
+            assert_ne!(
+                held.as_ref().map(|(id, _)| id.as_str()),
+                Some(current.as_str()),
+                "the carried release gave the old lease back"
+            );
+            if held.is_none() {
+                hold(&state, &mut held, &acquire(&next, None)).await;
+            }
+            current = next;
+        }
+
+        // The separate release still works, and a plain acquire after it.
+        let release = json!({"id": "release", "method": "preview.surface.frame.release",
+            "params": {"leaseId": current}});
+        let response = handle_preview_frame_lease_control(
+            &state,
+            BackendRole::Admin,
+            &mut held,
+            &release.to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.payload, Some(json!(true)));
+        assert!(held.is_none());
+        hold(
+            &state,
+            &mut held,
+            &acquire(&Uuid::new_v4().to_string(), None),
+        )
+        .await;
+        compositor::stop_compositor(&state).await;
     }
 
     #[tokio::test]
