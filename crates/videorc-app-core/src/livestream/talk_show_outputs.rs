@@ -212,6 +212,44 @@ fn orientation_word(orientation: &str) -> &'static str {
     }
 }
 
+/// "a", "a and b", "a, b and c".
+fn list_words(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// `askedNote`: what the settings asked for where the room sends something
+/// else, from the request of the same orientation ("you asked for 60 fps and
+/// 8 Mbps"), with the size it was scaled to when the resolution differs. None
+/// when nothing differs or no request matches: the caller keeps the plain
+/// wording.
+fn asked_note(output: &ManagedEffectiveOutput, asked: Option<&ManagedOutput>) -> Option<String> {
+    let asked = asked?;
+    let has = |difference: &str| output.differences.iter().any(|d| d == difference);
+    let mut parts = Vec::new();
+    if has("resolution") {
+        parts.push(format!("{}×{}", asked.width, asked.height));
+    }
+    if has("fps") {
+        parts.push(format!("{} fps", asked.fps));
+    }
+    if has("bitrate") {
+        parts.push(format!("{} Mbps", f64::from(asked.video_kbps) / 1000.0));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let scaled = if has("resolution") {
+        format!("; scaled to {}×{}", output.width, output.height)
+    } else {
+        String::new()
+    };
+    Some(format!(" (you asked for {}{scaled})", list_words(&parts)))
+}
+
 /// `managedProfileDescription`: one sentence per output, what viewers get and
 /// what differs from the request.
 pub fn managed_profile_description(profile: Option<&ManagedOutputProfile>) -> String {
@@ -234,11 +272,17 @@ pub fn managed_profile_description(profile: Option<&ManagedOutputProfile>) -> St
             if has("bitrate") {
                 notes.push(format!("{} Mbps", mbps(output.video_kbps)));
             }
-            let differs = if notes.is_empty() {
-                String::new()
-            } else {
-                format!(" (differs from your settings: {})", notes.join(", "))
-            };
+            let asked = profile
+                .requested
+                .iter()
+                .find(|requested| requested.orientation == output.orientation);
+            let differs = asked_note(output, asked).unwrap_or_else(|| {
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (differs from your settings: {})", notes.join(", "))
+                }
+            });
             format!(
                 "{} {}×{}, {} fps picture in a {} fps stream, {} Mbps H.264, AAC {} kbps{}",
                 orientation_word(&output.orientation),
