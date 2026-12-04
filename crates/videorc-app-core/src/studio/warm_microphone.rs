@@ -113,7 +113,8 @@ pub struct WarmMicCore {
     /// The main window is not on screen (minimized, hidden or fully covered):
     /// `documentVisible` false. Starts on screen.
     window_hidden: bool,
-    followed: Option<(bool, Option<WarmAction>)>,
+    /// The inputs last followed: connected, a bus owns it, and the request.
+    followed: Option<(bool, bool, Option<WarmAction>)>,
     revision: u64,
     pub status: Option<WarmMicrophoneStatus>,
     pub due: Option<WarmDue>,
@@ -164,7 +165,10 @@ impl WarmMicCore {
     /// the microphone) or disarms now. The first look disarms too when the
     /// microphone isn't wanted, as Electron's effect does on mount: a backend
     /// that outlived a crash (S4.M1) may still hold it, and a disarm with
-    /// nothing armed is harmless. True when a request fell due.
+    /// nothing armed is harmless. The connection is part of what is followed:
+    /// while disconnected nothing is due (there is nobody to ask), and the
+    /// first connected look, or a reconnect, sends what is wanted then.
+    /// True when a request fell due.
     pub fn follow(&mut self, inputs: &WarmInputs, now: Instant) -> bool {
         let wanted = self.wanted(inputs);
         let action = wanted.then(|| WarmAction::Arm {
@@ -173,13 +177,14 @@ impl WarmMicCore {
             muted: inputs.muted,
             meter_only: meter_only(inputs.keep_microphone_warm),
         });
-        let key = (inputs.bus_owns, action.clone());
+        let key = (inputs.connected, inputs.bus_owns, action.clone());
         if self.followed.as_ref() == Some(&key) {
             return false;
         }
         self.followed = Some(key);
         self.revision += 1;
         self.due = match action {
+            _ if !inputs.connected => None,
             Some(_) if inputs.bus_owns => None,
             Some(arm) => Some(WarmDue {
                 at: now,
@@ -453,6 +458,44 @@ mod tests {
                 meter_only: true,
                 ..
             })
+        ));
+    }
+
+    /// S4.M1: the first look comes before the backend connects; the first
+    /// connected look disarms a microphone that isn't wanted (a backend that
+    /// outlived a crash may hold it), once, and a reconnect sends again.
+    #[test]
+    fn nothing_is_due_until_connected_then_the_first_look_disarms_once() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        let offline = WarmInputs {
+            connected: false,
+            ..inputs()
+        };
+        // Before the connection: nothing to send.
+        assert!(!core.follow(&offline, now));
+        assert!(core.due.is_none());
+        // Connected, nothing shows: one Disarm.
+        assert!(core.follow(&inputs(), now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
+        assert!(!core.follow(&inputs(), now));
+        assert!(core.due.is_none());
+        // Wanted: arm; the connection drops (nothing due) and comes back: arm again.
+        core.set_page(MeterPage::Sources, true, true);
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        assert!(!core.follow(&offline, now));
+        assert!(core.due.is_none());
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
         ));
     }
 
