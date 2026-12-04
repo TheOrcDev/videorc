@@ -117,6 +117,7 @@ mod platform_lifecycle;
 mod platforms;
 pub mod preview_scene;
 pub mod preview_startup;
+pub mod program_avatar;
 pub mod program_graphics;
 pub mod recordings_folder;
 mod recordings_folder_actions;

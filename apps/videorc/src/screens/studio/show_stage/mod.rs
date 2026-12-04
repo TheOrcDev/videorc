@@ -11,6 +11,7 @@ mod moderation;
 mod portrait;
 mod privacy;
 mod program;
+mod program_avatar;
 mod program_graphics;
 mod room_person;
 
@@ -271,6 +272,8 @@ pub struct ShowStage {
     program_clock_state: ProgramStateClock,
     /// The graphics over a managed show's Program preview (P391).
     graphics: program_graphics::ProgramGraphics,
+    /// The avatar over a managed show's Program preview (E1 part 2).
+    avatar: program_avatar::ProgramAvatar,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -329,6 +332,7 @@ impl ShowStage {
             program_clock: None,
             program_clock_state: ProgramStateClock::default(),
             graphics: Default::default(),
+            avatar: Default::default(),
             moderation,
             studio,
             runtime,
@@ -345,6 +349,7 @@ impl ShowStage {
         stage.watch_privacy(cx);
         stage.watch_takeover(cx);
         stage.watch_program_graphics(cx);
+        stage.watch_program_avatar(cx);
         stage
     }
 
@@ -399,6 +404,7 @@ impl ShowStage {
     /// Electron mounts Listen on the Show stage).
     fn sync_monitor(&mut self, cx: &mut Context<Self>) {
         self.sync_program_graphics();
+        self.sync_program_avatar();
         // Shut, the stage is not drawn again, so its portrait fills would
         // keep their textures in the atlas: they go now.
         if !self.room().is_some_and(|r| r.phase == RoomPhase::Open)
@@ -1652,7 +1658,10 @@ impl ShowStage {
                                 )))
                                 .absolute()
                                 .inset_0()
-                                .children(self.program_graphics_layers(t)),
+                                .children(
+                                    self.program_graphics_layers(t, self.program_avatar_layer()),
+                                )
+                                .children(self.program_avatar_failure(t)),
                         )
                     }),
             )
