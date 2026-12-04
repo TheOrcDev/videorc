@@ -49,6 +49,15 @@ export async function withPreservedClipboard({ enabled, read, write, body }) {
   }
 }
 
+/**
+ * A scenario's modifiers on this platform: the scenarios are written with macOS's ⌘ (`Meta`), which is
+ * Ctrl on Windows and Linux (GPUI's `secondary`, as the app binds ⌘K/Ctrl+K). Anything else stays.
+ */
+export function platformModifiers(mods = [], platform = process.platform) {
+  if (platform === 'darwin') return mods
+  return mods.map((mod) => (/^(meta|cmd|command)$/i.test(mod) ? 'Control' : mod))
+}
+
 export function lookParams(look) {
   if (look === 'contrast') return { theme: 'dark', increaseContrast: true, reduceMotion: null }
   if (look === 'dark' || look === 'light') {

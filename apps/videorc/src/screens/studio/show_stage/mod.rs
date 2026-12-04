@@ -247,6 +247,9 @@ pub struct ShowStage {
     room_host: Option<Entity<TalkShowRoomHost>>,
     facts: Option<CloudRoomFacts>,
     show_node_id: Option<String>,
+    /// P394: what each cloud output sends, as the room reported it
+    /// (`cloudStatus.show.outputProfile`).
+    output_profile: Option<serde_json::Value>,
     closing: bool,
     /// Plan 251: the Two screens card stays chosen while one screen is up.
     two_screens_picked: bool,
@@ -303,10 +306,19 @@ impl ShowStage {
                     .and_then(|s| s.show.as_ref())
                     .map(|show| show.node_id.clone())
                     .filter(|id| !id.is_empty());
+                let output_profile = state
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.show.as_ref())
+                    .and_then(|show| show.output_profile.clone());
                 this.update(cx, |stage, cx| {
-                    if stage.facts != facts || stage.show_node_id != show_node_id {
+                    if stage.facts != facts
+                        || stage.show_node_id != show_node_id
+                        || stage.output_profile != output_profile
+                    {
                         stage.facts = facts;
                         stage.show_node_id = show_node_id;
+                        stage.output_profile = output_profile;
                         stage.sync_monitor(cx);
                         stage.sync_program_clock(cx);
                         cx.notify();
@@ -340,6 +352,7 @@ impl ShowStage {
             room_host: None,
             facts: None,
             show_node_id: None,
+            output_profile: None,
             closing: false,
             two_screens_picked: false,
             share_pending: false,
@@ -1666,6 +1679,7 @@ impl ShowStage {
                     }),
             )
             .children(self.program_footer(view, t, cx))
+            .children(self.output_profile_row(t))
             .into_any_element()
     }
 

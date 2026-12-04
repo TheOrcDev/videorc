@@ -53,6 +53,7 @@ import {
   focusedStop,
   isInside,
   lookParams,
+  platformModifiers,
   parseHidIdleTime,
   renderSummary,
   runCommandStep,
@@ -563,10 +564,12 @@ try {
   // click and key helpers act on the main window.
   let currentWindow = null
   const inWindow = () => (currentWindow ? { window: currentWindow } : {})
-  const pressKey = (key, modifiers = []) =>
-    currentWindow
+  const pressKey = (key, mods = []) => {
+    const modifiers = platformModifiers(mods)
+    return currentWindow
       ? command('ui-key', { key, modifiers, window: currentWindow }).catch(() => {})
       : ui.press(key, modifiers.length > 0 ? { modifiers } : {}).catch(() => {})
+  }
 
   const readTree = async () => {
     let tree
@@ -633,8 +636,12 @@ try {
         })
       else if (step.key) {
         if (windowName)
-          await command('ui-key', { key: step.key, modifiers: step.mods ?? [], window: windowName })
-        else await ui.press(step.key, step.mods ? { modifiers: step.mods } : {})
+          await command('ui-key', {
+            key: step.key,
+            modifiers: platformModifiers(step.mods ?? []),
+            window: windowName
+          })
+        else await ui.press(step.key, step.mods ? { modifiers: platformModifiers(step.mods) } : {})
       } else if (step.type) {
         if (windowName) {
           await command('ui-type', {

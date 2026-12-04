@@ -124,6 +124,25 @@ impl GalleryShowStage {
 }
 
 const SHOW_ID: &str = "sh_gallery_show_stage";
+
+/// The `program*` seeds' output profile (`cloudStatus.show.outputProfile`):
+/// a horizontal and a vertical stream, as a managed show reports them.
+fn gallery_output_profile() -> Value {
+    use crate::livestream::talk_show_outputs::{ManagedOutput, managed_output_profile};
+    let output = |orientation: &str, width, height, video_kbps| ManagedOutput {
+        orientation: orientation.into(),
+        width,
+        height,
+        fps: 30,
+        video_kbps,
+        audio_kbps: Some(160),
+    };
+    serde_json::to_value(managed_output_profile(&[
+        output("horizontal", 1920, 1080, 6000),
+        output("vertical", 1080, 1920, 4500),
+    ]))
+    .unwrap_or(Value::Null)
+}
 const HOST: &str = "host:sh_gallery_show_stage";
 
 /// A `CloudStatus` for the gallery's Show stage seed, reported now. No
@@ -152,6 +171,8 @@ pub fn gallery_cloud_status_at(kind: GalleryShowStage, now_ms: i64) -> CloudStat
                 "node_gallery".into()
             },
             kind: Some("talk".into()),
+            // P394: the managed show reports what each output sends.
+            output_profile: kind.is_program().then(gallery_output_profile),
             ..CloudShow::default()
         }),
         ..CloudStatus::default()
@@ -816,6 +837,24 @@ mod tests {
             assert_eq!(away, expected, "{id}");
             assert!(gallery_room_media(kind).is_some());
         }
+    }
+
+    /// P394: a program seed reports its outputs; the others report none.
+    #[test]
+    fn program_seeds_report_an_output_profile() {
+        use crate::guests::view::{ManagedOutputProfile, output_profile_chips};
+        let status = gallery_cloud_status(GalleryShowStage::Program);
+        let raw = status
+            .show
+            .and_then(|show| show.output_profile)
+            .expect("a profile");
+        let profile: ManagedOutputProfile = serde_json::from_value(raw).unwrap();
+        let chips = output_profile_chips(Some(&profile));
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].facts, vec!["1920×1080", "30 fps", "6 Mbps"]);
+        assert_eq!(chips[1].facts[..2], ["1080×1920", "30 fps"]);
+        let open = gallery_cloud_status(GalleryShowStage::Open);
+        assert!(open.show.and_then(|show| show.output_profile).is_none());
     }
 
     #[test]
