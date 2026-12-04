@@ -251,6 +251,22 @@ pub fn follow_scene_without_preview(
     scene_follower::follow(studio, runtime, logger, surface);
 }
 
+/// Whether the app starts the scene's captures itself at launch. Smoke and
+/// probe runs that drive `preview.screen.start` themselves turn it off, as
+/// Electron's renderer reads the same two switches (`runtimeInfo`'s
+/// `disableAutoPreview` and `disableAutoSourcePreview`) before its launch
+/// `refreshPreview`. Otherwise the Studio's own start supersedes the smoke's
+/// (a `preview.screen.start` that answers `starting`).
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn auto_preview_captures_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    [
+        "VIDEORC_DISABLE_AUTO_PREVIEW",
+        "VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW",
+    ]
+    .iter()
+    .all(|name| env(name).as_deref() != Some("1"))
+}
+
 /// The camera and screen may start after hydration and the setup decision.
 #[cfg(any(test, target_os = "windows"))]
 fn launch_captures_ready(has_scene: bool, devices_known: bool, surface: ShellSurface) -> bool {
@@ -268,6 +284,9 @@ pub fn start_scene_captures_at_launch(
 ) {
     use videorc_app_core::studio::preview_scene::preview_scene_request;
 
+    if !auto_preview_captures_enabled(|name| std::env::var(name).ok()) {
+        return;
+    }
     let studio = studio.clone();
     runtime.spawn(async move {
         let mut snapshots = studio.watch();
@@ -1985,6 +2004,37 @@ mod scene_committer_tests {
         assert!(!launch_captures_ready(true, true, Placeholder));
         assert!(!launch_captures_ready(true, true, Setup));
         assert!(launch_captures_ready(true, true, Workspace));
+    }
+
+    #[test]
+    fn a_smoke_that_drives_the_preview_turns_the_launch_captures_off() {
+        // The Windows native-screen smokes set VIDEORC_DISABLE_AUTO_PREVIEW and
+        // start the screen themselves; the Studio's launch start superseded
+        // theirs, so `preview.screen.start` answered `starting` on both
+        // backends (DXGI and gdigrab) and six local gates failed.
+        use super::auto_preview_captures_enabled;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+
+        assert!(auto_preview_captures_enabled(env(&[])));
+        assert!(auto_preview_captures_enabled(env(&[(
+            "VIDEORC_DISABLE_AUTO_PREVIEW",
+            "0"
+        )])));
+        assert!(!auto_preview_captures_enabled(env(&[(
+            "VIDEORC_DISABLE_AUTO_PREVIEW",
+            "1"
+        )])));
+        assert!(!auto_preview_captures_enabled(env(&[(
+            "VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW",
+            "1"
+        )])));
     }
 
     #[test]
