@@ -19,7 +19,7 @@ use gpui::{
 };
 use videorc_app_core::studio::program_graphics::{
     GRAPHICS_POLL_MS, GRAPHICS_PREVIEW_FAILED, GRAPHICS_SNAPSHOT, GraphicsContent, PreviewLayer,
-    SnapshotAnswer, fading, graphics_opacity, layer_png, next_expiry, preview_layers,
+    SnapshotAnswer, expiry_wait, fading, graphics_opacity, layer_png, next_expiry, preview_layers,
     read_snapshot_answer, room_graphics_content, snapshot_params,
 };
 use videorc_kit::theme::{TypeScale, hsla};
@@ -323,7 +323,8 @@ impl ShowStage {
     fn schedule_graphics_expiry(&mut self, cx: &mut Context<Self>) {
         let now = now_ms();
         self.graphics.expiry = next_expiry(&self.graphics.layers, now).map(|at| {
-            let wait = Duration::from_millis((at - now).ceil() as u64);
+            // Clamped: a far-off expiry fires at the bound and waits again.
+            let wait = expiry_wait(at, now);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 this.update(cx, |stage, cx| {

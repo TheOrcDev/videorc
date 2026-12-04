@@ -12,6 +12,8 @@
 //! an opacity and, for banners, a 200 ms ease-out fade
 //! (`shared/cloud-graphics.ts`).
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -317,6 +319,22 @@ pub fn next_expiry(layers: &[PreviewLayer], now_ms: f64) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
+/// The longest the expiry timer waits: a far-off `expiresAt` (a fixture's
+/// 9e12, a gallery seed's 9e15) would overflow the platform timer's
+/// nanoseconds; the timer fires at this bound and waits again for the same
+/// expiry, once an hour.
+pub const EXPIRY_WAIT_MAX: Duration = Duration::from_secs(3600);
+
+/// How long to wait from `now_ms` for an expiry at `at_ms`: never less
+/// than nothing, never more than [`EXPIRY_WAIT_MAX`].
+pub fn expiry_wait(at_ms: f64, now_ms: f64) -> Duration {
+    let ms = (at_ms - now_ms).ceil();
+    if ms.is_nan() || ms <= 0. {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(ms.min(EXPIRY_WAIT_MAX.as_millis() as f64) as u64)
+}
+
 /// A layer's PNG bytes, checked against its stated size's limit. The caller
 /// decodes and compares the decoded size to `width`×`height`.
 pub fn layer_png(layer: &PreviewLayer) -> Option<Vec<u8>> {
@@ -473,6 +491,19 @@ mod tests {
         assert_eq!(next_expiry(&layers, 3000.), Some(5000.));
         assert_eq!(next_expiry(&layers, 5000.), None);
         assert_eq!(next_expiry(&[], 0.), None);
+    }
+
+    #[test]
+    fn the_expiry_wait_is_clamped_to_an_hour() {
+        assert_eq!(expiry_wait(1500., 1000.), Duration::from_millis(500));
+        assert_eq!(expiry_wait(1000.4, 1000.), Duration::from_millis(1));
+        // Far-off expiries the fixtures and the gallery seed use.
+        assert_eq!(expiry_wait(9e12, 0.), EXPIRY_WAIT_MAX);
+        assert_eq!(expiry_wait(9e15, 1.7e12), EXPIRY_WAIT_MAX);
+        assert_eq!(expiry_wait(f64::INFINITY, 0.), EXPIRY_WAIT_MAX);
+        // Already past, or not a number: at once.
+        assert_eq!(expiry_wait(1000., 2000.), Duration::ZERO);
+        assert_eq!(expiry_wait(f64::NAN, 0.), Duration::ZERO);
     }
 
     #[test]
