@@ -260,6 +260,12 @@ impl SettingsScreen {
                 if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                     break;
                 }
+                // Only what the match below reads hops to the UI thread.
+                if let Ok(event) = &event
+                    && !crate::app::backend_events::wants(event, &EVENTS)
+                {
+                    continue;
+                }
                 if entity
                     .update(cx, |this, cx| {
                         // Every backend event lands here (~70 a second with a

@@ -381,6 +381,13 @@ impl OutputPanel {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
                     },
                 };
+                // Of the backend's events only the virtual camera's is read
+                // here: the rest don't hop to the UI thread.
+                if let Some(event) = &event
+                    && !crate::app::backend_events::is_named(event, &["virtualCamera.changed"])
+                {
+                    continue;
+                }
                 // Every backend event lands here (~70 a second with a live
                 // preview). Hidden, the page keeps only the camera's status
                 // and waits: `set_active` rebuilds it as it shows.

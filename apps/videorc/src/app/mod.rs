@@ -11,6 +11,7 @@ pub mod account_menu;
 pub mod accounts;
 pub mod agent_library;
 pub mod args;
+pub mod backend_events;
 pub mod bridge;
 pub mod bundled_backgrounds;
 pub mod camera;

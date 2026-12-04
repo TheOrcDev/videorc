@@ -133,7 +133,13 @@ impl SidekickPane {
         cx.spawn(async move |this, cx| {
             loop {
                 match events.recv().await {
-                    Ok(BackendEvent::Untyped { event, payload }) => {
+                    // Only the three it reads hop to the UI thread.
+                    Ok(BackendEvent::Untyped { event, payload })
+                        if matches!(
+                            event.as_str(),
+                            "cohost.state" | "cohost.settings.changed" | "account.changed"
+                        ) =>
+                    {
                         let alive = this.update(cx, |pane, cx| {
                             match event.as_str() {
                                 "cohost.state" => {

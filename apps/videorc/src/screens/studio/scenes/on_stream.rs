@@ -285,6 +285,12 @@ impl ScenesSection {
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
                 };
+                // Only what the match below reads hops to the UI thread.
+                if let Some(event) = &event
+                    && !crate::app::backend_events::wants(event, &[SCREEN_PRIVACY_CHANGED_EVENT])
+                {
+                    continue;
+                }
                 let alive = this.update(cx, |section, cx| match event {
                     None
                     | Some(BackendEvent::Ready(_))

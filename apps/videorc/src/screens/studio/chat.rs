@@ -222,6 +222,10 @@ impl ChatSection {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // Only what `on_event` reads hops to the UI thread.
+                if !crate::app::backend_events::wants(&event, &EVENTS) {
+                    continue;
+                }
                 if this
                     .update(cx, |section, cx| section.on_event(event, cx))
                     .is_err()
