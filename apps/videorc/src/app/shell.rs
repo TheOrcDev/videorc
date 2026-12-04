@@ -297,6 +297,9 @@ pub struct Shell {
     /// `guestsVisible`: the Guests row shows with talk shows or a room
     /// that isn't closed (L2, plan 224 D16).
     guests_visible: Option<Entity<Mirror<bool>>>,
+    /// The Show stage replaces the Studio's Preview (a talk-show room is
+    /// open): the docked Preview is not on screen.
+    preview_replaced: Option<Entity<Mirror<bool>>>,
     /// Witness for `first-run-state.workspaceBeforeSetup`: true if the
     /// workspace sidebar/body was ever rendered before setup opened.
     workspace_painted_before_setup: bool,
@@ -377,6 +380,27 @@ impl Shell {
         let cloud_store = cx
             .try_global::<super::accounts::Shared>()
             .map(|shared| shared.studio.cloud());
+        // P122 / P357: the Show stage replaces the Studio's Preview while a
+        // talk-show room is open, so the docked Preview is not on screen.
+        // On Linux its child (a wl_subsurface, or an X11 child window) sits
+        // above GPUI's drawing and outlives the slot: shown, it would cover
+        // the room view where the slot last was (Warchief, 2026-12-04).
+        let preview_replaced = cloud_store.clone().map(|store| {
+            super::bridge::mirror(
+                cx,
+                store,
+                |cloud: &videorc_app_core::studio::cloud::CloudState| {
+                    crate::screens::studio::transport::talk_show_of(cloud).preview_replaced
+                },
+            )
+        });
+        if let Some(preview_replaced) = &preview_replaced {
+            cx.observe(preview_replaced, |this, _, cx| {
+                this.sync_docked_preview(cx);
+                cx.notify();
+            })
+            .detach();
+        }
         let guests_visible = cloud_store.map(|store| {
             super::bridge::mirror(
                 cx,
@@ -670,6 +694,7 @@ impl Shell {
             session,
             clock_tick: None,
             guests_visible,
+            preview_replaced,
             workspace_painted_before_setup: false,
         };
         shell.sync_docked_preview(cx);
@@ -727,6 +752,10 @@ impl Shell {
         let root_error = errors.is_root();
         let page_error = errors.is_page();
         let page = self.page;
+        let preview_replaced = self
+            .preview_replaced
+            .as_ref()
+            .is_some_and(|replaced| *replaced.read(cx).value());
         self.preview.update(cx, |preview, cx| {
             let shown = docked_preview_shown(
                 page,
@@ -734,6 +763,7 @@ impl Shell {
                 surface,
                 root_error,
                 page_error,
+                preview_replaced,
             );
             preview.set_docked_shown(shown);
             // The Scene editor's chrome stays on the Scene page while the
@@ -2971,19 +3001,22 @@ pub fn run_watchdog_fix_in_main(
 
 /// Whether the workspace currently hosts the docked Preview slot.
 /// False while First-Run setup (or its pre-hydration placeholder) or an error
-/// panel replaces the workspace, or on any page other than Studio (and Scene
-/// when Scene hosts the docked preview).
+/// panel replaces the workspace, on the Studio while the Show stage replaces
+/// the Preview (a talk-show room is open), or on any page other than Studio
+/// (and Scene when Scene hosts the docked preview).
 fn docked_preview_shown(
     page: PageId,
     scene_hosts_docked: bool,
     surface: ShellSurface,
     root_error: bool,
     page_error: bool,
+    preview_replaced: bool,
 ) -> bool {
     !root_error
         && !page_error
         && surface == ShellSurface::Workspace
-        && (page == PageId::Studio || (scene_hosts_docked && page == PageId::Layouts))
+        && ((page == PageId::Studio && !preview_replaced)
+            || (scene_hosts_docked && page == PageId::Layouts))
 }
 
 #[cfg(test)]
@@ -3050,12 +3083,14 @@ mod tests {
             false,
             ShellSurface::Workspace,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Settings,
             false,
             ShellSurface::Workspace,
+            false,
             false,
             false
         ));
@@ -3065,12 +3100,14 @@ mod tests {
             true,
             ShellSurface::Workspace,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Layouts,
             false,
             ShellSurface::Workspace,
+            false,
             false,
             false
         ));
@@ -3081,6 +3118,7 @@ mod tests {
             true,
             ShellSurface::Setup,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
@@ -3088,12 +3126,14 @@ mod tests {
             true,
             ShellSurface::Setup,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Studio,
             false,
             ShellSurface::Placeholder,
+            false,
             false,
             false
         ));
@@ -3103,12 +3143,37 @@ mod tests {
             false,
             ShellSurface::Workspace,
             true,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Studio,
             false,
             ShellSurface::Workspace,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn docked_preview_hides_while_the_show_stage_replaces_it() {
+        // A talk-show room is open: the Studio shows the Show stage, not the
+        // Preview, so the docked child must not cover the room view.
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Workspace,
+            false,
+            false,
+            true
+        ));
+        // The Scene page still hosts it where it supports docking.
+        assert!(docked_preview_shown(
+            PageId::Layouts,
+            true,
+            ShellSurface::Workspace,
+            false,
             false,
             true
         ));

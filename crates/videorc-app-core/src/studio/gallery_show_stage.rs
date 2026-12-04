@@ -29,6 +29,15 @@ pub enum GalleryShowStage {
     Screens,
     /// Room open, host camera off: the talk-show host camera-off avatar.
     HostCameraOff,
+    /// [`Self::Open`] while the host's own room connection is still
+    /// connecting: the well's "Joining the room…" pill (P362).
+    Joining,
+    /// [`Self::Open`] while the host's room connection is reconnecting: the
+    /// well's "Reconnecting…" pill (P362).
+    Reconnecting,
+    /// [`Self::Open`] with Ada's camera stopped sending: her tile reads "Back
+    /// in a moment" (P363).
+    Away,
     /// Room open on a managed show (no runner), live, and the program page
     /// reporting its stage: the Program preview draws the stage, with the
     /// avatar refused, the graphics applied and the scene drawn still, so
@@ -68,6 +77,9 @@ impl GalleryShowStage {
             "open" => Some(Self::Open),
             "screens" => Some(Self::Screens),
             "host-camera-off" => Some(Self::HostCameraOff),
+            "joining" => Some(Self::Joining),
+            "reconnecting" => Some(Self::Reconnecting),
+            "away" => Some(Self::Away),
             "program" => Some(Self::Program),
             "portrait" => Some(Self::Portrait),
             "program-confirmed" => Some(Self::ProgramConfirmed),
@@ -84,6 +96,9 @@ impl GalleryShowStage {
             Self::Open => "open",
             Self::Screens => "screens",
             Self::HostCameraOff => "host-camera-off",
+            Self::Joining => "joining",
+            Self::Reconnecting => "reconnecting",
+            Self::Away => "away",
             Self::Program => "program",
             Self::Portrait => "portrait",
             Self::ProgramConfirmed => "program-confirmed",
@@ -146,6 +161,9 @@ pub fn gallery_cloud_status_at(kind: GalleryShowStage, now_ms: i64) -> CloudStat
         GalleryShowStage::Open | GalleryShowStage::Portrait => room_open(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
+        GalleryShowStage::Joining => room_with_client("connecting"),
+        GalleryShowStage::Reconnecting => room_with_client("reconnecting"),
+        GalleryShowStage::Away => room_away("g_ada"),
         GalleryShowStage::Program
         | GalleryShowStage::ProgramConfirmed
         | GalleryShowStage::ProgramUpdating
@@ -265,6 +283,31 @@ fn room_host_camera_off() -> Value {
                 && let Some(entry) = person.as_object_mut()
             {
                 entry.insert("video".into(), json!(false));
+            }
+        }
+    }
+    room
+}
+
+/// The open room while the host's own room connection is `client`
+/// (`connecting` or `reconnecting`).
+fn room_with_client(client: &str) -> Value {
+    let mut room = room_open();
+    if let Some(obj) = room.as_object_mut() {
+        obj.insert("client".into(), json!(client));
+    }
+    room
+}
+
+/// The open room with `identity`'s camera stopped sending (`away`).
+fn room_away(identity: &str) -> Value {
+    let mut room = room_open();
+    if let Some(participants) = room.get_mut("participants").and_then(|v| v.as_array_mut()) {
+        for person in participants {
+            if person.get("identity").and_then(|v| v.as_str()) == Some(identity)
+                && let Some(entry) = person.as_object_mut()
+            {
+                entry.insert("away".into(), json!(true));
             }
         }
     }
@@ -394,7 +437,10 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             people: vec![person("g_ada", "Ada", true, true, false)],
             monitor: None,
         }),
-        GalleryShowStage::Portrait => gallery_room_media(GalleryShowStage::Open),
+        GalleryShowStage::Portrait
+        | GalleryShowStage::Joining
+        | GalleryShowStage::Reconnecting
+        | GalleryShowStage::Away => gallery_room_media(GalleryShowStage::Open),
         GalleryShowStage::Program
         | GalleryShowStage::ProgramConfirmed
         | GalleryShowStage::ProgramUpdating
@@ -729,6 +775,47 @@ mod tests {
             assert!(gallery_room_presentation(kind).is_some());
         }
         assert!(!GalleryShowStage::Open.is_program());
+    }
+
+    /// P362 / P363: the joining, reconnecting and away seeds are the open room
+    /// with the host's connection, or Ada's camera, in that state.
+    #[test]
+    fn joining_reconnecting_and_away_seeds_change_only_their_fact() {
+        use crate::guests::wire::RoomClientState;
+
+        for (kind, id, client) in [
+            (
+                GalleryShowStage::Joining,
+                "joining",
+                RoomClientState::Connecting,
+            ),
+            (
+                GalleryShowStage::Reconnecting,
+                "reconnecting",
+                RoomClientState::Reconnecting,
+            ),
+            (GalleryShowStage::Away, "away", RoomClientState::Connected),
+        ] {
+            assert_eq!(GalleryShowStage::parse(id), Some(kind));
+            assert_eq!(kind.as_str(), id);
+            assert!(!kind.is_program());
+            let status = gallery_cloud_status(kind);
+            let room = RoomStatus::from_value(status.room.as_ref().unwrap()).unwrap();
+            assert_eq!(room.client, client, "{id}");
+            let away: Vec<&str> = room
+                .participants
+                .iter()
+                .filter(|person| person.away)
+                .map(|person| person.identity.as_str())
+                .collect();
+            let expected: &[&str] = if kind == GalleryShowStage::Away {
+                &["g_ada"]
+            } else {
+                &[]
+            };
+            assert_eq!(away, expected, "{id}");
+            assert!(gallery_room_media(kind).is_some());
+        }
     }
 
     #[test]
