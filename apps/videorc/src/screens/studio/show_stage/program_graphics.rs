@@ -223,8 +223,14 @@ impl ShowStage {
         let layers = match preview_layers(narrowed.as_ref()) {
             Ok(layers) => layers,
             Err(why) => {
-                eprintln!("[videorc-app] Program graphics: {why}");
-                self.graphics.failed = true;
+                // "Graphics preview failed" is drawn at once, even when the
+                // layers were already empty; said in the log once, not on
+                // every poll.
+                if !self.graphics.failed {
+                    eprintln!("[videorc-app] Program graphics: {why}");
+                    self.graphics.failed = true;
+                    cx.notify();
+                }
                 Vec::new()
             }
         };
