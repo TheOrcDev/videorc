@@ -19,13 +19,6 @@ use crate::captions::decode_base64;
 
 /// `cloud.graphics.snapshot`.
 pub const GRAPHICS_SNAPSHOT: &str = "cloud.graphics.snapshot";
-/// The events after which the renderer asked again at once.
-pub const GRAPHICS_EVENTS: [&str; 4] = [
-    "banners.changed",
-    "comments.highlight.status",
-    "cloud.graphics.changed",
-    "overlays.layout.changed",
-];
 /// The renderer's poll: every 500 ms while the room is open.
 pub const GRAPHICS_POLL_MS: u64 = 500;
 /// `GRAPHICS_MAX_LAYERS`: four banners, caption, curated chat, highlight.
@@ -314,6 +307,16 @@ pub fn fading(layers: &[PreviewLayer], now_ms: f64) -> bool {
         .any(|layer| layer.fade.is_some_and(|fade| now_ms < fade.at + 200.))
 }
 
+/// When the next drawn layer expires: the one redraw a layer's end needs.
+/// `None` when no layer expires after `now_ms`.
+pub fn next_expiry(layers: &[PreviewLayer], now_ms: f64) -> Option<f64> {
+    layers
+        .iter()
+        .filter_map(|layer| layer.expires_at)
+        .filter(|at| *at > now_ms)
+        .min_by(f64::total_cmp)
+}
+
 /// A layer's PNG bytes, checked against its stated size's limit. The caller
 /// decodes and compares the decoded size to `width`×`height`.
 pub fn layer_png(layer: &PreviewLayer) -> Option<Vec<u8>> {
@@ -451,6 +454,25 @@ mod tests {
         assert!(!fading(std::slice::from_ref(&banner), 1300.));
         banner.expires_at = Some(2000.);
         assert_eq!(graphics_opacity(&banner, 2000.), 0.);
+    }
+
+    #[test]
+    fn the_next_redraw_is_at_the_first_expiry_still_ahead() {
+        let mut layers = preview_layers(Some(&content(vec![
+            layer("banner:1", "banner", true),
+            layer("caption", "caption", true),
+            layer("highlight", "highlight", true),
+        ])))
+        .unwrap();
+        // The banner never expires; the caption and the card at 9e12.
+        assert_eq!(next_expiry(&layers, 0.), Some(9e12));
+        layers[1].expires_at = Some(5000.);
+        layers[2].expires_at = Some(3000.);
+        assert_eq!(next_expiry(&layers, 1000.), Some(3000.));
+        // An expiry already past needs no redraw.
+        assert_eq!(next_expiry(&layers, 3000.), Some(5000.));
+        assert_eq!(next_expiry(&layers, 5000.), None);
+        assert_eq!(next_expiry(&[], 0.), None);
     }
 
     #[test]
