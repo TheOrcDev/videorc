@@ -164,6 +164,53 @@ pub fn capture_picker_devices(devices: &[Device]) -> Vec<&Device> {
     legacy.collect()
 }
 
+/// One source the Show stage's "Share a screen" dialog lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharePick {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+}
+
+/// What "Share a screen" lists, and why its sources can't be picked when
+/// none can.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareChoices {
+    pub picks: Vec<SharePick>,
+    pub unavailable_reason: Option<String>,
+}
+
+/// The "Share a screen" list: the capture picker's sources, or, when it has
+/// none and the desktop portal's two entries are there but unavailable (no
+/// portal on the bus, or one without screen sharing), those entries off, with
+/// the backend's reason. The picker alone would drop them and the dialog
+/// would say macOS's "Check Screen Recording in System Settings".
+pub fn share_choices(devices: &[Device]) -> ShareChoices {
+    let pick = |device: &Device| SharePick {
+        id: device.id.clone(),
+        name: device.name.clone(),
+        available: available(device),
+    };
+    let listed = capture_picker_devices(devices);
+    if !listed.is_empty() {
+        return ShareChoices {
+            picks: listed.into_iter().map(pick).collect(),
+            unavailable_reason: None,
+        };
+    }
+    let portal: Vec<&Device> = devices
+        .iter()
+        .filter(|device| is_portal_capture_device(device))
+        .collect();
+    ShareChoices {
+        unavailable_reason: portal
+            .iter()
+            .find_map(|device| device.detail.clone())
+            .filter(|reason| !reason.is_empty()),
+        picks: portal.into_iter().map(pick).collect(),
+    }
+}
+
 /// The cameras a picker offers (`deviceList.devices` of kind camera).
 pub fn camera_picker_devices(devices: &[Device]) -> Vec<&Device> {
     devices

@@ -517,6 +517,29 @@ pub(crate) fn graphics_adapter_driver_identity() -> String {
 pub fn list_native_capture_sources() -> NativeCaptureSources {
     let environment =
         crate::linux_portal_capture::portal_environment_available(&|key| std::env::var(key).ok());
+    linux_capture_sources(environment)
+}
+
+/// [`list_native_capture_sources`], and the session bus asked whether a
+/// desktop portal with screen sharing is there (`diagnostics.linuxDesktop`'s
+/// check, 1.5 s at most): without one the entries are unavailable and say
+/// why, instead of failing only once the share starts.
+#[cfg(target_os = "linux")]
+pub async fn list_native_capture_sources_checked() -> NativeCaptureSources {
+    let mut environment =
+        crate::linux_portal_capture::portal_environment_available(&|key| std::env::var(key).ok());
+    if environment.is_ok()
+        && let Some(portal) =
+            crate::linux_desktop_check::portal_check_within(std::time::Duration::from_millis(1500))
+                .await
+    {
+        environment = crate::linux_portal_capture::portal_screen_cast_ready(&portal);
+    }
+    linux_capture_sources(environment)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capture_sources(environment: Result<(), String>) -> NativeCaptureSources {
     let warnings = environment
         .as_ref()
         .err()

@@ -309,6 +309,16 @@ mod system {
     }
 }
 
+/// The portal half of the bus's answers, for the device list: `None` when
+/// the bus didn't answer within `limit` (the list then can't tell).
+#[cfg(target_os = "linux")]
+pub async fn portal_check_within(limit: std::time::Duration) -> Option<LinuxPortalCheck> {
+    tokio::time::timeout(limit, system::bus_answers())
+        .await
+        .ok()
+        .map(|answers| answers.portal)
+}
+
 /// The whole answer for `diagnostics.linuxDesktop`; None off Linux.
 #[cfg(target_os = "linux")]
 pub async fn linux_desktop_check() -> Option<LinuxDesktopCheck> {

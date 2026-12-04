@@ -51,7 +51,7 @@ use videorc_app_core::studio::room_frames::RemoteSource;
 use videorc_app_core::studio::room_media::RoomMedia;
 use videorc_app_core::studio::screen_views::{PREVIEW_REPLACED_BY_SHOW_STAGE, TalkShowRoomView};
 use videorc_app_core::studio::source_selection::{
-    SourceKind, camera_picker_devices, capture_picker_devices,
+    SourceKind, camera_picker_devices, share_choices,
 };
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -1671,10 +1671,9 @@ impl ShowStage {
 
     fn share_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let devices = self.studio.snapshot().sources.devices.devices;
-        let picks: Vec<(String, String)> = capture_picker_devices(&devices)
-            .into_iter()
-            .map(|device| (device.id.clone(), device.name.clone()))
-            .collect();
+        // The portal's entries stay listed, off, when no portal can share
+        // the screen, with the backend's reason under them.
+        let choices = share_choices(&devices);
         let entity = cx.entity();
         let muted = {
             let t = theme::resolve(None, window, cx);
@@ -1682,7 +1681,7 @@ impl ShowStage {
         };
 
         let mut body = div().flex().flex_col().gap(px(8.)).p(px(4.));
-        if picks.is_empty() {
+        if choices.picks.is_empty() {
             body = body.child(
                 div()
                     .type_scale(text::META)
@@ -1690,12 +1689,13 @@ impl ShowStage {
                     .child(static_text_with_id("no-screens-to-share", NOTHING_TO_SHARE)),
             );
         } else {
-            for (id, name) in picks {
-                let source_id = id.clone();
+            for pick in choices.picks {
+                let source_id = pick.id.clone();
                 body = body.child(
-                    Button::new(format!("share-pick-{id}"))
-                        .label(name)
+                    Button::new(format!("share-pick-{}", pick.id))
+                        .label(pick.name)
                         .variant(ButtonVariant::Outline)
+                        .disabled(!pick.available)
                         .on_click({
                             let entity = entity.clone();
                             move |_, window, cx| {
@@ -1705,6 +1705,17 @@ impl ShowStage {
                                 });
                             }
                         }),
+                );
+            }
+            if let Some(reason) = choices.unavailable_reason {
+                body = body.child(
+                    div()
+                        .id("share-unavailable-reason")
+                        .role(Role::Status)
+                        .aria_label(SharedString::from(reason.clone()))
+                        .type_scale(text::META)
+                        .text_color(muted)
+                        .child(reason),
                 );
             }
         }
