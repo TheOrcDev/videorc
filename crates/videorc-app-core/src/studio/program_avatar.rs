@@ -233,8 +233,6 @@ pub fn preview_layers(
     Ok(layers)
 }
 
-/// When the next drawn layer expires (the bubble's end): the one redraw it
-/// needs.
 /// The longest the expiry timer waits: a far-off `expiresAt` (the gallery
 /// bubble's 9e15) would overflow the platform timer's nanoseconds; the timer
 /// fires at this bound and waits again for the same expiry, once an hour.
@@ -249,6 +247,8 @@ pub fn next_avatar_wait(layers: &[AvatarPreviewLayer], now_ms: f64) -> Option<Du
     ))
 }
 
+/// When the next drawn layer expires (the bubble's end): the one redraw it
+/// needs.
 pub fn next_avatar_expiry(layers: &[AvatarPreviewLayer], now_ms: f64) -> Option<f64> {
     layers
         .iter()
