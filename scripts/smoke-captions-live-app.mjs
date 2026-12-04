@@ -13,6 +13,7 @@ import { extname, join, resolve } from 'node:path'
 
 import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
+import { readGpuiStatusBar } from './lib/gpui-status-bar.mjs'
 import { analyzeMediaAudioAmplitude } from './lib/audio-amplitude.mjs'
 import {
   captionsPlatformUnavailableReason,
@@ -851,7 +852,10 @@ async function hydrateRendererActiveSession(smoke, expectedState = 'recording') 
       async () => {
         const state = await smokeCommand(smoke, 'studio-state')
         seen.state = state.status?.state ?? null
-        seen.label = (await ui.waitFor({ id: 'open-health' })).label ?? null
+        // A release build has no element ids: read the bar's words either way.
+        seen.label = (
+          await readGpuiStatusBar(ui, (name, params) => smokeCommand(smoke, name, params))
+        ).words
         return seen.state === expectedState && seen.label === 'On air'
       },
       timeoutMs,
