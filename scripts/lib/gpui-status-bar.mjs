@@ -14,6 +14,12 @@
 /** How long the id read waits before trying the release path. */
 export const STATUS_BAR_ID_WAIT_MS = 2_000
 
+// Drivers whose app was seen printing no element ids: the release path found
+// the bar's button and it had no id. Their later reads skip the id wait, so a
+// smoke that polls the bar (captions-live) spends it once per run, not on
+// every poll. A miss alone proves nothing (the bar may not be drawn yet).
+const driversWithoutIds = new WeakSet()
+
 /**
  * The status bar's words: `{ words, via }`, `via` naming the path that read
  * them (`id` in a debug build, `session-status` without element ids).
@@ -24,11 +30,13 @@ export async function readGpuiStatusBar(
   smokeCommand,
   { timeoutMs = 15_000, idWaitMs = STATUS_BAR_ID_WAIT_MS } = {}
 ) {
-  try {
-    const node = await ui.waitFor({ id: 'open-health' }, { timeoutMs: idWaitMs })
-    return { words: node?.label ?? '', via: 'id' }
-  } catch {
-    // No element ids (a release build), or the bar isn't drawn yet.
+  if (!driversWithoutIds.has(ui)) {
+    try {
+      const node = await ui.waitFor({ id: 'open-health' }, { timeoutMs: idWaitMs })
+      return { words: node?.label ?? '', via: 'id' }
+    } catch {
+      // No element ids (a release build), or the bar isn't drawn yet.
+    }
   }
   const deadline = Date.now() + timeoutMs
   let last = null
@@ -38,10 +46,11 @@ export async function readGpuiStatusBar(
     last = words
     if (words) {
       try {
-        await ui.waitFor(
+        const node = await ui.waitFor(
           { name: words, role: 'button' },
           { timeoutMs: Math.min(2_000, Math.max(0, deadline - Date.now())) }
         )
+        if (node && !node.id) driversWithoutIds.add(ui)
         return { words, via: 'session-status' }
       } catch {
         // The words changed or the bar hasn't drawn them yet: ask again.
