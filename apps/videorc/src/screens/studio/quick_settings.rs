@@ -155,7 +155,6 @@ pub struct QuickSettingsSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     view: SourcesSectionView,
-    telemetry: HealthTelemetry,
     chat: LiveChat,
     door_cursor: DeliveryCursor,
     popover_open: bool,
@@ -188,23 +187,25 @@ impl QuickSettingsSection {
         let view = section_view(&snap, &health, &chat, door_cursor);
         cx.spawn(async move |this, cx| {
             loop {
-                let open = tokio::select! {
-                    changed = snapshot.changed() => changed.is_ok(),
-                    changed = telemetry.changed() => changed.is_ok(),
-                    changed = live_chat.changed() => changed.is_ok(),
+                let (open, chat_changed) = tokio::select! {
+                    changed = snapshot.changed() => (changed.is_ok(), false),
+                    changed = telemetry.changed() => (changed.is_ok(), false),
+                    changed = live_chat.changed() => (changed.is_ok(), true),
                 };
                 if !open {
                     break;
                 }
-                let snap = snapshot.borrow_and_update().clone();
-                let health = telemetry.borrow_and_update().clone();
-                let chat = live_chat.borrow_and_update().clone();
+                // The telemetry wakes this ~12 times a second at idle: read
+                // the snapshot and the telemetry through borrows (no deep
+                // clones; nothing awaits while they are held), and copy the
+                // chat only when it is what changed.
                 let alive = this.update(cx, |section, cx| {
-                    section.chat = chat;
-                    section.telemetry = health;
+                    if chat_changed {
+                        section.chat = live_chat.borrow_and_update().clone();
+                    }
                     let next = section_view(
-                        &snap,
-                        &section.telemetry,
+                        &snapshot.borrow_and_update(),
+                        &telemetry.borrow_and_update(),
                         &section.chat,
                         section.door_cursor,
                     );
@@ -231,7 +232,6 @@ impl QuickSettingsSection {
             studio,
             runtime,
             view,
-            telemetry: health,
             chat,
             door_cursor,
             popover_open: false,
@@ -384,7 +384,8 @@ impl QuickSettingsSection {
     fn open_stream_manager(&mut self, cx: &mut Context<Self>) {
         self.door_cursor = self.chat.delivery.cursor();
         let snap = self.studio.watch().borrow().clone();
-        self.view = section_view(&snap, &self.telemetry, &self.chat, self.door_cursor);
+        let telemetry = self.studio.telemetry_now();
+        self.view = section_view(&snap, &telemetry, &self.chat, self.door_cursor);
         crate::screens::stream_manager::window::show(cx);
         cx.notify();
     }
