@@ -29,6 +29,12 @@ use videorc_protocol::ui_settings::{
 /// The backend, as the Studio uses it. Every method is one request; the
 /// deadlines are the client's per-method ones.
 pub trait StudioBackend: Send + Sync + 'static {
+    /// The meters' own channel ([`BackendClient::levels`]): the latest
+    /// `audio.levels`, typed. `None` for a backend without one (the tests'
+    /// fakes), whose levels arrive as untyped events instead.
+    fn levels(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::client::LevelsReading>>> {
+        None
+    }
     fn health(&self) -> impl Future<Output = Result<BackendHealth, RpcError>> + Send;
     fn devices(&self) -> impl Future<Output = Result<DeviceList, RpcError>> + Send;
     fn recording_status(&self) -> impl Future<Output = Result<RecordingStatus, RpcError>> + Send;
@@ -315,6 +321,10 @@ pub trait StudioBackend: Send + Sync + 'static {
 }
 
 impl StudioBackend for BackendClient {
+    fn levels(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::client::LevelsReading>>> {
+        Some(BackendClient::levels(self))
+    }
+
     async fn health(&self) -> Result<BackendHealth, RpcError> {
         self.call::<HealthPing>(&()).await
     }

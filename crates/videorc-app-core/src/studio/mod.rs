@@ -338,8 +338,12 @@ pub const STUDIO_EVENTS: [&str; 54] = [
 
 /// `agents.stop`, the Session line's Stop.
 pub const AGENTS_STOP_METHOD: &str = "agents.stop";
-/// The bus's levels, about 20 a second (`audio.levels`).
-pub const AUDIO_LEVELS_EVENT: &str = "audio.levels";
+/// The bus's levels, about 20 a second (`audio.levels`). The real client
+/// takes them off the broadcast into its own channel
+/// ([`crate::client::BackendClient::levels`]); the Studio still reads one
+/// that arrives as an untyped event (a test backend, or a payload the client
+/// could not type).
+pub const AUDIO_LEVELS_EVENT: &str = crate::client::AUDIO_LEVELS_EVENT;
 
 /// `requestRemoteMicrophoneMute`'s mode: a deck key's explicit mute or
 /// unmute, or its toggle.
@@ -1474,6 +1478,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn drive(self: Arc<Self>, events: broadcast::Receiver<BackendEvent>) {
         tokio::select! {
             () = self.drive_events(events) => {}
+            () = self.drive_levels() => {}
             () = self.drain_live_audio_when_kicked() => {}
             () = self.drain_vertical_leg_when_kicked() => {}
             () = self.publish_remote_surface_when_kicked() => {}
@@ -1485,6 +1490,24 @@ impl<B: StudioBackend> Studio<B> {
             () = self.publish_agent_surface_when_kicked() => {}
             () = self.run_agent_intents_when_kicked() => {}
         }
+    }
+
+    /// The meters from the client's own levels channel
+    /// ([`StudioBackend::levels`]): the latest typed reading only, so a busy
+    /// moment skips to the current level instead of working through old
+    /// ones, and nothing else waits behind them. Never ends (a backend
+    /// without the channel feeds the untyped arm in `drive_events`).
+    async fn drive_levels(self: &Arc<Self>) {
+        if let Some(mut levels) = self.backend.levels() {
+            while levels.changed().await.is_ok() {
+                let reading = levels.borrow_and_update().clone();
+                if let Some(reading) = reading {
+                    self.levels
+                        .send_modify(|meters| meters.read_event(&reading.event, reading.at));
+                }
+            }
+        }
+        std::future::pending::<()>().await;
     }
 
     async fn drive_events(self: &Arc<Self>, mut events: broadcast::Receiver<BackendEvent>) {

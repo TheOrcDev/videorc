@@ -29,7 +29,7 @@ pub mod timeouts;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
@@ -104,10 +104,25 @@ impl ConnectionState {
     }
 }
 
+/// The wire name the meters' own channel takes off the event broadcast.
+pub const AUDIO_LEVELS_EVENT: &str = "audio.levels";
+
+/// The latest `audio.levels`, typed once, and when it arrived
+/// ([`BackendClient::levels`]). The bus sends one about 20 times a second
+/// while it hears anything: as untyped JSON on the event broadcast, every
+/// subscriber cloned every one, and a slow subscriber queued stale levels
+/// behind everything else. A watch holds only the latest.
+#[derive(Debug, Clone)]
+pub struct LevelsReading {
+    pub event: Arc<videorc_protocol::AudioLevelsEvent>,
+    pub at: Instant,
+}
+
 struct Shared {
     socket: Mutex<Option<Arc<BackendSocket>>>,
     events: broadcast::Sender<BackendEvent>,
     state: watch::Sender<ConnectionState>,
+    levels: watch::Sender<Option<LevelsReading>>,
     config: ClientConfig,
     #[cfg(debug_assertions)]
     cohost_parity_mock: Mutex<Option<cohost_parity_mock::CohostParityMock>>,
@@ -135,6 +150,34 @@ impl Shared {
         // No subscriber is not an error.
         let _ = self.events.send(event);
     }
+
+    /// One wire event: `audio.levels` goes to the meters' latest-value
+    /// channel, typed once; everything else to the broadcast. A levels
+    /// payload that does not read (an older or newer backend) still reaches
+    /// the broadcast as before, and says so once.
+    fn deliver(&self, event: ServerEvent, logger: &Logger, seen: &mut HashSet<String>) {
+        if event.event == AUDIO_LEVELS_EVENT {
+            match <videorc_protocol::AudioLevelsEvent as serde::Deserialize>::deserialize(
+                &event.payload,
+            ) {
+                Ok(levels) => {
+                    self.levels.send_replace(Some(LevelsReading {
+                        event: Arc::new(levels),
+                        at: Instant::now(),
+                    }));
+                    return;
+                }
+                Err(error) => {
+                    if seen.insert(format!("{AUDIO_LEVELS_EVENT} (unreadable)")) {
+                        logger.warn(format!(
+                            "Backend event \"{AUDIO_LEVELS_EVENT}\" did not read as levels ({error}); passing it on as JSON."
+                        ));
+                    }
+                }
+            }
+        }
+        self.emit(route_event(event, logger, seen));
+    }
 }
 
 /// The core's connection to the backend. See the module docs.
@@ -154,10 +197,12 @@ impl BackendClient {
     ) -> (Self, broadcast::Receiver<BackendEvent>) {
         let (events, first) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (state, _) = watch::channel(ConnectionState::WaitingForBackend);
+        let (levels, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             socket: Mutex::new(None),
             events,
             state,
+            levels,
             config,
             #[cfg(debug_assertions)]
             cohost_parity_mock: Mutex::new(None),
@@ -174,9 +219,15 @@ impl BackendClient {
         )
     }
 
-    /// Every event from now on.
+    /// Every event from now on, except `audio.levels` ([`Self::levels`]).
     pub fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
         self.shared.events.subscribe()
+    }
+
+    /// The bus's latest levels, typed, coalesced to the newest: a reader
+    /// that falls behind skips to the current reading instead of queueing.
+    pub fn levels(&self) -> watch::Receiver<Option<LevelsReading>> {
+        self.shared.levels.subscribe()
     }
 
     /// The connection state, as it changes.
@@ -461,7 +512,7 @@ async fn run(
                 biased;
                 _ = stopped(&mut stop) => break Ended::Stop,
                 received = wire.recv() => match received {
-                    Ok(event) => shared.emit(route_event(event, &logger, &mut untyped_seen)),
+                    Ok(event) => shared.deliver(event, &logger, &mut untyped_seen),
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         logger.warn(format!(
                             "The backend client fell {skipped} event(s) behind; state built from events must be read again."
@@ -475,7 +526,7 @@ async fn run(
                 reason = socket.wait_closed() => {
                     // Deliver what arrived before the close.
                     while let Ok(event) = wire.try_recv() {
-                        shared.emit(route_event(event, &logger, &mut untyped_seen));
+                        shared.deliver(event, &logger, &mut untyped_seen);
                     }
                     break Ended::Dropped(reason);
                 }

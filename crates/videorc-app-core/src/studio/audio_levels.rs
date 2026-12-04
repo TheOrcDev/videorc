@@ -51,6 +51,22 @@ impl MicLevels {
         self.at = Some(now);
     }
 
+    /// One typed `audio.levels` (the client's levels channel), arrived at
+    /// `now`: the same reading as [`Self::read`] of its JSON.
+    pub fn read_event(&mut self, event: &videorc_protocol::AudioLevelsEvent, now: Instant) {
+        let peak = |reading: Option<videorc_protocol::AudioLevelReading>| {
+            reading
+                .map(|reading| f64::from(reading.peak_db))
+                .filter(|db| db.is_finite())
+        };
+        self.microphone_peak_db = peak(event.microphone);
+        self.system_audio_peak_db = peak(event.system_audio);
+        self.sounds_peak_db = peak(event.sounds);
+        self.microphone_silent = event.microphone_silent;
+        self.from_session = event.session_id.is_some();
+        self.at = Some(now);
+    }
+
     /// The levels keep arriving (`isLive`).
     pub fn live_at(&self, now: Instant) -> bool {
         self.at
@@ -84,5 +100,31 @@ mod tests {
         assert!(levels.microphone_silent && levels.from_session);
         assert!(levels.live_at(now + Duration::from_millis(1000)));
         assert!(!levels.live_at(now + Duration::from_millis(1001)));
+    }
+
+    #[test]
+    fn a_typed_reading_is_the_same_reading_as_its_json() {
+        let now = Instant::now();
+        for payload in [
+            json!({
+                "sessionId": "s1",
+                "microphone": {"peakDb": -12.5, "rmsDb": -18.0},
+                "systemAudio": {"peakDb": -30.0, "rmsDb": -40.0},
+                "master": {"peakDb": -12.5, "rmsDb": -18.0},
+                "microphoneSilent": true
+            }),
+            json!({
+                "sounds": {"peakDb": -6.25, "rmsDb": -9.0},
+                "masterClippedSamples": 3
+            }),
+            json!({}),
+        ] {
+            let typed: videorc_protocol::AudioLevelsEvent =
+                serde_json::from_value(payload.clone()).unwrap();
+            let (mut from_json, mut from_typed) = (MicLevels::default(), MicLevels::default());
+            from_json.read(&payload, now);
+            from_typed.read_event(&typed, now);
+            assert_eq!(from_typed, from_json, "{payload}");
+        }
     }
 }
