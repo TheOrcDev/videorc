@@ -11306,8 +11306,6 @@ fn publish_stream_screen_list(state: &AppState) -> anyhow::Result<Vec<protocol::
     Ok(screens)
 }
 
-// Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
-#[allow(deprecated)]
 /// `cloud.room.avatar.get`'s answer: whether the backend holds the seat, and
 /// the avatar content its room sends (`null` without a seat, or without an
 /// avatar). Only what the program pages already receive: the public layers.
@@ -11325,6 +11323,8 @@ fn room_avatar_answer(held: bool) -> serde_json::Value {
     serde_json::json!({ "held": held, "content": content })
 }
 
+// Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
+#[allow(deprecated)]
 async fn handle_text_message_with_role(
     state: &AppState,
     text: &str,
