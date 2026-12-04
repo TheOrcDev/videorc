@@ -104,9 +104,10 @@ impl HealthScreen {
                     changed = cloud.changed() => { if changed.is_err() { break; } None },
                     event = events.recv() => match event { Ok(event) => Some(event), Err(tokio::sync::broadcast::error::RecvError::Closed) => break, Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => Some(BackendEvent::ClientLagged { skipped }) },
                 };
-                // Only the events the update below reads hop to the UI thread.
+                // Only the events the update below reads hop to the UI thread:
+                // a new arm in its `match` needs its event here too.
                 if let Some(event) = &event
-                    && !matches!(event, BackendEvent::CompositorStatus(_))
+                    && !matches!(event, BackendEvent::CompositorStatus(_) | BackendEvent::HealthEvent(_))
                     && !crate::app::backend_events::wants(event, &["virtualCamera.changed", "session.log"])
                 {
                     continue;
