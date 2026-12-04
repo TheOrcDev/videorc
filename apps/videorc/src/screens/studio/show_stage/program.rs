@@ -19,6 +19,8 @@ use videorc_app_core::guests::program::{
     OptInChip, ProgramMonitorView, ProgramPreviewState, ProgramStateClock, StageMonitorState,
     is_managed_show, program_state_badge, room_program_chips, room_program_summary,
 };
+use videorc_app_core::guests::view::{self as guests_view, output_profile_chips};
+use videorc_app_core::livestream::talk_show_outputs;
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::room_presentation::{RoomPresentation, program_lines};
 use videorc_app_core::studio::takeover_microphone::{
@@ -27,7 +29,7 @@ use videorc_app_core::studio::takeover_microphone::{
 use videorc_app_core::studio::takeover_mute::ACTIVE_CHANGED_EVENT;
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
-use videorc_kit::icon::IconName;
+use videorc_kit::icon::{IconName, icon};
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 use videorc_kit::tooltip::tooltip;
@@ -358,6 +360,48 @@ impl ShowStage {
         div().flex().gap(px(4.)).child(button).into_any_element()
     }
 }
+
+impl ShowStage {
+    /// `show-stage-output-profile` (P394, plan 249 S17): what each cloud
+    /// output really sends, as the room reported it: the facts as chips, the
+    /// whole sentence on hover and as the group's name.
+    pub(super) fn output_profile_row(&self, t: &Theme) -> Option<AnyElement> {
+        let raw = self.output_profile.as_ref()?;
+        let chips_profile: Option<guests_view::ManagedOutputProfile> =
+            serde_json::from_value(raw.clone()).ok();
+        let chips = output_profile_chips(chips_profile.as_ref());
+        if chips.is_empty() {
+            return None;
+        }
+        let full: Option<talk_show_outputs::ManagedOutputProfile> =
+            serde_json::from_value(raw.clone()).ok();
+        let sentence = talk_show_outputs::managed_profile_description(full.as_ref());
+        let muted = hsla(t.muted_foreground);
+        let mut row = div()
+            .id(OUTPUT_PROFILE_ID)
+            .role(Role::Group)
+            .aria_label(SharedString::from(sentence.clone()))
+            .flex()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .px(px(2.))
+            .text_color(muted)
+            .child(icon(IconName::Record, 14., muted));
+        for chip in chips {
+            row = row.child(Badge::new(chip.facts.join(" · ")).variant(if chip.differs {
+                BadgeVariant::Warning
+            } else {
+                BadgeVariant::Outline
+            }));
+        }
+        Some(row.tooltip(tooltip(sentence)).into_any_element())
+    }
+}
+
+/// `show-stage-output-profile`: the chips' ui-driver id.
+pub(super) const OUTPUT_PROFILE_ID: &str = "show-stage-output-profile";
 
 /// The `screens.active.changed` payload: a takeover, or `null` when it ends.
 fn on_air(payload: &Value) -> bool {
