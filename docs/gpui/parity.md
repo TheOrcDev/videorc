@@ -700,15 +700,15 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P411 | "Video" section description | "What people see." (+ fresh-frames note live) | `renderer/components/sources/video-sources.tsx:108` | [x] | [ ] | [x] |
-| P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [ ] | [ ] |
+| P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [ ] | [x] |
 | P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [ ] | [x] |
 | P414 | Screen facts line | Resolution/fps facts | `renderer/components/sources/video-sources.tsx:141` | [x] | [ ] | [ ] |
 | P415 | Scene line + "Open Scenes" | Which scene's screen; scrolls Studio Scenes | `renderer/components/sources/video-sources.tsx:144` | [x] | [ ] | [x] |
 | P416 | "Synthetic diagnostic source" switch | Frame-number test screen *(dev builds only (:429))* | `renderer/components/sources/video-sources.tsx:162` | dev | dev | dev |
-| P417 | "Camera" row status chip | Camera state incl. low fps, stand-in | `renderer/components/sources/video-sources.tsx:183` | [x] | [ ] | [ ] |
+| P417 | "Camera" row status chip | Camera state incl. low fps, stand-in | `renderer/components/sources/video-sources.tsx:183` | [x] | [ ] | [x] |
 | P418 | "Camera" picker ("Off") | Switches camera live | `renderer/components/sources/video-sources.tsx:190` | [x] | [ ] | [x] |
 | P419 | Camera format shortfall alert | Camera can't meet requested rate | `renderer/components/sources/video-sources.tsx:207` | [x] | [ ] | [x] |
-| P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [ ] | [ ] |
+| P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [ ] | [x] |
 | P421 | "Low-light compensation" switch | Brightens picture; may halve fps *(Windows only (crates/videorc-backend/src/camera_low_light.rs:564))* | `renderer/components/sources/video-sources.tsx:214` | n/a | [ ] | n/a |
 | P422 | Picker search / finding text | "Search …", "Finding screens and windows…" etc. | `renderer/lib/source-select-state.ts:52` | [x] | [ ] | [ ] |
 
@@ -1082,14 +1082,14 @@ until the runtime, visual and accessibility checks above can run.
 | P681 | "Setup" / "Upcoming" / "Discord" view strip | Switches Destinations view; reopens the last one used | `renderer/components/tabs/streaming-tab.tsx:125 (labels renderer/lib/livestream-tabs.ts:16)` | [x] | [ ] | [x] |
 | P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [x] |
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
-| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [ ] |
+| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [x] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
 | P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [ ] | [ ] | [ ] |
 | P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
 | P690 | "Destinations" section + cap notice alert | Lists destination cards; explains destination cap | `renderer/components/tabs/streaming-tab.tsx:353,358` | [x] | [ ] | [x] |
-| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [x] | [ ] | [ ] |
+| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [x] | [ ] | [x] |
 
 ### Destination card (destination-card.tsx)
 
@@ -1265,7 +1265,7 @@ until the runtime, visual and accessibility checks above can run.
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
-| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [ ] | [ ] |
+| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [ ] | [x] |
 
 ### Chat command dialog (chat-command-dialog.tsx)
 
