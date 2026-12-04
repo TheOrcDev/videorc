@@ -1145,16 +1145,46 @@ impl SourcesPanel {
         cx.notify();
     }
 
-    fn muted_line(
+    /// A picker's line under its trigger, with an id of its own: a text's
+    /// default id is made from its words, so two lines that say the same
+    /// were one accessibility node twice.
+    fn picker_line(
         &self,
         t: &videorc_kit::tokens::Theme,
+        id: String,
         text_value: impl Into<SharedString>,
     ) -> impl IntoElement {
         div()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(static_text(text_value))
+            .child(static_text_with_id(id, text_value))
     }
+}
+
+/// The lines under a device picker, in order: the list's status, why it is
+/// off, then the live switch status. A line that repeats one above it is left
+/// out: while a session runs on Linux, the reason a source can't change is
+/// also the switch status, and it showed twice (Electron's `DevicePicker`
+/// shows the switch status alone). Each line is named by its role.
+fn picker_lines<'a>(
+    list_status: &'a str,
+    disabled_reason: Option<&'a str>,
+    switch_line: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut lines: Vec<(&'static str, &'a str)> = Vec::new();
+    for (role, words) in [
+        ("list-status", Some(list_status)),
+        ("disabled-reason", disabled_reason),
+        ("switch-status", switch_line),
+    ] {
+        let Some(words) = words.filter(|words| !words.is_empty()) else {
+            continue;
+        };
+        if lines.iter().all(|(_, shown)| *shown != words) {
+            lines.push((role, words));
+        }
+    }
+    lines
 }
 
 impl SourcesPanel {
@@ -1248,14 +1278,10 @@ impl SourcesPanel {
                 },
             ),
         );
-        if !picker.list_status.is_empty() {
-            block = block.child(self.muted_line(t, picker.list_status.clone()));
-        }
-        if let Some(reason) = disabled_reason {
-            block = block.child(self.muted_line(t, reason.to_string()));
-        }
-        if let Some(line) = switch_line {
-            block = block.child(self.muted_line(t, line));
+        for (role, words) in
+            picker_lines(&picker.list_status, disabled_reason, switch_line.as_deref())
+        {
+            block = block.child(self.picker_line(t, format!("{id}-{role}"), words.to_string()));
         }
         block.into_any_element()
     }
@@ -2015,5 +2041,26 @@ mod tests {
             picker_accessibility_label(SourceKind::Microphone),
             "Microphone"
         );
+    }
+
+    /// Warchief, 2026-12-04: Sources during a take on Linux drew "Changing
+    /// the screen during a session isn't available on Linux yet. …" as the
+    /// reason and as the switch status, one a11y node twice (a debug panic).
+    #[test]
+    fn a_picker_line_that_repeats_one_above_it_shows_once() {
+        let blocked = "Changing the screen during a session isn't available on Linux yet. Stop, change it, then start again.";
+        assert_eq!(
+            picker_lines("", Some(blocked), Some(blocked)),
+            vec![("disabled-reason", blocked)]
+        );
+        assert_eq!(
+            picker_lines("2 screens", Some("Off"), Some("Switching…")),
+            vec![
+                ("list-status", "2 screens"),
+                ("disabled-reason", "Off"),
+                ("switch-status", "Switching…")
+            ]
+        );
+        assert_eq!(picker_lines("", None, Some("")), Vec::new());
     }
 }
