@@ -22,9 +22,9 @@ const HOVER_STATE = [
 const seedProgram = (kind) => ({ cmd: ['gallery-seed-show-stage', { kind }], wait: 900 })
 const SEED = { cmd: ['gallery-seed-show-stage', { kind: 'program' }], wait: 900 }
 const UNSEED = { cmd: ['gallery-seed-show-stage', { kind: 'none' }], wait: 600 }
-const TAKEOVER = { click: { name: 'takeover-be-right-back', role: 'button' }, wait: 900 }
+const TAKEOVER = { click: { name: 'Takeover Be Right Back', role: 'button' }, wait: 900 }
 const TAKEOVER_OFF = {
-  click: { name: 'takeover-be-right-back', role: 'button' },
+  click: { name: 'Takeover Be Right Back', role: 'button' },
   opt: true,
   wait: 600
 }
@@ -67,7 +67,14 @@ export const SCENARIOS = [
   {
     id: 'program-chips-open-guests',
     open: STUDIO,
-    steps: [SEED, { click: { id: 'show-stage-program-opt-ins' }, wait: 900 }],
+    // The chips sit under the Program frame, below the status bar at the
+    // proof's window height: scroll the column up before clicking them.
+    steps: [
+      SEED,
+      { cmd: ['ui-hover', { id: 'show-stage-scene-status' }], wait: 300 },
+      { scroll: { dy: 400 }, wait: 500 },
+      { click: { id: 'show-stage-program-opt-ins' }, wait: 900 }
+    ],
     close: [{ cmd: ['open-tab', { tab: 'studio' }], wait: 400 }, UNSEED],
     finally: [UNSEED]
   }
