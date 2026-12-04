@@ -2,7 +2,9 @@
 //! Record's warm start: Electron's `StudioMicVisualProvider` effects
 //! (`hooks/use-studio-mic-visual.tsx`) with `lib/warm-microphone-gate.ts`.
 //!
-//! While the Studio or Sources page shows, with the microphone's grant open,
+//! While the Studio or Sources page shows in a main window that is on screen
+//! (Electron's `documentVisible`: not minimized, hidden or fully covered),
+//! with the microphone's grant open,
 //! an unmuted backend-metered microphone selected, no talk-show room open and
 //! no bus (a session or the Clips ring) owning the microphone, the backend
 //! is asked to stand the microphone by; anything else disarms it. A refusal
@@ -108,6 +110,9 @@ pub struct WarmMicCore {
     studio_shown: bool,
     sources_shown: bool,
     access_open: bool,
+    /// The main window is not on screen (minimized, hidden or fully covered):
+    /// `documentVisible` false. Starts on screen.
+    window_hidden: bool,
     followed: Option<(bool, Option<WarmAction>)>,
     revision: u64,
     pub status: Option<WarmMicrophoneStatus>,
@@ -130,10 +135,20 @@ impl WarmMicCore {
         changed
     }
 
-    /// `warmWanted`: a page shows, the grant is open, a backend-metered,
-    /// unmuted microphone is selected, and no room is open.
+    /// The main window went on or off screen (`documentVisible`). True when it
+    /// changed.
+    pub fn set_window_visible(&mut self, visible: bool) -> bool {
+        let changed = self.window_hidden == visible;
+        self.window_hidden = !visible;
+        changed
+    }
+
+    /// `warmWanted`: a page shows in a window that is on screen, the grant is
+    /// open, a backend-metered, unmuted microphone is selected, and no room is
+    /// open.
     pub fn wanted(&self, inputs: &WarmInputs) -> bool {
         (self.studio_shown || self.sources_shown)
+            && !self.window_hidden
             && self.access_open
             && inputs.connected
             && !inputs.room_open
@@ -243,6 +258,17 @@ impl<B: StudioBackend> Studio<B> {
     /// with the microphone's grant as the page reads it.
     pub fn set_microphone_meter_shown(&self, page: MeterPage, shown: bool, access_open: bool) {
         let changed = self.lock().warm_mic.set_page(page, shown, access_open);
+        if changed {
+            self.publish();
+            self.settings_retry.notify_one();
+        }
+    }
+
+    /// The main window went on or off screen (`documentVisible`): off screen
+    /// the standing-by microphone is disarmed at once, and armed again when
+    /// the window shows.
+    pub fn set_microphone_window_visible(&self, visible: bool) {
+        let changed = self.lock().warm_mic.set_window_visible(visible);
         if changed {
             self.publish();
             self.settings_retry.notify_one();
@@ -422,6 +448,42 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// `documentVisible`: a minimized, hidden or covered window disarms at
+    /// once, and showing it again arms again.
+    #[test]
+    fn the_window_going_off_screen_disarms_and_coming_back_arms() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        core.set_page(MeterPage::Studio, true, true);
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        // Off screen: not wanted, disarm now.
+        assert!(core.set_window_visible(false));
+        assert!(!core.set_window_visible(false));
+        assert!(!core.wanted(&inputs()));
+        assert!(core.follow(&inputs(), now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
+        // Back on screen: armed again.
+        assert!(core.set_window_visible(true));
+        assert!(core.wanted(&inputs()));
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        // A page hidden while the window is off screen stays disarmed.
+        core.set_window_visible(false);
+        core.set_page(MeterPage::Studio, false, true);
+        core.set_window_visible(true);
+        assert!(!core.wanted(&inputs()));
     }
 
     /// P436: a failed open is kept (the Sources page's line) and asked
