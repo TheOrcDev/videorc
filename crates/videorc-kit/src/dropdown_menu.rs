@@ -30,6 +30,13 @@ use crate::{
     tooltip::tooltip,
 };
 
+/// The key context on every open menu's panel, a dropdown's and a context
+/// menu's alike. A context menu draws outside any `PopoverContent`, so the
+/// shell's chords (`!Menu` in its gate) and the Studio's soundboard digits
+/// (Electron's `soundKeyBlocked` yields to `role="menu"`) read this to stay
+/// out of an open menu.
+pub const MENU_CONTEXT: &str = "Menu";
+
 pub type MenuHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Draws an item's 16 px icon in the colour its row gives it.
 pub type MenuIcon = Rc<dyn Fn(Hsla) -> AnyElement>;
@@ -854,6 +861,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
     div()
         .id(ElementId::from(SharedString::from(format!("{key}/panel"))))
         .role(Role::Menu)
+        .key_context(MENU_CONTEXT)
         .track_focus(&focus)
         .on_key_down(keys)
         .occlude()

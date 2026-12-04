@@ -29,10 +29,13 @@ use videorc_app_core::studio::scenes_section::session_active;
 use videorc_app_core::studio::screen_views::TalkShowRoomView;
 use videorc_app_core::studio::{Connection, StudioSnapshot, connection_blocked_reason};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::dropdown_menu::MENU_CONTEXT;
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::panel_section::PanelSection;
+use videorc_kit::select::SELECT_CONTENT_CONTEXT;
+use videorc_kit::slider::SLIDER_CONTEXT;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -924,17 +927,22 @@ impl Render for SoundboardSection {
 
 /// `SOUND_KEY_WIDGET_SELECTOR` (`lib/sound-keys.ts`) as GPUI key contexts:
 /// a field or a list that types or picks with digits (text and number
-/// fields, the time field, combobox, select, colour picker), and an open
-/// popover, menu, dialog or sheet. A focused button owns no digit, so a pad
-/// with focus still lets the keys through.
-pub const SOUND_KEY_WIDGET_CONTEXTS: [&str; 9] = [
+/// fields, the time field, combobox, select and its open list, colour
+/// picker), a slider (`role="slider"`: the kit's [`SLIDER_CONTEXT`]), and an
+/// open popover, menu (a context menu's panel is outside any popover: the
+/// kit's [`MENU_CONTEXT`]), dialog or sheet. A focused button owns no digit,
+/// so a pad with focus still lets the keys through.
+pub const SOUND_KEY_WIDGET_CONTEXTS: [&str; 12] = [
     "Input",
     "NumberInput",
     "TimeField",
     "Combobox",
     "Select",
+    SELECT_CONTENT_CONTEXT,
     "ColorPicker",
+    SLIDER_CONTEXT,
     "PopoverContent",
+    MENU_CONTEXT,
     "Dialog",
     "Sheet",
 ];
@@ -979,6 +987,27 @@ pub fn release_held(section: &Entity<SoundboardSection>, cx: &mut gpui::App) {
 mod key_guard_tests {
     use super::*;
 
+    #[test]
+    fn the_kit_names_its_slider_menu_and_select_list_as_the_guard_reads_them() {
+        // The kit's own constants are the names in the guard's list, so a
+        // rename in the kit can't quietly let digits through again.
+        assert_eq!(SLIDER_CONTEXT, "Slider");
+        assert_eq!(MENU_CONTEXT, "Menu");
+        assert_eq!(SELECT_CONTENT_CONTEXT, "SelectContent");
+        // A digit on a focused Studio slider (a gain fader) or in an open
+        // context menu never presses a pad.
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Slider"
+        ])));
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Menu"
+        ])));
+    }
+
     fn path(contexts: &[&str]) -> Vec<KeyContext> {
         contexts
             .iter()
@@ -1005,8 +1034,11 @@ mod key_guard_tests {
             "TimeField",
             "Combobox",
             "Select",
+            "SelectContent",
             "ColorPicker",
+            "Slider",
             "PopoverContent",
+            "Menu",
             "Dialog",
             "Sheet",
         ] {
