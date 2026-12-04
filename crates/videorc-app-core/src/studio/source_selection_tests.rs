@@ -568,3 +568,63 @@ fn a_reopened_window_is_found_again_at_record_and_never_becomes_another() {
     )];
     assert_eq!(rebind_remembered_window(&sources, &other), None);
 }
+
+/// Warchief, 2026-12-04: with no desktop portal the backend lists its two
+/// entries unavailable, with why. "Share a screen" shows them off with that
+/// reason instead of macOS's "Check Screen Recording in System Settings".
+#[test]
+fn share_choices_keep_unavailable_portal_entries_with_their_reason() {
+    let reason = "Portal screen capture is unavailable: no desktop portal is running.";
+    let portal = |id: &str, name: &str, kind: DeviceKind, status: DeviceStatus| Device {
+        status,
+        detail: Some(reason.to_string()),
+        ..device(id, name, kind)
+    };
+    let missing = [
+        portal(
+            PORTAL_MONITOR_SOURCE_ID,
+            "Screen (portal)",
+            DeviceKind::Screen,
+            DeviceStatus::Unavailable,
+        ),
+        portal(
+            PORTAL_WINDOW_SOURCE_ID,
+            "Window (portal)",
+            DeviceKind::Window,
+            DeviceStatus::Unavailable,
+        ),
+    ];
+    assert!(capture_picker_devices(&missing).is_empty());
+    let choices = share_choices(&missing);
+    assert_eq!(
+        choices
+            .picks
+            .iter()
+            .map(|pick| (pick.name.as_str(), pick.available))
+            .collect::<Vec<_>>(),
+        [("Screen (portal)", false), ("Window (portal)", false)]
+    );
+    assert_eq!(choices.unavailable_reason.as_deref(), Some(reason));
+
+    // A running portal: the entries can be picked and nothing is explained.
+    let running = [
+        portal(
+            PORTAL_MONITOR_SOURCE_ID,
+            "Screen (portal)",
+            DeviceKind::Screen,
+            DeviceStatus::Available,
+        ),
+        portal(
+            PORTAL_WINDOW_SOURCE_ID,
+            "Window (portal)",
+            DeviceKind::Window,
+            DeviceStatus::Available,
+        ),
+    ];
+    let choices = share_choices(&running);
+    assert!(choices.picks.iter().all(|pick| pick.available));
+    assert_eq!(choices.unavailable_reason, None);
+
+    // No portal entries at all (macOS without sources): nothing to share.
+    assert_eq!(share_choices(&[]), ShareChoices::default());
+}

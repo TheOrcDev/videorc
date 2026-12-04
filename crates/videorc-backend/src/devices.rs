@@ -79,7 +79,7 @@ async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
 /// system audio device (Unavailable: Linux system audio is out of scope).
 #[cfg(target_os = "linux")]
 async fn list_linux_devices(ffmpeg_path: &str) -> DeviceList {
-    let native_capture_sources = list_native_capture_sources();
+    let native_capture_sources = crate::screen_capture::list_native_capture_sources_checked().await;
     let cameras = list_native_cameras();
     let mut devices = Vec::new();
     let mut warnings = Vec::new();
