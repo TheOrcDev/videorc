@@ -161,8 +161,10 @@ impl WarmMicCore {
     }
 
     /// The effects on their dependencies: a change arms (unless a bus owns
-    /// the microphone) or disarms now. The first look disarms nothing: no
-    /// microphone stands by yet. True when a request fell due.
+    /// the microphone) or disarms now. The first look disarms too when the
+    /// microphone isn't wanted, as Electron's effect does on mount: a backend
+    /// that outlived a crash (S4.M1) may still hold it, and a disarm with
+    /// nothing armed is harmless. True when a request fell due.
     pub fn follow(&mut self, inputs: &WarmInputs, now: Instant) -> bool {
         let wanted = self.wanted(inputs);
         let action = wanted.then(|| WarmAction::Arm {
@@ -175,7 +177,6 @@ impl WarmMicCore {
         if self.followed.as_ref() == Some(&key) {
             return false;
         }
-        let first = self.followed.is_none();
         self.followed = Some(key);
         self.revision += 1;
         self.due = match action {
@@ -185,7 +186,6 @@ impl WarmMicCore {
                 revision: self.revision,
                 action: arm,
             }),
-            None if first => None,
             None => Some(WarmDue {
                 at: now,
                 revision: self.revision,
@@ -376,7 +376,13 @@ mod tests {
     fn it_arms_only_while_a_meter_page_shows_the_grant_open_and_no_bus_owns_it() {
         let now = Instant::now();
         let mut core = WarmMicCore::default();
-        // Nothing shows: the first look disarms nothing.
+        // Nothing shows: the first look disarms (a backend that outlived a
+        // crash may still hold the microphone), and only once.
+        assert!(core.follow(&inputs(), now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
         assert!(!core.follow(&inputs(), now));
         assert!(core.due.is_none());
         // Sources shows with the grant: arm now, meter and Record alike.
