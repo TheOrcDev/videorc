@@ -67,7 +67,14 @@ export const SCENARIOS = [
   {
     id: 'program-chips-open-guests',
     open: STUDIO,
-    steps: [SEED, { click: { id: 'show-stage-program-opt-ins' }, wait: 900 }],
+    // The chips sit under the Program frame, below the status bar at the
+    // proof's window height: scroll the column up before clicking them.
+    steps: [
+      SEED,
+      { cmd: ['ui-hover', { id: 'show-stage-scene-status' }], wait: 300 },
+      { scroll: { dy: 400 }, wait: 500 },
+      { click: { id: 'show-stage-program-opt-ins' }, wait: 900 }
+    ],
     close: [{ cmd: ['open-tab', { tab: 'studio' }], wait: 400 }, UNSEED],
     finally: [UNSEED]
   }
