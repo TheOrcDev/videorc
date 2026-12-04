@@ -255,6 +255,7 @@ test('the GPUI gates skip the Electron-only steps by name and say why', () => {
     'desktop unit tests',
     'verify packaged capture worker and source manifests',
     'packaged recording and bundled-background smoke',
+    'native Windows ScreenOnly D3D11 background-scene smoke',
     ...protectedRtmpLabels,
     'strict Windows support-bundle verification'
   ])
@@ -264,6 +265,13 @@ test('the GPUI gates skip the Electron-only steps by name and say why', () => {
   for (const label of protectedRtmpLabels) {
     assert.match(gpuiGateSkipReason(label), /signed Electron NSIS candidate.*--gate/, label)
   }
+  assert.match(
+    gpuiGateSkipReason('native Windows ScreenOnly D3D11 background-scene smoke'),
+    /packaged GPUI app/
+  )
+  // Only the background variant needs the package: its siblings still run.
+  assert.equal(gpuiGateSkipReason('native Windows ScreenOnly D3D11 zero-copy smoke'), null)
+  assert.equal(gpuiGateSkipReason('native Windows ScreenOnly D3D11 scene-edit smoke'), null)
   assert.equal(gpuiGateSkipReason('physical Windows live microphone controls smoke'), null)
 })
 
