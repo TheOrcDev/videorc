@@ -1578,7 +1578,10 @@ impl ShowStage {
             .items_center()
             .gap(px(6.))
             .px(px(4.))
-            .child(SectionLabel::new(title))
+            // Electron's title is `min-w-0 truncate` and its badges `shrink-0`:
+            // at a narrow width the title shrinks to an ellipsis first, so the
+            // state and takeover badges stay whole.
+            .child(SectionLabel::new(title).truncate())
             .children(self.program_state_badge(self.program_state(view)))
             .children(self.program_muted_badge(view))
             .child(div().flex_1());
