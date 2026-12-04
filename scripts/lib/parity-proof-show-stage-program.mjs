@@ -22,9 +22,9 @@ const HOVER_STATE = [
 const seedProgram = (kind) => ({ cmd: ['gallery-seed-show-stage', { kind }], wait: 900 })
 const SEED = { cmd: ['gallery-seed-show-stage', { kind: 'program' }], wait: 900 }
 const UNSEED = { cmd: ['gallery-seed-show-stage', { kind: 'none' }], wait: 600 }
-const TAKEOVER = { click: { name: 'takeover-be-right-back', role: 'button' }, wait: 900 }
+const TAKEOVER = { click: { name: 'Takeover Be Right Back', role: 'button' }, wait: 900 }
 const TAKEOVER_OFF = {
-  click: { name: 'takeover-be-right-back', role: 'button' },
+  click: { name: 'Takeover Be Right Back', role: 'button' },
   opt: true,
   wait: 600
 }
