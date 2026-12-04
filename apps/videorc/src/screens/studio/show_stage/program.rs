@@ -127,6 +127,7 @@ impl ShowStage {
         if self.page_shown != shown {
             self.page_shown = shown;
             self.sync_program_clock(cx);
+            self.sync_program_avatar();
         }
     }
 

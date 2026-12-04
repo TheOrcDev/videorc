@@ -18,16 +18,16 @@ use gpui::{
     AnyElement, Context, ObjectFit, RenderImage, Task, Window, div, img, prelude::*, relative,
 };
 use videorc_app_core::studio::program_graphics::{
-    GRAPHICS_POLL_MS, GRAPHICS_PREVIEW_FAILED, GRAPHICS_SNAPSHOT, GraphicsContent, PreviewLayer,
-    SnapshotAnswer, expiry_wait, fading, graphics_opacity, layer_png, next_expiry, preview_layers,
-    read_snapshot_answer, room_graphics_content, snapshot_params,
+    GRAPHICS_POLL_MS, GRAPHICS_PREVIEW_FAILED, GRAPHICS_SNAPSHOT, GraphicsContent, GraphicsKind,
+    PreviewLayer, SnapshotAnswer, expiry_wait, fading, graphics_opacity, layer_png, next_expiry,
+    preview_layers, read_snapshot_answer, room_graphics_content, snapshot_params,
 };
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 
 use super::ShowStage;
 
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
@@ -126,7 +126,7 @@ impl ShowStage {
 
     /// The show whose graphics the Program draws: a managed show with its
     /// room open. `None` drops everything drawn.
-    fn graphics_show(&self) -> Option<String> {
+    pub(super) fn graphics_show(&self) -> Option<String> {
         let managed =
             videorc_app_core::guests::program::is_managed_show(self.show_node_id.as_deref());
         let open = self
@@ -348,18 +348,26 @@ impl ShowStage {
         cx.notify();
     }
 
-    /// The graphics over the Program's picture, and the failure line. Fades
-    /// redraw every frame only while one runs.
-    pub(super) fn program_graphics_layers(&self, t: &Theme) -> Vec<AnyElement> {
+    /// The graphics over the Program's picture with `avatar` nested among
+    /// them (below the comment card, above the rest: `createGraphicsView`'s
+    /// slots), and the failure line. Fades redraw every frame only while
+    /// one runs.
+    pub(super) fn program_graphics_layers(&self, t: &Theme, avatar: AnyElement) -> Vec<AnyElement> {
         let now = now_ms();
-        let mut out: Vec<AnyElement> = self
-            .graphics
-            .layers
-            .iter()
-            .filter_map(|layer| {
-                let image = self.graphics.images.get(&layer.hash)?.clone();
-                let opacity = graphics_opacity(layer, now);
-                (opacity > 0.).then(|| {
+        let mut avatar = Some(avatar);
+        let mut out: Vec<AnyElement> = Vec::new();
+        for layer in &self.graphics.layers {
+            if layer.kind == GraphicsKind::Highlight
+                && let Some(avatar) = avatar.take()
+            {
+                out.push(avatar);
+            }
+            let Some(image) = self.graphics.images.get(&layer.hash) else {
+                continue;
+            };
+            let opacity = graphics_opacity(layer, now);
+            if opacity > 0. {
+                out.push(
                     div()
                         .absolute()
                         .left(relative(layer.rect.x as f32))
@@ -367,11 +375,12 @@ impl ShowStage {
                         .w(relative(layer.rect.w as f32))
                         .h(relative(layer.rect.h as f32))
                         .opacity(opacity as f32)
-                        .child(img(image).size_full().object_fit(ObjectFit::Fill))
-                        .into_any_element()
-                })
-            })
-            .collect();
+                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Fill))
+                        .into_any_element(),
+                );
+            }
+        }
+        out.extend(avatar);
         if self.graphics.failed {
             out.push(
                 div()

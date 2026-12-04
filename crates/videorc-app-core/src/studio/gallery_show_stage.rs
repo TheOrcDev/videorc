@@ -514,6 +514,67 @@ pub fn gallery_room_graphics(kind: GalleryShowStage) -> Option<GraphicsContent> 
     .ok()
 }
 
+/// The `program` seed's fake avatar (E1 part 2): a 128×64 atlas of two
+/// 64 px cells (neutral and a blink), its 64 px still, and a 320×80 bubble,
+/// generated PNGs, as `cloud.room.avatar.get`'s `content` would carry them
+/// (the backend answers that only while it holds a real room).
+const GALLERY_AVATAR_ATLAS_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAABACAYAAADS1n9/AAABrUlEQVR42u2dQQ7CMAwE8wgOHBBv4ciT+kD+BeKKgKaOU9vdWSnXqLPZNKUkbmsIIYQQQgghhNAcnZf7s6fBLwZ8VENk+b3Aqxohy78GcHssXa2qEbL8HtAWM+BPCj8KvcUM+JOlfhb82oyA/6CpzzgbpPkzwEeaIM2fCT7CBHX+lg3+lwnwC8HvZYI0f3b42Sao87cK8N9MgF8o/bNmgTp/qfTPmAXS/BXhPU1Q5x8y4HS9uMFY+iIAg/zWte89WJ9tZOCtfY2uhdXWfvdnAa/Bt4bAoy+vAFQbfJe7AAHo5/93rVuv3bOvXQPgccHefREAI7/19pftDmA1YUb4IwJgDgEBqL/+hwQg068AAhAUgCzvAQhAcAAqG0AACAABIAAEgAAQAAJAAAiAXgD4MwR+t3cBHq1qACrzEwACML4hItKADBtCKvOzJQp+DJAPANvC4edgiPrBEI6Gwc/hUPXDoRwPh58CCfBTIkW+REw2EygSJVwpjDJxCWsFUihShz9kNlAqtlC9YIpF6/B3GUG5+OPzdxvBByP4cgifjBHgNxvSDip1foQQQqn0At3aurFOGcSXAAAAAElFTkSuQmCC";
+const GALLERY_AVATAR_ATLAS_HASH: &str =
+    "c848ddcbe44a970f370b12d54174757298584ca524dc421c1d62b31e91986e35";
+const GALLERY_AVATAR_STILL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAABGklEQVR42u2bTQ4CIQxGOYQLF8azuPRIc8C5l8at0flpS2np+xK2Dd+jAwyU1hBCCCHkoevyfB1p5QxPB8TKeDoQewYe63KopQNhYVoCI6x5rekzMMKNei/zexkx7aiHy4YI5odBiGR+CIRo5v9BKGXeBUJ0890hZDD/C0Kp0e+WBZnMm2dBRvOmEDQALvebmRlJLDUA6bf/6ex30xiXxlLPBVbmpRAsYgHAE8BWh8923CqWGIB08ouWAWIIAFAufxFWgWEAouwDhgNIvSMEAAAAAIDSAGaB4P4zJNnTW/5DAKAXACmEkQBMDkc5E6wOoPyxOBcjXI1xOcr1OAUSlMhQJEWZHIWSlMpSLE25PA8meDLjB6QhhLz0Bla/SnmsErlUAAAAAElFTkSuQmCC";
+const GALLERY_AVATAR_STILL_HASH: &str =
+    "699b9736a2e5e254479a8c0e154f3232d1688b600362d97198a68f7b1066b037";
+const GALLERY_AVATAR_BUBBLE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAUAAAABQCAYAAABoMayFAAABXUlEQVR42u3cwQmEMABFwVS3Jyuw/ypEUNwC9rQq5E1gGvjBdzNj/Ols234APGG8eVwAkIqigYFkDA0K5CJoRCAZQsMByQgaDEhG0FBANoJGApIBNBCQjKBhgGwEjQIIIEApgAYBshE0BiCAAAIIIIAA8wbQEEA2gkYABBBAAAEE8FafZQX4EkBAAAUQEEABBARQAAEBFEBAAAUQEEABBARQAAEBFEBAAAUQEEABBATQYwgAAggggIAAAggggAACCCCAAAIIIIAAAggggAACCKDHEPAzPwIogAggAiiACCACKIAIIALoo0EAEUAQQAQQBBABBAFEAEEAEUAQQAQQBBABBAHEYwgAAggggAACCPArgNcxBJCMnwACAggggAACCDB/AEUQyMZPAAEBBCgGUASBbPxEEEjHTwCBdABFEMjGTwSBdPxEEEjHTwiBdPhEEMjHTwyBdPREEZgtdidHhlWvjrbRNgAAAABJRU5ErkJggg==";
+const GALLERY_AVATAR_BUBBLE_HASH: &str =
+    "0130abdb695aedba569508e931fb4d182e4fe023172c7d1061170f4699efa364";
+
+pub fn gallery_room_avatar(kind: GalleryShowStage) -> Option<Value> {
+    if kind != GalleryShowStage::Program {
+        return None;
+    }
+    // The Buddy's square box (240 px on the 1920×1080 canvas) at the lower
+    // right, its bubble to the left of it.
+    let place = json!({ "x": 1600.0 / 1920.0, "y": 640.0 / 1080.0, "w": 240.0 / 1920.0, "h": 240.0 / 1080.0 });
+    let bubble = json!({
+        "kind": "bubble",
+        "rect": { "x": 1260.0 / 1920.0, "y": 620.0 / 1080.0, "w": 320.0 / 1920.0, "h": 80.0 / 1080.0 },
+        "asset": { "hash": GALLERY_AVATAR_BUBBLE_HASH, "png": GALLERY_AVATAR_BUBBLE_PNG, "width": 320, "height": 80 },
+        "expiresAt": 9.0e15
+    });
+    let atlas = json!({
+        "neutral": "idle", "pivot": [0.5, 0.9], "headTop": 0.1, "talk": [],
+        "cells": [
+            { "id": "idle", "kind": "gaze", "gaze": [0, 0], "rect": [0, 0, 64, 64] },
+            { "id": "blink", "kind": "reaction", "gaze": null, "rect": [64, 0, 64, 64] }
+        ]
+    });
+    Some(json!({
+        "h": [
+            {
+                "kind": "avatar", "rect": place,
+                "asset": { "hash": GALLERY_AVATAR_STILL_HASH, "png": GALLERY_AVATAR_STILL_PNG, "width": 64, "height": 64 },
+                "expiresAt": null
+            },
+            bubble
+        ],
+        "v": [],
+        "stream": true,
+        "recording": true,
+        "animated": {
+            "h": [
+                {
+                    "kind": "avatar", "rect": place,
+                    "asset": { "hash": GALLERY_AVATAR_ATLAS_HASH, "png": GALLERY_AVATAR_ATLAS_PNG, "width": 128, "height": 64 },
+                    "expiresAt": null,
+                    "atlas": atlas
+                },
+                bubble
+            ],
+            "v": []
+        }
+    }))
+}
+
 fn person(identity: &str, name: &str, camera: bool, screen: bool, camera_off: bool) -> RoomPerson {
     RoomPerson {
         identity: identity.into(),
