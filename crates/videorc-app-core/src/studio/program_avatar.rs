@@ -17,6 +17,8 @@
 //! Pure: the GPUI side polls, decodes and draws. [`AvatarPoll`] keeps the
 //! last answer so an unchanged one costs no layout, decode or redraw.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -233,6 +235,20 @@ pub fn preview_layers(
 
 /// When the next drawn layer expires (the bubble's end): the one redraw it
 /// needs.
+/// The longest the expiry timer waits: a far-off `expiresAt` (the gallery
+/// bubble's 9e15) would overflow the platform timer's nanoseconds; the timer
+/// fires at this bound and waits again for the same expiry, once an hour.
+pub const AVATAR_EXPIRY_WAIT_MAX: Duration = Duration::from_secs(3600);
+
+/// How long the expiry timer waits from `now_ms`: until the next drawn
+/// layer's end, at most [`AVATAR_EXPIRY_WAIT_MAX`]. `None`: no timer.
+pub fn next_avatar_wait(layers: &[AvatarPreviewLayer], now_ms: f64) -> Option<Duration> {
+    let ms = (next_avatar_expiry(layers, now_ms)? - now_ms).ceil();
+    Some(Duration::from_millis(
+        ms.clamp(0., AVATAR_EXPIRY_WAIT_MAX.as_millis() as f64) as u64,
+    ))
+}
+
 pub fn next_avatar_expiry(layers: &[AvatarPreviewLayer], now_ms: f64) -> Option<f64> {
     layers
         .iter()
@@ -491,11 +507,30 @@ mod tests {
         lane[1].expires_at = Some(5000.);
         let layers = preview_layers(Some(&content), 1000.).unwrap();
         assert_eq!(next_avatar_expiry(&layers, 1000.), Some(5000.));
+        assert_eq!(
+            next_avatar_wait(&layers, 1000.),
+            Some(Duration::from_millis(4000))
+        );
         assert!(avatar_layer_shown(&layers[1], 4999.));
         assert!(!avatar_layer_shown(&layers[1], 5000.));
         assert!(avatar_layer_shown(&layers[0], 9e15));
         // Already over when read: not drawn at all.
         assert_eq!(preview_layers(Some(&content), 5000.).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_expiry_wait_is_clamped_to_an_hour() {
+        let content: AvatarContent = serde_json::from_value(answer()["content"].clone()).unwrap();
+        let layers = preview_layers(Some(&content), 1.7e12).unwrap();
+        // The gallery bubble ends at 9e15: the timer waits an hour, not
+        // 285,000 years of nanoseconds.
+        assert_eq!(next_avatar_expiry(&layers, 1.7e12), Some(9e15));
+        assert_eq!(
+            next_avatar_wait(&layers, 1.7e12),
+            Some(AVATAR_EXPIRY_WAIT_MAX)
+        );
+        // The avatar alone never expires: no timer.
+        assert_eq!(next_avatar_wait(&layers[..1], 1.7e12), None);
     }
 
     #[test]

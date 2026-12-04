@@ -18,7 +18,7 @@ use gpui::{AnyElement, Context, ObjectFit, RenderImage, Task, div, img, prelude:
 use serde_json::json;
 use videorc_app_core::studio::program_avatar::{
     AVATAR_GET, AVATAR_POLL_MS, AVATAR_PREVIEW_FAILED, AvatarPoll, AvatarPreviewLayer, AvatarRead,
-    avatar_layer_png, avatar_layer_shown, next_avatar_expiry,
+    avatar_layer_png, avatar_layer_shown, next_avatar_wait,
 };
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
@@ -276,9 +276,8 @@ impl ShowStage {
 
     /// One redraw at the bubble's end, then the one after.
     fn schedule_avatar_expiry(&mut self, cx: &mut Context<Self>) {
-        let now = now_ms();
-        self.avatar.expiry = next_avatar_expiry(&self.avatar.layers, now).map(|at| {
-            let wait = Duration::from_millis((at - now).ceil() as u64);
+        // Clamped: a far-off end fires at the bound and waits again.
+        self.avatar.expiry = next_avatar_wait(&self.avatar.layers, now_ms()).map(|wait| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 this.update(cx, |stage, cx| {
