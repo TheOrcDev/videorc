@@ -148,6 +148,7 @@ pub mod sources_audio;
 pub mod sources_page;
 pub mod sources_section;
 mod stream_details;
+pub mod warm_microphone;
 #[cfg(debug_assertions)]
 pub use stream_details::{SmokeDestinationsParitySeed, SmokeDiscordParitySeed};
 pub mod stream_report_store;
@@ -617,6 +618,10 @@ pub struct StudioSnapshot {
     pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     /// S1.6b part 5b: the camera's low-light compensation (issue #1066).
     pub camera_low_light: camera_low_light::CameraLowLightView,
+    /// The standing-by microphone's last answer (`audio.mic.arm`), while a
+    /// meter page wants it: the Sources page's idle "Live level
+    /// unavailable" line reads its failed open (P436).
+    pub warm_microphone: Option<videorc_protocol::WarmMicrophoneStatus>,
     /// S1.6b part 5c: what the running session mixes for System audio, its
     /// issue, and its join.
     pub system_audio: audio_actions::SystemAudioFacts,
@@ -878,6 +883,8 @@ struct Inner {
     captions_skip: Option<CaptionsSkip>,
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
+    /// The standing-by microphone's effect (`audio.mic.arm`).
+    warm_mic: warm_microphone::WarmMicCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
     system_audio_issue: Option<(String, audio_mixer::SystemAudioIssue)>,
     system_audio_join: Option<audio_mixer::SystemAudioJoin>,
@@ -1262,6 +1269,7 @@ impl<B: StudioBackend> Studio<B> {
             captions_skip: None,
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
+            warm_mic: warm_microphone::WarmMicCore::default(),
             system_audio_issue: None,
             system_audio_join: None,
             live_audio: None,
@@ -1520,14 +1528,22 @@ impl<B: StudioBackend> Studio<B> {
         // way; a newer connection's attempt replaces (drops) the last one.
         let mut rejoin: Option<BoxFuture<'_, ()>> = None;
         loop {
-            let (due, live_due, low_light_due, clips_due) = {
+            let (due, live_due, low_light_due, clips_due, warm_due) = {
                 let inner = self.lock();
                 (
                     inner.settings_retry_due,
                     inner.live_due.map(|(at, ..)| at),
                     inner.low_light.due.as_ref().map(|read| read.at),
                     inner.clips.due,
+                    inner.warm_mic.due.as_ref().map(|due| due.at),
                 )
+            };
+            // The standing-by microphone's arm or disarm, and its retries.
+            let warm_request = async move {
+                match warm_due {
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
             };
             // S1.6a part 6c: the Clips ring's pass (`scheduleReplayReconcile`).
             let clips_pass = async move {
@@ -1590,6 +1606,7 @@ impl<B: StudioBackend> Studio<B> {
                 () = retry => self.retry_settings().await,
                 () = live_read => self.live_sources_due().await,
                 () = low_light_read => self.camera_low_light_due().await,
+                () = warm_request => self.warm_microphone_due().await,
                 () = clips_pass => self.spawn_clips_pass(),
                 () = self.settings_retry.notified() => {}
             }
@@ -3647,6 +3664,9 @@ impl<B: StudioBackend> Studio<B> {
         let stop_in_flight = self.stop_in_flight_now();
         // S1.6a part 6c: the previews' status, read apart from the lock.
         let previews = self.clips_previews();
+        // The standing-by microphone stands down while a talk-show room is
+        // open (read apart from the lock: the cloud is its own watch).
+        let room_open = self.talk_show_room_open();
         let snapshot = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3699,6 +3719,32 @@ impl<B: StudioBackend> Studio<B> {
             // record block and the wait, the sources, the shape, the layout).
             let clips_woke =
                 inner.clips_note(&mut snapshot, start_in_flight, stop_in_flight, &previews);
+            // The standing-by microphone follows the pages, the grant, the
+            // microphone, and whatever bus owns it (`StudioMicVisualProvider`).
+            let session = &snapshot.session;
+            let warm = warm_microphone::WarmInputs {
+                connected,
+                room_open,
+                microphone_id: inner.capture.view.config.sources.microphone_id.clone(),
+                backend_metered: inner
+                    .capture
+                    .view
+                    .config
+                    .sources
+                    .microphone_id
+                    .as_deref()
+                    .is_some_and(audio_actions::is_backend_metered_microphone_id),
+                muted: snapshot.settings.capture.audio.microphone_muted,
+                gain_db: f64::from(snapshot.settings.capture.audio.microphone_gain_db),
+                keep_microphone_warm: snapshot.settings.studio.keep_microphone_warm(),
+                bus_owns: (session.phase.is_active() && !session.status.replay_only)
+                    || session.start_pending
+                    || session.stop_pending
+                    || snapshot.system_audio.audio_bus_active,
+            };
+            let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
+            snapshot.warm_microphone = inner.warm_mic.status.clone();
+            let clips_woke = clips_woke || warm_woke;
             (
                 snapshot,
                 std::mem::take(&mut inner.scenes.notices),
@@ -3881,6 +3927,7 @@ impl<B: StudioBackend> Studio<B> {
             },
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
+            warm_microphone: inner.warm_mic.status.clone(),
             system_audio,
             takeover_mute_ownership,
             recordings_folder,

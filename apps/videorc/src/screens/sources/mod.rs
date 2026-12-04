@@ -478,8 +478,15 @@ impl SourcesModel {
                         room_open,
                     },
                     board,
-                    warm_microphone_armed: None,
-                    warm_microphone_open_failed: false,
+                    // The standing-by microphone's last answer (P436).
+                    warm_microphone_armed: snapshot.warm_microphone.as_ref().map(|warm| warm.armed),
+                    warm_microphone_open_failed: snapshot.warm_microphone.as_ref().is_some_and(
+                        |warm| {
+                            !warm.armed
+                                && warm.reason.as_deref()
+                                    == Some(videorc_app_core::studio::warm_microphone::OPEN_FAILED)
+                        },
+                    ),
                 },
             ),
         }
@@ -726,6 +733,9 @@ impl SourcesPanel {
     /// The Shell says whether the page shows. Shown, it reads the Studio
     /// afresh (it skipped every change while hidden).
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        // The standing-by microphone feeds this page's meter while it shows
+        // (`StudioMicVisualProvider`), with the microphone's grant open.
+        self.report_meter_shown(active);
         if self.active == active {
             return;
         }
@@ -966,7 +976,22 @@ impl SourcesPanel {
         segmented_meter(label, meter, muted, theme).into_any_element()
     }
 
+    fn report_meter_shown(&self, shown: bool) {
+        let access = videorc_app_core::studio::warm_microphone::access_open(
+            self.permissions.snapshot().microphone,
+        );
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Sources,
+            shown,
+            access,
+        );
+    }
+
     fn push_model(&mut self, cx: &mut Context<Self>) {
+        if self.active {
+            // A grant that changed while the page shows.
+            self.report_meter_shown(true);
+        }
         self.rebuild(
             &self.studio.watch().borrow(),
             &self.studio.telemetry_now(),

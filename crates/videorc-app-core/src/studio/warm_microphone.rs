@@ -1,0 +1,457 @@
+//! The standing-by microphone (`audio.mic.arm`), the idle meter's feed and
+//! Record's warm start: Electron's `StudioMicVisualProvider` effects
+//! (`hooks/use-studio-mic-visual.tsx`) with `lib/warm-microphone-gate.ts`.
+//!
+//! While the Studio or Sources page shows, with the microphone's grant open,
+//! an unmuted backend-metered microphone selected, no talk-show room open and
+//! no bus (a session or the Clips ring) owning the microphone, the backend
+//! is asked to stand the microphone by; anything else disarms it. A refusal
+//! that says nothing lasting is asked again 3 s later, a failed open 15 s
+//! later. The backend's last answer is kept: the Sources page says "Live
+//! level unavailable. Recording still works." when the open failed (P436,
+//! `idleLevelUnavailableReason`).
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use videorc_protocol::WarmMicrophoneStatus;
+
+use super::{Studio, StudioBackend};
+use crate::desktop::permissions::MediaAccessStatus;
+
+pub const ARM_METHOD: &str = "audio.mic.arm";
+pub const DISARM_METHOD: &str = "audio.mic.disarm";
+
+/// `WARM_MICROPHONE_RETRY_MS`.
+pub const RETRY_MS: u64 = 3_000;
+/// `WARM_MICROPHONE_OPEN_FAILED_RETRY_MS`: a device that failed to open is
+/// tried again, but rarely, since each try logs.
+pub const OPEN_FAILED_RETRY_MS: u64 = 15_000;
+
+/// The refusal that means the device itself didn't open.
+pub const OPEN_FAILED: &str = "open-failed";
+
+/// `TRANSIENT_WARM_REFUSALS`: a session or its cleanup still holds the
+/// microphone, another open is in flight, or a disarm overtook this open.
+const TRANSIENT_REFUSALS: [&str; 4] =
+    ["session-active", "cleanup-pending", "opening", "superseded"];
+
+/// `warmMicrophoneRetryDelayMs`: how long to wait before arming again after
+/// this refusal; `None` never retries.
+pub fn retry_delay_ms(reason: Option<&str>) -> Option<u64> {
+    match reason {
+        Some(OPEN_FAILED) => Some(OPEN_FAILED_RETRY_MS),
+        Some(reason) if TRANSIENT_REFUSALS.contains(&reason) => Some(RETRY_MS),
+        _ => None,
+    }
+}
+
+/// `microphoneAccessOpen`: granted, or an OS with no grant to give.
+pub fn access_open(status: MediaAccessStatus) -> bool {
+    matches!(
+        status,
+        MediaAccessStatus::Granted | MediaAccessStatus::NotApplicable
+    )
+}
+
+/// `warmMicrophoneMeterOnly`: with Keep microphone ready off the standing-by
+/// microphone serves the meter only, and Record never takes it.
+pub fn meter_only(keep_microphone_warm: bool) -> bool {
+    !keep_microphone_warm
+}
+
+/// The pages whose meters it feeds (`StudioMicVisualProvider`'s `enabled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterPage {
+    Studio,
+    Sources,
+}
+
+/// What the effect reads, besides the pages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarmInputs {
+    pub connected: bool,
+    pub room_open: bool,
+    pub microphone_id: Option<String>,
+    /// `isBackendMeteredMicrophoneId` of it.
+    pub backend_metered: bool,
+    pub muted: bool,
+    pub gain_db: f64,
+    pub keep_microphone_warm: bool,
+    /// A session or the Clips ring owns (and meters) the microphone.
+    pub bus_owns: bool,
+}
+
+/// One request to send.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WarmAction {
+    Arm {
+        microphone_id: String,
+        gain_db: f64,
+        muted: bool,
+        meter_only: bool,
+    },
+    Disarm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarmDue {
+    pub at: Instant,
+    pub revision: u64,
+    pub action: WarmAction,
+}
+
+/// The effect's state without the UI: the pages that show, the grant, the
+/// inputs last followed, the backend's last answer and the next request.
+#[derive(Debug, Clone, Default)]
+pub struct WarmMicCore {
+    studio_shown: bool,
+    sources_shown: bool,
+    access_open: bool,
+    followed: Option<(bool, Option<WarmAction>)>,
+    revision: u64,
+    pub status: Option<WarmMicrophoneStatus>,
+    pub due: Option<WarmDue>,
+}
+
+impl WarmMicCore {
+    /// A page shows or hides, with the microphone's grant as it reads now.
+    /// True when it changed.
+    pub fn set_page(&mut self, page: MeterPage, shown: bool, access_open: bool) -> bool {
+        let slot = match page {
+            MeterPage::Studio => &mut self.studio_shown,
+            MeterPage::Sources => &mut self.sources_shown,
+        };
+        let changed = *slot != shown || (shown && self.access_open != access_open);
+        *slot = shown;
+        if shown {
+            self.access_open = access_open;
+        }
+        changed
+    }
+
+    /// `warmWanted`: a page shows, the grant is open, a backend-metered,
+    /// unmuted microphone is selected, and no room is open.
+    pub fn wanted(&self, inputs: &WarmInputs) -> bool {
+        (self.studio_shown || self.sources_shown)
+            && self.access_open
+            && inputs.connected
+            && !inputs.room_open
+            && inputs.backend_metered
+            && !inputs.muted
+            && inputs
+                .microphone_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+    }
+
+    /// The effects on their dependencies: a change arms (unless a bus owns
+    /// the microphone) or disarms now. The first look disarms nothing: no
+    /// microphone stands by yet. True when a request fell due.
+    pub fn follow(&mut self, inputs: &WarmInputs, now: Instant) -> bool {
+        let wanted = self.wanted(inputs);
+        let action = wanted.then(|| WarmAction::Arm {
+            microphone_id: inputs.microphone_id.clone().unwrap_or_default(),
+            gain_db: inputs.gain_db,
+            muted: inputs.muted,
+            meter_only: meter_only(inputs.keep_microphone_warm),
+        });
+        let key = (inputs.bus_owns, action.clone());
+        if self.followed.as_ref() == Some(&key) {
+            return false;
+        }
+        let first = self.followed.is_none();
+        self.followed = Some(key);
+        self.revision += 1;
+        self.due = match action {
+            Some(_) if inputs.bus_owns => None,
+            Some(arm) => Some(WarmDue {
+                at: now,
+                revision: self.revision,
+                action: arm,
+            }),
+            None if first => None,
+            None => Some(WarmDue {
+                at: now,
+                revision: self.revision,
+                action: WarmAction::Disarm,
+            }),
+        };
+        if !wanted {
+            self.status = None;
+        }
+        self.due.is_some()
+    }
+
+    /// The request due by `now`, taken.
+    pub fn take_due(&mut self, now: Instant) -> Option<WarmDue> {
+        if self.due.as_ref().is_some_and(|due| due.at <= now) {
+            self.due.take()
+        } else {
+            None
+        }
+    }
+
+    /// The backend answered `request` (`None`: the call failed; a cold open
+    /// at Record is the fallback, so nothing is said). An answer for an
+    /// older request is dropped. A refused arm is asked again on its delay.
+    pub fn answered(
+        &mut self,
+        request: &WarmDue,
+        status: Option<WarmMicrophoneStatus>,
+        now: Instant,
+    ) -> bool {
+        if request.revision != self.revision {
+            return false;
+        }
+        let Some(status) = status else {
+            return false;
+        };
+        if let WarmAction::Arm { .. } = request.action
+            && !status.armed
+            && let Some(delay) = retry_delay_ms(status.reason.as_deref())
+        {
+            self.due = Some(WarmDue {
+                at: now + Duration::from_millis(delay),
+                revision: self.revision,
+                action: request.action.clone(),
+            });
+        }
+        if matches!(request.action, WarmAction::Disarm) {
+            self.status = None;
+        } else {
+            self.status = Some(status);
+        }
+        true
+    }
+
+    /// The Sources page's `warmMicrophone` input: armed, and whether the last
+    /// arm failed to open the device.
+    pub fn armed_and_open_failed(&self) -> (Option<bool>, bool) {
+        match &self.status {
+            Some(status) => (
+                Some(status.armed),
+                !status.armed && status.reason.as_deref() == Some(OPEN_FAILED),
+            ),
+            None => (None, false),
+        }
+    }
+}
+
+impl<B: StudioBackend> Studio<B> {
+    /// A meter page shows or hides (`StudioMicVisualProvider`'s `enabled`),
+    /// with the microphone's grant as the page reads it.
+    pub fn set_microphone_meter_shown(&self, page: MeterPage, shown: bool, access_open: bool) {
+        let changed = self.lock().warm_mic.set_page(page, shown, access_open);
+        if changed {
+            self.publish();
+            self.settings_retry.notify_one();
+        }
+    }
+
+    /// The driver's standing-by microphone request, when it falls due.
+    pub(super) async fn warm_microphone_due(&self) {
+        let request = self.lock().warm_mic.take_due(Instant::now());
+        let Some(request) = request else {
+            return;
+        };
+        let (method, params) = match &request.action {
+            WarmAction::Arm {
+                microphone_id,
+                gain_db,
+                muted,
+                meter_only,
+            } => {
+                let mut params = json!({
+                    "microphoneId": microphone_id,
+                    "microphoneGainDb": gain_db,
+                    "microphoneMuted": muted,
+                });
+                // Sent only when set, so the default request is unchanged.
+                if *meter_only {
+                    params["meterOnly"] = json!(true);
+                }
+                (ARM_METHOD, params)
+            }
+            WarmAction::Disarm => (DISARM_METHOD, json!({})),
+        };
+        let answer = self
+            .backend
+            .microphone_request(method, params)
+            .await
+            .and_then(|value| super::backend::read_json::<WarmMicrophoneStatus>(method, value));
+        match &answer {
+            Ok(status) if !status.armed && matches!(request.action, WarmAction::Arm { .. }) => {
+                self.config.logger.info(format!(
+                    "Studio: the standing-by microphone was not armed ({})",
+                    status.reason.as_deref().unwrap_or("no reason")
+                ));
+            }
+            Err(error) => self.config.logger.info(format!(
+                "Studio: {method} failed ({}): {}",
+                error.code, error.message
+            )),
+            Ok(_) => {}
+        }
+        let changed = self
+            .lock()
+            .warm_mic
+            .answered(&request, answer.ok(), Instant::now());
+        self.settings_retry.notify_one();
+        if changed {
+            self.publish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> WarmInputs {
+        WarmInputs {
+            connected: true,
+            room_open: false,
+            microphone_id: Some("microphone:linux-pulse:mic".into()),
+            backend_metered: true,
+            muted: false,
+            gain_db: 0.0,
+            keep_microphone_warm: true,
+            bus_owns: false,
+        }
+    }
+
+    fn status(armed: bool, reason: Option<&str>) -> WarmMicrophoneStatus {
+        WarmMicrophoneStatus {
+            armed,
+            device_id: None,
+            device_name: None,
+            reason: reason.map(str::to_string),
+            captured_frames: 0,
+            armed_for_ms: None,
+        }
+    }
+
+    #[test]
+    fn refusals_retry_on_electrons_delays() {
+        assert_eq!(retry_delay_ms(Some("open-failed")), Some(15_000));
+        for reason in ["session-active", "cleanup-pending", "opening", "superseded"] {
+            assert_eq!(retry_delay_ms(Some(reason)), Some(3_000), "{reason}");
+        }
+        assert_eq!(retry_delay_ms(Some("not-coreaudio")), None);
+        assert_eq!(retry_delay_ms(None), None);
+        assert!(access_open(MediaAccessStatus::Granted));
+        assert!(access_open(MediaAccessStatus::NotApplicable));
+        assert!(!access_open(MediaAccessStatus::NotDetermined));
+        assert!(meter_only(false) && !meter_only(true));
+    }
+
+    #[test]
+    fn it_arms_only_while_a_meter_page_shows_the_grant_open_and_no_bus_owns_it() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        // Nothing shows: the first look disarms nothing.
+        assert!(!core.follow(&inputs(), now));
+        assert!(core.due.is_none());
+        // Sources shows with the grant: arm now, meter and Record alike.
+        assert!(core.set_page(MeterPage::Sources, true, true));
+        assert!(core.follow(&inputs(), now));
+        let due = core.take_due(now).expect("an arm");
+        assert!(matches!(
+            due.action,
+            WarmAction::Arm {
+                meter_only: false,
+                ..
+            }
+        ));
+        // The same inputs again: nothing new.
+        assert!(!core.follow(&inputs(), now));
+        // A bus owns the microphone: no request while it does.
+        assert!(!core.follow(
+            &WarmInputs {
+                bus_owns: true,
+                ..inputs()
+            },
+            now
+        ));
+        assert!(core.due.is_none());
+        // The page goes: disarm.
+        core.set_page(MeterPage::Sources, false, true);
+        assert!(core.follow(&inputs(), now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
+        // A muted microphone, a closed grant, a room or a non-metered one is
+        // never armed.
+        for case in [
+            WarmInputs {
+                muted: true,
+                ..inputs()
+            },
+            WarmInputs {
+                room_open: true,
+                ..inputs()
+            },
+            WarmInputs {
+                backend_metered: false,
+                ..inputs()
+            },
+        ] {
+            let mut core = WarmMicCore::default();
+            core.set_page(MeterPage::Studio, true, true);
+            assert!(!core.wanted(&case), "{case:?}");
+        }
+        let mut closed = WarmMicCore::default();
+        closed.set_page(MeterPage::Studio, true, false);
+        assert!(!closed.wanted(&inputs()));
+        // Keep microphone ready off: meter only.
+        let mut core = WarmMicCore::default();
+        core.set_page(MeterPage::Studio, true, true);
+        core.follow(
+            &WarmInputs {
+                keep_microphone_warm: false,
+                ..inputs()
+            },
+            now,
+        );
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm {
+                meter_only: true,
+                ..
+            })
+        ));
+    }
+
+    /// P436: a failed open is kept (the Sources page's line) and asked
+    /// again 15 s later; an older answer is dropped.
+    #[test]
+    fn a_failed_open_is_kept_and_tried_again_fifteen_seconds_later() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        core.set_page(MeterPage::Sources, true, true);
+        core.follow(&inputs(), now);
+        let arm = core.take_due(now).expect("an arm");
+        assert!(core.answered(&arm, Some(status(false, Some("open-failed"))), now));
+        assert_eq!(core.armed_and_open_failed(), (Some(false), true));
+        let later = now + Duration::from_millis(15_000);
+        assert!(core.take_due(now).is_none());
+        let retry = core.take_due(later).expect("a retry");
+        assert_eq!(retry.at, later);
+        // It opens on the retry: the line goes.
+        assert!(core.answered(&retry, Some(status(true, None)), now));
+        assert_eq!(core.armed_and_open_failed(), (Some(true), false));
+        assert!(core.due.is_none());
+        // A newer microphone fences the old answer.
+        core.follow(
+            &WarmInputs {
+                microphone_id: Some("microphone:linux-pulse:other".into()),
+                ..inputs()
+            },
+            now,
+        );
+        assert!(!core.answered(&arm, Some(status(false, Some("open-failed"))), now));
+        assert_eq!(core.armed_and_open_failed(), (Some(true), false));
+    }
+}
