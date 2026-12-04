@@ -734,7 +734,7 @@ impl SourcesPanel {
     /// afresh (it skipped every change while hidden).
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         // The standing-by microphone feeds this page's meter while it shows
-        // (`StudioMicVisualProvider`), with the microphone's grant open.
+        // (`StudioMicVisualProvider`); the grant is the one the Studio holds.
         self.report_meter_shown(active);
         if self.active == active {
             return;
@@ -977,21 +977,13 @@ impl SourcesPanel {
     }
 
     fn report_meter_shown(&self, shown: bool) {
-        let access = videorc_app_core::studio::warm_microphone::access_open(
-            self.permissions.snapshot().microphone,
-        );
         self.studio.set_microphone_meter_shown(
             videorc_app_core::studio::warm_microphone::MeterPage::Sources,
             shown,
-            access,
         );
     }
 
     fn push_model(&mut self, cx: &mut Context<Self>) {
-        if self.active {
-            // A grant that changed while the page shows.
-            self.report_meter_shown(true);
-        }
         self.rebuild(
             &self.studio.watch().borrow(),
             &self.studio.telemetry_now(),

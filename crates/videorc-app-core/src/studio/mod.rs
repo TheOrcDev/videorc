@@ -3724,6 +3724,9 @@ impl<B: StudioBackend> Studio<B> {
             let session = &snapshot.session;
             let warm = warm_microphone::WarmInputs {
                 connected,
+                // The grant as the app last read it (launch, and each time
+                // the main window comes to the front).
+                access_open: warm_microphone::access_open_of(inner.clips.media()),
                 room_open,
                 microphone_id: inner.capture.view.config.sources.microphone_id.clone(),
                 backend_metered: inner
