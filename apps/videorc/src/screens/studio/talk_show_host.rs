@@ -257,15 +257,20 @@ impl TalkShowRoomHost {
         cx.spawn(async move |this, cx| {
             let mut watch = clouds.cloud();
             loop {
-                let state = watch.borrow().clone();
+                // Only the three gallery seeds, not the whole state.
+                let (media, presentation, portrait) = {
+                    let state = watch.borrow();
+                    (
+                        state.gallery_room_media.clone(),
+                        state.gallery_room_presentation.clone(),
+                        state.gallery_portrait.clone(),
+                    )
+                };
                 if this
                     .update(cx, |host, cx| {
-                        host.apply_gallery_room_media(state.gallery_room_media.clone(), cx);
-                        host.apply_gallery_room_presentation(
-                            state.gallery_room_presentation.clone(),
-                            cx,
-                        );
-                        host.apply_gallery_portrait(state.gallery_portrait.clone(), cx);
+                        host.apply_gallery_room_media(media, cx);
+                        host.apply_gallery_room_presentation(presentation, cx);
+                        host.apply_gallery_portrait(portrait, cx);
                         host.sync_room(cx);
                     })
                     .is_err()
@@ -506,25 +511,28 @@ impl TalkShowRoomHost {
         });
     }
 
-    /// Whether the talk-show room is open for this show.
+    /// Whether the talk-show room is open for this show. Read in place: the
+    /// tile loops ask it on every tick.
     pub fn room_open(&self) -> bool {
-        self.studio
-            .cloud_now()
-            .status
-            .as_ref()
-            .and_then(|status| status.room.as_ref())
-            .and_then(|room| room.get("phase"))
-            .and_then(Value::as_str)
-            == Some("open")
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.room.as_ref())
+                .and_then(|room| room.get("phase"))
+                .and_then(Value::as_str)
+                == Some("open")
+        })
     }
 
     fn show_id(&self) -> Option<String> {
-        self.studio
-            .cloud_now()
-            .status
-            .as_ref()
-            .and_then(|status| status.show.as_ref())
-            .map(|show| show.id.clone())
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.id.clone())
+        })
     }
 
     /// Per-room opt-in for Studio scenes on the program (default off).
@@ -616,8 +624,13 @@ impl TalkShowRoomHost {
     }
 
     fn controller(&self) -> Option<ControllerFacts> {
-        let status = self.studio.cloud_now().status?;
-        serde_json::from_value(status.controller?).ok()
+        let controller = self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.controller.clone())
+        })?;
+        serde_json::from_value(controller).ok()
     }
 
     /// What the backend's room publishes and who is in it, while the room
@@ -886,10 +899,13 @@ impl TalkShowRoomHost {
     fn sync_controller_notice(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.room_open() && self.devices_held()).then(|| {
             self.studio
-                .cloud_now()
-                .status
-                .and_then(|status| status.controller)
-                .and_then(|controller| controller.get("needsEnable").cloned())
+                .with_cloud(|state| {
+                    state
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.controller.as_ref())
+                        .and_then(|controller| controller.get("needsEnable").cloned())
+                })
                 .and_then(|needs| serde_json::from_value::<Vec<String>>(needs).ok())
                 .unwrap_or_default()
         });
@@ -968,10 +984,13 @@ impl TalkShowRoomHost {
         &self,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<(), String>> {
-        let Some(status) = self.studio.cloud_now().status else {
-            return gpui::Task::ready(Err("The room is not open.".into()));
-        };
-        let Some(room) = status.room.as_ref().and_then(RoomStatus::from_value) else {
+        let Some(room) = self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.room.as_ref())
+                .and_then(RoomStatus::from_value)
+        }) else {
             return gpui::Task::ready(Err("The room is not open.".into()));
         };
         let Some(host) = self
@@ -1023,13 +1042,14 @@ impl TalkShowRoomHost {
     }
 
     fn managed_show(&self) -> bool {
-        let node = self
-            .studio
-            .cloud_now()
-            .status
-            .and_then(|status| status.show)
-            .map(|show| show.node_id);
-        videorc_app_core::guests::program::is_managed_show(node.as_deref())
+        self.studio.with_cloud(|state| {
+            let node = state
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.node_id.as_str());
+            videorc_app_core::guests::program::is_managed_show(node)
+        })
     }
 
     /// One room request on the core's runtime; the answer, or why not.
@@ -1517,14 +1537,14 @@ impl TalkShowRoomHost {
                         let screen_published = media
                             .and_then(|media| media.screen.as_ref())
                             .is_some_and(|screen| screen.published);
-                        let on_stage = host
-                            .studio
-                            .cloud_now()
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.room.as_ref())
-                            .and_then(RoomStatus::from_value)
-                            .is_some_and(|room| stage_has_screen(&room.stage));
+                        let on_stage = host.studio.with_cloud(|state| {
+                            state
+                                .status
+                                .as_ref()
+                                .and_then(|status| status.room.as_ref())
+                                .and_then(RoomStatus::from_value)
+                                .is_some_and(|room| stage_has_screen(&room.stage))
+                        });
                         room_sources_ready(
                             translation.needs.camera,
                             translation.needs.screen,
@@ -1559,13 +1579,13 @@ impl TalkShowRoomHost {
             if translation.needs.screen {
                 let uplift = this
                     .update(cx, |host, _| {
-                        let room = host
-                            .studio
-                            .cloud_now()
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.room.as_ref())
-                            .and_then(RoomStatus::from_value);
+                        let room = host.studio.with_cloud(|state| {
+                            state
+                                .status
+                                .as_ref()
+                                .and_then(|status| status.room.as_ref())
+                                .and_then(RoomStatus::from_value)
+                        });
                         let screen_published = host
                             .room_media
                             .as_ref()

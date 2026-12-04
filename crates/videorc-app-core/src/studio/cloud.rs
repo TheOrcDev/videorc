@@ -244,6 +244,14 @@ impl<B: StudioBackend> Studio<B> {
         self.cloud_tx.borrow().clone()
     }
 
+    /// Reads the cloud state in place, without the clone `cloud_now` makes
+    /// (the whole status, the gallery seeds included). For readers on a
+    /// timer or a frame loop. `read` must not edit the cloud: the watch
+    /// stays borrowed while it runs.
+    pub fn with_cloud<R>(&self, read: impl FnOnce(&CloudState) -> R) -> R {
+        read(&self.cloud_tx.borrow())
+    }
+
     fn edit_cloud(&self, edit: impl FnOnce(&mut CloudState) -> bool) {
         self.cloud_tx.send_if_modified(edit);
     }
@@ -983,6 +991,32 @@ mod tests {
 
     fn connect_test_studio<B: StudioBackend>(studio: &Studio<B>) {
         studio.lock().connection = crate::studio::Connection::Connected { pid: 1 };
+    }
+
+    #[tokio::test]
+    async fn with_cloud_reads_each_commit_in_place() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        let phase = |studio: &Studio<Silent>| {
+            studio.with_cloud(|state| {
+                state
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.room.as_ref())
+                    .and_then(|room| room.get("phase"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        };
+        assert_eq!(phase(&studio), None);
+        studio
+            .commit_cloud(live_talk_show_status("show-1", true, "open"))
+            .await;
+        assert_eq!(phase(&studio).as_deref(), Some("open"));
+        assert_eq!(studio.with_cloud(CloudState::clone), studio.cloud_now());
+        studio
+            .commit_cloud(live_talk_show_status("show-1", false, "closed"))
+            .await;
+        assert_eq!(phase(&studio).as_deref(), Some("closed"));
     }
 
     #[tokio::test]
