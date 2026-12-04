@@ -19,7 +19,7 @@ use gpui_base::{Easing, Presence, PresenceSample, Transition, TransitionId};
 
 use crate::{
     chrome::box_shadow,
-    theme::{hsla, with_alpha},
+    theme::{ground_scope, hsla, with_alpha},
     tokens::{Color, Shadow},
 };
 
@@ -51,7 +51,8 @@ pub struct Glass {
 
 /// A floating surface at `progress`: the glass grows from 98 % of the box
 /// and fades in with its drop, and `content` fades in over it. Size and pad
-/// the returned box; the glass covers it, padding included.
+/// the returned box; the glass covers it, padding included. `content` stands
+/// on the glass's fill: a disabled control in it fades over that fill.
 pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
     let p = progress.clamp(0.0, 1.0);
     // zoom-in-[0.98]: one per cent in from each side at the start.
@@ -92,6 +93,8 @@ pub fn floating(glass: Glass, progress: f32, content: impl IntoElement) -> Div {
                 .flex()
                 .flex_col()
                 .opacity(p)
-                .child(content),
+                // Its controls fade over this fill when disabled, not the
+                // window's solid (`theme::ground`).
+                .child(ground_scope(glass.fill, content)),
         )
 }

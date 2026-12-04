@@ -21,7 +21,7 @@ pub use gpui_base::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     chrome::{self, Direction, box_shadow},
     switch::knob,
-    theme::{Appearance, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Shadow},
 };
 
@@ -115,7 +115,7 @@ impl Slider {
 impl RenderOnce for Slider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         // The keys work while this handle has focus; one per slider state.
         let focus: FocusHandle = window

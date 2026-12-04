@@ -1,7 +1,12 @@
 //! Which column of the token table a window draws, and the small bridges
 //! from the generated tokens to GPUI's types.
 
-use gpui::{App, FontWeight, Global, Hsla, Styled, Window, WindowAppearance, px, rgba};
+use std::{cell::RefCell, panic::Location};
+
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, FontWeight, Global, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Styled, Window, WindowAppearance, px, rgba,
+};
 
 use crate::tokens::{Color, Theme, text::TextStyle};
 
@@ -160,6 +165,118 @@ pub fn faded_over(color: Color, ground: Color, opacity: f32) -> Color {
     (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | 0xff
 }
 
+thread_local! {
+    /// The fills of the floating surfaces being drawn, innermost last.
+    static GROUNDS: RefCell<Vec<Color>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The opaque colour a control stands on, for its disabled pre-blend: the
+/// one it was given (`.ground()`) always wins; else the fill of the floating
+/// surface drawing it (a dialog, a popover, a menu, a select's list, a
+/// tooltip), as Chromium fades a disabled button over whatever is under it;
+/// else the window's solid.
+pub fn ground(explicit: Option<Color>, theme: &Theme) -> Color {
+    explicit
+        .or_else(ambient_ground)
+        .unwrap_or(theme.glass_solid)
+}
+
+/// The fill of the innermost floating surface being drawn, if any.
+pub fn ambient_ground() -> Option<Color> {
+    GROUNDS.with(|grounds| grounds.borrow().last().copied())
+}
+
+/// Runs `draw` with `ground` as the ambient ground, and puts the outer one
+/// back after, even if `draw` panics. `ground` must be opaque: `faded_over`
+/// blends over it as if nothing showed through.
+pub fn with_ground<R>(ground: Color, draw: impl FnOnce() -> R) -> R {
+    debug_assert_eq!(
+        ground & 0xff,
+        0xff,
+        "an ambient ground must be opaque, got {ground:#010x}"
+    );
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GROUNDS.with(|grounds| grounds.borrow_mut().pop());
+        }
+    }
+    GROUNDS.with(|grounds| grounds.borrow_mut().push(ground));
+    let _restore = Restore;
+    draw()
+}
+
+/// `child`, drawn with `ground` as the ambient ground: what it renders, lays
+/// out, prepaints and paints fades over `ground`, and nothing outside it
+/// does. A surface opened from inside (a popover in a dialog) is its own
+/// scope, so it stands on its own fill. Its layout is the child's.
+pub struct GroundScope {
+    ground: Color,
+    child: AnyElement,
+}
+
+/// Scopes `child` to `ground` (see [`GroundScope`]).
+pub fn ground_scope(ground: Color, child: impl IntoElement) -> GroundScope {
+    GroundScope {
+        ground,
+        child: child.into_any_element(),
+    }
+}
+
+impl Element for GroundScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let child = &mut self.child;
+        (
+            with_ground(self.ground, || child.request_layout(window, cx)),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let child = &mut self.child;
+        with_ground(self.ground, || child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let child = &mut self.child;
+        with_ground(self.ground, || child.paint(window, cx));
+    }
+}
+
 /// Text from the type scale: one call sets the size, line height and weight.
 pub trait TypeScale: Styled + Sized {
     fn type_scale(self, style: TextStyle) -> Self {
@@ -206,6 +323,76 @@ mod tests {
         assert_eq!(faded_over(0xffffff80, 0x000000ff, 1.0), 0x808080ff);
         assert_eq!(faded_over(0x123456ff, 0xfafafaff, 0.0), 0xfafafaff);
         assert_eq!(faded_over(0x123456ff, 0xfafafaff, 1.0), 0x123456ff);
+    }
+
+    #[test]
+    fn stands_on_the_window_solid_outside_any_surface() {
+        assert_eq!(ambient_ground(), None);
+        assert_eq!(ground(None, &DARK), DARK.glass_solid);
+        assert_eq!(ground(None, &LIGHT), LIGHT.glass_solid);
+    }
+
+    #[test]
+    fn a_surface_opened_inside_another_stands_on_its_own_fill() {
+        // A dialog, a popover opened from it, then back in the dialog.
+        with_ground(DARK.glass_float_dialog, || {
+            assert_eq!(ground(None, &DARK), DARK.glass_float_dialog);
+            with_ground(DARK.glass_float, || {
+                assert_eq!(ground(None, &DARK), DARK.glass_float);
+            });
+            assert_eq!(ground(None, &DARK), DARK.glass_float_dialog);
+        });
+        // Nothing leaks past the dialog.
+        assert_eq!(ground(None, &DARK), DARK.glass_solid);
+    }
+
+    #[test]
+    fn an_explicit_ground_always_wins() {
+        with_ground(DARK.glass_float_dialog, || {
+            assert_eq!(ground(Some(0x123456ff), &DARK), 0x123456ff);
+            assert_eq!(ground(Some(DARK.glass_solid), &DARK), DARK.glass_solid);
+        });
+        assert_eq!(ground(Some(0x123456ff), &DARK), 0x123456ff);
+    }
+
+    #[test]
+    fn a_panic_inside_a_surface_does_not_leak_its_ground() {
+        let caught = std::panic::catch_unwind(|| {
+            with_ground(DARK.glass_float_dialog, || panic!("drawing failed"))
+        });
+        assert!(caught.is_err());
+        assert_eq!(ambient_ground(), None);
+    }
+
+    #[test]
+    fn every_floating_fill_is_an_opaque_ground() {
+        for appearance in Appearance::ALL {
+            let t = appearance.theme();
+            for fill in [t.glass_float, t.glass_float_dialog, t.glass_float_tooltip] {
+                assert_eq!(fill & 0xff, 0xff, "{}: {fill:#010x}", appearance.name());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an ambient ground must be opaque")]
+    fn a_translucent_ground_fails_loudly() {
+        with_ground(0x16161680, || ());
+    }
+
+    #[test]
+    fn a_disabled_label_in_a_dark_dialog_fades_as_electrons_does() {
+        // Electron: opacity-50 over the dialog's glass-float-dialog. The
+        // window solid under it would read about 7/255 fainter.
+        let in_dialog = with_ground(DARK.glass_float_dialog, || {
+            faded_over(DARK.foreground, ground(None, &DARK), 0.5)
+        });
+        assert_eq!(
+            in_dialog,
+            faded_over(DARK.foreground, DARK.glass_float_dialog, 0.5)
+        );
+        assert!((in_dialog >> 24) > (faded_over(DARK.foreground, DARK.glass_solid, 0.5) >> 24));
     }
 
     #[test]

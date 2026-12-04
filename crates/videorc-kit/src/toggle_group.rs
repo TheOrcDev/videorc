@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 use crate::{
     badge::plate_shadows,
     icon::{IconName, icon},
-    theme::{Appearance, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius, size},
     tooltip::tooltip,
 };
@@ -241,7 +241,7 @@ pub fn next_values(
 impl RenderOnce for ToggleGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let height = if self.xs { 24.0 } else { size::CONTROL };
         let text_size = if self.xs { 12.0 } else { 14.0 };
         let order: Vec<SharedString> = self.items.iter().map(|item| item.value.clone()).collect();
@@ -529,7 +529,7 @@ impl Toggle {
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let (pressed, disabled) = (self.pressed, self.disabled);
         let fade = |color: Color| {
             if disabled {

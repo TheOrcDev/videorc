@@ -11,7 +11,7 @@ use gpui::{App, ElementId, IntoElement, SharedString, Window, div, prelude::*, p
 use crate::{
     chrome::{self, Direction},
     icon::{IconName, icon},
-    theme::{Appearance, TypeScale, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, TypeScale, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius, text},
 };
 
@@ -145,7 +145,7 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let state = self.checked;
         let on = state != CheckboxChecked::Unchecked;
         let mixed = state == CheckboxChecked::Mixed;

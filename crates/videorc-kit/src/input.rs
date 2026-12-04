@@ -19,7 +19,7 @@ use gpui_base::input::{Escape, InputAccessibility, InputEditorStyle};
 use crate::{
     chrome::ring_outline,
     icon::{IconName, icon},
-    theme::{Appearance, FONT, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, FONT, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius, size},
 };
 
@@ -145,7 +145,7 @@ impl Input {
 impl RenderOnce for Input {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         let readonly = self.readonly;
         // Inside an InputGroup the group fades as one (`opacity-50`), so a

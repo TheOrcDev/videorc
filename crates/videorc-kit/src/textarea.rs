@@ -19,7 +19,7 @@ use gpui_base::input::{InputAccessibility, InputEditorStyle};
 
 use crate::{
     chrome::ring_outline,
-    theme::{Appearance, FONT, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, FONT, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius},
 };
 
@@ -113,7 +113,7 @@ impl Textarea {
 impl RenderOnce for Textarea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         let plain = self.plain;
         let fade = |color: Color| {
