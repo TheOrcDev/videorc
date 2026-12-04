@@ -466,10 +466,13 @@ mod tests {
         assert_eq!(takeover_file("videorc-asset://screen/../x.png", data), None);
         assert_eq!(takeover_file("videorc-asset://screen/a/b.png", data), None);
         assert_eq!(takeover_file("videorc-asset://screen/", data), None);
-        assert_eq!(
-            takeover_file("/abs/brb.png", data),
-            Some(PathBuf::from("/abs/brb.png"))
-        );
+        // An absolute path in this platform's form: Windows needs a drive.
+        let absolute = if cfg!(windows) {
+            r"C:\abs\brb.png"
+        } else {
+            "/abs/brb.png"
+        };
+        assert_eq!(takeover_file(absolute, data), Some(PathBuf::from(absolute)));
         assert_eq!(takeover_file("relative.png", data), None);
     }
 
