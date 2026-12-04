@@ -37,7 +37,7 @@ use videorc_app_core::studio::camera_background_frames::poll_camera_frame;
 use videorc_app_core::studio::preview_scene::studio_scene_params;
 use videorc_app_core::studio::room_background::{self, LiveClockMemory};
 use videorc_app_core::studio::room_frames::{
-    self, FrameCursor, FramePoll, RemoteSource, bgra_from_room_bmp,
+    self, FrameCursor, FramePoll, RemoteSource, TilePace, bgra_from_room_bmp, poll_is_live,
 };
 use videorc_app_core::studio::room_media::{
     self, AVATAR_SET, CAMERA_SET, HTML_SET, MICROPHONE_SET, MONITOR_SET, PRESENTATION_EVENT,
@@ -62,9 +62,23 @@ use super::room_picture::{self, background_with_encoded};
 use super::transport::AppStudio;
 use crate::app::bridge::Mirror;
 
-/// The tiles' polling pace: half the renderer's 30 fps until the Show
-/// stage's cost is measured (each picture is a whole BMP decoded here).
-const TILE_INTERVAL: Duration = Duration::from_millis(66);
+/// Waits `wait` before a tile poller's next round, or less when the room
+/// changes (`wake`): true when it did, so the poller takes the fastest pace
+/// again ([`TilePace::on_room_change`]).
+async fn tile_wait(
+    cx: &gpui::AsyncApp,
+    wait: Duration,
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    // `tokio::select!` only polls the two futures: it needs no tokio
+    // runtime under GPUI's executor.
+    tokio::select! {
+        _ = cx.background_executor().timer(wait) => false,
+        // An error is the host gone: the poller ends at its next update.
+        changed = wake.changed() => changed.is_ok(),
+    }
+}
+
 /// One tile poll, its picture already decoded.
 enum HostPoll {
     Frame(FrameCursor, Arc<RenderImage>),
@@ -217,6 +231,12 @@ pub struct TalkShowRoomHost {
     /// wakeups while no talk-show room is open and no synthetic gallery media
     /// is seeded.
     polling_active: tokio::sync::watch::Sender<bool>,
+    /// Gates the own-camera poller: only while the room is open and the
+    /// host's camera is on in it; otherwise it asks nothing at all.
+    own_camera_active: tokio::sync::watch::Sender<bool>,
+    /// Bumped when the room changes (who is in it, what they publish): the
+    /// tile pollers go back to their fastest pace ([`TilePace`]).
+    tile_wake: tokio::sync::watch::Sender<u64>,
 }
 
 impl TalkShowRoomHost {
@@ -315,6 +335,7 @@ impl TalkShowRoomHost {
                     {
                         host.room_media = Some(media);
                         host.sync_polling_active();
+                        host.wake_tile_pollers();
                         cx.notify();
                     }
 
@@ -342,48 +363,77 @@ impl TalkShowRoomHost {
         // R3: the people's pictures and the monitor's, polled one at a time
         // on the backend's loopback server while the room publishes them.
         let (polling_active, mut remote_polling_rx) = tokio::sync::watch::channel(false);
-        let mut own_camera_polling_rx = polling_active.subscribe();
+        let (own_camera_active, mut own_camera_polling_rx) = tokio::sync::watch::channel(false);
+        let (tile_wake, mut remote_wake_rx) = tokio::sync::watch::channel(0u64);
+        let mut own_wake_rx = tile_wake.subscribe();
         let poll_studio = studio.clone();
         let poll_runtime = runtime.clone();
         let studio_for_own_camera = studio.clone();
         let runtime_for_own_camera = runtime.clone();
+        // The pollers ask through one pooled HTTP client, so each keeps its
+        // connection to the backend ([`room_tile_http`]); without one (it
+        // failed to build), each poll connects afresh as before. Each poller
+        // keeps its own pace: every 66 ms while a picture comes, out to 500 ms
+        // while none does, back to 66 ms on a frame or a room change.
+        let tile_client = super::room_tile_http::tile_client()
+            .map_err(|error| {
+                eprintln!(
+                    "[videorc-app] room tiles: no pooled client ({error:#}); each poll connects"
+                )
+            })
+            .ok();
+        let own_tile_client = tile_client.clone();
         cx.spawn(async move |this, cx| {
+            let mut pace = TilePace::default();
             loop {
                 if !*remote_polling_rx.borrow_and_update() {
+                    // Parked: the pace starts afresh.
+                    pace = TilePace::default();
                     if remote_polling_rx.changed().await.is_err() {
                         break;
                     }
                     continue;
                 }
-                cx.background_executor().timer(TILE_INTERVAL).await;
+                if tile_wait(cx, pace.interval(), &mut remote_wake_rx).await {
+                    pace.on_room_change();
+                    continue;
+                }
                 let Ok(wanted) = this.update(cx, |host, cx| host.wanted_feeds(cx)) else {
                     break;
                 };
-                if wanted.is_empty() {
-                    continue;
-                }
                 let ConnectionState::Connected { ready, .. } =
                     poll_studio.backend().current_state()
                 else {
+                    pace.after_round(false);
                     continue;
                 };
+                let mut live = false;
                 for (identity, source, after) in wanted {
                     let (port, token) = (ready.port, ready.token.clone());
                     let asked = identity.clone();
+                    let client = tile_client.clone();
                     let job = poll_runtime.spawn(async move {
-                        let poll = room_frames::poll_remote_frame(
-                            port,
-                            &token,
-                            &asked,
-                            source,
-                            after.as_ref(),
-                        )
-                        .await;
+                        let after = after.as_ref();
+                        let poll = match &client {
+                            Some(client) => {
+                                super::room_tile_http::poll_remote(
+                                    client, port, &token, &asked, source, after,
+                                )
+                                .await
+                            }
+                            None => {
+                                room_frames::poll_remote_frame(port, &token, &asked, source, after)
+                                    .await
+                            }
+                        };
                         // The decode runs here, off the main thread.
-                        poll.map(host_poll)
+                        poll.map(|poll| (poll_is_live(&poll), host_poll(poll)))
                     });
                     let poll = match job.await {
-                        Ok(Ok(poll)) => poll,
+                        Ok(Ok((alive, poll))) => {
+                            live |= alive;
+                            poll
+                        }
                         Ok(Err(error)) => HostPoll::Undecodable(format!("poll failed: {error:#}")),
                         Err(error) => HostPoll::Undecodable(format!("poll task failed: {error}")),
                     };
@@ -394,23 +444,39 @@ impl TalkShowRoomHost {
                         return;
                     }
                 }
+                pace.after_round(live);
             }
         })
         .detach();
         // The host's own camera for their tile: the camera's frames the app
         // already has (the route the Background popover polls), at the tiles'
-        // pace, only while the room is open and the host's camera is on.
+        // pace, and only while the room is open and the host's camera is on
+        // in it; otherwise nothing is asked at all.
         let own_studio = studio_for_own_camera.clone();
         let own_runtime = runtime_for_own_camera.clone();
         cx.spawn(async move |this, cx| {
+            let mut pace = TilePace::default();
             loop {
                 if !*own_camera_polling_rx.borrow_and_update() {
+                    // Not wanted: the picture goes (it leaves the GPU).
+                    if this
+                        .update(cx, |host, cx| {
+                            host.own_camera_wanted(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pace = TilePace::default();
                     if own_camera_polling_rx.changed().await.is_err() {
                         break;
                     }
                     continue;
                 }
-                cx.background_executor().timer(TILE_INTERVAL).await;
+                if tile_wait(cx, pace.interval(), &mut own_wake_rx).await {
+                    pace.on_room_change();
+                    continue;
+                }
                 let Ok(wanted) = this.update(cx, |host, cx| host.own_camera_wanted(cx)) else {
                     break;
                 };
@@ -419,20 +485,32 @@ impl TalkShowRoomHost {
                 };
                 let ConnectionState::Connected { ready, .. } = own_studio.backend().current_state()
                 else {
+                    pace.after_round(false);
                     continue;
                 };
                 let (port, token) = (ready.port, ready.token.clone());
+                let client = own_tile_client.clone();
                 let job = own_runtime.spawn(async move {
-                    poll_camera_frame(port, &token, after.as_ref())
-                        .await
-                        .map(|poll| viewer_poll(poll, mirror))
+                    let after = after.as_ref();
+                    let poll = match &client {
+                        Some(client) => {
+                            super::room_tile_http::poll_own_camera(client, port, &token, after)
+                                .await
+                        }
+                        None => poll_camera_frame(port, &token, after).await,
+                    };
+                    poll.map(|poll| viewer_poll(poll, mirror))
                 });
-                // A failed poll is asked again on the next tick.
+                // A failed poll is asked again on the next round.
                 let poll = match job.await {
                     Ok(Ok(poll)) => Ok(poll),
                     Ok(Err(error)) => Err(format!("poll failed: {error:#}")),
                     Err(error) => Err(format!("poll task failed: {error}")),
                 };
+                pace.after_round(matches!(
+                    poll,
+                    Ok(ViewerPoll::Frame(..) | ViewerPoll::Unchanged)
+                ));
                 if this
                     .update(cx, |host, cx| host.take_own_camera_poll(poll, cx))
                     .is_err()
@@ -493,6 +571,8 @@ impl TalkShowRoomHost {
             pending_scene: None,
             live_background: None,
             polling_active,
+            own_camera_active,
+            tile_wake,
         };
         host.on_talk_show(&initial);
         host.sync_polling_active();
@@ -500,15 +580,26 @@ impl TalkShowRoomHost {
     }
 
     fn sync_polling_active(&self) {
-        let active = self.room_open() || self.room_media.is_some();
-        self.polling_active.send_if_modified(|current| {
-            if *current != active {
-                *current = active;
-                true
-            } else {
-                false
-            }
-        });
+        let set = |sender: &tokio::sync::watch::Sender<bool>, value: bool| {
+            sender.send_if_modified(|current| {
+                let changed = *current != value;
+                *current = value;
+                changed
+            });
+        };
+        let room_open = self.room_open();
+        set(&self.polling_active, room_open || self.room_media.is_some());
+        set(
+            &self.own_camera_active,
+            room_open && self.room_media.as_ref().is_some_and(|media| media.camera),
+        );
+    }
+
+    /// The room changed (who is in it, what they publish): the tile pollers
+    /// take their fastest pace again, so a guest who just joined shows at once.
+    fn wake_tile_pollers(&self) {
+        self.tile_wake
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     /// Whether the talk-show room is open for this show. Read in place: the
@@ -682,6 +773,7 @@ impl TalkShowRoomHost {
             Some(media) if self.room_media.as_ref() != Some(&media) => {
                 self.room_media = Some(media);
                 self.sync_polling_active();
+                self.wake_tile_pollers();
                 cx.notify();
             }
             None if !self.room_open() && self.room_media.take().is_some() => {
