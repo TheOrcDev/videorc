@@ -11,6 +11,7 @@ mod moderation;
 mod portrait;
 mod privacy;
 mod program;
+mod program_graphics;
 mod room_person;
 
 use std::rc::Rc;
@@ -257,9 +258,9 @@ pub struct ShowStage {
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
     privacy: ScreenPrivacy,
     privacy_revision: u64,
-    /// A takeover is on air (`screens.active`): the managed Program's
-    /// "Muted for takeover" badge.
-    takeover_on_air: bool,
+    /// The takeover on air, by its picture (`screens.active`): the managed
+    /// Program's "Muted for takeover" badge and its picture over the stage.
+    takeover_image: Option<std::path::PathBuf>,
     takeover_revision: u64,
     /// Each person's portrait state and blurred fill (plan 254 S2, P365).
     portraits: PortraitFills,
@@ -268,6 +269,8 @@ pub struct ShowStage {
     /// The Program state badge's clock task, while it runs (P386).
     program_clock: Option<Task<()>>,
     program_clock_state: ProgramStateClock,
+    /// The graphics over a managed show's Program preview (P391).
+    graphics: program_graphics::ProgramGraphics,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -318,13 +321,14 @@ impl ShowStage {
         let mut stage = Self {
             privacy: ScreenPrivacy::default(),
             privacy_revision: 0,
-            takeover_on_air: false,
+            takeover_image: None,
             takeover_revision: 0,
             portraits: PortraitFills::default(),
             // The Shell opens on the Studio page.
             page_shown: true,
             program_clock: None,
             program_clock_state: ProgramStateClock::default(),
+            graphics: Default::default(),
             moderation,
             studio,
             runtime,
@@ -340,6 +344,7 @@ impl ShowStage {
         };
         stage.watch_privacy(cx);
         stage.watch_takeover(cx);
+        stage.watch_program_graphics(cx);
         stage
     }
 
@@ -393,6 +398,7 @@ impl ShowStage {
     /// Node shows: turn the Program monitor on while the room is open (as
     /// Electron mounts Listen on the Show stage).
     fn sync_monitor(&mut self, cx: &mut Context<Self>) {
+        self.sync_program_graphics();
         let Some(host) = self.room_host.clone() else {
             return;
         };
@@ -1621,7 +1627,24 @@ impl ShowStage {
                     .rounded(px(radius::ROW))
                     .bg(hsla(if pictured { t.video_ground } else { t.inset }))
                     .overflow_hidden()
-                    .child(body),
+                    .child(body)
+                    // Over the stage: the takeover, then the room's graphics
+                    // (a managed show's; a node show's return carries both).
+                    .children(self.program_takeover_picture(view, cx))
+                    .when(matches!(view, ProgramMonitorView::Stage(_)), |frame| {
+                        let count = self.program_graphics_count();
+                        frame.child(
+                            div()
+                                .id("show-stage-program-graphics")
+                                .role(Role::Group)
+                                .aria_label(SharedString::from(format!(
+                                    "Graphics on the program preview: {count}"
+                                )))
+                                .absolute()
+                                .inset_0()
+                                .children(self.program_graphics_layers(t)),
+                        )
+                    }),
             )
             .children(self.program_footer(view, t, cx))
             .into_any_element()
@@ -1765,6 +1788,7 @@ fn layout_card(
 impl Render for ShowStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.portraits.begin_render(window, cx);
+        self.request_graphics_frame(window);
         let t = theme::resolve(None, window, cx);
         let talk = self.talk_show.read(cx).value().clone();
         let host = talk.host_identity.clone();

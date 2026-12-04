@@ -8,7 +8,9 @@
 //! A node show's return draws none of these: its picture is the encoded
 //! program, which already carries the takeover, the avatar and the graphics.
 
-use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
+use std::path::PathBuf;
+
+use gpui::{AnyElement, Context, ObjectFit, Role, SharedString, div, img, prelude::*, px};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::BackendEvent;
@@ -195,7 +197,7 @@ impl ShowStage {
                     {
                         // A change heard wins over a read still on its way.
                         stage.takeover_revision += 1;
-                        stage.set_takeover_on_air(on_air(&payload), cx);
+                        stage.set_takeover(takeover_image(&payload), cx);
                     }
                     Some(_) => {}
                 });
@@ -221,7 +223,7 @@ impl ShowStage {
             };
             this.update(cx, |stage, cx| {
                 if stage.takeover_revision == expected {
-                    stage.set_takeover_on_air(active.is_some(), cx);
+                    stage.set_takeover(active.map(|screen| PathBuf::from(screen.image_path)), cx);
                 }
             })
             .ok();
@@ -229,17 +231,44 @@ impl ShowStage {
         .detach();
     }
 
-    fn set_takeover_on_air(&mut self, on_air: bool, cx: &mut Context<Self>) {
-        if self.takeover_on_air != on_air {
-            self.takeover_on_air = on_air;
+    /// The takeover on air (its picture), or none.
+    fn set_takeover(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.takeover_image != image {
+            self.takeover_image = image;
             cx.notify();
         }
+    }
+
+    /// `show-stage-program-takeover` (P391): the takeover covers the managed
+    /// program, so the preview draws its picture over the stage while it is
+    /// on air and the stage is drawn. A node show's return carries it.
+    pub(super) fn program_takeover_picture(
+        &self,
+        view: ProgramMonitorView,
+        cx: &gpui::App,
+    ) -> Option<AnyElement> {
+        let raw = self.takeover_image.as_ref()?;
+        let user_data_dir = self
+            .room_host
+            .as_ref()
+            .map(|host| host.read(cx).user_data_dir().to_path_buf())?;
+        let image = takeover_file(&raw.to_string_lossy(), &user_data_dir)?;
+        takeover_mutes_program(view, true).then(|| {
+            div()
+                .id("show-stage-program-takeover")
+                .role(Role::Image)
+                .aria_label(TAKEOVER_ON_PROGRAM)
+                .absolute()
+                .inset_0()
+                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        })
     }
 
     /// `show-stage-program-muted` (P387): one word with the microphone rows,
     /// the sentence on hover. A room is open, so the hold is the stream's.
     pub(super) fn program_muted_badge(&self, view: ProgramMonitorView) -> Option<AnyElement> {
-        if !takeover_mutes_program(view, self.takeover_on_air) {
+        if !takeover_mutes_program(view, self.takeover_image.is_some()) {
             return None;
         }
         let hint = takeover_muted_hint(TakeoverMicrophoneHold::Stream);
@@ -334,6 +363,40 @@ fn on_air(payload: &Value) -> bool {
     !payload.is_null()
 }
 
+/// The takeover's picture from the payload (`imagePath`); `None` once it ends.
+fn takeover_image(payload: &Value) -> Option<PathBuf> {
+    if !on_air(payload) {
+        return None;
+    }
+    payload
+        .get("imagePath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The takeover's picture on disk. The backend names it as Electron's
+/// renderer reads it, `videorc-asset://screen/<file>` (never the absolute
+/// path, `redact_managed_screen_paths`); the file lives in the managed
+/// `Screens` folder beside `Banners` under the app's data folder (the
+/// backend's `screen_assets_dir`). Only a bare file name is taken.
+fn takeover_file(image_path: &str, user_data_dir: &std::path::Path) -> Option<PathBuf> {
+    const SCREEN_ASSET: &str = "videorc-asset://screen/";
+    if let Some(name) = image_path.strip_prefix(SCREEN_ASSET) {
+        let bare = !name.is_empty()
+            && name.len() <= 255
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', '\0', '?', '#'])
+            && !name.contains("..");
+        return bare.then(|| user_data_dir.join("Screens").join(name));
+    }
+    let path = PathBuf::from(image_path);
+    path.is_absolute().then_some(path)
+}
+
+/// The takeover picture's accessible name.
+const TAKEOVER_ON_PROGRAM: &str = "Takeover on the program";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +453,35 @@ mod tests {
     fn a_takeover_payload_is_on_air_until_null() {
         assert!(on_air(&serde_json::json!({ "id": "t1" })));
         assert!(!on_air(&Value::Null));
+    }
+
+    #[test]
+    fn the_takeover_file_is_the_managed_screens_file_by_its_bare_name() {
+        let data = std::path::Path::new("/data");
+        assert_eq!(
+            takeover_file("videorc-asset://screen/239f.png", data),
+            Some(PathBuf::from("/data/Screens/239f.png"))
+        );
+        assert_eq!(takeover_file("videorc-asset://screen/../x.png", data), None);
+        assert_eq!(takeover_file("videorc-asset://screen/a/b.png", data), None);
+        assert_eq!(takeover_file("videorc-asset://screen/", data), None);
+        assert_eq!(
+            takeover_file("/abs/brb.png", data),
+            Some(PathBuf::from("/abs/brb.png"))
+        );
+        assert_eq!(takeover_file("relative.png", data), None);
+    }
+
+    #[test]
+    fn the_takeover_picture_is_its_image_path() {
+        assert_eq!(
+            takeover_image(&serde_json::json!({ "id": "t1", "imagePath": "/s/brb.png" })),
+            Some(PathBuf::from("/s/brb.png"))
+        );
+        assert_eq!(
+            takeover_image(&serde_json::json!({ "id": "t1", "imagePath": "" })),
+            None
+        );
+        assert_eq!(takeover_image(&Value::Null), None);
     }
 }
