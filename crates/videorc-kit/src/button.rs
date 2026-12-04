@@ -11,9 +11,10 @@
 //! - `Solid`, `Secondary` (the chip glass), `Outline`, `Ghost`,
 //!   `Destructive` and `Link`: flat.
 //!
-//! A disabled button is pre-blended over the ground it sits on (the
-//! window's solid unless `ground` says otherwise): GPUI fades each layer on
-//! its own, where Chromium fades the button as one group.
+//! A disabled button is pre-blended over the ground it sits on (`ground`
+//! when given, else the fill of the dialog, popover or menu drawing it, else
+//! the window's solid; `theme::ground`): GPUI fades each layer on its own,
+//! where Chromium fades the button as one group.
 
 use std::{rc::Rc, time::Duration};
 
@@ -30,7 +31,7 @@ use crate::{
         ring_sprite, sample,
     },
     icon::{IconName, icon},
-    theme::{Appearance, faded_over, hsla, is_dark, motion, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, is_dark, motion, resolve, with_alpha},
     tokens::{Color, Shadow, Stop, Theme, radius, size},
 };
 
@@ -177,7 +178,8 @@ impl Button {
     }
 
     /// The colour the button sits on, for the disabled pre-blend and the
-    /// chromatic ring's corners; the window's solid by default.
+    /// chromatic ring's corners. It always wins; without it, the floating
+    /// surface's fill, else the window's solid (`theme::ground`).
     pub fn ground(mut self, ground: Color) -> Self {
         self.ground = Some(ground);
         self
@@ -316,7 +318,7 @@ fn edge(color: Color) -> gpui::BoxShadow {
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let moving = motion(cx);
         let disabled = self.disabled;
         let fade = |color: Color| {

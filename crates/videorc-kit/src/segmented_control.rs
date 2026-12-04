@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 use crate::{
     badge::plate_shadows,
     chrome::box_shadow,
-    theme::{Appearance, FONT, TypeScale, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, FONT, TypeScale, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Shadow, radius, size, text},
     tooltip::tooltip,
 };
@@ -310,7 +310,7 @@ type MoveHandler = Rc<dyn Fn(Option<isize>, &mut Window, &mut App)>;
 impl RenderOnce for SegmentedControl {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let height = if self.small { 24.0 } else { size::CONTROL };
         let text_size = if self.small { 12.0 } else { 13.0 };
         let group_disabled = self.disabled;

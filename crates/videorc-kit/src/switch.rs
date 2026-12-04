@@ -10,7 +10,7 @@ use gpui::{App, ElementId, IntoElement, SharedString, Window, div, prelude::*, p
 
 use crate::{
     chrome::{self, Direction, box_shadow},
-    theme::{Appearance, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Shadow, Stop},
 };
 
@@ -149,7 +149,7 @@ pub(crate) fn knob(stops: &'static [Stop], drop: Color, ring: Color, size: f32) 
 impl RenderOnce for Switch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let (w, h, size) = if self.small {
             (24.0, 16.0, 12.0)
         } else {
