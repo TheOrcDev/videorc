@@ -26,7 +26,8 @@ import {
   selectSwayWindow,
   shiftTabExpectation,
   waitForQuiet,
-  withPreservedClipboard
+  withPreservedClipboard,
+  platformModifiers
 } from './parity-proof.mjs'
 import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
 
@@ -791,4 +792,12 @@ test('buildSwayBoundsCommand and buildSwayFocusCommand format clamped Wayland Sw
   assert.equal(buildSwayBoundsCommand(77, { width: NaN, height: 400 }), null)
   assert.equal(buildSwayFocusCommand(77), '[con_id=77] focus')
   assert.equal(buildSwayFocusCommand(null), null)
+})
+
+test("the scenarios' ⌘ is Ctrl off macOS", () => {
+  assert.deepEqual(platformModifiers(['Meta'], 'darwin'), ['Meta'])
+  assert.deepEqual(platformModifiers(['Meta', 'Shift'], 'linux'), ['Control', 'Shift'])
+  assert.deepEqual(platformModifiers(['cmd'], 'win32'), ['Control'])
+  assert.deepEqual(platformModifiers(['Alt'], 'linux'), ['Alt'])
+  assert.deepEqual(platformModifiers(undefined, 'linux'), [])
 })
