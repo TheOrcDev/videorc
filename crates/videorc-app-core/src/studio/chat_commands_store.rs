@@ -42,6 +42,11 @@ pub struct ChatCommandsStore {
     /// dropping the backend.
     #[cfg(debug_assertions)]
     pub smoke_offline: bool,
+    /// Debug-only parity seed (`chatCommandsDeleteDelayMs`): Delete command
+    /// waits this long before it asks the backend, so "Deleting…" can be
+    /// seen and its dialog's no-way-out proven.
+    #[cfg(debug_assertions)]
+    pub smoke_delete_delay_ms: u64,
     /// Bumped by every state that arrives, so a `chatCommands.list` answer
     /// older than a `chatCommands.changed` never wins.
     revision: u64,
@@ -261,5 +266,11 @@ impl<B: StudioBackend> Studio<B> {
     #[cfg(debug_assertions)]
     pub fn seed_chat_commands_offline_for_smoke(&self, offline: bool) {
         self.edit_chat_commands(|store| store.smoke_offline = offline);
+    }
+
+    /// Debug-only (`studio-destinations-parity-seed` `chatCommandsDeleteDelayMs`).
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_commands_delete_delay_for_smoke(&self, delay_ms: u64) {
+        self.edit_chat_commands(|store| store.smoke_delete_delay_ms = delay_ms);
     }
 }

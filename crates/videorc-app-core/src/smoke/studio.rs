@@ -1583,6 +1583,14 @@ impl StudioSmoke {
         {
             self.studio.seed_chat_commands_offline_for_smoke(offline);
         }
+        if let Some(delay_ms) = params
+            .get("chatCommandsDeleteDelayMs")
+            .and_then(Value::as_u64)
+            .or(clear.then_some(0))
+        {
+            self.studio
+                .seed_chat_commands_delete_delay_for_smoke(delay_ms);
+        }
         if clear_chat_commands {
             let existing = self
                 .studio
