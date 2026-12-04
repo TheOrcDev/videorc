@@ -126,6 +126,8 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 **P774 and P776 are re-ticked on macOS (slice J, #2845).** Ready to go live has a Captions row while captions are on: "On", or the rule a captioned livestream breaks ("Need 30 fps or less"), with the rule's sentence under it. It also has a FFmpeg · Missing row once health says FFmpeg is missing, and that row opens Health. Proven per line on the merged code's build, with the backend's FFmpeg pointed at a missing path and captions seeded on: the group "Captions, Need 30 fps or less" and its sentence, "Captions, On", and button "FFmpeg, Missing" are in the tree, and its click opens window "Health – Videorc", in dark, light and Increase Contrast (`evidence/not-built-slices/J/proof/`, PASS 5/5).
 
+**P004, P082, P090, P094, P100, P102, P164, P1483 and P1484 are re-ticked on macOS (slices A, B, C and Q: #2864, #2875, #2885, #2886, #2887, and the review follow-up).** The Studio slab shows the live dot and the session clock while recording or on air (the slab's is a repeat for the eye, hidden from assistive technology as Electron's is; the status bar's clock carries the label). ⌘K gains the green screen switch, Stop agents while Agents is on, Hide/Show Stream Manager from stream (with the window closed too) and the Banners group (each banner by its verb, then Hide all banners). Health gains its Alerts group, the session's watchdog alerts with when each opened and cleared. The Studio Session shows the Sidekick row while on air (a viewers' alert first, else Sidekick's presence; a click opens the Stream Manager). First run's Where you stream gets Authorize X Live… and the browser wait with Copy link and Cancel. Proven per line on each PR's build with fake data (debug live-session, Co-host, watchdog-event and destinations seeds; every provider page captured, none opened): "92:32:41" in the status bar; "Turn off green screen" after Turn on; "Show Stream Manager on stream" after Hide; "Show banner: banner-logo" after Hide; "Stop agents" gone after Stop; list-item "Your microphone went quiet, 13:04 to 13:05 (0:52)"; button "Sidekick, Chat says: no audio · 3 viewers"; "Waiting for your browser…", "Copied", "Cancel"; Authorize X Live… opening the approval page and its notice; in dark, light and Increase Contrast (`evidence/not-built-slices/{A,A2,B,C,Q}/proof/`). P003, P036, P088, P089, P1482 and P1485 stay ticked, now backed by the same runs (the clock in the status bar, Show screen, the blur command, Sign in…, YouTube's consent); P003's Studio slab still has no keyboard focus, as before.
+
 **P684, P691 and P807 are re-ticked on macOS (slices O and P, #2849).** Destinations reads the plan the caption feed reads, so the Livestreaming lock alert shows on a plan without Livestreaming. Ready to go live's Open expands the destination's card, scrolls it into view and focuses it. The Stream Manager's Chat commands… scrolls the section into view and focuses it. On the way, the reveals' frame request was fixed: `refresh()` is a no-op mid-draw, so they now call a one-shot `request_animation_frame()`. Proven per line on the PR's build with fake destinations and a debug-only plan seed, with no extra input after the click: status "Livestreaming isn't included in your plan.", group "Kick destination" focused at the top of the view, and group "Chat commands" in view, in dark, light and Increase Contrast (`evidence/not-built-slices/OP/proof/`, PASS 4/4). The app sits at 0.0–0.1 % CPU for 10 s after each reveal.
 
 ## Counts
@@ -149,7 +151,7 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 | P001 | Sidebar layout (zones) | Studio slab; Setup, Livestream, Assets groups; Library and Settings at foot | `shared/sidebar-pages.ts:45` | [x] | [ ] | [x] |
 | P002 | Zone label "Setup" / "Livestream" / "Assets" | Section label above each labelled group | `renderer/components/sidebar.tsx:391` | [x] | [ ] | [x] |
 | P003 | Row "Studio" (⌘1) | Big chrome row, goes home; shows session clock while live | `renderer/components/sidebar.tsx:375` | [x] | [ ] | [x] |
-| P004 | Studio row session clock | Live dot and elapsed time while recording or on air | `renderer/components/sidebar.tsx:382` | [ ] | [ ] | [ ] |
+| P004 | Studio row session clock | Live dot and elapsed time while recording or on air | `renderer/components/sidebar.tsx:382` | [x] | [ ] | [ ] |
 | P005 | Row "Sources" (⌘2) | Opens Sources page | `shared/sidebar-pages.ts:47` | [x] | [ ] | [x] |
 | P006 | Row "Scene" (⌘3) (id `layouts`) | Opens Scene page | `shared/sidebar-pages.ts:57` | [x] | [ ] | [x] |
 | P007 | Row "Captions" (⌘4) | Opens Captions page | `shared/sidebar-pages.ts:58` | [x] | [ ] | [x] |
@@ -253,7 +255,7 @@ until the runtime, visual and accessibility checks above can run.
 | P079 | Group "Videorc Camera" | Virtual-camera state, apps using it, frames *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/tabs/diagnostics-tab.tsx:348` | [x] | n/a | [x] |
 | P080 | "Remove Videorc Camera" + confirm "Remove Videorc Camera?" | Turns the camera off and deactivates the system extension *(macOS only (diagnostics-tab.tsx:743))* | `renderer/components/tabs/diagnostics-tab.tsx:746` | [x] | n/a | n/a |
 | P081 | Group "Pipeline" | Each recording stage's state, or "Nothing is recording." | `renderer/components/tabs/diagnostics-tab.tsx:354` | [x] | [ ] | [x] |
-| P082 | Group "Alerts" | Watchdog alert history for the session | `renderer/components/tabs/diagnostics-tab.tsx:382` | [ ] | [ ] | [ ] |
+| P082 | Group "Alerts" | Watchdog alert history for the session | `renderer/components/tabs/diagnostics-tab.tsx:382` | [x] | [ ] | [ ] |
 | P083 | Group "Log of this recording" / "Log of the last recording" | Session log lines | `renderer/components/tabs/diagnostics-tab.tsx:398` | [x] | [ ] | [x] |
 | P084 | Group "App log" + last engine crash | App log tail and the last backend crash | `renderer/components/tabs/diagnostics-tab.tsx:424` | [x] | [ ] | [x] |
 
@@ -266,19 +268,19 @@ until the runtime, visual and accessibility checks above can run.
 | P087 | Group "Session": "Start recording" / "Go live…" / "Stop recording" / "End livestream" | Starts, or stops (End livestream asks first) | `renderer/components/command-palette.tsx:287` | [x] | [ ] | [x] |
 | P088 | Session: "Hide screen" / "Show screen" | Toggles screen privacy (default Ctrl+Alt+H) | `renderer/components/command-palette.tsx:324` | [x] | [ ] | [x] |
 | P089 | Session: camera background command | Cycles camera background effect | `renderer/components/command-palette.tsx:332` | [x] | [ ] | [x] |
-| P090 | Session: green screen command | Toggles chroma key | `renderer/components/command-palette.tsx:343` | [ ] | [ ] | [ ] |
+| P090 | Session: green screen command | Toggles chroma key | `renderer/components/command-palette.tsx:343` | [x] | [ ] | [ ] |
 | P091 | Session: "Turn Videorc Camera on/off" | Toggles the virtual camera *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/command-palette.tsx:360` | [x] | n/a | [x] |
 | P092 | Session: "Mute microphone" / "Unmute microphone" | Toggles mic mute | `renderer/components/command-palette.tsx:383` | [x] | [ ] | [x] |
 | P093 | Session: "Save a 30-second clip" / "Save a 1-minute clip" | Saves a clip; shown while live or replay is on | `renderer/components/command-palette.tsx:397` | [x] | [ ] | [x] |
-| P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [ ] | [ ] | [ ] |
+| P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [x] | [ ] | [ ] |
 | P095 | Group "Pages": every sidebar page + "Health" | Opens the page; shows its key *(Guests only with talk shows)* | `renderer/components/command-palette.tsx:441` | [x] | [ ] | [x] |
 | P096 | Pages: "Edit scene", "Background settings" | Scene editor; Scene background panel | `renderer/components/command-palette.tsx:462` | [x] | [ ] | [x] |
 | P097 | Pages: "Upcoming events", "Discord announcements" | Opens those Destinations views | `renderer/components/command-palette.tsx:493` | [x] | [ ] | [x] |
 | P098 | Pages: "Open notifications" | Opens the bell's list | `renderer/components/command-palette.tsx:513` | [x] | [ ] | [x] |
 | P099 | Group "Windows": "Open/Close Preview", "Notes", "Stream Manager", "Captions reader" | Toggles each window | `renderer/components/command-palette.tsx:527` | [x] | [ ] | [x] |
-| P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [ ] | [ ] | [ ] |
+| P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [x] | [ ] | [ ] |
 | P101 | Group "Scenes": "Add scene…", "Switch to {name}" | Adds a scene / applies a saved scene | `renderer/components/command-palette.tsx:617` | [x] | [ ] | [x] |
-| P102 | Group "Banners": "Show/Hide banner: {name}", "Hide all banners" | Toggles banners | `renderer/components/command-palette.tsx:654` | [ ] | [ ] | [ ] |
+| P102 | Group "Banners": "Show/Hide banner: {name}", "Hide all banners" | Toggles banners | `renderer/components/command-palette.tsx:654` | [x] | [ ] | [ ] |
 | P103 | Group "Sounds": "Play sound: {name}", "Stop all sounds" | Plays a soundboard pad / stops all | `renderer/components/command-palette.tsx:690` | [x] | [ ] | [x] |
 | P104 | Group "Avatar": "Profile", "Greetings" | Opens Avatar tabs | `renderer/components/command-palette.tsx:723` | [x] | [ ] | [x] |
 | P105 | Group "Sidekick": "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Opens Sidekick tabs | `renderer/components/command-palette.tsx:742` | [x] | [ ] | [x] |
@@ -362,7 +364,7 @@ until the runtime, visual and accessibility checks above can run.
 | P161 | "Destinations" row (live) | "n of n on air" status dot; opens Destinations | `renderer/components/studio/session-panel.tsx:532` | [x] | [ ] | [x] |
 | P162 | Per-destination problem rows | One row per problem: the destination's name, then its word ("Ended", "Failed", "Reconnecting…", "Not receiving"); opens Destinations | `renderer/components/studio/session-panel.tsx:547` | [x] | [ ] | [x] |
 | P163 | "Stream" health row (live) | Healthy or failing stage; opens Health | `renderer/components/studio/session-panel.tsx:597` | [x] | [ ] | [x] |
-| P164 | "Sidekick" (co-host) row (live) | Buddy presence/alerts; hint lines; opens Stream Manager | `renderer/components/studio/session-panel.tsx:639` | [ ] | [ ] | [ ] |
+| P164 | "Sidekick" (co-host) row (live) | Buddy presence/alerts; hint lines; opens Stream Manager | `renderer/components/studio/session-panel.tsx:639` | [x] | [ ] | [ ] |
 | P165 | "Guests" row (room open) | "Room open · n backstage"; opens Guests page | `renderer/components/studio/guests-session-row.tsx:22` | [x] | [ ] | [x] |
 | P166 | Agents row + "Stop" | "Claude Desktop connected"; Stop cuts all agents | `renderer/components/studio/agents-session-row.tsx:54` | [x] | [ ] | [x] |
 | P167 | Watchdog alert cards | One card per open watchdog problem | `renderer/components/studio/session-panel.tsx:401` | [x] | [ ] | [x] |
@@ -2210,8 +2212,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1480 | Sound: "System audio" switch | Enables system audio capture *(row hidden where unsupported (lib/system-audio.ts:92))* | `renderer/components/first-run/sound-step.tsx:151` | [x] | [ ] | [x] |
 | P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [ ] | [x] |
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [ ] | [x] |
-| P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [ ] | [ ] | [ ] |
-| P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [ ] | [ ] | [ ] |
+| P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [x] | [ ] | [ ] |
+| P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [x] | [ ] | [ ] |
 | P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [x] |
 | P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [ ] | [x] |
 | P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [ ] | [x] |
