@@ -66,6 +66,7 @@ pub mod platform_owner;
 pub mod ready;
 pub mod scheduled;
 pub mod scheduled_copy;
+pub mod session_output;
 pub mod setup;
 pub mod start_notices;
 pub mod stream_report;

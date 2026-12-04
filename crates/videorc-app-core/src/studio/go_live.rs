@@ -34,6 +34,7 @@ use crate::livestream::lifecycle::{
     self, PartialSetup, SetupDecision, SetupFailure, patch_prepared_target, status_patch,
 };
 use crate::livestream::platform_owner::{Owner, broadcast_key};
+use crate::livestream::session_output::{self, SessionOutput};
 use crate::livestream::{go_live_copy, lifecycle_copy, methods, plan, ready::Topology};
 use crate::notices::{NoticeAction, NoticeCommand, ToastRequest, XPlaybackEvent};
 use crate::studio::session::SessionStartIntent;
@@ -108,6 +109,17 @@ pub const YOUTUBE_QUOTA_PAUSED_CODE: &str = "youtube-quota-paused";
 const YOUTUBE_INGEST_ATTEMPTS: usize = 8;
 const YOUTUBE_INGEST_INTERVAL: Duration = Duration::from_secs(2);
 
+/// P833: what the settle remembers between attempts
+/// (`rejectedStreamOutputSplitKeys`, `streamOutputTopologySessionResults`):
+/// the split requests this backend rejected, for this app's life, and the
+/// answers to session-only checks (the shared fallback, a stepped stream),
+/// until the next Go Live opens.
+#[derive(Debug, Default)]
+pub struct OutputMemory {
+    pub(super) rejected: std::collections::BTreeSet<String>,
+    pub(super) results: std::collections::HashMap<String, Value>,
+}
+
 /// The Go Live dialog's state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GoLiveState {
@@ -138,6 +150,12 @@ pub struct GoLiveState {
     pub overlay_layout: Option<Value>,
     /// The showing banners' "Appears in" switches (`banners.list`).
     pub banners: Vec<crate::livestream::start_notices::Switches>,
+    /// What this session records and streams at (P833): settled with the
+    /// output check, before anything is prepared on a platform. Its
+    /// step-down and shared encode are the dialog's "Streaming at …" and
+    /// "Recording will match the stream", and its recording profile goes to
+    /// the start.
+    pub session_output: Option<SessionOutput>,
 }
 
 /// One prepared answer's fields (`Prepared*` in `shared/capture-state.ts`).
@@ -219,49 +237,164 @@ impl<B: StudioBackend> Studio<B> {
         lifecycle::streaming_without_targets(&capture["streaming"], excluded)
     }
 
-    /// The output check settled for what this Go Live sends; the reason it
-    /// can't go live, if any (`streamOutputTopologyBlockReason`).
-    pub(super) async fn settle_output_check(&self, sent: &Value) -> Option<String> {
-        self.settle_output_check_kept(sent).await.0
-    }
-
-    /// [`Self::settle_output_check`], with the check's answer when it is
-    /// ready (the Go Live dialog keeps it on [`GoLiveState::output_check`]).
-    async fn settle_output_check_kept(&self, sent: &Value) -> (Option<String>, Option<Value>) {
+    /// `settleStreamOutputTopology` (P833, plans 088 S6 and 090 D2): what this
+    /// Go Live session records and streams at, settled before anything is
+    /// created on a platform. A rejected split is planned again as one shared
+    /// encode, a stream this computer can't hold steps down, and the reason
+    /// it can't go live is said when neither fits. The check's last answer
+    /// comes back too (the dialog keeps it on [`GoLiveState::output_check`]).
+    pub(super) async fn settle_go_live_session_output(
+        &self,
+        sent: &Value,
+    ) -> (SessionOutput, Option<Value>) {
         let snapshot = self.snapshot();
-        let mut capture = snapshot.settings.capture_doc;
-        capture["streaming"] = sent.clone();
+        let mut saved = snapshot.settings.capture_doc;
+        saved["streaming"] = sent.clone();
+        // The talk-show room composes the stream: no local check applies.
+        if self.talk_show_room_open() {
+            return (SessionOutput::saved(&saved), None);
+        }
         // `suppressCaptionsForSession`: captions skipped for this start (or
         // a platform that can't caption) only pre-arm the separate leg.
         let suppress_captions = crate::livestream::captions_preflight::suppress_for_session(
             snapshot.captions_suppressed_for_session,
             captions_platform_unavailable(),
         );
-        let Some(params) = plan::probe_params(&capture, suppress_captions, false) else {
-            return (None, None);
-        };
-        // A check already running for this request is joined; one that
-        // couldn't settle is no pass.
-        match self.check_stream_output(params, false).await {
-            Some(Topology::Ready { result, .. }) => {
-                let split_rejected = result["outputRoles"]
-                    .as_array()
-                    .is_some_and(|roles| roles.iter().any(|r| r == "stream"))
-                    && result["effectiveBridgeOutput"].as_str() == Some("raw-yuv420p");
-                (
-                    split_rejected.then(|| go_live_copy::SPLIT_UNAVAILABLE.to_string()),
-                    Some(result),
-                )
+        let performance = snapshot.performance.state;
+        // The request the panel's check owns: joined, never asked twice.
+        let saved_key = plan::probe_params(&saved, suppress_captions, false)
+            .map(|params| crate::livestream::ready::probe_key(&params));
+        let mut config = saved.clone();
+        let mut stepped = None;
+        for _ in 0..session_output::SETTLE_ATTEMPTS {
+            let rejected = self.output_memory().rejected.clone();
+            let Some(request) =
+                session_output::topology_request(&config, suppress_captions, &rejected)
+            else {
+                // A destination not ready to start: the preflight names it.
+                return (SessionOutput::saved(&config), None);
+            };
+            let result = match self
+                .probe_for_session(&request.params, saved_key.as_deref())
+                .await
+            {
+                Ok(result) => result,
+                Err(message) => {
+                    let mut blocked = SessionOutput::saved(&saved);
+                    blocked.reason = Some(go_live_copy::output_check_failed(&message));
+                    return (blocked, None);
+                }
+            };
+            match session_output::decide(
+                &session_output::Settle {
+                    saved: &saved,
+                    suppress_captions,
+                    rejected: &rejected,
+                    performance: performance.as_ref(),
+                },
+                &config,
+                &request,
+                &result,
+                stepped.as_ref(),
+            ) {
+                session_output::Step::SplitRejected(key) => {
+                    self.output_memory().rejected.insert(key);
+                }
+                session_output::Step::StepDown {
+                    config: next,
+                    stepped: step,
+                } => {
+                    config = next;
+                    stepped = Some(step);
+                }
+                session_output::Step::Done(output) => return (output, Some(result)),
             }
-            Some(Topology::Failed { message, .. }) => {
-                (Some(go_live_copy::output_check_failed(&message)), None)
-            }
-            _ => (
-                Some(go_live_copy::output_check_failed(
-                    go_live_copy::OUTPUT_CHECK_UNSETTLED,
-                )),
-                None,
-            ),
+        }
+        let mut blocked = SessionOutput::saved(&saved);
+        blocked.reason = Some(go_live_copy::OUTPUT_DIDNT_SETTLE.to_string());
+        (blocked, None)
+    }
+
+    /// Forget what the settle remembers. An explicit re-check
+    /// (`refreshStreamOutputTopology`, Destinations' "Check again") asks for
+    /// the separate encode from scratch, so `rejections` go too; a reconnect
+    /// (a different backend build may answer differently) forgets the
+    /// session-only checks alone.
+    pub(super) fn forget_session_output_checks(&self, rejections: bool) {
+        let mut memory = self.output_memory();
+        memory.results.clear();
+        if rejections {
+            memory.rejected.clear();
+        }
+    }
+
+    /// The split keys and session-only checks this Studio remembers.
+    fn output_memory(&self) -> std::sync::MutexGuard<'_, OutputMemory> {
+        self.go_live_output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `probeForSession`: the panel's own request joins its check (a check
+    /// already running for it is joined; one that couldn't settle is no
+    /// pass); any other profile (the shared fallback, a stepped stream) is
+    /// asked for once and remembered, leaving the panel's check alone.
+    async fn probe_for_session(
+        &self,
+        params: &Value,
+        saved_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let key = crate::livestream::ready::probe_key(params);
+        if saved_key == Some(key.as_str()) {
+            return match self.check_stream_output(params.clone(), false).await {
+                Some(Topology::Ready { result, .. }) => Ok(result),
+                Some(Topology::Failed { message, .. }) => Err(message),
+                _ => Err(go_live_copy::OUTPUT_CHECK_UNSETTLED.to_string()),
+            };
+        }
+        if let Some(cached) = self.output_memory().results.get(&key).cloned() {
+            return Ok(cached);
+        }
+        if !self.is_connected() {
+            return Err(go_live_copy::OUTPUT_CHECK_UNSETTLED.to_string());
+        }
+        let result = self
+            .backend
+            .livestream_request(methods::TOPOLOGY_PROBE, params.clone())
+            .await
+            .map_err(|error| error.message)?;
+        self.output_memory().results.insert(key, result.clone());
+        Ok(result)
+    }
+
+    /// The settled recording profile as `session.start` takes it. A preset
+    /// the protocol can't name can't come from the plan (its presets are
+    /// the protocol's); should one, the start records at the saved Output and
+    /// the log says so, never silently.
+    pub(super) fn session_output_video(
+        &self,
+        output: &SessionOutput,
+    ) -> Option<videorc_protocol::VideoSettings> {
+        let video = session_output::settings(&output.video);
+        if video.is_none() {
+            self.config.logger.warn(format!(
+                "[go-live] the settled recording profile {:?} didn't read; the start records at the saved Output.",
+                output.video
+            ));
+        }
+        video
+    }
+
+    /// The session's notice when its output differs from the saved settings
+    /// (`publishStreamOutputAdjusted`).
+    pub(super) fn note_session_output(&self, output: &SessionOutput) {
+        if let Some((title, description)) = session_output::session_output_notice(output) {
+            self.post(vec![NoticeCommand::Show(
+                ToastRequest::info(title)
+                    .id("stream-output-adjusted")
+                    .description(description)
+                    .finish(),
+            )]);
         }
     }
 
@@ -284,11 +417,18 @@ impl<B: StudioBackend> Studio<B> {
     /// on [`GoLiveState::ai_capabilities`]; a read that fails leaves none).
     pub(super) async fn go_live_preflight(&self, excluded: &[String]) -> Result<Preflight, String> {
         let sent = self.sent_streaming(excluded);
-        let (blocked, output_check) = self.settle_output_check_kept(&sent).await;
-        self.edit_go_live(|state| state.output_check = output_check);
-        if let Some(reason) = blocked {
+        let (output, output_check) = self.settle_go_live_session_output(&sent).await;
+        if let Some(reason) = output.reason.clone() {
+            self.edit_go_live(|state| {
+                state.output_check = output_check;
+                state.session_output = None;
+            });
             return Err(reason);
         }
+        self.edit_go_live(|state| {
+            state.output_check = output_check;
+            state.session_output = Some(output);
+        });
         self.save_draft_for_go_live()
             .await
             .map_err(|error| error.message)?;
@@ -337,6 +477,8 @@ impl<B: StudioBackend> Studio<B> {
         }
         // "Go live without captions" belongs to one attempt.
         self.set_captions_suppressed_for_session(false);
+        // Session-only checks are asked again for each Go Live.
+        self.output_memory().results.clear();
         self.edit_go_live(|state| {
             *state = GoLiveState {
                 pending: true,
@@ -535,10 +677,25 @@ impl<B: StudioBackend> Studio<B> {
         if !preflight.valid {
             return Ok(None);
         }
-        if let Some(reason) = self.settle_output_check(&sent).await {
+        // Settled before anything is created on a platform, so a refused start
+        // leaves no broadcast behind and a prepared one advertises the
+        // profile this session sends (plan 090).
+        let (output, output_check) = self.settle_go_live_session_output(&sent).await;
+        if let Some(reason) = output.reason.clone() {
+            // The open dialog never says "Streaming at …" beside a refusal.
+            self.edit_go_live(|state| {
+                state.output_check = output_check;
+                state.session_output = None;
+            });
             return Err(reason);
         }
-        let setup = self.prepare_targets(&preflight, excluded).await?;
+        self.edit_go_live(|state| {
+            state.output_check = output_check;
+            state.session_output = Some(output.clone());
+        });
+        let setup = self
+            .prepare_targets(&preflight, excluded, Some(&output))
+            .await?;
         match lifecycle::decide_prepared_setup(setup) {
             SetupDecision::Start(streaming) => Ok(Some(streaming)),
             SetupDecision::Partial(setup) => {
@@ -582,6 +739,12 @@ impl<B: StudioBackend> Studio<B> {
                 return;
             }
         };
+        // What this session records at (P833), read before the dialog's
+        // state goes; its notice says what changed from the saved settings.
+        let output = self.go_live_now().session_output;
+        if let Some(output) = &output {
+            self.note_session_output(output);
+        }
         // The dialog closes as the start goes (`setGoLiveConfirmationOpen(false)`).
         self.edit_go_live(|state| *state = GoLiveState::default());
         let record = self.snapshot().settings.capture.record_enabled;
@@ -599,6 +762,9 @@ impl<B: StudioBackend> Studio<B> {
                 super::StartVia {
                     rpc: super::StartRpc::SessionStart,
                     owner: Some(streaming.clone()),
+                    output_video: output
+                        .as_ref()
+                        .and_then(|output| self.session_output_video(output)),
                 },
             )
             .await;
@@ -656,7 +822,7 @@ impl<B: StudioBackend> Studio<B> {
                 streaming,
                 super::StartVia {
                     rpc: super::StartRpc::CloudShowResume,
-                    owner: None,
+                    ..super::StartVia::default()
                 },
             )
             .await;
@@ -696,14 +862,22 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         preflight: &Preflight,
         excluded: &[String],
+        output: Option<&SessionOutput>,
     ) -> Result<PartialSetup, String> {
         if !self.settle_previous_platform_lifecycle().await {
             return Err(lifecycle_copy::LIVESTREAM_STILL_SETTLING.to_string());
         }
         let capture = self.snapshot().settings.capture_doc;
         let mut next = capture["streaming"].clone();
-        let recording = plan::recording_video(&capture);
-        let go_live = plan::go_live_plan(&capture, &recording, false);
+        // What this session really sends (plan 090): a broadcast prepared at
+        // the saved profile would advertise a size the stream never reaches.
+        let mut session = capture.clone();
+        if let Some(output) = output {
+            session["video"] = session_output::video_json(&output.video);
+            session["streaming"] = output.streaming.clone();
+        }
+        let recording = plan::recording_video(&session);
+        let go_live = plan::go_live_plan(&session, &recording, false);
         let mut failures = Vec::new();
         let targets = crate::livestream::targets::targets(&capture);
         let sent: Vec<_> = targets
@@ -798,7 +972,13 @@ impl<B: StudioBackend> Studio<B> {
             patch_prepared_target(&mut next, &target.id, &patch, &now_iso());
         }
         let _ = self.refresh_platform_accounts().await;
-        let prepared = lifecycle::streaming_without_targets(&next, excluded);
+        // The saved settings keep their preferences; the start carries the
+        // exact profiles used for the platforms' preparation.
+        let source = match output {
+            Some(output) => session_prepared_streaming(&next, &output.streaming),
+            None => next,
+        };
+        let prepared = lifecycle::streaming_without_targets(&source, excluded);
         Ok(PartialSetup {
             ready_labels: lifecycle::ready_labels(&prepared),
             streaming: prepared,
@@ -1366,9 +1546,67 @@ impl<B: StudioBackend> Studio<B> {
     }
 }
 
+/// The prepared destinations at this session's profiles (`preparedStreaming`):
+/// the session's streaming settings with the prepared targets (their
+/// platform answers), each at the profile the session settled for it.
+fn session_prepared_streaming(prepared: &Value, session: &Value) -> Value {
+    let mut merged = session.clone();
+    let targets: Vec<Value> = prepared["targets"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|target| {
+                    let mut target = target.clone();
+                    let id = target["id"].clone();
+                    let profile = session["targets"]
+                        .as_array()
+                        .and_then(|list| list.iter().find(|t| t["id"] == id))
+                        .cloned()
+                        .unwrap_or_default();
+                    for key in ["outputPreset", "outputBitrateKbps", "outputOrientation"] {
+                        target[key] = profile.get(key).cloned().unwrap_or(Value::Null);
+                    }
+                    target
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    merged["targets"] = Value::Array(targets);
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prepared_targets_carry_the_session_profiles() {
+        let prepared = json!({
+            "defaultOutputPreset": "stream-safe-1080p30",
+            "targets": [
+                { "id": "yt", "platformBroadcastId": "b1", "outputPreset": "stream-safe-1080p30" },
+                { "id": "v", "outputOrientation": "vertical" },
+            ],
+        });
+        let session = json!({
+            "defaultOutputPreset": "tutorial-720p30",
+            "defaultBitrateKbps": 4000,
+            "targets": [
+                { "id": "yt", "outputPreset": "tutorial-720p30", "outputBitrateKbps": 4000 },
+                { "id": "v", "outputOrientation": "vertical" },
+            ],
+        });
+        let merged = session_prepared_streaming(&prepared, &session);
+        assert_eq!(merged["defaultOutputPreset"], json!("tutorial-720p30"));
+        assert_eq!(merged["targets"][0]["platformBroadcastId"], json!("b1"));
+        assert_eq!(
+            merged["targets"][0]["outputPreset"],
+            json!("tutorial-720p30")
+        );
+        assert_eq!(merged["targets"][0]["outputBitrateKbps"], json!(4000));
+        assert_eq!(merged["targets"][1]["outputOrientation"], json!("vertical"));
+        assert_eq!(merged["targets"][1]["outputPreset"], Value::Null);
+    }
 
     #[test]
     fn a_target_is_found_by_its_id() {
