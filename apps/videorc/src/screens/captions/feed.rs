@@ -158,21 +158,26 @@ impl CaptionsFeed {
         cloud_ai_upload_gate(self.entitlements.as_ref())
     }
 
-    /// A talk-show room is open (Guests).
+    /// A talk-show room is open (Guests). Read in place: the feed asks on
+    /// every Studio snapshot.
     pub fn room_open(&self) -> bool {
-        self.studio
-            .cloud_now()
-            .status
-            .and_then(|status| status.room)
-            .is_some_and(|room| room["phase"].as_str() == Some("open"))
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.room.as_ref())
+                .is_some_and(|room| room["phase"].as_str() == Some("open"))
+        })
     }
 
     fn show_id(&self) -> Option<String> {
-        self.studio
-            .cloud_now()
-            .status
-            .and_then(|status| status.show)
-            .map(|show| show.id)
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.id.clone())
+        })
     }
 
     /// `captionsCaptureActive`: a recording or livestream runs, or a room
