@@ -477,6 +477,20 @@ fn main() -> Result<()> {
         logger.clone(),
     );
     studio.set_clips_media_access(Some(permissions.snapshot()));
+    // Every finished grant read reaches the Studio: the standing-by
+    // microphone and the Clips ring read the grant it holds, and a refresh
+    // (the timer's, or the main window coming to the front) lands after the
+    // call that started it.
+    {
+        let studio = studio.clone();
+        let mut grants = permissions.subscribe();
+        runtime.spawn(async move {
+            while grants.changed().await.is_ok() {
+                let snapshot = *grants.borrow_and_update();
+                studio.set_clips_media_access(Some(snapshot));
+            }
+        });
+    }
     // Electron's `replayAutoPreviewStarts`: the Clips ring waits for the
     // screen and camera previews' first frames only when the app starts
     // those previews itself. Electron's renderer does (`preview.screen.start`
@@ -1420,7 +1434,6 @@ fn main() -> Result<()> {
 
         // The main window coming to the front re-checks a grant System
         // Settings may have made meanwhile.
-        let focus_studio = studio.clone();
         let _ = main_window.update(cx, |_shell, window, cx| {
             let shell_weak = cx.weak_entity();
             sources.update(cx, |panel, _| panel.bind_shell(shell_weak.clone()));
@@ -1430,7 +1443,6 @@ fn main() -> Result<()> {
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
                     focus_permissions.recheck();
-                    focus_studio.set_clips_media_access(Some(focus_permissions.snapshot()));
                     settings.update(cx, |settings, cx| settings.refresh(cx));
                 } else {
                     settings.update(cx, |settings, cx| settings.disarm_shortcut(cx));
