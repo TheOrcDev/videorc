@@ -49,3 +49,45 @@ test('words the bar never shows fail by name, not by a missing id', async () => 
     /never showed the session's words \(last studio-state sessionStatus "Recording"\)/
   )
 })
+
+// The fake driver, counting the id reads it is asked for.
+const counting = (nodesFor) => {
+  const ui = { idReads: 0 }
+  ui.waitFor = async (selector) => {
+    if (selector.id !== undefined) ui.idReads += 1
+    return driver(nodesFor(ui)).waitFor(selector)
+  }
+  return ui
+}
+
+test('a release build spends the id wait once per driver, not on every read', async () => {
+  const ui = counting(() => [{ role: 'button', label: 'On air' }])
+  const read = () =>
+    readGpuiStatusBar(ui, async () => ({ sessionStatus: 'On air' }), { idWaitMs: 0 })
+  for (let poll = 0; poll < 3; poll += 1) {
+    assert.deepEqual(await read(), { words: 'On air', via: 'session-status' })
+  }
+  assert.equal(ui.idReads, 1)
+})
+
+test('a debug build keeps reading by id after a miss while the bar was not drawn', async () => {
+  // First read: no bar yet, then it draws (with its id) during the fallback.
+  let drawn = false
+  const ui = counting(() =>
+    drawn ? [{ id: 'Shell::open-health', role: 'button', label: 'Ready' }] : []
+  )
+  const first = await readGpuiStatusBar(
+    ui,
+    async () => {
+      drawn = true
+      return { sessionStatus: 'Ready' }
+    },
+    { idWaitMs: 0 }
+  )
+  assert.deepEqual(first, { words: 'Ready', via: 'session-status' })
+  const second = await readGpuiStatusBar(ui, async () => {
+    throw new Error('studio-state is not needed when the id reads')
+  })
+  assert.deepEqual(second, { words: 'Ready', via: 'id' })
+  assert.equal(ui.idReads, 2)
+})
