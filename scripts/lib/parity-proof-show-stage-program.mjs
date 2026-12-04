@@ -79,7 +79,8 @@ export const ROWS = [
     title: 'Program state badge "Confirmed" (success), sentence on hover',
     kind: 'text',
     states: ['program-state-confirmed'],
-    label: '^Confirmed\\. The program page reports drawing this stage\\. This preview is redrawn here\\.$',
+    label:
+      '^Confirmed\\. The program page reports drawing this stage\\. This preview is redrawn here\\.$',
     id: 'show-stage-program-state'
   },
   {
@@ -87,7 +88,8 @@ export const ROWS = [
     title: 'Program state badge "Updating" (warning), sentence on hover',
     kind: 'text',
     states: ['program-state-updating'],
-    label: '^Updating\\. The program page still draws an earlier stage\\. Your change is on its way\\.$',
+    label:
+      '^Updating\\. The program page still draws an earlier stage\\. Your change is on its way\\.$',
     id: 'show-stage-program-state'
   },
   {
@@ -95,7 +97,8 @@ export const ROWS = [
     title: 'Program state badge "Unconfirmed" (warning), sentence on hover',
     kind: 'text',
     states: ['program-state-unconfirmed'],
-    label: "^Unconfirmed\\. The program page didn't say which stage it drew\\. This preview may differ\\.$",
+    label:
+      "^Unconfirmed\\. The program page didn't say which stage it drew\\. This preview may differ\\.$",
     id: 'show-stage-program-state'
   },
   {
@@ -103,7 +106,8 @@ export const ROWS = [
     title: 'Program state badge "Out of date" (warning), sentence on hover',
     kind: 'text',
     states: ['program-state-stale'],
-    label: '^Out of date\\. The program page has not reported for a while\\. This preview may be old\\.$',
+    label:
+      '^Out of date\\. The program page has not reported for a while\\. This preview may be old\\.$',
     id: 'show-stage-program-state'
   },
   {
