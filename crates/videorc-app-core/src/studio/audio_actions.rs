@@ -22,10 +22,10 @@
 //! config first, then the live sync sends it, and the call answers once the
 //! session applied it (or refused it).
 //!
-//! Not here yet: the standing-by microphone (`audio.mic.arm`) is not armed,
-//! so the idle meter reads only what a session's bus sends; a refused live
-//! change is `lastError` and a log line, its bell entry lands with the bell
-//! (S1.6e). Rooms (plan 249) don't exist in app-core.
+//! The standing-by microphone (`audio.mic.arm`) is `warm_microphone`'s. Not
+//! here yet: a refused live change is `lastError` and a log line, its bell
+//! entry lands with the bell (S1.6e). Rooms (plan 249) don't exist in
+//! app-core.
 
 use std::sync::Mutex;
 

@@ -401,6 +401,21 @@ impl Shell {
             })
             .detach();
         }
+        // The standing-by microphone stands down while the main window is off
+        // screen (minimized, hidden or fully covered: Electron's
+        // `documentVisible`) and stands by again when it shows.
+        if let Some(studio) = cx
+            .try_global::<super::accounts::Shared>()
+            .map(|shared| shared.studio.clone())
+        {
+            studio.set_microphone_window_visible(
+                window.visibility() != gpui::WindowVisibility::Hidden,
+            );
+            cx.observe_window_visibility(window, move |_, visibility, _, _| {
+                studio.set_microphone_window_visible(visibility != gpui::WindowVisibility::Hidden);
+            })
+            .detach();
+        }
         let guests_visible = cloud_store.map(|store| {
             super::bridge::mirror(
                 cx,

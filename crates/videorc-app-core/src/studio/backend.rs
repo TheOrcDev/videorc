@@ -236,6 +236,17 @@ pub trait StudioBackend: Send + Sync + 'static {
         let _ = params;
         async move { Err(RpcError::not_connected(method)) }
     }
+    /// The standing-by microphone (`audio.mic.arm`, `audio.mic.disarm`), as
+    /// the backend's JSON. A backend without it (a test fake) answers
+    /// nothing.
+    fn microphone_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send {
+        let _ = params;
+        async move { Err(RpcError::not_connected(method)) }
+    }
     /// Plan 220 S3.1c: the session's sources (`session.sources.get`,
     /// `session.source.switch`), as the backend's JSON. A backend without
     /// them (a test fake) answers nothing.
@@ -508,6 +519,14 @@ impl StudioBackend for BackendClient {
     }
 
     async fn sources_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.request(method, params).await
+    }
+
+    async fn microphone_request(
         &self,
         method: &'static str,
         params: Value,
