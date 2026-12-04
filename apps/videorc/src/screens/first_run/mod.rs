@@ -5,7 +5,7 @@
 pub(crate) mod backdrop;
 pub(crate) mod pictures;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +27,7 @@ use videorc_app_core::desktop::system_access::{
 };
 use videorc_app_core::first_run::backdrop::{self as backdrop_rules, StillReason};
 use videorc_app_core::first_run::destinations::{
-    self as fr_destinations, RowAction, TurnOn, x_live_needs_authorizing,
+    self as fr_destinations, RowAction, SetupSignIns, TurnOn, x_live_needs_authorizing,
 };
 use videorc_app_core::first_run::{self as fr, Goal, Leave, SetupMode, Step};
 use videorc_app_core::format::device_noun;
@@ -35,7 +35,7 @@ use videorc_app_core::livestream::accounts::{
     AccountStatus, oauth_unavailable_reason, platform_label,
 };
 use videorc_app_core::livestream::copy as page_copy;
-use videorc_app_core::livestream::setup::{SignInWait, account_version, pending_view};
+use videorc_app_core::livestream::setup::{account_version, pending_view};
 use videorc_app_core::livestream::targets::TargetPatch;
 use videorc_kit::dialog::DialogHandle;
 
@@ -305,12 +305,13 @@ pub struct FirstRunScreen {
     /// The step that already took the keyboard (`shownStep`), so a step
     /// focuses its control once, when it appears.
     focused_step: Option<Step>,
-    /// Destinations (P1484): each browser sign-in waiting, by platform, for
-    /// the account as it was at the click (`SignInPending`).
-    sign_in: BTreeMap<String, SignInWait>,
-    /// Sign-ins started on this step: when their account lands, the
-    /// destination turns on (D10). Nothing else here changes a destination.
-    sign_in_started: BTreeSet<String>,
+    /// Destinations (P1484, D10): each browser sign-in waiting, by
+    /// platform, for the account as it was at the click (`SignInPending`),
+    /// and the sign-ins started here, whose destination turns on when their
+    /// account lands. Nothing else here changes a destination.
+    sign_ins: SetupSignIns,
+    /// Authorize X Live…'s request is out: a second click waits for it.
+    x_live_pending: bool,
     /// P1485: YouTube's consent, asked before its sign-in.
     youtube_consent: DialogHandle,
     youtube_consent_accepted: bool,
@@ -415,8 +416,8 @@ impl FirstRunScreen {
             body_focus: cx.focus_handle(),
             primary_focus: cx.focus_handle(),
             focused_step: None,
-            sign_in: BTreeMap::new(),
-            sign_in_started: BTreeSet::new(),
+            sign_ins: SetupSignIns::default(),
+            x_live_pending: false,
             youtube_consent: DialogHandle::new(false),
             youtube_consent_accepted: false,
         };
@@ -449,15 +450,7 @@ impl FirstRunScreen {
     /// as started here, so its destination turns on when it lands.
     fn connect_platform(&mut self, platform: &str, cx: &mut Context<Self>) {
         let from = account_version(self.studio.platforms_now().account(platform));
-        self.sign_in_started.insert(platform.to_string());
-        self.sign_in.insert(
-            platform.to_string(),
-            SignInWait {
-                from: from.clone(),
-                url: None,
-                copied: false,
-            },
-        );
+        self.sign_ins.start(platform, from.clone());
         cx.notify();
         let platform_owned = platform.to_string();
         let entity = cx.entity();
@@ -468,55 +461,53 @@ impl FirstRunScreen {
             true,
             move |page, cx| {
                 entity.update(cx, |this, cx| {
-                    match page {
-                        Some(url) => {
-                            if let Some(wait) = this.sign_in.get_mut(&platform_owned)
-                                && wait.from == from
-                            {
-                                wait.url = Some(url);
-                            }
-                        }
-                        None => {
-                            this.sign_in.remove(&platform_owned);
-                        }
-                    }
+                    this.sign_ins.page(&platform_owned, &from, page);
                     cx.notify();
                 });
             },
         );
     }
 
-    /// The wait's Cancel: the row's button comes back.
+    /// The wait's Cancel: the row's button comes back. As in Electron, the
+    /// sign-in still counts as started (`SetupSignIns::cancel`).
     fn cancel_sign_in(&mut self, platform: &str, cx: &mut Context<Self>) {
-        self.sign_in.remove(platform);
+        self.sign_ins.cancel(platform);
         cx.notify();
     }
 
     /// The wait's Copy link: the sign-in page, for another browser.
     fn copy_sign_in_link(&mut self, platform: &str, cx: &mut Context<Self>) {
-        let Some(wait) = self.sign_in.get_mut(platform) else {
+        let Some(url) = self.sign_ins.copy_link(platform) else {
             return;
         };
-        let Some(url) = wait.url.clone() else {
-            return;
-        };
-        wait.copied = true;
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
         cx.notify();
     }
 
     /// Authorize X Live… (P1483): `authorizeXLive`, its page opened in the
     /// browser (the approval toast says so).
+    /// One request at a time: a second click while one is out does nothing,
+    /// and the button stays off until it answers.
     fn authorize_x_live(&mut self, cx: &mut Context<Self>) {
+        if self.x_live_pending {
+            return;
+        }
+        self.x_live_pending = true;
+        cx.notify();
         let studio = self.studio.clone();
         let job = self
             .runtime
             .spawn(async move { studio.start_x_live_authorization().await });
-        cx.spawn(async move |_, cx| {
-            if let Ok(Some(url)) = job.await {
-                // A debug smoke can capture the page instead of opening it.
-                cx.update(|cx| crate::app::menus::open_url_or_capture(&url, cx));
-            }
+        cx.spawn(async move |this, cx| {
+            let page = job.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.x_live_pending = false;
+                if let Some(url) = &page {
+                    // A debug smoke can capture the page instead of opening it.
+                    crate::app::menus::open_url_or_capture(url, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -524,7 +515,7 @@ impl FirstRunScreen {
     /// D10: a sign-in started here that has landed switches its destination
     /// to Sign in and on (inside the cap), and reads X Live's state for X.
     fn turn_on_signed_in(&mut self, cx: &mut Context<Self>) {
-        if self.sign_in_started.is_empty() {
+        if self.sign_ins.started().is_empty() {
             return;
         }
         let snapshot = self.studio.snapshot();
@@ -543,7 +534,7 @@ impl FirstRunScreen {
             })
             .unwrap_or_default();
         let turn_on = fr_destinations::setup_destinations_to_turn_on(
-            &self.sign_in_started,
+            self.sign_ins.started(),
             &platforms.accounts,
             &targets,
             snapshot.entitlements.as_ref(),
@@ -555,8 +546,7 @@ impl FirstRunScreen {
             enabled,
         } in turn_on
         {
-            self.sign_in_started.remove(platform);
-            self.sign_in.remove(platform);
+            self.sign_ins.landed(platform);
             let studio = self.studio.clone();
             self.runtime.spawn(async move {
                 studio
@@ -2828,7 +2818,7 @@ fn destinations_body(
         let account = platforms.account(id);
         // P1484: the browser wait belongs to the account as it was at the
         // click, so a sign-in that lands ends it.
-        let pending = pending_view(screen.sign_in.get(id), &account_version(account), name);
+        let pending = pending_view(screen.sign_ins.wait(id), &account_version(account), name);
         let connected = account.is_some_and(|a| a.status == AccountStatus::Connected);
         let unavailable = oauth_unavailable_reason(id).is_some()
             || platforms.credentials(id).is_some_and(|c| !c.ready);
@@ -2898,7 +2888,7 @@ fn destinations_body(
                 Button::new("first-run-authorize-x-live")
                     .label(AUTHORIZE_X_LIVE)
                     .variant(ButtonVariant::Outline)
-                    .disabled(locked || offline)
+                    .disabled(locked || offline || screen.x_live_pending)
                     .when_some(action_focus, |button, handle| button.track_focus(&handle))
                     .on_click({
                         let entity = entity.clone();

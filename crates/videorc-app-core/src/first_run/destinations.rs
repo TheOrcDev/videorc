@@ -2,10 +2,11 @@
 //! S7, D10): each platform's one action, X Live's authorization, and the
 //! destinations a sign-in started here turns on.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::account::entitlements::streaming_destination_enable_gate;
 use crate::livestream::accounts::{AccountStatus, PlatformAccount, XCapability};
+use crate::livestream::setup::SignInWait;
 use videorc_protocol::EntitlementsSnapshot;
 
 /// The four platforms setup signs in to, each with its built-in destination
@@ -69,18 +70,94 @@ pub struct TurnOn {
     pub enabled: bool,
 }
 
+/// The sign-ins this step started (`DestinationsStep`'s `started` and each
+/// row's `signIn`): the browser waits the rows show, and which platforms
+/// turn their destination on when their account lands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupSignIns {
+    waits: BTreeMap<String, SignInWait>,
+    started: BTreeSet<String>,
+}
+
+impl SetupSignIns {
+    /// Sign in…: the wait belongs to the account as it was at the click
+    /// (`from`), and the sign-in counts as started here.
+    pub fn start(&mut self, platform: &str, from: String) {
+        self.started.insert(platform.to_string());
+        self.waits.insert(
+            platform.to_string(),
+            SignInWait {
+                from,
+                url: None,
+                copied: false,
+            },
+        );
+    }
+
+    /// The sign-in page arrived (Copy link shows), or none came (the wait
+    /// ends). A page for a wait the account has moved past is dropped.
+    pub fn page(&mut self, platform: &str, from: &str, page: Option<String>) {
+        match page {
+            Some(url) => {
+                if let Some(wait) = self.waits.get_mut(platform)
+                    && wait.from == from
+                {
+                    wait.url = Some(url);
+                }
+            }
+            None => {
+                self.waits.remove(platform);
+            }
+        }
+    }
+
+    /// The wait's Cancel, as Electron's (`setSignIn(null)`): the row's button
+    /// comes back, but the sign-in still counts as started here, so if it
+    /// lands in the browser after all, its destination still turns on.
+    pub fn cancel(&mut self, platform: &str) {
+        self.waits.remove(platform);
+    }
+
+    /// Copy link: the page to copy, and the button says "Copied".
+    pub fn copy_link(&mut self, platform: &str) -> Option<String> {
+        let wait = self.waits.get_mut(platform)?;
+        let url = wait.url.clone()?;
+        wait.copied = true;
+        Some(url)
+    }
+
+    /// The account landed and its destination turned on: done with it.
+    pub fn landed(&mut self, platform: &str) {
+        self.started.remove(platform);
+        self.waits.remove(platform);
+    }
+
+    pub fn wait(&self, platform: &str) -> Option<&SignInWait> {
+        self.waits.get(platform)
+    }
+
+    pub fn started(&self) -> &BTreeSet<String> {
+        &self.started
+    }
+}
+
 /// `setupDestinationsToTurnOn`: for each platform whose sign-in started on
 /// this step and whose account is now connected, its destination with
 /// `authMode: oauth` and on (a destination already on stays on; one the
 /// cap of destinations would refuse keeps its switch). `targets` are the
 /// saved destinations as (id, enabled).
+///
+/// Each destination turned on counts toward the cap for the next one, so
+/// two sign-ins landing in the same pass never go past it together.
+/// Electron checks every one against the destinations as saved before the
+/// pass (one snapshot), which lets both through; this keeps the cap.
 pub fn setup_destinations_to_turn_on(
     started: &BTreeSet<String>,
     accounts: &[PlatformAccount],
     targets: &[(String, bool)],
     entitlements: Option<&EntitlementsSnapshot>,
 ) -> Vec<TurnOn> {
-    let enabled_ids: Vec<String> = targets
+    let mut enabled_ids: Vec<String> = targets
         .iter()
         .filter(|(_, enabled)| *enabled)
         .map(|(id, _)| id.clone())
@@ -101,11 +178,15 @@ pub fn setup_destinations_to_turn_on(
             continue;
         };
         let gate = streaming_destination_enable_gate(entitlements, &enabled_ids, platform);
+        let on = *enabled || gate.allowed();
+        if on && !enabled_ids.iter().any(|id| id == platform) {
+            enabled_ids.push(platform.to_string());
+        }
         turn_on.push(TurnOn {
             platform,
             target_id: platform,
             account_id: account.account_id.clone(),
-            enabled: *enabled || gate.allowed(),
+            enabled: on,
         });
     }
     turn_on
@@ -175,6 +256,72 @@ mod tests {
             false
         ))));
         assert!(!x_live_needs_authorizing(None));
+    }
+
+    #[test]
+    fn two_sign_ins_landing_together_never_go_past_the_cap() {
+        // A cap of 1 and nothing on yet: Twitch and Kick land in the same pass.
+        let mut snapshot = crate::account::entitlements::default_basic_entitlements();
+        snapshot.limits.streaming.max_destinations = 1;
+        let started: BTreeSet<String> = ["twitch", "kick"].iter().map(|p| p.to_string()).collect();
+        let accounts = [account("twitch", "connected"), account("kick", "connected")];
+        let targets = [
+            ("youtube".to_string(), false),
+            ("twitch".to_string(), false),
+            ("kick".to_string(), false),
+            ("x".to_string(), false),
+        ];
+        let turned: Vec<(&str, bool)> =
+            setup_destinations_to_turn_on(&started, &accounts, &targets, Some(&snapshot))
+                .iter()
+                .map(|turn| (turn.platform, turn.enabled))
+                .collect();
+        // Both switch to Sign in; only the first fits the cap, the second keeps its switch.
+        assert_eq!(turned, [("twitch", true), ("kick", false)]);
+        // A destination already on stays on and takes no new place.
+        let twitch_on = [("twitch".to_string(), true), ("kick".to_string(), false)];
+        let turned: Vec<(&str, bool)> =
+            setup_destinations_to_turn_on(&started, &accounts, &twitch_on, Some(&snapshot))
+                .iter()
+                .map(|turn| (turn.platform, turn.enabled))
+                .collect();
+        assert_eq!(turned, [("twitch", true), ("kick", false)]);
+    }
+
+    #[test]
+    fn cancel_ends_the_wait_but_a_late_sign_in_still_turns_on_as_in_electron() {
+        let mut sign_ins = SetupSignIns::default();
+        sign_ins.start("twitch", "none".into());
+        sign_ins.page("twitch", "none", Some("https://example.invalid/a".into()));
+        assert_eq!(
+            sign_ins.copy_link("twitch").as_deref(),
+            Some("https://example.invalid/a")
+        );
+        assert!(sign_ins.wait("twitch").is_some_and(|wait| wait.copied));
+        // Cancel (`setSignIn(null)`): the button is back...
+        sign_ins.cancel("twitch");
+        assert!(sign_ins.wait("twitch").is_none());
+        // ...but Electron keeps the platform in `started`, so the account
+        // landing later still turns its destination on.
+        assert!(sign_ins.started().contains("twitch"));
+        let accounts = [account("twitch", "connected")];
+        let targets = [("twitch".to_string(), false)];
+        assert_eq!(
+            setup_destinations_to_turn_on(sign_ins.started(), &accounts, &targets, None).len(),
+            1
+        );
+        // Once it landed, it's done.
+        sign_ins.landed("twitch");
+        assert!(sign_ins.started().is_empty());
+        // A page for a wait the account moved past is dropped; no page ends it.
+        sign_ins.start("kick", "v1".into());
+        sign_ins.page("kick", "v0", Some("https://example.invalid/old".into()));
+        assert_eq!(
+            sign_ins.wait("kick").and_then(|wait| wait.url.clone()),
+            None
+        );
+        sign_ins.page("kick", "v1", None);
+        assert!(sign_ins.wait("kick").is_none());
     }
 
     #[test]
