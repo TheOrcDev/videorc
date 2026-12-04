@@ -632,8 +632,6 @@ pub fn decode_result<M: Method>(payload: Value) -> Result<M::Result, RpcError> {
     })
 }
 
-/// Routes one text frame: a response to its waiter, an event to the
-/// subscribers. `Err` names what was unreadable; the socket carries on.
 /// Any message off the backend's socket, read in one pass: an event
 /// (`event` present: then `payload` is required) or a response (`id`, `ok`).
 /// `event` and `payload` tell a key that is absent (`None`) from one that is
@@ -657,6 +655,8 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<V
     <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
+/// Routes one text frame: a response to its waiter, an event to the
+/// subscribers. `Err` names what was unreadable; the socket carries on.
 fn route_text(
     text: &str,
     pending: &PendingMap,
