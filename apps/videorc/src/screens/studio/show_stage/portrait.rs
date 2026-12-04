@@ -87,6 +87,32 @@ pub(super) struct PortraitFills {
 }
 
 impl PortraitFills {
+    /// The room closed (or the stage stops drawing): every fill's texture
+    /// goes now, since no next render will hand them back.
+    pub(super) fn clear(&self, cx: &mut App) {
+        self.seen.borrow_mut().clear();
+        let mut images: Vec<Arc<RenderImage>> = self
+            .people
+            .borrow_mut()
+            .drain()
+            .filter_map(|(_, person)| person.fill.map(|fill| fill.image))
+            .collect();
+        images.append(&mut self.retired.borrow_mut());
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Whether any fill or retired texture is still held.
+    pub(super) fn holds_textures(&self) -> bool {
+        !self.retired.borrow().is_empty()
+            || self
+                .people
+                .borrow()
+                .values()
+                .any(|person| person.fill.is_some())
+    }
+
     /// At the start of a render: hand back the textures no longer drawn, and
     /// forget the people not drawn last time.
     pub(super) fn begin_render(&self, window: &mut Window, cx: &mut App) {
@@ -165,6 +191,21 @@ impl PortraitFills {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The room closed: no render hands the fills back, so `clear` does
+    /// (the review nit on #2872).
+    #[gpui::test]
+    fn a_closed_room_hands_back_every_fill(cx: &mut gpui::TestAppContext) {
+        let fills = PortraitFills::default();
+        let upright = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(90, 160, image::Rgba([200, 120, 60, 255])),
+        )]));
+        let (portrait, fill) = fills.person("g_ada", &upright, Size { w: 960., h: 1080. });
+        assert!(portrait && fill.is_some());
+        assert!(fills.holds_textures());
+        cx.update(|cx| fills.clear(cx));
+        assert!(!fills.holds_textures());
+    }
 
     #[test]
     fn screens_are_contained_and_people_cover_unless_portrait() {

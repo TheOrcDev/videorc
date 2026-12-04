@@ -399,6 +399,13 @@ impl ShowStage {
     /// Electron mounts Listen on the Show stage).
     fn sync_monitor(&mut self, cx: &mut Context<Self>) {
         self.sync_program_graphics();
+        // Shut, the stage is not drawn again, so its portrait fills would
+        // keep their textures in the atlas: they go now.
+        if !self.room().is_some_and(|r| r.phase == RoomPhase::Open)
+            && self.portraits.holds_textures()
+        {
+            self.portraits.clear(cx);
+        }
         let Some(host) = self.room_host.clone() else {
             return;
         };
