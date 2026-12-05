@@ -6,6 +6,7 @@
 
 import { execFileSync } from 'node:child_process'
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,9 @@ export const VENDORED_CRATES = Object.freeze([
   { name: 'gpui-pre', tree: 'patches/gpui-pre', patch: 'patches/gpui-pre.patch' },
   { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' }
 ])
+
+/** How long the crates.io download may take. */
+export const DOWNLOAD_TIMEOUT_MS = 60_000
 
 /** Files cargo adds when it unpacks a crate; never in a vendored tree. */
 export const REGISTRY_ONLY = Object.freeze([
@@ -92,7 +96,11 @@ const readTree = (dir) =>
  * The unpacked registry crate `name-version`: cargo's unpacked source, else its downloaded
  * `.crate`, else a download from crates.io. Returns the directory.
  */
-export async function registryCrate(name, version, { cargoHome, scratch, fetchImpl = fetch } = {}) {
+export async function registryCrate(
+  name,
+  version,
+  { cargoHome, scratch, fetchImpl = fetch, execFileImpl = execFileSync } = {}
+) {
   const home = cargoHome ?? process.env.CARGO_HOME ?? join(homedir(), '.cargo')
   const dirName = `${name}-${version}`
   const registry = join(home, 'registry')
@@ -105,17 +113,23 @@ export async function registryCrate(name, version, { cargoHome, scratch, fetchIm
     if (existsSync(join(dir, 'Cargo.toml'))) return dir
   }
   const into = scratch ?? mkdtempSync(join(tmpdir(), 'gpui-patch-drift-'))
-  let crateFile = indexes('cache')
-    .map((index) => join(index, `${dirName}.crate`))
+  // The .crate always sits in `into` and tar runs there on its bare name: on Windows, Git's GNU
+  // tar can come first on PATH and reads a drive letter (`C:\…`) as a remote host. No absolute
+  // path reaches tar, whichever tar it is (bsdtar rejects `--force-local`).
+  const crateName = `${dirName}.crate`
+  const cached = indexes('cache')
+    .map((index) => join(index, crateName))
     .find((file) => existsSync(file))
-  if (!crateFile) {
-    const url = `https://static.crates.io/crates/${name}/${dirName}.crate`
-    const response = await fetchImpl(url)
+  if (cached) {
+    copyFileSync(cached, join(into, crateName))
+  } else {
+    const url = `https://static.crates.io/crates/${name}/${crateName}`
+    // A stalled crates.io must not hang `pnpm lint`.
+    const response = await fetchImpl(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) })
     if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
-    crateFile = join(into, `${dirName}.crate`)
-    writeFileSync(crateFile, Buffer.from(await response.arrayBuffer()))
+    writeFileSync(join(into, crateName), Buffer.from(await response.arrayBuffer()))
   }
-  execFileSync('tar', ['-xzf', crateFile, '-C', into])
+  execFileImpl('tar', ['-xzf', crateName], { cwd: into, stdio: 'pipe' })
   return join(into, dirName)
 }
 

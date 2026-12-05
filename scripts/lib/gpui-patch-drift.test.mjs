@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 
 import {
+  DOWNLOAD_TIMEOUT_MS,
   VENDORED_CRATES,
   checkVendoredCrate,
   compareTrees,
@@ -149,28 +150,65 @@ test('a patch that no longer applies says so', async () => {
   }
 })
 
+/** Records each tar run and runs it, so a test can read the argv tar was given. */
+function recordingExec(calls) {
+  return (command, args, options) => {
+    calls.push({ command, args, cwd: options?.cwd })
+    return execFileSync(command, args, options)
+  }
+}
+
+/** No absolute path or drive letter in tar's argv, and it runs in the scratch folder. */
+function assertTarGetsNoAbsolutePath(calls) {
+  assert.equal(calls.length, 1)
+  const [{ command, args, cwd }] = calls
+  assert.equal(command, 'tar')
+  assert.deepEqual(args, ['-xzf', 'fake-gpui-0.1.0.crate'])
+  for (const arg of args) {
+    assert.ok(!isAbsolute(arg) && !/^[A-Za-z]:/.test(arg), `tar argument ${arg} is a bare name`)
+  }
+  assert.ok(cwd && isAbsolute(cwd))
+}
+
 test('the crate comes from cargo’s downloaded .crate when it is not unpacked', async () => {
   const { base, root, cargoHome } = fixture({ crateIn: 'cache' })
+  const calls = []
   try {
-    const { problems } = await checkVendoredCrate(root, SPEC, { cargoHome })
+    const { problems } = await checkVendoredCrate(root, SPEC, {
+      cargoHome,
+      execFileImpl: recordingExec(calls)
+    })
     assert.deepEqual(problems, [])
+    // Windows: Git's GNU tar reads `C:` as a remote host, so tar never sees an absolute path.
+    assertTarGetsNoAbsolutePath(calls)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
 })
 
-test('with no cargo registry, the crate is downloaded from crates.io', async () => {
+test('with no cargo registry, the crate is downloaded from crates.io, with a timeout', async () => {
   const { base, root, cargoHome, tarball } = fixture({ crateIn: 'none' })
   const asked = []
-  const fetchImpl = async (url) => {
-    asked.push(url)
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    asked.push({ url, signal: init?.signal })
     const bytes = readFileSync(tarball)
     return { ok: true, status: 200, arrayBuffer: async () => bytes }
   }
   try {
-    const { problems } = await checkVendoredCrate(root, SPEC, { cargoHome, fetchImpl })
+    const { problems } = await checkVendoredCrate(root, SPEC, {
+      cargoHome,
+      fetchImpl,
+      execFileImpl: recordingExec(calls)
+    })
     assert.deepEqual(problems, [])
-    assert.deepEqual(asked, ['https://static.crates.io/crates/fake-gpui/fake-gpui-0.1.0.crate'])
+    assert.deepEqual(
+      asked.map((call) => call.url),
+      ['https://static.crates.io/crates/fake-gpui/fake-gpui-0.1.0.crate']
+    )
+    assert.ok(asked[0].signal instanceof AbortSignal, 'the download can time out')
+    assert.equal(DOWNLOAD_TIMEOUT_MS, 60_000)
+    assertTarGetsNoAbsolutePath(calls)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
