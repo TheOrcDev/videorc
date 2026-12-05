@@ -39,7 +39,7 @@ function scene(id, name, shows) {
     }
   }
 }
-const DISPLAY = { kind: 'display', screenId: '', screenName: 'Built-in Display' }
+const BUILT_IN_DISPLAY = { kind: 'display', screenId: '', screenName: 'Built-in Display' }
 const LONG_NAME = 'Quarterly planning walkthrough with the whole team and every slide'
 const insert = (scenes) => ({ command: 'studio-scene-insert', params: { scenes }, settleMs: 900 })
 const remove = (...ids) => ids.map((id) => ({ command: 'studio-scene-delete', params: { id } }))
@@ -140,7 +140,7 @@ export const scenarios = [
   {
     id: 'p292-cut-name-tooltip',
     rows: [{ row: 'P292', title: 'Scene card: truncation tooltip', verb: 'hover' }],
-    setup: [insert([scene('lab-long', LONG_NAME, DISPLAY)])],
+    setup: [insert([scene('lab-long', LONG_NAME, BUILT_IN_DISPLAY)])],
     act: async (h, { ui, sleep }) => {
       await ui.openTab('studio')
       await sleep(1500)
