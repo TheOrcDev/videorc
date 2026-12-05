@@ -335,12 +335,12 @@ until the runtime, visual and accessibility checks above can run.
 | P138 | Checking spinner label | Preview holds picture while performance check runs | `renderer/components/preview-stage.tsx:397` | [x] | [ ] | [x] |
 | P139 | "Pop out" | Moves docked Preview to its own window | `renderer/components/preview-stage.tsx:412` | [x] | [ ] | [x] |
 | P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [ ] | [x] |
-| P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [ ] |
+| P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [x] |
 | P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* | `renderer/components/preview-stage.tsx:818` | [x] | [ ] | n/a |
 | P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
 | P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* | `renderer/components/preview-stage.tsx:253` | [x] | [ ] | n/a |
 | P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [ ] | [x] |
-| P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [ ] |
+| P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [x] |
 | P147 | Room-open card + "Close the room" | Preview replaced by Show stage; closes room | `renderer/components/preview-stage.tsx:188` | [x] | [ ] | [x] |
 
 ### Session transport (session-panel.tsx SessionTransport)
