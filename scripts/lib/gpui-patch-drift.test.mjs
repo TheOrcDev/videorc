@@ -10,6 +10,8 @@ import {
   VENDORED_CRATES,
   checkVendoredCrate,
   compareTrees,
+  lfBytes,
+  sameContent,
   packageVersion,
   patchTargets
 } from './gpui-patch-drift.mjs'
@@ -211,5 +213,72 @@ test('with no cargo registry, the crate is downloaded from crates.io, with a tim
     assertTarGetsNoAbsolutePath(calls)
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+/** Runs `body` with git configured as GitHub's Windows image is: `core.autocrlf=true`. */
+async function withAutocrlf(body) {
+  const saved = {}
+  const set = {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.autocrlf',
+    GIT_CONFIG_VALUE_0: 'true'
+  }
+  for (const [key, value] of Object.entries(set)) {
+    saved[key] = process.env[key]
+    process.env[key] = value
+  }
+  try {
+    return await body()
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+test('text compares with CRLF read as LF; binary and real changes still differ', () => {
+  const crlf = Buffer.from(PATCHED.replace(/\n/g, '\r\n'))
+  assert.ok(sameContent(Buffer.from(PATCHED), crlf))
+  assert.equal(lfBytes(crlf).toString(), PATCHED)
+  // A binary file (a NUL byte) is compared byte for byte.
+  const binary = Buffer.from([0x00, 0x0d, 0x0a, 0x01])
+  assert.ok(!sameContent(binary, Buffer.from([0x00, 0x0a, 0x01])))
+  // A real change is still one under CRLF.
+  assert.ok(!sameContent(Buffer.from(ORIGINAL), crlf))
+  assert.deepEqual(
+    compareTrees({
+      vendored: new Map([['src/lib.rs', crlf]]),
+      patched: new Map([['src/lib.rs', Buffer.from(PATCHED)]])
+    }),
+    []
+  )
+})
+
+test('with git’s core.autocrlf=true (the Windows runner) the check still passes', async () => {
+  const { base, root, cargoHome } = fixture()
+  try {
+    const { problems } = await withAutocrlf(() => checkVendoredCrate(root, SPEC, { cargoHome }))
+    assert.deepEqual(problems, [])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('a vendored tree checked out with CRLF matches, and its drift is still named', async () => {
+  const crlf = (text) => text.replace(/\n/g, '\r\n')
+  const same = fixture({ vendoredLib: crlf(PATCHED) })
+  const drifted = fixture({ vendoredLib: crlf(`${PATCHED}fn disabled() {}\n`) })
+  try {
+    await withAutocrlf(async () => {
+      const ok = await checkVendoredCrate(same.root, SPEC, { cargoHome: same.cargoHome })
+      assert.deepEqual(ok.problems, [])
+      const bad = await checkVendoredCrate(drifted.root, SPEC, { cargoHome: drifted.cargoHome })
+      assert.deepEqual(bad.problems, ['src/lib.rs: differs from the patched crate'])
+    })
+  } finally {
+    rmSync(same.base, { recursive: true, force: true })
+    rmSync(drifted.base, { recursive: true, force: true })
   }
 })
