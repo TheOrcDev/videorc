@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { describe, it } from 'node:test'
 
-import { labOnlyProblem, labPkexecProblem, onPath } from './linux-headless-lab-guard.mjs'
+import {
+  labAudioProblem,
+  labOnlyProblem,
+  labPkexecProblem,
+  onPath
+} from './linux-headless-lab-guard.mjs'
 
 function sandbox() {
   const base = mkdtempSync(join(tmpdir(), 'lab-only-test-'))
@@ -126,6 +131,37 @@ describe('lab-only', () => {
       assert.match(
         labPkexecProblem(t.labEnv({ PATH: [system, inLab].join(delimiter) }), { home }),
         /not the lab stand-in/
+      )
+    } finally {
+      t.done()
+    }
+  })
+
+  it('rings sound only into the lab: a host env, or a sound server outside LAB_DIR, is refused', () => {
+    const t = sandbox()
+    try {
+      assert.match(labAudioProblem({ XDG_RUNTIME_DIR: '/run/user/1000' }), /LAB_DIR is not set/)
+      assert.equal(labAudioProblem(t.labEnv()), null)
+      assert.equal(
+        labAudioProblem(
+          t.labEnv({
+            PIPEWIRE_RUNTIME_DIR: t.runtime,
+            PULSE_SERVER: `unix:${t.runtime}/pulse/native`
+          })
+        ),
+        null
+      )
+      assert.match(
+        labAudioProblem(t.labEnv({ PIPEWIRE_RUNTIME_DIR: '/run/user/1000' })),
+        /PIPEWIRE_RUNTIME_DIR \(\/run\/user\/1000\) names a sound server outside the lab/
+      )
+      assert.match(
+        labAudioProblem(t.labEnv({ PULSE_SERVER: 'unix:/run/user/1000/pulse/native' })),
+        /PULSE_SERVER .* outside the lab/
+      )
+      assert.match(
+        labAudioProblem(t.labEnv({ PULSE_SERVER: 'tcp:192.168.1.5' })),
+        /PULSE_SERVER .* outside the lab/
       )
     } finally {
       t.done()

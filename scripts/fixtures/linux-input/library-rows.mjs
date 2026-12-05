@@ -5,8 +5,9 @@
 // the run's own profile): run with --mitm. The double-click's open is
 // captured, never run: the debug URL interception (os-integration-parity-
 // seed `interceptUrls`) records it as a file:// URL. Fails closed: it acts
-// only inside the lab (VIDEORC_LAB_INSIDE, its runtime dir under LAB_DIR) and
-// only once the seed answered that interception is on.
+// only inside the lab (`labOnlyProblem`: LAB_DIR set, its runtime dir and
+// Sway socket inside it) and only once the seed answered that interception
+// is on.
 //
 //   videorc-lab -- pnpm proof:linux-input -- --mitm \
 //     --scenarios scripts/fixtures/linux-input/library-rows.mjs --out <dir>
@@ -14,10 +15,7 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const inLab =
-  process.env.VIDEORC_LAB_INSIDE === '1' &&
-  Boolean(process.env.LAB_DIR) &&
-  (process.env.XDG_RUNTIME_DIR ?? '').startsWith(`${process.env.LAB_DIR}/`)
+import { labOnlyProblem } from '../../lib/linux-headless-lab-guard.mjs'
 
 let recordingPath = null
 
@@ -77,7 +75,8 @@ export const scenarios = [
       }
     ],
     act: async (_h, { ui, sleep, command, mitm }) => {
-      if (!inLab) throw new Error('library-rows acts only inside the lab.')
+      const notLab = labOnlyProblem(process.env)
+      if (notLab) throw new Error(`library-rows acts only inside the lab: ${notLab}`)
       await mitm.set({
         'resource.admin.resolve_session_path': { ok: true, payload: { path: recordingPath } }
       })
