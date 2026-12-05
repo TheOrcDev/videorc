@@ -210,13 +210,15 @@ fn dispatch_without_tree(
             point: Some((x, y)),
             button,
             modifiers,
+            click_count,
             ..
         } => {
             let held = modifiers_of(modifiers);
-            pointer_click(
+            pointer_clicks(
                 point(px(*x as f32), px(*y as f32)),
                 mouse_button(*button),
                 held,
+                *click_count,
                 window,
                 cx,
             );
@@ -402,6 +404,7 @@ fn look(
             via,
             button,
             modifiers,
+            click_count,
             ..
         } => {
             let held = modifiers_of(modifiers);
@@ -418,7 +421,14 @@ fn look(
             match via {
                 UiClickVia::Action => Err(NO_ACTIONS.into()),
                 UiClickVia::Pointer => {
-                    click_node_with_button(node, mouse_button(*button), held, window, cx)?;
+                    click_node_with_button(
+                        node,
+                        mouse_button(*button),
+                        held,
+                        *click_count,
+                        window,
+                        cx,
+                    )?;
                     Ok(Attempt::Done(json!({
                         "clicked": true,
                         "element": node.json(false, Some(0)),
@@ -651,13 +661,14 @@ fn click_node(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    click_node_with_button(node, MouseButton::Left, modifiers, window, cx)
+    click_node_with_button(node, MouseButton::Left, modifiers, 1, window, cx)
 }
 
 fn click_node_with_button(
     node: &UiNode,
     button: MouseButton,
     modifiers: Modifiers,
+    click_count: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
@@ -680,16 +691,33 @@ fn click_node_with_button(
             f32::from(viewport.height),
         ));
     }
-    pointer_click(at, button, modifiers, window, cx);
+    pointer_clicks(at, button, modifiers, click_count, window, cx);
     Ok(())
 }
 
-/// A pointer move, press and release at `position`, through the window's own
-/// dispatch: what a mouse does.
-fn pointer_click(
+/// `count` presses in a row at `position`, numbered 1..=count as the OS
+/// numbers a double- or triple-click's presses (`click_count`).
+fn pointer_clicks(
     position: Point<gpui::Pixels>,
     button: MouseButton,
     modifiers: Modifiers,
+    count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for n in 1..=count.max(1) {
+        pointer_click_numbered(position, button, modifiers, n, window, cx);
+    }
+}
+
+/// A pointer move, press and release at `position`, through the window's own
+/// dispatch: what a mouse does. `click_count` numbers it within a run (1, or
+/// 2 for a double-click's second press).
+fn pointer_click_numbered(
+    position: Point<gpui::Pixels>,
+    button: MouseButton,
+    modifiers: Modifiers,
+    click_count: usize,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -706,7 +734,7 @@ fn pointer_click(
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
             first_mouse: false,
         }),
         cx,
@@ -723,7 +751,7 @@ fn pointer_click(
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
         }),
         cx,
     );

@@ -104,7 +104,7 @@ impl LibraryScreen {
                             if reveal {
                                 cx.reveal_path(&path)
                             } else {
-                                cx.open_with_system(&path)
+                                crate::app::menus::open_path_or_capture(&path, cx)
                             }
                         }
                         Err(_) => this.message = Some("Couldn't open the recording.".into()),
@@ -178,7 +178,7 @@ impl LibraryScreen {
         self.task(
             async move { files.path(&id).await },
             |this, result, cx| match result {
-                Ok(path) => cx.open_with_system(&path),
+                Ok(path) => crate::app::menus::open_path_or_capture(&path, cx),
                 Err(_) => this.message = Some("Couldn't open the recording.".into()),
             },
             cx,
