@@ -42,8 +42,8 @@ use tiny_skia::Pixmap;
 use std::collections::HashMap;
 
 use super::{
-    DecodedImages, OverlayImages, OverlayState, WantedImages, caption_bar, render,
-    render_premultiplied, render_with_images,
+    DecodedImages, OverlayImages, OverlayState, WantedImages, caption_bar, render_premultiplied,
+    render_with_images,
 };
 
 const MAX_OVER_64: f64 = 0.02;
@@ -299,7 +299,7 @@ fn an_emoji_draws_in_colour() {
         "styleId": "high-contrast"
     }))
     .expect("state");
-    let image = render(&state).expect("drawn");
+    let image = super::render(&state).expect("drawn");
     let saturated = image
         .rgba
         .chunks_exact(4)
