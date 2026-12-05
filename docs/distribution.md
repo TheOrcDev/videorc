@@ -212,6 +212,47 @@ pnpm release:secrets:linux && pnpm release:candidate:upload:linux
 Never reuse macOS Beta or Windows Alpha prefixes, `latest-mac.yml`, or
 `latest.yml`.
 
+### GPUI app Linux package (plan 260 S5.1c, unsigned, local)
+
+The GPUI app ships to Linux the way Electron does: one x64 AppImage named
+`Videorc-<version>-linux-x64.AppImage` with its `.sha256` sidecar, packed
+with Electron's own pinned AppImage toolset (`toolsets.appimage: '1.0.2'`:
+the static type2-runtime 20251108, which mounts through `fusermount3`, so
+stock Ubuntu 24.04 needs no libfuse2, and mksquashfs with electron-builder's
+arguments). Inside it sit the GPUI `Videorc`, `videorc-backend` and
+`videorc-mcp` side by side, the same `resources/` as Electron's
+`extraResources`, the LGPL FFmpeg pair, `AppRun` (no `--no-sandbox`), and a
+bundled `videorc.desktop` that is Electron's key for key except
+`StartupWMClass=dev.theorcdev.videorc`, the GPUI window's class.
+
+```sh
+pnpm package:gpui:linux -- --appimage
+pnpm check:gpui-packaged-app -- --app target/gpui-package/linux/Videorc-<version>-linux-x64.AppImage \
+  --electron apps/desktop/release/Videorc-<version>-linux-x64.AppImage
+```
+
+The check (`scripts/check-gpui-packaged-app-linux.mjs`) fails a package that
+is not named or built like Electron's, misses a file, holds a debug build,
+or needs a glibc newer than Ubuntu 24.04's 2.39. A build on a newer distro
+(Arch needs 2.44) is for local runs only: `--allow-newer-glibc` reports the
+glibc problem as a warning instead of failing on it. A shipped package is
+built on `ubuntu-24.04`, as Electron's is.
+
+Crossing over from Electron on Linux is manual, because neither app updates
+itself there (plan 257 S19). The streamer downloads the GPUI AppImage, runs
+it, and deletes the Electron one. Everything carries over because the two
+apps share it: `~/.config/Videorc` (Electron's `userData` is the GPUI app's
+data folder), the backend's `~/.videorc` database and secrets, the
+`videorc://` handler (the GPUI app rewrites the managed `videorc.desktop` to
+its own path on first launch), and a Stream Deck's pairing. Rehearse it with
+fixture data in a throwaway home inside the headless lab, never on a
+desktop session:
+
+```sh
+pnpm rehearse:gpui-crossover:linux -- --electron <Electron AppImage> \
+  --gpui <GPUI AppImage> --home <new empty folder> --out <evidence folder> --rollback
+```
+
 ## Current Windows Alpha Target
 
 - Packaging tool: Electron Builder

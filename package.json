@@ -62,6 +62,7 @@
     "check:gpui-packaged-app": "node scripts/check-gpui-packaged-app.mjs",
     "check:linux-pipewire-wrap": "node scripts/check-linux-pipewire-wrap.mjs",
     "package:gpui:linux": "node scripts/package-gpui-linux.mjs",
+    "rehearse:gpui-crossover:linux": "node scripts/rehearse-gpui-linux-crossover.mjs",
     "package:gpui:windows": "node scripts/package-gpui-windows.mjs",
     "package:backend:macos": "node scripts/wait-until-not-live.mjs && cargo build --release -p videorc-backend --bin videorc-backend --bin native_preview_host_helper --bin videorc-mcp && pnpm build:native-preview-addon:release && pnpm build:camera-extension",
     "package:preflight:macos": "node scripts/preflight-macos-package.mjs",

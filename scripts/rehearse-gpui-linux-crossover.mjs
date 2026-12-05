@@ -1,0 +1,736 @@
+#!/usr/bin/env node
+// Plan 260 S5.0-X-LINUX: the Linux crossover, rehearsed with local files.
+//
+// Linux has no update feed (plan 257 S19 is unbuilt; Electron and the GPUI
+// app only show "a newer version is available"), so the crossover is the
+// documented manual path: the streamer downloads the GPUI AppImage, runs it,
+// and deletes the Electron one. This script plays that streamer in a
+// throwaway home and proves what carries over:
+//
+//   Electron   1. installs the Electron AppImage (a packaged test build,
+//                 `pnpm --filter @videorc/desktop package:linux:test-hooks`,
+//                 so it opens a DevTools port) under ~/Applications and runs
+//                 it on the real default paths (no profile override);
+//              2. finishes first-run setup (Skip), saves a scene, picks the
+//                 light theme, renames a sound and turns Remote control on,
+//                 as a person does in Settings, through the renderer's own
+//                 backend connection; pairs a fake Stream Deck from the
+//                 discovery file, reads what it sees (saved scenes, banners,
+//                 sounds, takeovers, the saved Output and Destinations
+//                 switches) and presses the saved scene;
+//              3. quits (SIGTERM to its own process group, Electron's quit).
+//   GPUI       4. the GPUI AppImage is "downloaded" to ~/Downloads, the
+//                 Electron AppImage deleted, and the GPUI one run with no
+//                 argument, on the same default paths;
+//              5. the GPUI app's backend reopens Remote control with the SAME
+//                 pairing token (the Stream Deck keeps working), the GPUI app
+//                 publishes the same saved scenes, banners, sounds, takeovers
+//                 and switches (same random ids: no fresh profile can match
+//                 them), answers the same Stream Deck press as Electron did
+//                 (both refuse it in a lab with no camera or screen), keeps
+//                 the light theme and opens without first-run setup;
+//              6. the managed `videorc.desktop` now runs the GPUI AppImage,
+//                 `videorc://` stays Videorc's, and a link run through that
+//                 entry reaches the running GPUI app;
+//              7. quits.
+//   Rollback   8. (--rollback) Electron, run again on the same data, sees the
+//                 same remote surface (the last Electron build stays
+//                 downloadable for one release cycle).
+//
+//   node scripts/rehearse-gpui-linux-crossover.mjs --electron <AppImage>
+//        --gpui <AppImage> --home <new empty dir> --out <evidence dir>
+//        [--rollback] [--timeout-ms N]
+//
+// Run it inside a headless lab (`pnpm lab:linux-headless`, or Warchief's
+// `videorc-lab`): it opens windows, and window shots come from `swaymsg` and
+// `grim` when they are on PATH. It refuses a --home that is (or holds) your
+// own home. Without /dev/fuse (a lab), the AppImages run with
+// APPIMAGE_EXTRACT_AND_RUN=1. Nothing is uploaded; nothing goes live.
+
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+import {
+  crossoverEnv,
+  desktopEntryExecProgram,
+  firstRunSkippedEntries,
+  LIGHT_THEME_MIN_LUMA,
+  mimeappsDefault,
+  ppmMeanLuma,
+  remoteSnapshot,
+  remoteSnapshotProblems,
+  throwawayHomeProblem,
+  windowMatchesEntry
+} from './lib/gpui-linux-crossover.mjs'
+import {
+  connectRemote,
+  remoteRequest,
+  waitForRemoteDescribe,
+  waitForRemoteEvent
+} from './lib/remote-control-client.mjs'
+import { connectBackend, request } from './smoke-recording-session.mjs'
+
+const TAG = '[crossover]'
+const MIN_SHOT = { width: 1650, height: 962 }
+const DEBUG_PORT = 9339
+const RENAMED_SOUND = 'Crossover sound'
+const SAVED_SCENE = 'Crossover scene'
+let savedSceneId = null
+let electronShotLuma = null
+
+function parseArgs(argv) {
+  const options = { timeoutMs: 120_000 }
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    const value = () => {
+      index += 1
+      if (index >= argv.length) throw new Error(`${arg} needs a value`)
+      return argv[index]
+    }
+    if (arg === '--') continue
+    else if (arg === '--electron') options.electron = path.resolve(value())
+    else if (arg === '--gpui') options.gpui = path.resolve(value())
+    else if (arg === '--home') options.home = path.resolve(value())
+    else if (arg === '--out') options.out = path.resolve(value())
+    else if (arg === '--rollback') options.rollback = true
+    else if (arg === '--timeout-ms') options.timeoutMs = Number(value())
+    else throw new Error(`unknown argument ${arg}`)
+  }
+  for (const required of ['electron', 'gpui', 'home', 'out']) {
+    if (!options[required]) throw new Error(`--${required} is required`)
+  }
+  return options
+}
+
+const options = parseArgs(process.argv.slice(2))
+const timeoutMs = options.timeoutMs
+const home = options.home
+const out = options.out
+const report = { startedAt: new Date().toISOString(), steps: [], screenshots: [], pass: false }
+
+function save() {
+  fs.writeFileSync(path.join(out, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+}
+
+function step(id, ok, detail = {}) {
+  report.steps.push({ id, ok, ...detail })
+  console.log(`${TAG} ${ok ? 'PASS' : 'FAIL'} ${id}${detail.note ? `: ${detail.note}` : ''}`)
+  save()
+  if (!ok) throw new Error(`${id} failed: ${detail.note ?? JSON.stringify(detail)}`)
+}
+
+function sha256(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+}
+
+function readText(file) {
+  try {
+    return fs.readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+async function waitFor(label, probe, { within = timeoutMs, every = 250 } = {}) {
+  const deadline = Date.now() + within
+  let last = null
+  for (;;) {
+    try {
+      last = await probe()
+      if (last) return last
+    } catch (error) {
+      last = error
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `timed out waiting for ${label} (last: ${last?.message ?? JSON.stringify(last)})`
+      )
+    }
+    await delay(every)
+  }
+}
+
+// ------------------------------------------------------------------ apps
+
+/** Every app this run started and has not stopped yet. */
+const running = []
+const baseEnv = crossoverEnv(home, process.env)
+const extractAndRun = !fs.existsSync('/dev/fuse')
+if (extractAndRun) baseEnv.APPIMAGE_EXTRACT_AND_RUN = '1'
+
+/** Starts an AppImage in its own process group; its output goes to `<label>.log`. */
+function startApp(label, appImage, args = [], extraEnv = {}) {
+  const log = fs.openSync(path.join(out, `${label}.log`), 'a')
+  const child = spawn(appImage, args, {
+    cwd: home,
+    env: { ...baseEnv, ...extraEnv },
+    detached: true,
+    stdio: ['ignore', log, log]
+  })
+  fs.closeSync(log)
+  const exited = new Promise((resolveExit) =>
+    child.once('exit', (code, signal) => resolveExit({ code, signal }))
+  )
+  console.log(`${TAG} started ${label} (pid ${child.pid}) ${appImage}`)
+  const app = { label, child, pid: child.pid, exited }
+  running.push(app)
+  return app
+}
+
+/** Stops only what we started: SIGTERM to our child's own process group. */
+async function stopApp(app, label = app.label) {
+  const at = running.indexOf(app)
+  if (at !== -1) running.splice(at, 1)
+  try {
+    process.kill(-app.pid, 'SIGTERM')
+  } catch {
+    // Already gone.
+  }
+  const result = await Promise.race([app.exited, delay(45_000).then(() => null)])
+  if (!result) {
+    try {
+      process.kill(-app.pid, 'SIGKILL')
+    } catch {
+      // Already gone.
+    }
+    await app.exited
+    return { label, clean: false }
+  }
+  // The group's other members (the backend, helpers) end with the app.
+  await waitFor(`${label}'s process group to end`, () => !groupAlive(app.pid), { within: 30_000 })
+  return { label, clean: true, ...result }
+}
+
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Our child and everything under it, from /proc (never a name match). */
+function descendants(root) {
+  const parents = new Map()
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue
+    const stat = readText(`/proc/${entry}/stat`)
+    if (!stat) continue
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    parents.set(Number(entry), Number(fields[1]))
+  }
+  const found = new Set([root])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const [pid, ppid] of parents) {
+      if (found.has(ppid) && !found.has(pid)) {
+        found.add(pid)
+        grew = true
+      }
+    }
+  }
+  return found
+}
+
+function hasTool(name) {
+  return spawnSync('sh', ['-c', `command -v ${name}`], { stdio: 'ignore' }).status === 0
+}
+
+/** The largest Sway window owned by `app`'s process tree, or null. */
+function appWindow(app) {
+  if (!hasTool('swaymsg')) return null
+  let tree
+  try {
+    tree = JSON.parse(execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' }))
+  } catch {
+    return null
+  }
+  const pids = descendants(app.pid)
+  const windows = []
+  const walk = (node) => {
+    if (node.pid && pids.has(node.pid) && node.rect?.width > 300) windows.push(node)
+    for (const child of [...(node.nodes ?? []), ...(node.floating_nodes ?? [])]) walk(child)
+  }
+  walk(tree)
+  windows.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height)
+  const window = windows[0]
+  if (!window) return null
+  return {
+    id: window.id,
+    rect: window.rect,
+    appId: window.app_id ?? null,
+    x11Class: window.window_properties?.class ?? null,
+    title: window.name ?? null
+  }
+}
+
+async function shoot(label, app) {
+  let window = appWindow(app)
+  if (!window || !hasTool('grim')) {
+    report.screenshots.push({ label, skipped: window ? 'no grim' : 'no sway window' })
+    save()
+    return null
+  }
+  // Fullscreen for the shot: Sway tiles a second window (the Preview) beside
+  // the Studio, and a shot must be at least 1650x962.
+  execFileSync('swaymsg', [`[con_id=${window.id}]`, 'fullscreen', 'enable'], { stdio: 'ignore' })
+  await delay(1200)
+  window = appWindow(app) ?? window
+  const { x, y, width, height } = window.rect
+  const file = path.join(out, `${label}.png`)
+  const geometry = `${x},${y} ${width}x${height}`
+  execFileSync('grim', ['-g', geometry, file])
+  // The same pixels as PPM, measured and dropped: the window's brightness.
+  const ppm = execFileSync('grim', ['-t', 'ppm', '-g', geometry, '-'], {
+    maxBuffer: 64 * 1024 * 1024
+  })
+  const luma = Number(ppmMeanLuma(ppm).toFixed(3))
+  report.screenshots.push({
+    label,
+    file,
+    width,
+    height,
+    luma,
+    appId: window.appId,
+    x11Class: window.x11Class,
+    big: width >= MIN_SHOT.width && height >= MIN_SHOT.height
+  })
+  save()
+  execFileSync('swaymsg', [`[con_id=${window.id}]`, 'fullscreen', 'disable'], { stdio: 'ignore' })
+  return { file, luma }
+}
+
+// ------------------------------------------------------------- the paths
+
+const configDir = path.join(home, '.config')
+const userData = path.join(configDir, 'Videorc')
+const backendData = path.join(home, '.videorc')
+const desktopFile = path.join(home, '.local/share/applications/videorc.desktop')
+const mimeapps = path.join(configDir, 'mimeapps.list')
+
+function discoveryFile() {
+  return path.join(backendData, 'remote-control.json')
+}
+
+function readDiscovery() {
+  const text = readText(discoveryFile())
+  return text ? JSON.parse(text) : null
+}
+
+function desktopState(label) {
+  const entry = readText(desktopFile)
+  const state = {
+    label,
+    entryProgram: desktopEntryExecProgram(entry),
+    managed: /^X-Videorc-Managed=true$/m.test(entry ?? ''),
+    defaultHandler: mimeappsDefault(readText(mimeapps), 'x-scheme-handler/videorc')
+  }
+  report[`desktop-${label}`] = state
+  save()
+  return state
+}
+
+/** Every file under the shared data roots, with sizes (no contents). */
+function dataInventory(label) {
+  const inventory = {}
+  for (const rootDir of [userData, backendData]) {
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile()) inventory[path.relative(home, full)] = fs.statSync(full).size
+      }
+    }
+    if (fs.existsSync(rootDir)) walk(rootDir)
+  }
+  fs.writeFileSync(
+    path.join(out, `inventory-${label}.json`),
+    `${JSON.stringify(inventory, null, 2)}\n`
+  )
+  return inventory
+}
+
+// ------------------------------------------------------------- Electron
+
+async function cdpPage(port) {
+  const targets = await waitFor('the Electron DevTools port', async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`)
+    const list = await response.json()
+    return list.find((target) => target.type === 'page' && /index\.html/.test(target.url ?? ''))
+      ? list
+      : null
+  })
+  const target = targets.find((item) => item.type === 'page' && /index\.html/.test(item.url ?? ''))
+  const ws = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((resolveOpen, rejectOpen) => {
+    ws.addEventListener('open', resolveOpen, { once: true })
+    ws.addEventListener('error', () => rejectOpen(new Error('CDP connect failed')), { once: true })
+  })
+  let nextId = 1
+  const pending = new Map()
+  ws.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data)
+    if (message.id && pending.has(message.id)) {
+      pending.get(message.id)(message)
+      pending.delete(message.id)
+    }
+  })
+  const call = (method, params = {}) =>
+    new Promise((resolveCall, rejectCall) => {
+      const id = nextId++
+      const timer = setTimeout(() => rejectCall(new Error(`${method} timed out`)), timeoutMs)
+      pending.set(id, (message) => {
+        clearTimeout(timer)
+        if (message.error) rejectCall(new Error(message.error.message))
+        else resolveCall(message.result)
+      })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
+  const evaluate = async (expression) => {
+    const result = await call('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    })
+    if (result.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description ?? 'evaluate failed')
+    }
+    return result.result.value
+  }
+  return { call, evaluate, close: () => ws.close() }
+}
+
+/** The renderer's own backend connection (`window.videorc.getBackendConnection`). */
+async function electronBackend(cdp) {
+  const connection = await waitFor('the renderer backend connection', () =>
+    cdp.evaluate('window.videorc?.getBackendConnection?.() ?? null')
+  )
+  return connectBackend(connection, timeoutMs)
+}
+
+async function pairDeck(token, expectToken = null) {
+  const discovery = await waitFor('the remote-control discovery file', () => {
+    const found = readDiscovery()
+    return found && (!expectToken || found.token === expectToken) ? found : null
+  })
+  const mode = fs.statSync(discoveryFile()).mode & 0o777
+  const deck = await connectRemote(discovery.host, discovery.port, token ?? discovery.token, {
+    timeoutMs
+  })
+  return { discovery, deck, mode }
+}
+
+/** A Stream Deck press and the app's answer (`remote.ack`). */
+async function deckPress(deck, intent) {
+  const sent = await remoteRequest(deck, 'remote.intent', intent, { timeoutMs })
+  const intentId = sent.payload?.intentId
+  const ack = await waitForRemoteEvent(
+    deck,
+    'remote.ack',
+    (payload) => payload.intentId === intentId,
+    {
+      timeoutMs
+    }
+  )
+  return {
+    accepted: sent.payload?.accepted === true,
+    ok: ack.ok === true,
+    message: ack.message ?? null
+  }
+}
+
+async function runElectron(label, { firstRun }) {
+  const app = startApp(label, installedElectron, [], {
+    VIDEORC_REMOTE_DEBUG_PORT: String(DEBUG_PORT)
+  })
+  const cdp = await cdpPage(DEBUG_PORT)
+  const backend = await electronBackend(cdp)
+  if (firstRun) {
+    // A streamer who skipped first-run setup (lib/first-run.ts), then the
+    // light theme, a starter sound renamed and Remote control on, as in
+    // Settings and the soundboard. (A banner needs main's file picker.)
+    // A scene saved in the Studio: a copy of the first one under a new id
+    // and name, as `use-scenes.ts` writes the library (`videorc.scenes.v2`).
+    // The renderer writes the default library once its scenes hook loads.
+    const library = await waitFor(
+      'the renderer to save its scene library',
+      async () => {
+        const stored = await request(backend, timeoutMs, 'ui.settings.get', {})
+        const parsed = JSON.parse(stored?.entries?.['videorc.scenes.v2'] ?? 'null')
+        return parsed?.scenes?.length > 0 ? parsed : null
+      },
+      { within: 60_000 }
+    ).catch(() => null)
+    step('electron-scene-library', Array.isArray(library?.scenes) && library.scenes.length > 0, {
+      note: `${library?.scenes?.length ?? 0} saved scenes`
+    })
+    savedSceneId = `scene-${randomUUID()}`
+    library.scenes.push({ ...library.scenes[0], id: savedSceneId, name: SAVED_SCENE })
+    await request(backend, timeoutMs, 'ui.settings.set', {
+      put: {
+        ...firstRunSkippedEntries(new Date().toISOString()),
+        'videorc.scenes.v2': JSON.stringify(library)
+      }
+    })
+    await cdp.call('Page.reload')
+    await delay(2000)
+    await request(backend, timeoutMs, 'ui.settings.set', { put: { 'videorc.theme': 'light' } })
+    const sounds = await request(backend, timeoutMs, 'sounds.list')
+    const list = Array.isArray(sounds) ? sounds : (sounds?.sounds ?? [])
+    step('electron-has-sounds', Boolean(list[0]?.id), { note: `${list.length} sounds` })
+    await request(backend, timeoutMs, 'sounds.update', { id: list[0].id, name: RENAMED_SOUND })
+    const status = await request(backend, timeoutMs, 'remote.control.enable')
+    step('electron-remote-control-on', status?.enabled === true && Boolean(status?.token), {
+      note: `port ${status?.port}`
+    })
+  }
+  const settings = await request(backend, timeoutMs, 'ui.settings.get', {})
+  report[`${label}-ui-settings-keys`] = Object.keys(settings?.entries ?? {}).sort()
+  const { discovery, deck, mode } = await pairDeck(null)
+  const payload = await waitForRemoteDescribe(deck, { timeoutMs })
+  const snapshot = remoteSnapshot(payload)
+  fs.writeFileSync(path.join(out, `remote-${label}.json`), `${JSON.stringify(payload, null, 2)}\n`)
+  // The control for the GPUI app's answer: the same press on Electron.
+  const scenePress = savedSceneId
+    ? await deckPress(deck, { kind: 'sceneApply', sceneId: savedSceneId })
+    : null
+  report[`${label}-deck-scene-apply`] = scenePress
+  await delay(1500)
+  const shot = await shoot(`${label}-studio`, app)
+  if (label === 'electron') electronShotLuma = shot?.luma ?? null
+  report[`${label}-window`] = appWindow(app)
+  deck.close()
+  backend.close()
+  cdp.close()
+  return {
+    app,
+    snapshot,
+    discovery,
+    mode,
+    scenePress,
+    theme: settings?.entries?.['videorc.theme'] ?? null
+  }
+}
+
+// ------------------------------------------------------------------ main
+
+let installedElectron = null
+
+async function main() {
+  if (process.platform !== 'linux') throw new Error('the Linux crossover runs on Linux')
+  const homeProblem = throwawayHomeProblem(home, os.homedir())
+  if (homeProblem) throw new Error(homeProblem)
+  if (fs.existsSync(home) && fs.readdirSync(home).length > 0) {
+    throw new Error(`--home ${home} is not empty: give a new folder`)
+  }
+  if (!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY) {
+    throw new Error('no display: run it inside a headless lab (pnpm lab:linux-headless)')
+  }
+  fs.mkdirSync(home, { recursive: true })
+  fs.mkdirSync(out, { recursive: true })
+  for (const dir of ['Applications', 'Downloads', '.config', '.local/share/applications']) {
+    fs.mkdirSync(path.join(home, dir), { recursive: true })
+  }
+  report.inputs = {
+    electron: { file: options.electron, sha256: sha256(options.electron) },
+    gpui: { file: options.gpui, sha256: sha256(options.gpui) },
+    home,
+    extractAndRun,
+    session: process.env.WAYLAND_DISPLAY ? 'wayland' : 'x11'
+  }
+  save()
+
+  // 1. Electron installed the way its Linux users have it.
+  installedElectron = path.join(home, 'Applications', path.basename(options.electron))
+  fs.copyFileSync(options.electron, installedElectron)
+  fs.chmodSync(installedElectron, 0o755)
+  const electron = await runElectron('electron', { firstRun: true })
+  step('electron-remote-surface', electron.snapshot.savedScenes.length > 0, {
+    note: `${electron.snapshot.savedScenes.length} scenes, ${electron.snapshot.banners.length} banners, ${electron.snapshot.sounds.length} sounds`
+  })
+  step('electron-discovery-owner-only', electron.mode === 0o600, {
+    note: `mode ${electron.mode.toString(8)}`
+  })
+  const electronDesktop = await waitFor(
+    'Electron to register videorc://',
+    () => {
+      const state = desktopState('electron')
+      return state.entryProgram === installedElectron && state.defaultHandler ? state : null
+    },
+    { within: 30_000 }
+  )
+  step('electron-desktop-entry', electronDesktop.managed, { note: electronDesktop.entryProgram })
+  const electronWindow = report['electron-window']
+  step(
+    'electron-window-matches-launcher',
+    windowMatchesEntry(electronWindow, readText(desktopFile)),
+    {
+      note: `window ${electronWindow?.appId ?? electronWindow?.x11Class}`
+    }
+  )
+  const electronStop = await stopApp(electron.app)
+  step('electron-quit', electronStop.clean, { note: JSON.stringify(electronStop) })
+  step('electron-discovery-removed-at-quit', !fs.existsSync(discoveryFile()))
+  const before = dataInventory('after-electron')
+
+  // 4. The manual crossover: download, delete the old AppImage, run.
+  const downloaded = path.join(home, 'Downloads', path.basename(options.gpui))
+  fs.copyFileSync(options.gpui, downloaded)
+  fs.chmodSync(downloaded, 0o755)
+  fs.rmSync(installedElectron)
+  const gpuiApp = startApp('gpui', downloaded)
+
+  // 5. The same pairing token, then the same surface the GPUI app publishes.
+  const gpuiPair = await pairDeck(electron.discovery.token, electron.discovery.token)
+  step('gpui-same-pairing-token', gpuiPair.discovery.token === electron.discovery.token, {
+    note: `port ${electron.discovery.port} -> ${gpuiPair.discovery.port}`
+  })
+  step('gpui-discovery-owner-only', gpuiPair.mode === 0o600)
+  const gpuiPayload = await waitForRemoteDescribe(gpuiPair.deck, { timeoutMs })
+  fs.writeFileSync(path.join(out, 'remote-gpui.json'), `${JSON.stringify(gpuiPayload, null, 2)}\n`)
+  const gpuiSnapshot = remoteSnapshot(gpuiPayload)
+  const problems = remoteSnapshotProblems(electron.snapshot, gpuiSnapshot)
+  step('gpui-same-remote-surface', problems.length === 0, {
+    note:
+      problems.join('; ') ||
+      `${gpuiSnapshot.savedScenes.length} scenes, ${gpuiSnapshot.sounds.length} sounds, ${gpuiSnapshot.takeovers.length} takeovers, ${gpuiSnapshot.banners.length} banners, same ids`
+  })
+  step(
+    'gpui-saved-scene',
+    gpuiSnapshot.savedScenes.some(
+      (scene) => scene.id === savedSceneId && scene.name === SAVED_SCENE
+    ),
+    { note: gpuiSnapshot.savedScenes.map((scene) => `${scene.name} (${scene.id})`).join(', ') }
+  )
+  step(
+    'gpui-renamed-sound',
+    gpuiSnapshot.sounds.some((sound) => sound.name === RENAMED_SOUND),
+    { note: gpuiSnapshot.sounds.map((sound) => sound.name).join(', ') }
+  )
+
+  // A Stream Deck press the GPUI app carries out: the saved scene on stream.
+  // It must answer as Electron did on this computer (a lab with no camera or
+  // screen refuses the switch in both, each in its own words).
+  const gpuiPress = await deckPress(gpuiPair.deck, { kind: 'sceneApply', sceneId: savedSceneId })
+  report['gpui-deck-scene-apply'] = gpuiPress
+  step(
+    'gpui-deck-scene-apply',
+    gpuiPress.accepted && electron.scenePress?.accepted && gpuiPress.ok === electron.scenePress.ok,
+    {
+      note: `Electron ${electron.scenePress?.ok ? 'switched' : `refused (${electron.scenePress?.message})`}; GPUI ${gpuiPress.ok ? 'switched' : `refused (${gpuiPress.message})`}`
+    }
+  )
+
+  // The light theme Electron saved, painted by the GPUI app (a fresh GPUI
+  // profile opens dark). No first-run setup: the window is the Studio.
+  await delay(1500)
+  const gpuiShot = await shoot('gpui-studio', gpuiApp)
+  report['gpui-window'] = appWindow(gpuiApp)
+  if (gpuiShot) {
+    step(
+      'gpui-light-theme',
+      electronShotLuma >= LIGHT_THEME_MIN_LUMA && gpuiShot.luma >= LIGHT_THEME_MIN_LUMA,
+      {
+        note: `window brightness: Electron ${electronShotLuma}, GPUI ${gpuiShot.luma} (light from ${LIGHT_THEME_MIN_LUMA})`
+      }
+    )
+  }
+  step('gpui-studio-title', /Studio/.test(report['gpui-window']?.title ?? ''), {
+    note: `window title "${report['gpui-window']?.title}", app_id ${report['gpui-window']?.appId}`
+  })
+
+  // 6. The launcher entry and the link handler move to the GPUI AppImage.
+  const gpuiDesktop = await waitFor(
+    'the GPUI app to register videorc://',
+    () => {
+      const state = desktopState('gpui')
+      return state.entryProgram === downloaded ? state : null
+    },
+    { within: 30_000 }
+  ).catch(() => desktopState('gpui'))
+  step('gpui-desktop-entry-moved', gpuiDesktop.entryProgram === downloaded && gpuiDesktop.managed, {
+    note: `${electronDesktop.entryProgram} -> ${gpuiDesktop.entryProgram}`
+  })
+  step('gpui-link-handler', gpuiDesktop.defaultHandler === 'videorc.desktop', {
+    note: gpuiDesktop.defaultHandler
+  })
+  // A pinned Videorc must show the GPUI window, not a generic one.
+  const gpuiWindow = report['gpui-window']
+  const entryNow = readText(desktopFile)
+  step('gpui-window-matches-launcher', windowMatchesEntry(gpuiWindow, entryNow), {
+    note: `window ${gpuiWindow?.appId ?? gpuiWindow?.x11Class}, entry ${entryNow?.match(/^StartupWMClass=.*$/m)?.[0] ?? 'no StartupWMClass'}`
+  })
+  const link = startApp('gpui-link', gpuiDesktop.entryProgram, ['videorc://buddy'])
+  const linkExit = await Promise.race([link.exited, delay(60_000).then(() => null)])
+  if (!linkExit) await stopApp(link)
+  step('gpui-link-reaches-the-app', linkExit?.code === 0, {
+    note: `second launch with videorc://buddy exited ${JSON.stringify(linkExit)}`
+  })
+  gpuiPair.deck.close()
+
+  // 7. Quit.
+  const gpuiStop = await stopApp(gpuiApp)
+  step('gpui-quit', gpuiStop.clean, { note: JSON.stringify(gpuiStop) })
+  const after = dataInventory('after-gpui')
+  const kept = Object.keys(before).filter((file) => !(file in after))
+  step('gpui-kept-electron-files', kept.length === 0, {
+    note: kept.length ? `gone: ${kept.join(', ')}` : `${Object.keys(before).length} files kept`
+  })
+
+  // 8. Rollback: Electron on the same data.
+  if (options.rollback) {
+    fs.copyFileSync(options.electron, installedElectron)
+    fs.chmodSync(installedElectron, 0o755)
+    const back = await runElectron('electron-rollback', { firstRun: false })
+    const rollbackProblems = remoteSnapshotProblems(electron.snapshot, back.snapshot)
+    step('rollback-same-remote-surface', rollbackProblems.length === 0, {
+      note: rollbackProblems.join('; ') || 'same scenes, banners, sounds and switches'
+    })
+    step('rollback-same-pairing-token', back.discovery.token === electron.discovery.token)
+    const backStop = await stopApp(back.app)
+    step('rollback-quit', backStop.clean)
+  }
+
+  // The control: the same GPUI AppImage on a fresh profile opens in its own
+  // default look (dark) with first-run setup, so the light Studio above came
+  // from Electron's data, not from the app.
+  const fresh = startApp('gpui-fresh-profile', downloaded, [
+    '--profile',
+    path.join(home, 'fresh-profile')
+  ])
+  const freshWindow = await waitFor('the fresh GPUI window', () => appWindow(fresh), {
+    within: 60_000
+  })
+  await delay(4000)
+  const freshShot = await shoot('control-gpui-fresh-profile', fresh)
+  report['control-fresh-window'] = appWindow(fresh) ?? freshWindow
+  if (freshShot) {
+    step('control-fresh-gpui-is-dark', freshShot.luma < LIGHT_THEME_MIN_LUMA, {
+      note: `fresh profile brightness ${freshShot.luma}, title "${report['control-fresh-window']?.title}"`
+    })
+  }
+  await stopApp(fresh)
+
+  report.pass = report.steps.every((entry) => entry.ok)
+  report.finishedAt = new Date().toISOString()
+  save()
+  console.log(`${TAG} ${report.pass ? 'PASS' : 'FAIL'} (${out}/report.json)`)
+}
+
+try {
+  await main()
+} catch (error) {
+  report.error = error instanceof Error ? error.message : String(error)
+  report.pass = false
+  if (fs.existsSync(out)) save()
+  console.error(`${TAG} FAIL: ${report.error}`)
+  process.exitCode = 1
+} finally {
+  for (const app of [...running].reverse()) await stopApp(app).catch(() => {})
+}
