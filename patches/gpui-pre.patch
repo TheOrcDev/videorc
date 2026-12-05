@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, three Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, four Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1).
@@ -9,6 +9,9 @@
 #    wheel included, goes to what is behind it (AppKit's
 #    setIgnoresMouseEvents), so the wheel over the docked Preview scrolls the
 #    page as in Electron (plan 260, L1).
+# 4. A fallback font keeps the requested weight, style and features. On
+#    Linux `.SystemUIFont` is IBM Plex Sans, which most desktops lack, and the
+#    bare fallback stack dropped `tnum` and asked for Regular (plan 260 S0.5).
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -135,3 +138,57 @@
      }
  
      /// Dispatches a key press that the focused native view has not seen yet, if
+--- a/src/text_system.rs
++++ b/src/text_system.rs
+@@ -604,7 +604,16 @@
+             if let Some(font_id) = lookup_font(font) {
+                 Some(font_id)
+             } else {
+-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
++                // A fallback family keeps the requested weight, style and
++                // features (Videorc plan 260 S0.5): on Linux `.SystemUIFont`
++                // is "IBM Plex Sans", which most desktops lack, and the bare
++                // stack entries dropped `tnum` and asked for Regular.
++                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
++                    lookup_font(&Font {
++                        family: fallback.family.clone(),
++                        ..font.clone()
++                    })
++                });
+                 if let Some(font_id) = font_id {
+                     font_ids.with_upgraded(|font_ids| {
+                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+@@ -1300,19 +1309,29 @@
+     #[test]
+     fn caches_resolved_font_fallbacks() {
+         let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+-        let requested = font("Missing Font").bold().italic();
++        let mut requested = font("Missing Font").bold().italic();
++        requested.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
++        // A fallback family with the requested weight, style and features.
++        let as_family = |family: &SharedString| Font {
++            family: family.clone(),
++            ..requested.clone()
++        };
+         let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+         {
+             let mut font_ids = text_system.font_ids_by_font.write();
+             font_ids.insert(requested.clone(), missing.clone());
+             for fallback in &text_system.fallback_font_stack {
+-                font_ids.insert(fallback.clone(), missing.clone());
++                font_ids.insert(as_family(&fallback.family), missing.clone());
+             }
+-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
++            font_ids.insert(as_family(&"Arial".into()), CachedFont::Direct(FontId(42)));
+         }
+ 
+         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
++        // The fallback keeps bold, italic and `tnum` (Videorc plan 260 S0.5).
++        assert_eq!(
++            text_system.get_font_for_id(FontId(42)),
++            Some(as_family(&"Arial".into()))
++        );
+ 
+         text_system.fallback_font_stack.clear();
+         assert_eq!(text_system.resolve_font(&requested), FontId(42));

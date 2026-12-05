@@ -604,7 +604,16 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                // A fallback family keeps the requested weight, style and
+                // features (Videorc plan 260 S0.5): on Linux `.SystemUIFont`
+                // is "IBM Plex Sans", which most desktops lack, and the bare
+                // stack entries dropped `tnum` and asked for Regular.
+                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
+                    lookup_font(&Font {
+                        family: fallback.family.clone(),
+                        ..font.clone()
+                    })
+                });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1300,19 +1309,29 @@ mod font_resolution_tests {
     #[test]
     fn caches_resolved_font_fallbacks() {
         let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
-        let requested = font("Missing Font").bold().italic();
+        let mut requested = font("Missing Font").bold().italic();
+        requested.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+        // A fallback family with the requested weight, style and features.
+        let as_family = |family: &SharedString| Font {
+            family: family.clone(),
+            ..requested.clone()
+        };
         let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
         {
             let mut font_ids = text_system.font_ids_by_font.write();
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
-                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(as_family(&fallback.family), missing.clone());
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            font_ids.insert(as_family(&"Arial".into()), CachedFont::Direct(FontId(42)));
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        // The fallback keeps bold, italic and `tnum` (Videorc plan 260 S0.5).
+        assert_eq!(
+            text_system.get_font_for_id(FontId(42)),
+            Some(as_family(&"Arial".into()))
+        );
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
