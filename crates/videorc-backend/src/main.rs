@@ -5474,6 +5474,9 @@ const COMMAND_LANE_SMOKE_RELEASE_METHOD: &str = "test.commandLanes.accountMainte
 /// Plan 258 S3: hold or release the camera effect stage's segment worker,
 /// so `pnpm smoke:camera-background` can prove the stall shows the cover.
 const CAMERA_BACKGROUND_STALL_SMOKE_METHOD: &str = "test.cameraBackground.segmentationStall";
+/// P396: ring the join chime as a guest's join request does, so the lab and
+/// the smokes can hear (read) it without a real room's guest poll.
+const JOIN_CHIME_SMOKE_RING_METHOD: &str = "test.joinChime.ring";
 const CAPTURE_RECOVERY_SMOKE_INJECT_METHOD: &str =
     "test.captureRecovery.injectCameraDeliveryDegradation";
 const CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD: &str =
@@ -6541,7 +6544,10 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "htmlOverlays.host.report"
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
-        | CAMERA_BACKGROUND_STALL_SMOKE_METHOD => Some(DEFAULT_MUTATION_POLICY),
+        | CAMERA_BACKGROUND_STALL_SMOKE_METHOD
+        // P396: the join chime rung as a join request rings it (debug builds
+        // only).
+        | JOIN_CHIME_SMOKE_RING_METHOD => Some(DEFAULT_MUTATION_POLICY),
 
         // Web-bound (see `WEBSOCKET_WEB_BOUND_MAX_EXECUTION_AGE`). The
         // controls of an open room and a cloud show, all through videorc.com
@@ -11566,6 +11572,11 @@ async fn handle_text_message_with_role(
                     }),
                 )
             }
+        }
+        #[cfg(debug_assertions)]
+        JOIN_CHIME_SMOKE_RING_METHOD => {
+            let played = join_chime::ring(state);
+            ServerResponse::ok(command.id, serde_json::json!({ "played": played }))
         }
         CAMERA_BACKGROUND_STALL_SMOKE_METHOD => {
             let stalled = command
@@ -20949,6 +20960,7 @@ mod tests {
                 "CAMERA_BACKGROUND_STALL_SMOKE_METHOD" => {
                     Some(CAMERA_BACKGROUND_STALL_SMOKE_METHOD)
                 }
+                "JOIN_CHIME_SMOKE_RING_METHOD" => Some(JOIN_CHIME_SMOKE_RING_METHOD),
                 "CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD" => {
                     Some(CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD)
                 }

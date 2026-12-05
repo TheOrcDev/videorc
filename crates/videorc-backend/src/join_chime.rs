@@ -101,11 +101,19 @@ pub(crate) fn ring(state: &AppState) -> bool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         if last.is_some_and(|at| now.duration_since(at) < MIN_GAP) {
+            tracing::info!("[join-chime] not rung: one rang under 2 s ago");
             return false;
         }
         *last = Some(now);
     }
-    state.soundboard.play_cue(CHIME_MONITOR_KEY, chime_pcm())
+    let played = state.soundboard.play_cue(CHIME_MONITOR_KEY, chime_pcm());
+    // P396: the only trace a rung chime leaves (it never reaches the app).
+    if played {
+        tracing::info!("[join-chime] rang for a join request");
+    } else {
+        tracing::info!("[join-chime] not rung: the sound monitor has no output");
+    }
+    played
 }
 
 #[cfg(test)]

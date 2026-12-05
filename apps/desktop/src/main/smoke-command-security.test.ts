@@ -205,7 +205,8 @@ describe('smoke command security', () => {
         'compositor.scene.update',
         'diagnostics.stats',
         'encoder_bridge.synthetic_record',
-        'recording.start_test'
+        'recording.start_test',
+        'test.joinChime.ring'
       ])
     )
     expect(

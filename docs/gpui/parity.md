@@ -671,7 +671,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P395 | Room controller (no UI) | Runs room, hands value to cloud context | `renderer/components/studio/talk-show-room-host.tsx:31` | [x] | [ ] | [x] |
-| P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [ ] | [ ] |
+| P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [ ] | [x] |
 | P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [ ] | [x] |
 | P398 | Scripted room hook | Smoke-test scripted room *(dev builds only)* | `renderer/components/studio/talk-show-room-host.tsx:55` | dev | dev | dev |
 | P399 | Videorc Camera retire | Room program camera ends with room *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/talk-show-room-host.tsx:89` | [x] | n/a | [x] |
