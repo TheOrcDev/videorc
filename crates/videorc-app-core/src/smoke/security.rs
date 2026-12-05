@@ -1053,6 +1053,9 @@ pub enum UiDriverRequest {
         via: UiClickVia,
         button: UiClickButton,
         modifiers: Vec<UiModifier>,
+        /// Presses in a row, each numbered as the OS numbers them (2 is a
+        /// double-click). 1 to 3, pointer only.
+        click_count: usize,
     },
     /// Pointer press at `from`, moves to `to`, release (`ui-drag`).
     Drag {
@@ -1288,7 +1291,18 @@ pub fn validate_ui_driver_request(
             })
         }
         "ui-click" => {
-            allow(&["timeoutMs", "via", "button", "x", "y", "modifiers"], true)?;
+            allow(
+                &[
+                    "timeoutMs",
+                    "via",
+                    "button",
+                    "x",
+                    "y",
+                    "modifiers",
+                    "clickCount",
+                ],
+                true,
+            )?;
             let via = match params.get("via") {
                 None | Some(Value::Null) => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "pointer" => UiClickVia::Pointer,
@@ -1321,6 +1335,17 @@ pub fn validate_ui_driver_request(
             if button == UiClickButton::Right && via == UiClickVia::Action {
                 return Err("ui-click button: \"right\" is pointer-only.".into());
             }
+            let click_count = match params.get("clickCount") {
+                None | Some(Value::Null) => 1,
+                Some(Value::Number(count)) => match count.as_u64() {
+                    Some(count @ 1..=3) => count as usize,
+                    _ => return Err("ui-click's clickCount is 1, 2 or 3.".into()),
+                },
+                Some(_) => return Err("ui-click's clickCount is 1, 2 or 3.".into()),
+            };
+            if click_count > 1 && via == UiClickVia::Action {
+                return Err("ui-click clickCount above 1 is pointer-only.".into());
+            }
             Ok(UiDriverRequest::Click {
                 window,
                 selector,
@@ -1329,6 +1354,7 @@ pub fn validate_ui_driver_request(
                 via,
                 button,
                 modifiers: ui_modifiers(params)?,
+                click_count,
             })
         }
         "ui-drag" => {
@@ -2078,6 +2104,27 @@ mod tests {
             }
         ));
         assert!(refused("ui-click", json!({"label": "Record", "via": "touch"})).contains("via"));
+        assert!(matches!(
+            ok(
+                "ui-click",
+                json!({"label": "Lab recording 1", "clickCount": 2})
+            ),
+            UiDriverRequest::Click { click_count: 2, .. }
+        ));
+        assert!(matches!(
+            ok("ui-click", json!({"label": "Record"})),
+            UiDriverRequest::Click { click_count: 1, .. }
+        ));
+        assert!(
+            refused("ui-click", json!({"label": "Record", "clickCount": 4})).contains("clickCount")
+        );
+        assert!(
+            refused(
+                "ui-click",
+                json!({"label": "Record", "clickCount": 2, "via": "action"})
+            )
+            .contains("pointer-only")
+        );
         assert!(
             refused("ui-click", json!({"label": "Record", "x": 1.0, "y": 2.0}))
                 .contains("selector or x/y")

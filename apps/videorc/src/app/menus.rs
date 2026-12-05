@@ -425,6 +425,22 @@ pub fn open_url_or_capture(url: &str, cx: &App) {
     cx.open_url(url);
 }
 
+/// Opens `path` with the system's default app, or records it (as a
+/// `file://` URL) in `SmokeOpenedUrls` when debug URL interception is armed:
+/// the Library's double-click and Play (P1334, P1336) are proven without
+/// launching a player.
+pub fn open_path_or_capture(path: &std::path::Path, cx: &App) {
+    #[cfg(debug_assertions)]
+    {
+        let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if slot.intercept {
+            slot.urls.push(format!("file://{}", path.display()));
+            return;
+        }
+    }
+    cx.open_with_system(path);
+}
+
 #[cfg(debug_assertions)]
 fn smoke_os_release_slot() -> &'static std::sync::Mutex<Option<String>> {
     static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
