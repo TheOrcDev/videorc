@@ -221,8 +221,13 @@ fn trash(path: &Path) -> Result<(), String> {
 /// receipt reports it failed.
 #[cfg(target_os = "windows")]
 fn trash(path: &Path) -> Result<(), String> {
-    windows_trash::recycle(path)
-        .map_err(|_| "Couldn't move the recording to the Recycle Bin.".into())
+    windows_trash::recycle(path).map_err(|error| {
+        eprintln!(
+            "[library] couldn't move {} to the Recycle Bin: {error}",
+            path.display()
+        );
+        "Couldn't move the recording to the Recycle Bin.".into()
+    })
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn trash(_: &Path) -> Result<(), String> {
@@ -381,6 +386,10 @@ mod windows_trash {
             return Err(init.into());
         }
         let _apartment = Apartment(init.is_ok());
+        // The shell parses only backslashes; a profile given as `C:/…`
+        // reaches here as `C:/…\recordings\…`. `absolute` (GetFullPathNameW)
+        // normalizes it without `canonicalize`'s `\\?\` prefix.
+        let path = std::path::absolute(path)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;

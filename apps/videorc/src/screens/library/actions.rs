@@ -226,7 +226,7 @@ impl LibraryScreen {
         self.delete_dialog.close(window, cx);
         let core = self.core.clone();
         let targets = ids.clone();
-        self.task(async move {core.delete(&targets).await.map_err(|_|"Couldn't move all the recordings to the Trash. The remaining files are still in Library.".into())},move |this,result,_| {for id in ids{this.busy.remove(&id);} this.ui.delete=None;this.ui.selection.selected.clear();this.message=result.err();},cx);
+        self.task(async move {core.delete(&targets).await.map_err(|_|format!("Couldn't move all the recordings to the {}. The remaining files are still in Library.", copy::trash_name()))},move |this,result,_| {for id in ids{this.busy.remove(&id);} this.ui.delete=None;this.ui.selection.selected.clear();this.message=result.err();},cx);
     }
     pub(super) fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rename) = self.ui.rename.as_ref() else {
