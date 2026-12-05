@@ -1342,6 +1342,10 @@ impl OutputPanel {
                     Err(_) => panel.camera_error = Some("Couldn't update Videorc Camera".into()),
                 }
                 panel.push_model(cx);
+                // A refused switch leaves the status (so the model) as it
+                // was, and `push_model` redraws only a changed model: the
+                // switch would stay busy and the error unread (P675).
+                cx.notify();
             });
         })
         .detach();
