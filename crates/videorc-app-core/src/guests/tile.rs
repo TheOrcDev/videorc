@@ -5,7 +5,7 @@
 //! tile's ground, a circle with the name's first letter, the name plate).
 //! "Back in a moment" is never drawn over someone whose camera is off.
 
-use super::layout::{StageTile, StageTileKind};
+use super::layout::{StageRect, StageTile, StageTileKind};
 use super::wire::HostShape;
 
 /// Whether a tile draws the person's camera frames: not while it's off.
@@ -59,6 +59,19 @@ pub fn host_circle(
         && tile.corner_radius > 0
 }
 
+/// The circle's box (P365): the square inscribed in `rect` and centred in
+/// it, as `circle(closest-side at 50% 50%)` clips the program page's tile.
+/// The tile's own rect is a pill when rounded fully, not a circle.
+pub fn host_circle_rect(rect: StageRect) -> StageRect {
+    let side = rect.w.min(rect.h).max(0);
+    StageRect {
+        x: rect.x + (rect.w - side) / 2,
+        y: rect.y + (rect.h - side) / 2,
+        w: side,
+        h: side,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +110,40 @@ mod tests {
     fn the_camera_off_look_scales_with_the_tile() {
         assert_eq!(camera_off_look(1920, 1080), (389, 195));
         assert_eq!(camera_off_look(4, 4), (2, 8));
+    }
+
+    #[test]
+    fn the_host_circle_is_the_square_inscribed_in_the_tile() {
+        let wide = StageRect {
+            x: 100,
+            y: 40,
+            w: 900,
+            h: 500,
+        };
+        assert_eq!(
+            host_circle_rect(wide),
+            StageRect {
+                x: 300,
+                y: 40,
+                w: 500,
+                h: 500
+            }
+        );
+        let tall = StageRect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 1000,
+        };
+        assert_eq!(
+            host_circle_rect(tall),
+            StageRect {
+                x: 0,
+                y: 300,
+                w: 400,
+                h: 400
+            }
+        );
     }
 
     #[test]
