@@ -1131,6 +1131,12 @@ export function probeDarwinProcessIdentity(
     throw new Error(`Darwin process identity output for pid ${pid} was incomplete.`)
   }
 
+  // A process that has exited but isn't reaped yet (a zombie, or one mid-exit)
+  // has no executable path left: ps prints its short name in parentheses,
+  // "(Videorc)". It is gone for every cleanup purpose and can't be signalled
+  // into anything, so it counts as exited (resolving "(Videorc)" as a path
+  // failed the cleanup of an app that had quit).
+  if (/^\(.*\)$/.test(match[3].trim())) return null
   const executablePath = canonicalExistingPath(match[3], `Darwin executable for pid ${pid}`)
   const observedBundlePath = macosAppBundlePathOrNull(executablePath)
   const bundlePath = observedBundlePath
