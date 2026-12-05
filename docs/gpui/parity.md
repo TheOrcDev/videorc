@@ -683,7 +683,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P401 | "Sources" title + description | "Changes apply live." / Linux: change while idle *(Linux copy differs)* | `renderer/lib/platform-copy.ts:104` | [x] | [ ] | [x] |
 | P402 | "Refresh"/"Refreshing…" | Re-reads screens, windows, cameras, microphones | `renderer/components/tabs/sources-tab.tsx:35` | [x] | [ ] | [x] |
-| P403 | Refresh re-asks portal share | Re-opens share dialog after it ended unanswered *(Linux only (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:38))* | `renderer/components/tabs/sources-tab.tsx:44` | n/a | n/a | [ ] |
+| P403 | Refresh re-asks portal share | Re-opens share dialog after it ended unanswered *(Linux only (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:38))* | `renderer/components/tabs/sources-tab.tsx:44` | n/a | n/a | [x] |
 | P404 | Layout | Video beside Audio at lg; stacked narrower | `renderer/components/tabs/sources-tab.tsx:71` | [x] | [ ] | [x] |
 
 ### Permission alerts (source-permission-alerts.tsx)

@@ -1699,6 +1699,92 @@ async fn settings_write_through_skip_their_own_echo_and_a_failed_send_waits() {
     assert_eq!(studio.setting(keys::THEME), None);
 }
 
+// --- P403: Refresh asks a Linux portal share again ---
+
+/// A screen pick as the Sources page saves it, with a layout that draws it.
+fn capture_config_with_screen(screen_id: &str) -> Value {
+    json!({
+        "sources": {"screenId": screen_id},
+        "layout": {"layoutPreset": "screen-only"},
+        "video": {"preset": "custom", "width": 1280, "height": 720, "fps": 30, "bitrateKbps": 6000},
+        "recordEnabled": true
+    })
+}
+
+fn portal_screen_status(state: &str) -> BackendEvent {
+    BackendEvent::Untyped {
+        event: "preview.screen.status".to_string(),
+        payload: json!({"state": state, "source": "screen"}),
+    }
+}
+
+#[tokio::test]
+async fn refresh_asks_a_portal_share_again_only_when_it_ended_without_a_share() {
+    let backend = Scripted::new();
+    // Linux lists the portal's screen (and no native one) beside the cameras.
+    backend.script.lock().unwrap().device_ids = Some(
+        ["camera:1", "screen:portal:monitor"]
+            .map(String::from)
+            .to_vec(),
+    );
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(
+            keys::CAPTURE_CONFIG,
+            &capture_config_with_screen("screen:portal:monitor"),
+        )
+        .await
+        .unwrap();
+    let before = backend.count("preview.screen.start");
+
+    // The dialog closed without a share: Refresh starts the share again.
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), before + 1);
+    {
+        let script = backend.script.lock().unwrap();
+        let asked = script.screen_starts.last().expect("a screen start");
+        assert_eq!(
+            asked.sources.screen_id.as_deref(),
+            Some("screen:portal:monitor")
+        );
+    }
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "screen-pick");
+
+    // Live or still waiting on its dialog: Refresh reads the devices only.
+    for state in ["live", "starting"] {
+        studio.handle_event(portal_screen_status(state)).await;
+        let count = backend.count("preview.screen.start");
+        studio.refresh_sources().await.unwrap();
+        assert_eq!(backend.count("preview.screen.start"), count, "{state}");
+    }
+
+    // A screen that isn't a portal's is never asked again by Refresh.
+    backend.script.lock().unwrap().device_ids = Some(
+        ["camera:1", "screen:screencapturekit:1"]
+            .map(String::from)
+            .to_vec(),
+    );
+    studio.refresh_sources().await.unwrap();
+    studio
+        .put_setting(
+            keys::CAPTURE_CONFIG,
+            &capture_config_with_screen("screen:screencapturekit:1"),
+        )
+        .await
+        .unwrap();
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    let count = backend.count("preview.screen.start");
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), count);
+}
+
 // --- S2.6c: Hide from stream through the backend's capture filter ---
 
 /// A display capture at 1280x720, as the Sources page saves it.
