@@ -134,4 +134,13 @@ windows-sys = { version = "0.61", features = [
 # The camera and microphone grants (`media_access`): WinRT's
 # `DeviceAccessInformation`, what Electron's `getMediaAccessStatus` reads on
 # Windows. The backend already builds this version.
-windows = { version = "0.62", features = ["Devices_Enumeration", "Foundation"] }
+windows = { version = "0.62", features = [
+  "Devices_Enumeration",
+  "Foundation",
+  # The Library's Recycle Bin (`IFileOperation`, `screens/library/files.rs`).
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }
+# `#[implement]` for the Recycle Bin's progress sink names this crate.
+windows-core = "0.62.2"
