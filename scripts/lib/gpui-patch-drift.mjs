@@ -80,13 +80,33 @@ export function compareTrees({ vendored, patched, targets = [] }) {
     if (REGISTRY_ONLY.includes(path)) continue
     const expected = patched.get(path)
     if (!expected) problems.push(`${path}: in the vendored tree, not in the patched crate`)
-    else if (!expected.equals(bytes)) problems.push(`${path}: differs from the patched crate`)
+    else if (!sameContent(expected, bytes)) problems.push(`${path}: differs from the patched crate`)
   }
   for (const path of targets) {
     if (!vendored.has(path))
       problems.push(`${path}: the patch changes it, the vendored tree lacks it`)
   }
   return problems
+}
+
+/** A file with a NUL byte is binary: compared byte for byte. */
+const isBinary = (bytes) => bytes.includes(0)
+
+/** CRLF line endings as LF (a text file's bytes, otherwise unchanged). */
+export function lfBytes(bytes) {
+  if (isBinary(bytes) || !bytes.includes(0x0d)) return bytes
+  return Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1')
+}
+
+/**
+ * Whether two files hold the same content. Text compares with CRLF read as LF: a Windows
+ * `core.autocrlf=true` (a checkout, or `git apply`) writes CRLF where the crate has LF, and
+ * rustc reads both the same. Binary files compare byte for byte.
+ */
+export function sameContent(a, b) {
+  if (a.equals(b)) return true
+  if (isBinary(a) || isBinary(b)) return false
+  return lfBytes(a).equals(lfBytes(b))
 }
 
 const readTree = (dir) =>
@@ -144,11 +164,17 @@ export function patchedCopy(from, patchFile, scratch) {
   }
   // GIT_CEILING_DIRECTORIES keeps git from finding a repository above the scratch folder, where
   // `git apply` would resolve the paths against that repository's root instead.
-  execFileSync('git', ['apply', '--whitespace=nowarn', patchFile], {
-    cwd: dir,
-    stdio: 'pipe',
-    env: { ...process.env, GIT_CEILING_DIRECTORIES: scratch }
-  })
+  // `-c core.autocrlf=false -c core.eol=lf`: a runner's global autocrlf (GitHub's Windows image)
+  // would write the patched lines with CRLF here, outside any repository's .gitattributes.
+  execFileSync(
+    'git',
+    ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'apply', '--whitespace=nowarn', patchFile],
+    {
+      cwd: dir,
+      stdio: 'pipe',
+      env: { ...process.env, GIT_CEILING_DIRECTORIES: scratch }
+    }
+  )
   return dir
 }
 
