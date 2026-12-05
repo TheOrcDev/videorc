@@ -213,14 +213,214 @@ fn trash(path: &Path) -> Result<(), String> {
         Err("Couldn't move the recording to the Trash.".into())
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows: the Recycle Bin through `IFileOperation`, as Electron's
+/// `shell.trashItem` does there (`platform_util_win.cc`): recycle on delete,
+/// no UI, and a progress sink that aborts any item the shell could only
+/// destroy (too big for the bin, a volume without one), so a delete never
+/// becomes permanent. The file then stays in its quarantine folder and the
+/// receipt reports it failed.
+#[cfg(target_os = "windows")]
+fn trash(path: &Path) -> Result<(), String> {
+    windows_trash::recycle(path).map_err(|error| {
+        eprintln!(
+            "[library] couldn't move {} to the Recycle Bin: {error}",
+            path.display()
+        );
+        "Couldn't move the recording to the Recycle Bin.".into()
+    })
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn trash(_: &Path) -> Result<(), String> {
     Err("Moving recordings to the Trash isn't available on this platform yet.".into())
 }
 
+/// `PreDeleteItem`'s rule: only an item the shell will recycle may go.
+#[cfg(any(test, target_os = "windows"))]
+fn recycle_only(flags: u32) -> bool {
+    const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+    flags & TSF_DELETE_RECYCLE_IF_POSSIBLE != 0
+}
+
+#[cfg(target_os = "windows")]
+mod windows_trash {
+    use std::{os::windows::ffi::OsStrExt, path::Path};
+    use windows::{
+        Win32::{
+            Foundation::{E_ABORT, RPC_E_CHANGED_MODE},
+            System::Com::{
+                CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+                CoInitializeEx, CoUninitialize,
+            },
+            UI::Shell::{
+                FOF_NO_UI, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT,
+                FileOperation, IFileOperation, IFileOperationProgressSink,
+                IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
+            },
+        },
+        core::{HRESULT, PCWSTR, Ref, Result, implement},
+    };
+
+    #[implement(IFileOperationProgressSink)]
+    struct RecycleOnly;
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
+        fn StartOperations(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _: HRESULT) -> Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Result<()> {
+            if super::recycle_only(flags) {
+                Ok(())
+            } else {
+                Err(E_ABORT.into())
+            }
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: &PCWSTR,
+            _: u32,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// COM for this call only, on the blocking thread it runs on.
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn recycle(path: &Path) -> Result<()> {
+        let init =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if init.is_err() && init != RPC_E_CHANGED_MODE {
+            return Err(init.into());
+        }
+        let _apartment = Apartment(init.is_ok());
+        // The shell parses only backslashes; a profile given as `C:/…`
+        // reaches here as `C:/…\recordings\…`. `absolute` (GetFullPathNameW)
+        // normalizes it without `canonicalize`'s `\\?\` prefix.
+        let path = std::path::absolute(path)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            operation.SetOperationFlags(
+                FOF_NO_UI | FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT | FOFX_RECYCLEONDELETE,
+            )?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
+            let sink: IFileOperationProgressSink = RecycleOnly.into();
+            operation.DeleteItem(&item, &sink)?;
+            operation.PerformOperations()?;
+            if operation.GetAnyOperationsAborted()?.as_bool() {
+                return Err(E_ABORT.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::smoke_trash_directory;
+    use super::{recycle_only, smoke_trash_directory};
+
+    #[test]
+    fn the_recycle_bin_takes_only_items_the_shell_will_recycle() {
+        // TSF_DELETE_RECYCLE_IF_POSSIBLE (0x80) is set only for an item the
+        // Recycle Bin can hold; anything else would be destroyed.
+        assert!(recycle_only(0x0080));
+        assert!(recycle_only(0x0080 | 0x0001));
+        assert!(!recycle_only(0));
+        assert!(!recycle_only(0x0001));
+    }
 
     #[test]
     fn smoke_trash_directory_requires_unpackaged_smoke_server_and_absolute_path() {
