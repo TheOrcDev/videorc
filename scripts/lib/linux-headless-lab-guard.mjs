@@ -79,3 +79,25 @@ export function labPkexecProblem(env = process.env, { home = homedir() } = {}) {
   }
   return `pkexec on PATH (${real}) is not the lab stand-in: it would ask polkit for root`
 }
+
+/** Audio env variables that can point a client at a sound server other than $XDG_RUNTIME_DIR's. */
+const AUDIO_SERVER_VARS = Object.freeze(['PIPEWIRE_RUNTIME_DIR', 'PIPEWIRE_REMOTE', 'PULSE_SERVER'])
+
+/**
+ * Why sound the app plays could reach the host, or null. The env must be the
+ * lab's (so PipeWire's and Pulse's sockets are the lab's, under its
+ * XDG_RUNTIME_DIR), and no audio variable may name a server outside LAB_DIR.
+ */
+export function labAudioProblem(env = process.env) {
+  const lab = labOnlyProblem(env)
+  if (lab) return lab
+  for (const name of AUDIO_SERVER_VARS) {
+    const value = env[name]
+    if (!value) continue
+    const path = value.replace(/^unix:/, '')
+    if (!isAbsolute(path) || !inside(realOrSelf(path), realOrSelf(env.LAB_DIR))) {
+      return `${name} (${value}) names a sound server outside the lab (${env.LAB_DIR})`
+    }
+  }
+  return null
+}

@@ -5,12 +5,16 @@
 // ring's outcome is read from the app's own log (app.log). The chime plays
 // to the default output: run the lab with its private PipeWire (one null
 // sink, no sound device, nothing reaches the host), or it reads "not rung".
+// It refuses, ringing nothing, outside the lab or with a sound server env
+// variable pointing outside it (`labAudioProblem`).
 //
 //   videorc-lab -- pipewire-lab.sh <out> pnpm proof:linux-input -- \
 //     --scenarios scripts/fixtures/linux-input/join-chime.mjs --out <dir>
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+
+import { labAudioProblem } from '../../lib/linux-headless-lab-guard.mjs'
 
 const outDir = (() => {
   const at = process.argv.indexOf('--out')
@@ -29,6 +33,15 @@ export const scenarios = [
     id: 'p396-join-chime',
     rows: [{ row: 'P396', title: 'Join request chime', verb: 'force-state' }],
     act: async (_h, { sleep, command }) => {
+      // Fail closed: the chime plays to the default output, so it rings only
+      // in the lab (its PipeWire under the lab's runtime dir), never on a
+      // host's speakers.
+      const notLab = labAudioProblem(process.env)
+      if (notLab) {
+        return {
+          checks: [{ row: 'P396', pass: false, detail: `refused, nothing rung: ${notLab}` }]
+        }
+      }
       const ring = async () =>
         (
           await command('backend-debug-rpc', {
