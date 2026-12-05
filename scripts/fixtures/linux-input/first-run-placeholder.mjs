@@ -7,8 +7,8 @@
 //   videorc-lab -- pnpm proof:linux-input -- --mitm \
 //     --scenarios scripts/fixtures/linux-input/first-run-placeholder.mjs --out <dir>
 
-import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
+import { labOnlyProblem } from '../../lib/linux-headless-lab-guard.mjs'
 import { collectNodes } from '../../lib/parity-proof.mjs'
 
 /** The run's --out (the runner's shots come after `act`, too late here). */
@@ -30,7 +30,7 @@ export const scenarios = [
   {
     id: 'p1462-placeholder',
     rows: [{ row: 'P1462', title: 'First-run placeholder', verb: 'force-state' }],
-    act: async (_h, { ui, sleep, mitm }) => {
+    act: async (_h, { ui, sleep, mitm, shoot }) => {
       // While the placeholder shows, the window has no node but itself (the
       // driver says so); a shot of the lab's display shows the fill.
       let said = null
@@ -42,10 +42,13 @@ export const scenarios = [
       } catch (error) {
         said = String(error?.message ?? error)
       }
+      // The app window only (the runner's swaymsg rect + grim -g), and only
+      // in the lab: never a whole display, never a host session (fail closed).
       let shot = null
-      if (outDir && process.env.SWAYSOCK) {
-        shot = join(outDir, 'p1462-placeholder-during.png')
-        execFileSync('grim', [shot], { timeout: 10_000 })
+      const notLab = labOnlyProblem(process.env)
+      if (outDir && !notLab) {
+        const path = join(outDir, 'p1462-placeholder-during.png')
+        if (await shoot(path)) shot = path
       }
       // The app asks again every 15 s ("still waiting"); without the delay
       // the next answer lands, and the runner's own tree and shots follow.
@@ -65,7 +68,7 @@ export const scenarios = [
           {
             row: 'P1462',
             pass: found.length === 0 && /only the window/.test(said) && Boolean(shot),
-            detail: `settings not yet read: ${said}; page controls ${found.join(', ') || 'none'}; shot ${shot ? 'p1462-placeholder-during.png' : 'none'}`
+            detail: `settings not yet read: ${said}; page controls ${found.join(', ') || 'none'}; shot ${shot ? 'p1462-placeholder-during.png' : `none${notLab ? ` (refused: ${notLab})` : ''}`}`
           }
         ]
       }

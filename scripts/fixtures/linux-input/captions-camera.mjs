@@ -6,13 +6,17 @@
 // are forced through backend-mitm (fixture words, no gateway, no module
 // loaded): run with --mitm. P674's Load runs `pkexec` from PATH: put the
 // lab's stand-in first on PATH (it logs, waits 3 s and exits 126), never the
-// real one.
+// real one. P674 refuses with a failed check, clicking nothing, unless this is
+// the lab (LAB_DIR, XDG_RUNTIME_DIR inside it) and pkexec on PATH resolves
+// inside LAB_DIR or ~/videorc-lab/lab-tools, or is VIDEORC_LAB_PKEXEC_STANDIN
+// (scripts/lib/linux-headless-lab-guard.mjs).
 //
 //   videorc-lab -- pnpm proof:linux-input -- --mitm \
 //     --scenarios scripts/fixtures/linux-input/captions-camera.mjs --out <dir>
 //
 // Every check reads the window's accessibility tree.
 
+import { labPkexecProblem } from '../../lib/linux-headless-lab-guard.mjs'
 import { collectNodes } from '../../lib/parity-proof.mjs'
 
 const check = (row, pass, detail) => ({ row, pass: Boolean(pass), detail })
@@ -336,6 +340,13 @@ export const scenarios = [
       }
     ],
     act: async (_h, { ui, sleep, command }) => {
+      // Load module runs `pkexec` from PATH: the real one asks polkit for
+      // root to load a kernel module. Fail closed: no click unless this is
+      // the lab and its pkexec is the stand-in.
+      const refused = labPkexecProblem(process.env)
+      if (refused) {
+        return { checks: [check('P674', false, `refused, nothing clicked: ${refused}`)] }
+      }
       await openOutput(ui, sleep)
       let tree = await ui.tree()
       const load = named(tree, 'Load module')

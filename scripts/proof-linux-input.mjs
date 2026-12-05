@@ -34,6 +34,7 @@ import { gpuiAppBinaryPath, launchDevApp, repoRoot } from './lib/app-launcher.mj
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
 import { createMitmControl } from './lib/backend-mitm.mjs'
 import { createInputHarness } from './lib/input-harness.mjs'
+import { labOnlyProblem } from './lib/linux-headless-lab-guard.mjs'
 import { PROOF_LOOKS, flatTree, lookParams, selectSwayWindow } from './lib/parity-proof.mjs'
 import { renderInputSummary, verdictsFor } from './lib/input-proof.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
@@ -80,6 +81,12 @@ async function freePort() {
 /** The app window's picture: grim on the lab's Sway, else the app's own capture. */
 async function shoot(path, { pid, window, smoke }) {
   if (process.env.SWAYSOCK) {
+    // Fail closed: grim only on the lab's Sway, never a host session's.
+    const problem = labOnlyProblem(process.env)
+    if (problem) {
+      log(`grim refused: ${problem}`)
+      return false
+    }
     try {
       const tree = JSON.parse(
         execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8', timeout: 10_000 })
@@ -170,7 +177,15 @@ try {
 
   for (const scenario of scenarios) {
     const harness = createInputHarness({ ui, command, mitm, window: scenario.window ?? null })
-    const context = { ui, command, mitm, sleep }
+    // `shoot(path)`: the app window only (the runner's own shot), for a
+    // state that is gone before the runner's shots.
+    const context = {
+      ui,
+      command,
+      mitm,
+      sleep,
+      shoot: (path) => shoot(path, { pid, window: scenario.window, smoke })
+    }
     const state = { id: scenario.id, rows: scenario.rows, shots: {}, result: null, error: null }
     try {
       if (scenario.setup) await harness.force(scenario.setup)
