@@ -116,6 +116,8 @@ A second read, of G05ul's sweep-ready Linux lines, found six more macOS ticks fr
 it), P365 (the host circle is drawn, but there is no portrait blurred fill) and P1483 (first run has no "Authorize X
 Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) were read too, and all 12 are built. A third read, of the rows #2408, #2414 and #2416 ticked, unticked P1484 (first run's sign-in pending state can't show: its "Sign in…" has no click handler); their other rows are built or proven on Linux line by line.
 
+**P365, P686 and P803 are ticked on macOS: the last macOS screen lines (G03ck).** The host's circle is now the circle inscribed in the host's tile, as the program page clips it (`circle(closest-side)`); rounding the whole tile had drawn a pill on any tile that isn't square. A portrait camera is drawn whole over its blurred fill. The Destinations failure banner's "End livestream" asks the same "End livestream?" question as every in-app stop (cancelled, never answered). "Couldn't read your chat commands." shows with "Try again", which reads the list again. Proven per line on the PR's debug build with fake data only: the `host-circle` seed (a synthetic room, Ada's synthetic upright camera), and `parity-proof --mitm` (new), whose backend proxy fails the launch's chat commands read and pushes a fake streaming status with one failed destination. Accessibility tree and window shots in dark, light and Increase Contrast (`evidence/mac-last-lines/proof/final/`, PASS 6/6).
+
 **P944 is re-ticked on macOS (slice M, #2838).** The Stream Manager toasts Sidekick's question (Sidekick pane out of view, one a minute), promise reminder and dead-air nudge as plain keyed toasts on each `cohost.state`, only with a live session. Proven on the merged code's build: a fake state pushed through the pane's real `receive_state` shows all three toasts in the Stream Manager's accessibility tree, dark, light and Increase Contrast (`evidence/not-built-slices/M/proof/parity/`).
 
 **P1286 is re-ticked on macOS (slice N, #2839).** Every live tile and the "In this scene" row carry the live background's Adjust style: Look (a select of its three looks), Motion (Calm / Normal), Visibility and Dim, and the compositor's still-frame line. Proven per line in a fake profile: the popover's combo-box "Look", radio group "Motion", sliders "Visibility" and "Dim" are in the tree, and with Silk live a Look change to Midnight re-applies at once ("In this scene: Silk · Midnight", the scene row's Look reads Midnight), dark, light and Increase Contrast (`evidence/not-built-slices/N/proof/parity/`).
@@ -633,7 +635,7 @@ until the runtime, visual and accessibility checks above can run.
 | P362 | "Joining the room…"/"Reconnecting…" | Connection status pill | `renderer/components/studio/show-stage.tsx:259` | [x] | [ ] | [x] |
 | P363 | Tile states | "Waiting for the screen", "No picture yet", "Back in a moment" | `renderer/components/studio/show-stage.tsx:371` | [x] | [ ] | [x] |
 | P364 | Name plates (Muted / Talking) | Voice state on picture | `renderer/components/studio/show-stage.tsx:383` | [x] | [ ] | [x] |
-| P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [ ] | [ ] | [ ] |
+| P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [x] | [ ] | [ ] |
 | P366 | Local problem alert | Host media problem warning | `renderer/components/studio/show-stage.tsx:196` | [x] | [ ] | [x] |
 | P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [ ] | [x] |
 | P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [ ] | [x] |
@@ -1084,7 +1086,7 @@ until the runtime, visual and accessibility checks above can run.
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
 | P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [x] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
-| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [ ] | [ ] | [ ] |
+| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [x] | [ ] | [ ] |
 | P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
@@ -1261,7 +1263,7 @@ until the runtime, visual and accessibility checks above can run.
 | P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [ ] | [x] |
 | P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [ ] | [x] |
 | P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [ ] | [x] |
-| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [ ] | [ ] | [x] |
+| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [x] | [ ] | [x] |
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
