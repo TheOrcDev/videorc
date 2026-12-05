@@ -23,7 +23,7 @@
 // a line passes when its check passes and its three shots exist.
 
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createWriteStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -148,9 +148,13 @@ try {
   }
   mkdirSync(env.VIDEORC_USER_DATA_DIR, { recursive: true })
   await runSetup?.({ profileDir: env.VIDEORC_USER_DATA_DIR, env })
+  // The app's own output, kept beside the evidence (a panic or a refused
+  // reply is read there, not guessed from the tree).
+  const appLog = createWriteStream(join(outDir, 'app.log'), { flags: 'a' })
   app = await launchDevApp({
     env,
     spawnSpec,
+    onLine: (line) => appLog.write(`${line}\n`),
     timeoutMs: 90_000,
     requiredMarkers: ['preview-motion-ready', 'backend-ready']
   })
