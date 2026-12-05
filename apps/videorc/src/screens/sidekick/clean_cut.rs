@@ -664,6 +664,7 @@ fn recording_row(
     let mut row = ListRow::new(format!("clean-cut-rec-{}", session.id), title)
         .icon(posters::frame(POSTER_WIDTH, POSTER_HEIGHT, t).child(posters::picture(poster, t)))
         .context(view::recording_facts(session))
+        .tabular_context()
         .auto_height(true)
         .py(RECORDING_ROW_PADDING_Y)
         .gap(RECORDING_ROW_GAP)
@@ -746,7 +747,8 @@ fn selected_recording(
             .accessibility_label(CONDENSED_LENGTH)
             .value(Some(state.target_minutes.to_string()));
         for minutes in CONDENSED_TARGET_MINUTES {
-            length = length.option(Segment::new(minutes.to_string(), format!("{minutes} min")));
+            length = length
+                .option(Segment::new(minutes.to_string(), format!("{minutes} min")).tabular_nums());
         }
         let mut target = div()
             .flex()

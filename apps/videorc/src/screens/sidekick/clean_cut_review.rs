@@ -42,6 +42,7 @@ use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::spinner::Spinner;
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::{Color, Theme, radius, size, text};
@@ -1584,6 +1585,7 @@ fn header(
                 .flex_none()
                 .items_baseline()
                 .gap(px(8.))
+                .tabular_nums()
                 .child(
                     div()
                         .text_size(px(15.))
@@ -1778,7 +1780,7 @@ fn moments(pins: &[Pin], t: &Theme, cx: &mut Context<SidekickScreen>) -> Option<
                 .accessibility_label(pin.label.clone())
                 .tooltip(tip)
                 .child(icon(pin_icon(&pin.kind), 12., fg))
-                .child(clock(start))
+                .child(div().tabular_nums().child(clock(start)))
                 .child(div().min_w(px(0.)).truncate().child(pin.label.clone()))
                 .on_click(cx.listener(move |screen, _, _, cx| screen.review_seek(start, cx))),
         );
@@ -1803,6 +1805,7 @@ fn moments(pins: &[Pin], t: &Theme, cx: &mut Context<SidekickScreen>) -> Option<
                         div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(muted)
+                            .tabular_nums()
                             .child(format!("· {}", pins.len())),
                     ),
             )
@@ -1942,7 +1945,12 @@ fn kind_chips(chips: &[KindChip], t: &Theme, cx: &mut Context<SidekickScreen>) -
                     .bg(hsla(tone_color(chip.group.tone, t))),
             )
             .child(chip.group.label)
-            .child(div().text_color(muted).child(chip.count_label()));
+            .child(
+                div()
+                    .text_color(muted)
+                    .tabular_nums()
+                    .child(chip.count_label()),
+            );
         group = group.item(
             ToggleItem::new(chip.group.id.as_str(), chip.group.label)
                 .disabled(chip.state == ChipState::Empty)
@@ -2129,11 +2137,13 @@ fn cut_marker(
 ) -> AnyElement {
     let id = removal.id.clone();
     let weak = weak.clone();
-    let mut badge = Badge::new(model::marker_label(removal)).variant(if removal.enabled {
-        BadgeVariant::Outline
-    } else {
-        BadgeVariant::Ghost
-    });
+    let mut badge = Badge::new(model::marker_label(removal))
+        .tabular_nums()
+        .variant(if removal.enabled {
+            BadgeVariant::Outline
+        } else {
+            BadgeVariant::Ghost
+        });
     if removal.kind == CleanCutRemovalKind::Gap {
         badge = badge.icon(icon(IconName::Waveform, 12., hsla(t.muted_foreground)));
     }
@@ -2185,6 +2195,7 @@ fn pin_marker(pin: &Pin, weak: &WeakEntity<SidekickScreen>, t: &Theme) -> AnyEle
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.subtle))
+                .tabular_nums()
                 .child(clock(start)),
         )
         .into_any_element()
@@ -2226,6 +2237,7 @@ fn block_row(block: &Block, weak: &WeakEntity<SidekickScreen>, t: &Theme) -> Any
                 .flex_none()
                 .type_scale(text::META)
                 .text_color(muted)
+                .tabular_nums()
                 .child(format!(
                     "{}–{} · {}",
                     clock(block.start_ms),

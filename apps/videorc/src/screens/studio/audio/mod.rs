@@ -37,6 +37,7 @@ use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 
@@ -531,6 +532,7 @@ fn gain_row(
                 .whitespace_nowrap()
                 .font_family(videorc_kit::FONT_MONO)
                 .type_scale(text::META)
+                .tabular_nums()
                 .text_color(value_ink)
                 .child(value),
         )

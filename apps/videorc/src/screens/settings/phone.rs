@@ -8,6 +8,7 @@ use videorc_app_core::settings_page::remote::{
     PAIRING_TROUBLE_HINT_AFTER_MS, PHONE_NAME_MAX_CHARS, RemoteLanDevice, RemoteLanPairing,
     format_countdown, pairing_seconds_left, renamed_phone_name,
 };
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     alert::Alert,
     button::{Button, ButtonVariant},
@@ -300,6 +301,7 @@ impl SettingsScreen {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
+                    .tabular_nums()
                     .child(format!("Expires in {}", format_countdown(seconds_left))),
             );
         }

@@ -26,6 +26,7 @@ use videorc_kit::field::FieldGroup;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::panel_section::PanelSection;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, text};
@@ -521,10 +522,13 @@ pub(super) fn render_persona(
     }
     chips = chips
         .child(div().flex_1())
-        .child(meta(
-            words::counter(text_length(&personality_draft), PERSONALITY_MAX_CHARS),
-            t,
-        ))
+        .child(
+            meta(
+                words::counter(text_length(&personality_draft), PERSONALITY_MAX_CHARS),
+                t,
+            )
+            .tabular_nums(),
+        )
         .when(personality_dirty, |chips| {
             chips.child(meta(words::UNSAVED, t))
         });
@@ -548,10 +552,13 @@ pub(super) fn render_persona(
         .items_center()
         .gap(px(8.))
         .child(div().flex_1())
-        .child(meta(
-            words::counter(text_length(&about_draft), CONTEXT_MAX_CHARS),
-            t,
-        ))
+        .child(
+            meta(
+                words::counter(text_length(&about_draft), CONTEXT_MAX_CHARS),
+                t,
+            )
+            .tabular_nums(),
+        )
         .when(about_dirty, |footer| footer.child(meta(words::UNSAVED, t)));
     let about = field(
         words::ABOUT_FIELD_LABEL,

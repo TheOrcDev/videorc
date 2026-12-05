@@ -260,7 +260,8 @@ impl HealthScreen {
                     SharedString::from(format!("{id}-{index}")),
                     metric.label.clone(),
                 )
-                .meta(metric.value.clone()),
+                .meta(metric.value.clone())
+                .tabular_meta(),
             );
         }
         for (index, (label, detail, words)) in group.stages.iter().enumerate() {

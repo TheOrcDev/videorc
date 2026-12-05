@@ -23,6 +23,7 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::platform_glyph::PlatformMark;
 use videorc_kit::select::{Select, SelectOption, SelectSize};
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, text};
 use videorc_kit::tooltip::tooltip;
@@ -410,6 +411,7 @@ fn stream_picker(
                     .flex_none()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
+                    .tabular_nums()
                     .child(option.date.clone()),
             );
         select = select.option_item(SelectOption::new(option.id.clone(), label).child(row));
@@ -536,7 +538,9 @@ fn report_body(
                 ListRow::new("report-commands", rv::COMMANDS)
                     .icon(icon(IconName::Microphone, ICON_PX, muted))
                     .context(counts)
-                    .meta(commands.total.clone()),
+                    .tabular_context()
+                    .meta(commands.total.clone())
+                    .tabular_meta(),
             ),
         );
     }
@@ -554,7 +558,7 @@ fn report_body(
                     row = row.alias(Badge::new(source).variant(BadgeVariant::Outline));
                 }
                 if let Some(at) = line.at.as_ref() {
-                    row = row.meta(at.clone());
+                    row = row.meta(at.clone()).tabular_meta();
                 }
                 row
             },
@@ -571,7 +575,8 @@ fn report_body(
                     .meta(match post.at.as_ref() {
                         Some(at) => format!("{} {at}", post.result_label),
                         None => post.result_label.to_string(),
-                    });
+                    })
+                    .tabular_meta();
                 if let Some(source) = post.source {
                     row = row.alias(Badge::new(source).variant(BadgeVariant::Outline));
                 }
@@ -610,7 +615,7 @@ fn report_body(
                     row = row.status_icon(platform_mark(*platform));
                 }
                 if let Some(at) = question.at.as_ref() {
-                    row = row.meta(at.clone());
+                    row = row.meta(at.clone()).tabular_meta();
                 }
                 row
             },
@@ -624,7 +629,7 @@ fn report_body(
             |index, promise| {
                 let row = ListRow::new(row_id("promises", index), promise.text.clone());
                 match promise.at.as_ref() {
-                    Some(at) => row.meta(at.clone()),
+                    Some(at) => row.meta(at.clone()).tabular_meta(),
                     None => row,
                 }
             },
@@ -645,7 +650,8 @@ fn report_body(
                 };
                 let row = ListRow::new(row_id("moments", index), moment.label.clone())
                     .icon(icon(glyph, ICON_PX, muted))
-                    .meta(moment.range.clone());
+                    .meta(moment.range.clone())
+                    .tabular_meta();
                 if moment.excerpt.is_empty() {
                     row
                 } else {
@@ -664,7 +670,7 @@ fn report_body(
                     .icon(icon(IconName::WarningCircle, ICON_PX, muted))
                     .context(alert.viewers.clone());
                 match alert.at.as_ref() {
-                    Some(at) => row.meta(at.clone()),
+                    Some(at) => row.meta(at.clone()).tabular_meta(),
                     None => row,
                 }
             },
@@ -743,7 +749,8 @@ fn stream_line(view: &ShownReport, t: &'static Theme) -> impl IntoElement {
                 .child(platform_mark(entry.platform))
                 // One platform's count is the total already said.
                 .when(several, |chip| {
-                    chip.child(rv::format_report_count(entry.messages))
+                    chip.tabular_nums()
+                        .child(rv::format_report_count(entry.messages))
                 })
         });
     div()

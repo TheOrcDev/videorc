@@ -24,6 +24,7 @@ use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
 use videorc_kit::list_row::ListRow;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{TypeScale, hsla, with_alpha};
 use videorc_kit::toggle_group::Toggle;
 use videorc_kit::tokens::{Theme, radius, text};
@@ -58,6 +59,7 @@ pub fn count_label(words: &str, count: usize, t: &Theme) -> AnyElement {
                 .type_scale(text::LABEL)
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(hsla(t.muted_foreground))
+                .tabular_nums()
                 .child(count.to_string()),
         )
         .into_any_element()
