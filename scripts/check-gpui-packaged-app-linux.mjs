@@ -28,7 +28,9 @@
 //                                  [--bridge-version X.Y.Z]
 //
 // Extracting runs the AppImage's own runtime with --appimage-extract (no
-// FUSE, nothing of the app runs). Nothing is uploaded.
+// FUSE, nothing of the app runs), so the runtime's digest is checked first:
+// a file that does not start with the pinned runtime is reported and never
+// run. Nothing is uploaded.
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -46,6 +48,7 @@ import {
   appRunProblems,
   elfFacts,
   elfProblems,
+  extractRefusal,
   glibcProblems,
   glibcVersions,
   layoutProblems,
@@ -176,26 +179,36 @@ function checkLinuxPackage(given, options = {}) {
     const fileName = path.basename(given)
     const digest = sha256(fs.readFileSync(given))
     const sidecar = readText(`${given}.sha256`)
-    appDir = extract(given)
-    const version =
-      options.version ?? packageVersionFromDesktopEntry(readText(path.join(appDir, DESKTOP_FILE)))
-    problems.push(
-      ...appImageFileProblems({
-        fileName,
-        version,
-        mode: fs.statSync(given).mode,
-        runtimeSha256: head.runtimeSha256,
-        magicAfterRuntime: head.magicAfterRuntime,
-        sha256: digest,
-        sidecarText: sidecar ?? null
-      })
-    )
+    const fileFacts = {
+      fileName,
+      mode: fs.statSync(given).mode,
+      runtimeSha256: head.runtimeSha256,
+      magicAfterRuntime: head.magicAfterRuntime,
+      sha256: digest,
+      sidecarText: sidecar ?? null
+    }
     Object.assign(report, {
       appImage: fileName,
       sizeBytes: fs.statSync(given).size,
       sha256: digest,
-      runtime: `type2-runtime ${APPIMAGE_TOOLSET.version} (${head.runtimeSha256.slice(0, 12)}…)`
+      runtime: `${head.runtimeSha256 === APPIMAGE_TOOLSET.runtimeSha256 ? `type2-runtime ${APPIMAGE_TOOLSET.version}` : 'unknown runtime'} (${head.runtimeSha256.slice(0, 12)}…)`
     })
+    // The digest first: extracting runs the file's own runtime, so a file
+    // that does not start with the pinned one is reported and never run.
+    const refusal = extractRefusal(head)
+    if (refusal) {
+      report.extracted = false
+      problems.push(
+        ...appImageFileProblems({ ...fileFacts, version: options.version ?? null }),
+        refusal
+      )
+      return { problems, report }
+    }
+    appDir = extract(given)
+    report.extracted = true
+    const version =
+      options.version ?? packageVersionFromDesktopEntry(readText(path.join(appDir, DESKTOP_FILE)))
+    problems.push(...appImageFileProblems({ ...fileFacts, version }))
     if (options.electron) {
       const electronHead = appImageHead(options.electron)
       report.electronRuntimeIdentical = electronHead.runtimeSha256 === head.runtimeSha256

@@ -257,6 +257,22 @@ export function appImageFileProblems({
   return problems
 }
 
+/**
+ * Why the check must not extract an AppImage, or null when it may.
+ * Extracting runs the file's own runtime (`--appimage-extract`), so only
+ * electron-builder's pinned runtime is run, with a squashfs after it; any
+ * other file is reported, never run.
+ */
+export function extractRefusal({ runtimeSha256, magicAfterRuntime }) {
+  if (runtimeSha256 !== APPIMAGE_TOOLSET.runtimeSha256) {
+    return `not extracted: its first ${APPIMAGE_TOOLSET.runtimeSize} bytes are not electron-builder's pinned type2-runtime ${APPIMAGE_TOOLSET.version}, so it is not run`
+  }
+  if (magicAfterRuntime !== SQUASHFS_MAGIC) {
+    return 'not extracted: no squashfs follows the runtime'
+  }
+  return null
+}
+
 /** `version` from the bundled entry, for a check given no `--version`. */
 export function packageVersionFromDesktopEntry(text) {
   const version = desktopEntryKeys(text)['X-AppImage-Version']

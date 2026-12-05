@@ -96,9 +96,91 @@ export function mimeappsDefault(text, mime) {
 }
 
 /**
+ * Why this process is not provably inside a headless lab, or null when it
+ * is. Both labs (`scripts/linux-headless-lab.sh` and Warchief's
+ * `videorc-lab`) set `LAB_DIR`, put `XDG_RUNTIME_DIR` (and Sway's socket)
+ * inside it, and start their own display there:
+ * - Wayland: `WAYLAND_DISPLAY` is a bare socket name, the socket sits in
+ *   that runtime dir, and `DISPLAY` is unset;
+ * - X11 (Warchief only): `DISPLAY` is exactly `:$LAB_X_NUM`, the Xwayland
+ *   the lab started, and `WAYLAND_DISPLAY` is unset. The number proves
+ *   nothing by itself: the lab's private /tmp gives its Xwayland `:0`, the
+ *   host's Xwayland is `:0` or `:1` too, and X clients reach abstract sockets
+ *   past any /tmp. What proves it is the lab's own network namespace
+ *   (`unixSockets`: the paths /proc/net/unix lists, which are this
+ *   namespace's only): no socket under /run (the host's session bus,
+ *   Wayland, Hyprland and system sockets all live there), the lab's X socket
+ *   listening in it, and `netns` not the `HOST_NETNS` the lab passed in.
+ * A host session (Hyprland's socket in /run/user/<uid>, an X server on :0)
+ * fails every branch, even with the lab's variables set by hand, so the
+ * rehearsal never opens a window on it. `exists` answers whether a path
+ * exists (the socket checks); all three are injected for tests.
+ */
+export function labDisplayProblem(env, { exists, unixSockets = [], netns = '' }) {
+  const inside = (dir, file) =>
+    typeof file === 'string' &&
+    posix.isAbsolute(file) &&
+    posix.normalize(file).startsWith(`${dir}/`)
+  if (env.HYPRLAND_INSTANCE_SIGNATURE) {
+    return 'HYPRLAND_INSTANCE_SIGNATURE is set: this is a desktop session, not a lab'
+  }
+  const labDir = env.LAB_DIR ? posix.normalize(env.LAB_DIR).replace(/\/+$/, '') : ''
+  if (!labDir || !posix.isAbsolute(labDir)) {
+    return 'LAB_DIR is not set: run it inside a headless lab (pnpm lab:linux-headless)'
+  }
+  if (!inside(labDir, env.XDG_RUNTIME_DIR)) {
+    return `XDG_RUNTIME_DIR (${env.XDG_RUNTIME_DIR ?? 'unset'}) is not inside the lab (${labDir})`
+  }
+  if (env.SWAYSOCK && !inside(labDir, env.SWAYSOCK)) {
+    return `SWAYSOCK (${env.SWAYSOCK}) is not inside the lab (${labDir})`
+  }
+  const wayland = env.WAYLAND_DISPLAY ?? ''
+  const display = env.DISPLAY ?? ''
+  if (wayland && display) return 'both WAYLAND_DISPLAY and DISPLAY are set: a lab sets one'
+  if (wayland) {
+    if (wayland.includes('/')) {
+      return `WAYLAND_DISPLAY (${wayland}) is a path, not a socket in the lab's runtime dir`
+    }
+    const socket = posix.join(env.XDG_RUNTIME_DIR, wayland)
+    return exists(socket) ? null : `the lab's Wayland socket ${socket} is not up`
+  }
+  if (display) {
+    const labX = env.LAB_X_NUM ?? ''
+    if (!/^\d+$/.test(labX)) {
+      return `DISPLAY (${display}) was not started by a lab (no LAB_X_NUM)`
+    }
+    if (display !== `:${labX}`) return `DISPLAY (${display}) is not the lab's :${labX}`
+    const xSocket = `/tmp/.X11-unix/X${labX}`
+    if (!exists(xSocket)) return `the lab's X server :${labX} is not up`
+    if (!env.HOST_NETNS || !netns || netns === env.HOST_NETNS) {
+      return `an X11 run needs the lab's own network namespace (this one is ${netns || 'unknown'}, the host's ${env.HOST_NETNS || 'not given'})`
+    }
+    const hostSocket = unixSockets.find((socket) => socket.startsWith('/run/'))
+    if (hostSocket) {
+      return `a host socket is reachable (${hostSocket}): this is the host's network namespace, not the lab's`
+    }
+    if (!unixSockets.some((socket) => socket === xSocket || socket === `@${xSocket}`)) {
+      return `the X server :${labX} does not listen in this network namespace`
+    }
+    return null
+  }
+  return 'no display: run it inside a headless lab (pnpm lab:linux-headless)'
+}
+
+/** The socket paths in /proc/net/unix's text (`@` marks an abstract one). */
+export function unixSocketPaths(text) {
+  return String(text ?? '')
+    .split('\n')
+    .slice(1)
+    .map((line) => line.trim().split(/\s+/)[7])
+    .filter(Boolean)
+}
+
+/**
  * A throwaway home for both apps: every XDG folder under it, so neither app
  * reads or writes anything of the person running the rehearsal. The display
  * variables come from `base` (the lab's), nothing else of the session does.
+ * Call it only after [`labDisplayProblem`] passed for `base`.
  */
 export function crossoverEnv(home, base = {}) {
   const env = {

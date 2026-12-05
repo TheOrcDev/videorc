@@ -43,8 +43,11 @@
 //
 // Run it inside a headless lab (`pnpm lab:linux-headless`, or Warchief's
 // `videorc-lab`): it opens windows, and window shots come from `swaymsg` and
-// `grim` when they are on PATH. It refuses a --home that is (or holds) your
-// own home. Without /dev/fuse (a lab), the AppImages run with
+// `grim` when they are on PATH. It refuses to start unless it is provably in
+// a lab (`labDisplayProblem`: LAB_DIR, the runtime dir and the display all
+// the lab's, and for X11 the lab's own network namespace; never a desktop
+// session's Wayland socket or X server), and
+// refuses a --home that is (or holds) your own home. Without /dev/fuse (a lab), the AppImages run with
 // APPIMAGE_EXTRACT_AND_RUN=1. Nothing is uploaded; nothing goes live.
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -58,12 +61,14 @@ import {
   crossoverEnv,
   desktopEntryExecProgram,
   firstRunSkippedEntries,
+  labDisplayProblem,
   LIGHT_THEME_MIN_LUMA,
   mimeappsDefault,
   ppmMeanLuma,
   remoteSnapshot,
   remoteSnapshotProblems,
   throwawayHomeProblem,
+  unixSocketPaths,
   windowMatchesEntry
 } from './lib/gpui-linux-crossover.mjs'
 import {
@@ -242,32 +247,47 @@ function hasTool(name) {
   return spawnSync('sh', ['-c', `command -v ${name}`], { stdio: 'ignore' }).status === 0
 }
 
-/** The largest Sway window owned by `app`'s process tree, or null. */
-function appWindow(app) {
-  if (!hasTool('swaymsg')) return null
+/** Every Sway window owned by `app`'s process tree, largest first. */
+function appWindows(app) {
+  if (!hasTool('swaymsg')) return []
   let tree
   try {
     tree = JSON.parse(execFileSync('swaymsg', ['-t', 'get_tree', '-r'], { encoding: 'utf8' }))
   } catch {
-    return null
+    return []
   }
   const pids = descendants(app.pid)
   const windows = []
   const walk = (node) => {
-    if (node.pid && pids.has(node.pid) && node.rect?.width > 300) windows.push(node)
+    if (node.pid && pids.has(node.pid) && node.rect?.width > 0) windows.push(node)
     for (const child of [...(node.nodes ?? []), ...(node.floating_nodes ?? [])]) walk(child)
   }
   walk(tree)
   windows.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height)
-  const window = windows[0]
-  if (!window) return null
-  return {
+  return windows.map((window) => ({
     id: window.id,
     rect: window.rect,
     appId: window.app_id ?? null,
     x11Class: window.window_properties?.class ?? null,
     title: window.name ?? null
+  }))
+}
+
+/** The largest Sway window owned by `app`'s process tree, or null. */
+function appWindow(app) {
+  return appWindows(app).find((window) => window.rect.width > 300) ?? null
+}
+
+/** The most windows `app` shows over `within` ms (a Preview popping out). */
+async function mostWindows(app, within = 6000) {
+  let most = appWindows(app)
+  const deadline = Date.now() + within
+  while (Date.now() < deadline) {
+    await delay(250)
+    const now = appWindows(app)
+    if (now.length > most.length) most = now
   }
+  return most
 }
 
 async function shoot(label, app) {
@@ -313,6 +333,7 @@ const userData = path.join(configDir, 'Videorc')
 const backendData = path.join(home, '.videorc')
 const desktopFile = path.join(home, '.local/share/applications/videorc.desktop')
 const mimeapps = path.join(configDir, 'mimeapps.list')
+const previewPrefsFile = path.join(userData, 'preview-window.json')
 
 function discoveryFile() {
   return path.join(backendData, 'remote-control.json')
@@ -501,6 +522,11 @@ async function runElectron(label, { firstRun }) {
     ? await deckPress(deck, { kind: 'sceneApply', sceneId: savedSceneId })
     : null
   report[`${label}-deck-scene-apply`] = scenePress
+  // Where Electron shows its Preview (main's state, what the Studio draws).
+  const preview = await cdp.evaluate(
+    'window.videorc.getPreviewWindowState().then((state) => ({ open: state.open, mode: state.mode }))'
+  )
+  report[`${label}-preview`] = preview
   await delay(1500)
   const shot = await shoot(`${label}-studio`, app)
   if (label === 'electron') electronShotLuma = shot?.luma ?? null
@@ -514,6 +540,7 @@ async function runElectron(label, { firstRun }) {
     discovery,
     mode,
     scenePress,
+    preview,
     theme: settings?.entries?.['videorc.theme'] ?? null
   }
 }
@@ -522,15 +549,36 @@ async function runElectron(label, { firstRun }) {
 
 let installedElectron = null
 
+function readOr(file) {
+  try {
+    return fs.readFileSync(file, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+function readLinkOr(file) {
+  try {
+    return fs.readlinkSync(file)
+  } catch {
+    return ''
+  }
+}
+
 async function main() {
   if (process.platform !== 'linux') throw new Error('the Linux crossover runs on Linux')
+  // Fail closed before anything is written or started: a desktop session
+  // (the person's own Wayland or X server) never passes.
+  const labProblem = labDisplayProblem(process.env, {
+    exists: (file) => fs.existsSync(file),
+    unixSockets: unixSocketPaths(readOr('/proc/net/unix')),
+    netns: readLinkOr('/proc/self/ns/net')
+  })
+  if (labProblem) throw new Error(`refusing to run outside a headless lab: ${labProblem}`)
   const homeProblem = throwawayHomeProblem(home, os.homedir())
   if (homeProblem) throw new Error(homeProblem)
   if (fs.existsSync(home) && fs.readdirSync(home).length > 0) {
     throw new Error(`--home ${home} is not empty: give a new folder`)
-  }
-  if (!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY) {
-    throw new Error('no display: run it inside a headless lab (pnpm lab:linux-headless)')
   }
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(out, { recursive: true })
@@ -574,10 +622,18 @@ async function main() {
       note: `window ${electronWindow?.appId ?? electronWindow?.x11Class}`
     }
   )
+  // The baseline for the Preview step below: a new install docks it.
+  step(
+    'electron-preview-docked',
+    electron.preview?.open === true && electron.preview?.mode === 'docked',
+    { note: JSON.stringify(electron.preview) }
+  )
   const electronStop = await stopApp(electron.app)
   step('electron-quit', electronStop.clean, { note: JSON.stringify(electronStop) })
   step('electron-discovery-removed-at-quit', !fs.existsSync(discoveryFile()))
   const before = dataInventory('after-electron')
+  // What Electron left: no mode, while its Preview was docked.
+  report['preview-prefs-after-electron'] = readText(previewPrefsFile)
 
   // 4. The manual crossover: download, delete the old AppImage, run.
   const downloaded = path.join(home, 'Downloads', path.basename(options.gpui))
@@ -612,6 +668,21 @@ async function main() {
     'gpui-renamed-sound',
     gpuiSnapshot.sounds.some((sound) => sound.name === RENAMED_SOUND),
     { note: gpuiSnapshot.sounds.map((sound) => sound.name).join(', ') }
+  )
+
+  // The Preview where Electron showed it: docked in the Studio, one window,
+  // and the choice saved with the GPUI app's mark (plan 260 S5.0-X-LINUX).
+  const gpuiWindows = await mostWindows(gpuiApp)
+  const gpuiPrefsText = readText(previewPrefsFile)
+  report['preview-prefs-after-gpui'] = gpuiPrefsText
+  report['gpui-windows'] = gpuiWindows
+  const gpuiPrefs = JSON.parse(gpuiPrefsText ?? 'null')
+  step(
+    'preview-docked-after-crossover',
+    gpuiPrefs?.mode === 'docked' && gpuiPrefs?.gpuiAdopted === true && gpuiWindows.length === 1,
+    {
+      note: `Electron left ${report['preview-prefs-after-electron']}; GPUI ${gpuiPrefsText}, ${gpuiWindows.length} window(s): ${gpuiWindows.map((window) => `"${window.title}" ${window.rect.width}x${window.rect.height}`).join(', ')}`
+    }
   )
 
   // A Stream Deck press the GPUI app carries out: the saved scene on stream.
@@ -693,6 +764,12 @@ async function main() {
       note: rollbackProblems.join('; ') || 'same scenes, banners, sounds and switches'
     })
     step('rollback-same-pairing-token', back.discovery.token === electron.discovery.token)
+    // The docked choice the GPUI app saved is a mode Electron honours too.
+    step(
+      'rollback-preview-docked',
+      back.preview?.open === true && back.preview?.mode === 'docked',
+      { note: `${JSON.stringify(back.preview)} from ${readText(previewPrefsFile)}` }
+    )
     const backStop = await stopApp(back.app)
     step('rollback-quit', backStop.clean)
   }

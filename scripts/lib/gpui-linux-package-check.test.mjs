@@ -9,6 +9,7 @@ import {
   desktopEntryKeys,
   elfFacts,
   elfProblems,
+  extractRefusal,
   glibcProblems,
   glibcVersions,
   layoutProblems,
@@ -136,4 +137,14 @@ test("the AppImage file: Electron's name, runtime, squashfs and sidecar", () => 
   assert.match(problems({ sidecarText: null }), /no .*\.sha256/)
   assert.match(problems({ sidecarText: `${'cd'.repeat(32)}  x\n` }), /does not match/)
   assert.match(problems({ mode: 0o644 }), /not executable/)
+})
+
+test('an AppImage is extracted (its runtime run) only on the pinned runtime', () => {
+  const pinned = { runtimeSha256: APPIMAGE_TOOLSET.runtimeSha256, magicAfterRuntime: 'hsqs' }
+  assert.equal(extractRefusal(pinned), null)
+  assert.match(
+    extractRefusal({ ...pinned, runtimeSha256: '00'.repeat(32) }),
+    /not extracted: .* not electron-builder's pinned type2-runtime/
+  )
+  assert.match(extractRefusal({ ...pinned, magicAfterRuntime: 'ELF\0' }), /no squashfs/)
 })

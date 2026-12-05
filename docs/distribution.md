@@ -244,7 +244,12 @@ it, and deletes the Electron one. Everything carries over because the two
 apps share it: `~/.config/Videorc` (Electron's `userData` is the GPUI app's
 data folder), the backend's `~/.videorc` database and secrets, the
 `videorc://` handler (the GPUI app rewrites the managed `videorc.desktop` to
-its own path on first launch), and a Stream Deck's pairing. Rehearse it with
+its own path on first launch), and a Stream Deck's pairing. The Preview
+opens where the streamer last saw it: Electron saves the Preview's mode only
+when the streamer pops it out or docks it, so on its first launch over an
+Electron profile the GPUI app reads a `preview-window.json` without a mode
+as docked and saves that choice with its own `gpuiAdopted` mark, a state it
+never reads as Electron's again. Rehearse it with
 fixture data in a throwaway home inside the headless lab, never on a
 desktop session:
 
