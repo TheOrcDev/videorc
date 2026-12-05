@@ -1371,6 +1371,12 @@ impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current(window, cx).theme();
         let mut list = CommandList::new("command-results", &self.scroll);
+        // The search field keeps the focus (typing, the caret) while the
+        // selected row is what a screen reader reads: each row is an option
+        // node, and the selected one is the field's active descendant
+        // (cmdk's `aria-activedescendant` on its input), so arrowing through
+        // the results reads each row (the Linux Orca run, 2026-12-05).
+        let search_focus = self.input.read(cx).focus_handle(cx);
         if self.rows.is_empty() {
             list = list.child(CommandEmpty::new("No results found."));
         }
@@ -1416,10 +1422,17 @@ impl Render for CommandPalette {
                     hsla(t.foreground),
                 )));
             }
-            list = list.child(item.on_click(cx.listener(move |this, _, window, cx| {
+            let item = item.on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = index;
                 this.run_selected(window, cx);
-            })));
+            }));
+            list = list.child(result_option(
+                index,
+                SharedString::from(row.label.clone()),
+                selected,
+                &search_focus,
+                item,
+            ));
         }
         let footer = self
             .rows
@@ -1473,6 +1486,30 @@ impl Render for CommandPalette {
         )
     }
 }
+/// One result as an option node around its row: named by the row's label,
+/// selected with it, and the search field's active descendant while it is
+/// the selected one, so a screen reader reads it as the arrows reach it.
+/// The box adds no layout: it is the row's full width and never shrinks.
+pub(crate) fn result_option(
+    index: usize,
+    label: SharedString,
+    selected: bool,
+    search_focus: &gpui::FocusHandle,
+    row: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(("command-option", index))
+        .role(gpui::Role::ListBoxOption)
+        .aria_label(label)
+        .aria_selected(selected)
+        .when(selected, |option| {
+            option.aria_active_descendant_of(search_focus)
+        })
+        .w_full()
+        .flex_none()
+        .child(row)
+}
+
 /// `studioChatOn`: Chat in Studio unless it was turned off.
 fn studio_chat_on(snapshot: &videorc_app_core::studio::StudioSnapshot) -> bool {
     snapshot

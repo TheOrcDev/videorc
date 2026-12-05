@@ -278,6 +278,18 @@ impl A11y {
         }
     }
 
+    /// [`set_active_descendant`][Self::set_active_descendant] for a node
+    /// whose owner (the focused element) is not one of its ancestors: the
+    /// caller checked that the owner is focused (Videorc patch, plan 260).
+    pub(crate) fn set_active_descendant_of_focused(&mut self, node_id: NodeId) {
+        if self.nodes.node_is_focused(node_id) {
+            return;
+        }
+        if self.nodes.has_node(node_id) && self.nodes.focus.is_some() {
+            self.nodes.set_active_descendant(node_id);
+        }
+    }
+
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();

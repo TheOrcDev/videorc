@@ -185,6 +185,18 @@ fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div 
         .child(clock)
 }
 
+/// A sidebar row's keyboard focus ring: the ring colour drawn inside the
+/// row's own edge, so the sidebar's padding never clips it and the plate's
+/// shadows stay as they are.
+fn sidebar_focus_ring(t: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius::ROW))
+        .border_2()
+        .border_color(hsla(t.ring))
+}
+
 /// `NavRow` and the Studio slab set their words at `text-sm`: 14/20.
 const ROW_TEXT: f32 = 14.;
 const ROW_LINE: f32 = 20.;
@@ -208,7 +220,7 @@ fn chrome_plate<E: Styled>(element: E, t: &Theme) -> E {
 /// The pane toolbar (`pane.tsx` `Toolbar`): the page title at 14 px / 600
 /// on the window's 40 px header band, a hairline under it. On macOS it
 /// shares the band with the traffic lights, which sit over the sidebar.
-fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
+pub(crate) fn toolbar(title: &'static str, focus: &gpui::FocusHandle, t: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .h(px(size::TOOLBAR))
@@ -223,7 +235,15 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
             super::titlebar::handle_double_click(event, window);
         })
         .child(
+            // The page's `h1`: a heading node named by the title, focusable
+            // by the shell only (not a Tab stop), like Electron's
+            // `tabIndex={-1}` title. No ring: Electron's is `outline-none`.
             div()
+                .id("page-title")
+                .role(gpui::Role::Heading)
+                .aria_level(1)
+                .aria_label(title)
+                .track_focus(focus)
                 .min_w(px(0.))
                 .truncate()
                 .text_size(px(ROW_TEXT))
@@ -240,6 +260,13 @@ pub struct Shell {
     /// its own hands the focus here, so the shell's keys (page chords, ⌘K,
     /// Tab) still find a key context after a page switch (P018).
     root_focus: gpui::FocusHandle,
+    /// The sidebar's page rows as Tab stops (Electron's are `<button>`s):
+    /// the Studio slab and each row, made the first time it draws.
+    sidebar_focus: std::cell::RefCell<std::collections::HashMap<PageId, gpui::FocusHandle>>,
+    /// Every way to a page but the sidebar's own rows hands the focus to the
+    /// page title, so the new page is announced and the next Tab starts at
+    /// its top (`app-shell.tsx`, plan 174 A-18).
+    title_focus: gpui::FocusHandle,
     page: PageId,
     backend: Entity<Mirror<StatusLine>>,
     connection: Entity<Mirror<String>>,
@@ -678,6 +705,8 @@ impl Shell {
         let mut shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
             root_focus: cx.focus_handle(),
+            sidebar_focus: Default::default(),
+            title_focus: cx.focus_handle(),
             page: PageId::Studio,
             backend,
             connection,
@@ -2135,6 +2164,27 @@ impl Shell {
     }
 
     pub fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(page, true, window, cx);
+    }
+
+    /// A click (or Enter) on a sidebar row: the row keeps the focus, as
+    /// Electron's `setActive(tab, { focusTitle: false })` for its rows.
+    fn open_page_from_sidebar(
+        &mut self,
+        page: PageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(page, false, window, cx);
+    }
+
+    fn navigate(
+        &mut self,
+        page: PageId,
+        focus_title: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // P017: a fired page shortcut closes the reminder layer.
         if self.command_held {
             self.command_held = false;
@@ -2211,15 +2261,28 @@ impl Shell {
                 window.focus(&focus, cx);
                 self.scene.update(cx, |scene, cx| scene.entered(cx));
             }
-            // A page that took no focus of its own: the focus leaves the
-            // page that closed (its handle is no longer drawn, so no key
-            // would reach a binding) for the window's root, as a browser
-            // falls back to the body.
+            // A page that took no focus of its own: the focus goes to its
+            // title (the toolbar's heading), so a screen reader announces
+            // the page and the next Tab starts at its top, as Electron's
+            // shell focuses the toolbar's `h1` (plan 174 A-18). A sidebar
+            // row keeps the focus it has (it is still drawn).
             if window.focused(cx) == focused_before {
-                window.focus(&self.root_focus, cx);
+                if focus_title {
+                    window.focus(&self.title_focus, cx);
+                } else if !self.sidebar_holds_focus(window) {
+                    window.focus(&self.root_focus, cx);
+                }
             }
             cx.notify();
         }
+    }
+
+    /// Whether one of the sidebar's page rows holds the focus.
+    fn sidebar_holds_focus(&self, window: &Window) -> bool {
+        self.sidebar_focus
+            .borrow()
+            .values()
+            .any(|focus| focus.is_focused(window))
     }
 
     /// One page row (`sidebar.tsx` `NavRow`): 28 px, 14 px words in the
@@ -2232,7 +2295,34 @@ impl Shell {
             .is_some_and(|visible| *visible.read(cx).value())
     }
 
-    fn nav_row(&self, page: PageId, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A sidebar row's Tab stop, made the first time the row draws, and the
+    /// keyboard ring it wears while it holds the focus from a key.
+    fn sidebar_stop(
+        &self,
+        page: PageId,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::FocusHandle, Option<gpui::Div>) {
+        let focus = self
+            .sidebar_focus
+            .borrow_mut()
+            .entry(page)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let ring = (focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| sidebar_focus_ring(t));
+        (focus, ring)
+    }
+
+    fn nav_row(
+        &self,
+        page: PageId,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (focus, ring) = self.sidebar_stop(page, t, window, cx);
         let selected = page == self.page;
         let ink = if selected {
             t.sidebar_accent_foreground
@@ -2259,6 +2349,8 @@ impl Shell {
             .id(page.id())
             .role(gpui::Role::Button)
             .aria_label(page.label())
+            .track_focus(&focus)
+            .relative()
             .flex_none()
             .h(px(size::ROW_COMPACT))
             .flex()
@@ -2289,14 +2381,20 @@ impl Shell {
         row.child(icon(glyph, 16., hsla(icon_ink)))
             .child(div().flex_1().min_w(px(0.)).truncate().child(page.label()))
             .children(shortcut)
-            .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+            .children(ring)
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.open_page_from_sidebar(page, window, cx)
+                }),
+            )
     }
 
     /// The Studio row (`sidebar.tsx` `StudioNavButton`, plan 235 D5): the
     /// way home, a 40 px slab of the chrome primary's metal (`chrome-fill`:
     /// polished silver in dark, black chrome in light) on every page. Its
     /// shortcut chip takes the slab's ink.
-    fn studio_slab(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn studio_slab(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focus, ring) = self.sidebar_stop(PageId::Studio, t, window, cx);
         let ink = hsla(t.chrome_fill_ink);
         // Filled while the Studio is open (`sidebar.tsx:140`).
         let slab_glyph = if self.page == PageId::Studio {
@@ -2332,6 +2430,7 @@ impl Shell {
             .id("sidebar-studio-slab")
             .role(gpui::Role::Button)
             .aria_label(PageId::Studio.label())
+            .track_focus(&focus)
             .group(SLAB_GROUP)
             .relative()
             .flex_none()
@@ -2373,10 +2472,13 @@ impl Shell {
                     .children(clock)
                     .children(shortcut),
             )
-            .on_click(cx.listener(|this, _, window, cx| this.open_page(PageId::Studio, window, cx)))
+            .children(ring)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_page_from_sidebar(PageId::Studio, window, cx)
+            }))
     }
 
-    fn sidebar(&self, t: &Theme, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The top row shares the window's 40 px header band with the
         // traffic lights: Search sits at its end (`sidebar.tsx`).
         let top = div()
@@ -2420,7 +2522,7 @@ impl Shell {
             .pb(px(8.));
         for (group, pages) in ZONES {
             if group == PageGroup::Stage {
-                nav = nav.child(self.studio_slab(t, cx));
+                nav = nav.child(self.studio_slab(t, window, cx));
                 continue;
             }
             let mut zone = div().flex().flex_col().gap(px(2.));
@@ -2445,7 +2547,7 @@ impl Shell {
                 if page == PageId::Guests && !self.guests_shown(cx) {
                     continue;
                 }
-                zone = zone.child(self.nav_row(page, t, cx));
+                zone = zone.child(self.nav_row(page, t, window, cx));
             }
             nav = nav.child(zone);
         }
@@ -2604,7 +2706,8 @@ impl Shell {
                 PageId::Diagnostics => body.child(self.health.clone()),
             }
         };
-        pane.child(toolbar(page.label(), t)).child(body)
+        pane.child(toolbar(page.label(), &self.title_focus, t))
+            .child(body)
     }
 
     /// The status bar's state (`status-bar-session.tsx`): the session's dot

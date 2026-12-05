@@ -1,9 +1,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    Render, Subscription, TestAppContext, VisualTestContext, Window, WindowAppearance, div, point,
-    prelude::*, px,
+    AppContext, Context, Entity, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, Render, Subscription, TestAppContext, VisualTestContext, Window, WindowAppearance,
+    div, point, prelude::*, px,
 };
 use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
 use videorc_kit::{
@@ -204,4 +204,118 @@ fn retry_toast_keeps_usable_focus_for_pointer_and_keyboard(cx: &mut TestAppConte
         assert!(retried.get(), "{appearance:?}: keyboard activation");
         assert!(previous.find(&tree(window)).unwrap().focused);
     }
+}
+
+/// The command palette's results (the Linux Orca run, 2026-12-05): the
+/// search field keeps the focus while the selected row is the tree's active
+/// descendant, so a screen reader reads each row as the arrows reach it.
+struct PaletteResults {
+    search: Entity<InputState>,
+    selected: usize,
+}
+
+impl Render for PaletteResults {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.search.read(cx).focus_handle(cx);
+        div().child(CommandInput::new(&self.search)).children(
+            ["Start recording", "Go live…"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    crate::screens::command_palette::result_option(
+                        index,
+                        label.into(),
+                        index == self.selected,
+                        &focus,
+                        Button::new(("row", index)).label(label),
+                    )
+                }),
+        )
+    }
+}
+
+fn active_descendant_label(window: &mut VisualTestContext) -> Option<String> {
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let id = dump["active_descendant_focus"].as_str()?.to_string();
+    let node = &dump["nodes"][&id]["aria"];
+    assert_eq!(
+        node["role"], "ListBoxOption",
+        "the active descendant is an option"
+    );
+    node["label"].as_str().map(str::to_string)
+}
+
+#[gpui::test]
+fn the_palettes_selected_row_is_the_search_fields_active_descendant(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (view, window) = cx.add_window_view(|window, cx| PaletteResults {
+        search: cx.new(|cx| InputState::new(window, cx)),
+        selected: 0,
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    // Nothing focused: no row claims the focus.
+    assert_eq!(active_descendant_label(window), None);
+    window.update(|window, cx| {
+        let focus = view.read(cx).search.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    assert_eq!(
+        active_descendant_label(window).as_deref(),
+        Some("Start recording")
+    );
+    // An arrow moves the selection: the next row is read, the field keeps
+    // the keyboard focus.
+    view.update(window, |view, cx| {
+        view.selected = 1;
+        cx.notify();
+    });
+    assert_eq!(active_descendant_label(window).as_deref(), Some("Go live…"));
+    window.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
+/// Every page's title is a level-1 heading named by the page (Electron's
+/// toolbar `h1`), the node the shell focuses after keyboard navigation, so
+/// Health announces "Health" as the other pages announce theirs.
+struct PageTitle {
+    focus: gpui::FocusHandle,
+}
+
+impl Render for PageTitle {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = videorc_kit::theme::current(window, cx).theme();
+        crate::app::shell::toolbar("Health", &self.focus, t)
+    }
+}
+
+#[gpui::test]
+fn a_page_title_is_a_focusable_level_one_heading(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (view, window) = cx.add_window_view(|_, cx| PageTitle {
+        focus: cx.focus_handle(),
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.update(|window, cx| {
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let id = dump["gpui_focus"]
+        .as_str()
+        .expect("the title holds the focus");
+    let node = &dump["nodes"][id]["aria"];
+    assert_eq!(node["role"], "Heading");
+    assert_eq!(node["label"], "Health");
+    assert_eq!(node["level"], 1);
 }
