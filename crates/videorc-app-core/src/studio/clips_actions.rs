@@ -114,6 +114,11 @@ pub(super) struct ClipsCore {
 }
 
 impl ClipsCore {
+    /// The OS's grants as the app last read them (`None` until it has).
+    pub(super) fn media(&self) -> Option<&MediaAccessSnapshot> {
+        self.media.as_ref()
+    }
+
     /// The replacement Record/Go Live session carries its own armed ring.
     pub(super) fn session_replay_params(
         &self,

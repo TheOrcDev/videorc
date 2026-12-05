@@ -74,6 +74,9 @@ pub const GRANT_REFRESH: Duration = Duration::from_secs(3);
 pub struct GrantCache {
     snapshot: Mutex<MediaAccessSnapshot>,
     reading: AtomicBool,
+    /// Every finished read that changed the grants, for whoever follows them
+    /// off the pages: the Studio's standing-by microphone and Clips ring.
+    changes: watch::Sender<MediaAccessSnapshot>,
 }
 
 impl GrantCache {
@@ -81,7 +84,15 @@ impl GrantCache {
         Self {
             snapshot: Mutex::new(initial),
             reading: AtomicBool::new(false),
+            changes: watch::channel(initial).0,
         }
+    }
+
+    /// The grants from now on: a new value each time a finished read changes
+    /// them (the timer's, the main window coming to the front, a prompt's
+    /// answer).
+    pub fn subscribe(&self) -> watch::Receiver<MediaAccessSnapshot> {
+        self.changes.subscribe()
     }
 
     /// The grants as last read: no OS call.
@@ -97,13 +108,19 @@ impl GrantCache {
         !self.reading.swap(true, Ordering::AcqRel)
     }
 
-    /// The read is in: the pages see it from now.
+    /// The read is in: the pages see it from now, and the followers hear of
+    /// it when it changed something.
     pub fn finish_read(&self, snapshot: MediaAccessSnapshot) {
         *self
             .snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
         self.reading.store(false, Ordering::Release);
+        self.changes.send_if_modified(|current| {
+            let changed = *current != snapshot;
+            *current = snapshot;
+            changed
+        });
     }
 }
 
@@ -254,6 +271,12 @@ impl Permissions {
     /// Clips ring. Never an OS call: safe from a render or a page's wake.
     pub fn snapshot(&self) -> MediaAccessSnapshot {
         self.grants.get()
+    }
+
+    /// The grants each time a finished read changes them ([`Self::refresh`]
+    /// lands later than the call that started it).
+    pub fn subscribe(&self) -> watch::Receiver<MediaAccessSnapshot> {
+        self.grants.subscribe()
     }
 
     /// Reads the grants again, off the main thread (a blocking task on the
@@ -629,5 +652,52 @@ mod tests {
         assert!(!cache.begin_read());
         cache.finish_read(grants(MediaAccessStatus::Granted));
         assert!(cache.begin_read(), "the next read after it lands");
+    }
+}
+
+#[cfg(test)]
+mod grant_cache_tests {
+    use super::*;
+
+    fn grants(microphone: MediaAccessStatus) -> MediaAccessSnapshot {
+        MediaAccessSnapshot {
+            camera: MediaAccessStatus::NotDetermined,
+            microphone,
+            screen: MediaAccessStatus::NotDetermined,
+        }
+    }
+
+    /// A refresh lands after the call that started it (the main window coming
+    /// to the front): its finished read reaches the followers, so a grant made
+    /// in System Settings arms the standing-by microphone without another
+    /// activation, and a revoked one disarms it.
+    #[test]
+    fn a_finished_read_that_changes_the_grants_notifies_the_followers() {
+        let cache = GrantCache::new(grants(MediaAccessStatus::NotDetermined));
+        let mut followers = cache.subscribe();
+        assert!(!followers.has_changed().unwrap());
+
+        assert!(cache.begin_read());
+        cache.finish_read(grants(MediaAccessStatus::Granted));
+        assert!(followers.has_changed().unwrap());
+        assert_eq!(
+            followers.borrow_and_update().microphone,
+            MediaAccessStatus::Granted
+        );
+        assert_eq!(cache.get().microphone, MediaAccessStatus::Granted);
+
+        // The same grants again: nothing to hear.
+        assert!(cache.begin_read());
+        cache.finish_read(grants(MediaAccessStatus::Granted));
+        assert!(!followers.has_changed().unwrap());
+
+        // Revoked: heard.
+        assert!(cache.begin_read());
+        cache.finish_read(grants(MediaAccessStatus::Denied));
+        assert!(followers.has_changed().unwrap());
+        assert_eq!(
+            followers.borrow_and_update().microphone,
+            MediaAccessStatus::Denied
+        );
     }
 }

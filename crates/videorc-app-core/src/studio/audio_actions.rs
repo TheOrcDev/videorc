@@ -61,11 +61,13 @@ pub fn is_core_audio_microphone_id(id: &str) -> bool {
     id.starts_with("microphone:coreaudio:")
 }
 
-/// The microphones the backend meters while idle: a CoreAudio device on
-/// macOS, and on Linux a PulseAudio/PipeWire source.
+/// The microphones the backend meters while idle
+/// (`isBackendMeteredMicrophoneId`): a CoreAudio device on macOS, a
+/// PulseAudio/PipeWire source on Linux, a DirectShow one on Windows.
 pub fn is_backend_metered_microphone_id(id: &str) -> bool {
     is_core_audio_microphone_id(id)
         || (cfg!(target_os = "linux") && id.starts_with("microphone:linux-pulse:"))
+        || (cfg!(windows) && id.starts_with("microphone:windows-dshow:"))
 }
 
 impl Inner {

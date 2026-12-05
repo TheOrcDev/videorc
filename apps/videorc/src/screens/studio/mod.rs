@@ -275,19 +275,10 @@ impl StudioPage {
     /// while the Studio is shown.
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         // The standing-by microphone feeds the Studio's meter while it shows
-        // (`StudioMicVisualProvider`), with the microphone's grant open.
-        let access = cx
-            .try_global::<PermissionsGlobal>()
-            .map(|global| {
-                videorc_app_core::studio::warm_microphone::access_open(
-                    global.0.snapshot().microphone,
-                )
-            })
-            .unwrap_or(false);
+        // (`StudioMicVisualProvider`); the grant is the one the Studio holds.
         self.transport.read(cx).studio().set_microphone_meter_shown(
             videorc_app_core::studio::warm_microphone::MeterPage::Studio,
             active,
-            access,
         );
         self.show_stage
             .update(cx, |stage, cx| stage.set_page_shown(active, cx));

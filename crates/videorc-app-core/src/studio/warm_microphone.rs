@@ -56,6 +56,13 @@ pub fn access_open(status: MediaAccessStatus) -> bool {
     )
 }
 
+/// `microphoneAccessOpen` of the grants as the Studio last read them (at
+/// launch and each time the main window comes to the front); none read yet
+/// is closed, so a never-asked Mac never opens the microphone cold.
+pub fn access_open_of(media: Option<&crate::desktop::permissions::MediaAccessSnapshot>) -> bool {
+    media.is_some_and(|media| access_open(media.microphone))
+}
+
 /// `warmMicrophoneMeterOnly`: with Keep microphone ready off the standing-by
 /// microphone serves the meter only, and Record never takes it.
 pub fn meter_only(keep_microphone_warm: bool) -> bool {
@@ -73,6 +80,9 @@ pub enum MeterPage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WarmInputs {
     pub connected: bool,
+    /// `microphoneAccessOpen` of the grant the Studio holds
+    /// ([`access_open_of`]).
+    pub access_open: bool,
     pub room_open: bool,
     pub microphone_id: Option<String>,
     /// `isBackendMeteredMicrophoneId` of it.
@@ -109,7 +119,6 @@ pub struct WarmDue {
 pub struct WarmMicCore {
     studio_shown: bool,
     sources_shown: bool,
-    access_open: bool,
     /// The main window is not on screen (minimized, hidden or fully covered):
     /// `documentVisible` false. Starts on screen.
     window_hidden: bool,
@@ -121,18 +130,14 @@ pub struct WarmMicCore {
 }
 
 impl WarmMicCore {
-    /// A page shows or hides, with the microphone's grant as it reads now.
-    /// True when it changed.
-    pub fn set_page(&mut self, page: MeterPage, shown: bool, access_open: bool) -> bool {
+    /// A page shows or hides. True when it changed.
+    pub fn set_page(&mut self, page: MeterPage, shown: bool) -> bool {
         let slot = match page {
             MeterPage::Studio => &mut self.studio_shown,
             MeterPage::Sources => &mut self.sources_shown,
         };
-        let changed = *slot != shown || (shown && self.access_open != access_open);
+        let changed = *slot != shown;
         *slot = shown;
-        if shown {
-            self.access_open = access_open;
-        }
         changed
     }
 
@@ -150,7 +155,7 @@ impl WarmMicCore {
     pub fn wanted(&self, inputs: &WarmInputs) -> bool {
         (self.studio_shown || self.sources_shown)
             && !self.window_hidden
-            && self.access_open
+            && inputs.access_open
             && inputs.connected
             && !inputs.room_open
             && inputs.backend_metered
@@ -259,10 +264,11 @@ impl WarmMicCore {
 }
 
 impl<B: StudioBackend> Studio<B> {
-    /// A meter page shows or hides (`StudioMicVisualProvider`'s `enabled`),
-    /// with the microphone's grant as the page reads it.
-    pub fn set_microphone_meter_shown(&self, page: MeterPage, shown: bool, access_open: bool) {
-        let changed = self.lock().warm_mic.set_page(page, shown, access_open);
+    /// A meter page shows or hides (`StudioMicVisualProvider`'s `enabled`).
+    /// The grant is the one the Studio holds, read again each time the main
+    /// window comes to the front, wherever the page is.
+    pub fn set_microphone_meter_shown(&self, page: MeterPage, shown: bool) {
+        let changed = self.lock().warm_mic.set_page(page, shown);
         if changed {
             self.publish();
             self.settings_retry.notify_one();
@@ -342,6 +348,7 @@ mod tests {
     fn inputs() -> WarmInputs {
         WarmInputs {
             connected: true,
+            access_open: true,
             room_open: false,
             microphone_id: Some("microphone:linux-pulse:mic".into()),
             backend_metered: true,
@@ -391,7 +398,7 @@ mod tests {
         assert!(!core.follow(&inputs(), now));
         assert!(core.due.is_none());
         // Sources shows with the grant: arm now, meter and Record alike.
-        assert!(core.set_page(MeterPage::Sources, true, true));
+        assert!(core.set_page(MeterPage::Sources, true));
         assert!(core.follow(&inputs(), now));
         let due = core.take_due(now).expect("an arm");
         assert!(matches!(
@@ -413,7 +420,7 @@ mod tests {
         ));
         assert!(core.due.is_none());
         // The page goes: disarm.
-        core.set_page(MeterPage::Sources, false, true);
+        core.set_page(MeterPage::Sources, false);
         assert!(core.follow(&inputs(), now));
         assert_eq!(
             core.take_due(now).map(|due| due.action),
@@ -436,15 +443,18 @@ mod tests {
             },
         ] {
             let mut core = WarmMicCore::default();
-            core.set_page(MeterPage::Studio, true, true);
+            core.set_page(MeterPage::Studio, true);
             assert!(!core.wanted(&case), "{case:?}");
         }
         let mut closed = WarmMicCore::default();
-        closed.set_page(MeterPage::Studio, true, false);
-        assert!(!closed.wanted(&inputs()));
+        closed.set_page(MeterPage::Studio, true);
+        assert!(!closed.wanted(&WarmInputs {
+            access_open: false,
+            ..inputs()
+        }));
         // Keep microphone ready off: meter only.
         let mut core = WarmMicCore::default();
-        core.set_page(MeterPage::Studio, true, true);
+        core.set_page(MeterPage::Studio, true);
         core.follow(
             &WarmInputs {
                 keep_microphone_warm: false,
@@ -484,7 +494,7 @@ mod tests {
         assert!(!core.follow(&inputs(), now));
         assert!(core.due.is_none());
         // Wanted: arm; the connection drops (nothing due) and comes back: arm again.
-        core.set_page(MeterPage::Sources, true, true);
+        core.set_page(MeterPage::Sources, true);
         assert!(core.follow(&inputs(), now));
         assert!(matches!(
             core.take_due(now).map(|due| due.action),
@@ -505,7 +515,7 @@ mod tests {
     fn the_window_going_off_screen_disarms_and_coming_back_arms() {
         let now = Instant::now();
         let mut core = WarmMicCore::default();
-        core.set_page(MeterPage::Studio, true, true);
+        core.set_page(MeterPage::Studio, true);
         assert!(core.follow(&inputs(), now));
         assert!(matches!(
             core.take_due(now).map(|due| due.action),
@@ -530,7 +540,7 @@ mod tests {
         ));
         // A page hidden while the window is off screen stays disarmed.
         core.set_window_visible(false);
-        core.set_page(MeterPage::Studio, false, true);
+        core.set_page(MeterPage::Studio, false);
         core.set_window_visible(true);
         assert!(!core.wanted(&inputs()));
     }
@@ -541,7 +551,7 @@ mod tests {
     fn a_failed_open_is_kept_and_tried_again_fifteen_seconds_later() {
         let now = Instant::now();
         let mut core = WarmMicCore::default();
-        core.set_page(MeterPage::Sources, true, true);
+        core.set_page(MeterPage::Sources, true);
         core.follow(&inputs(), now);
         let arm = core.take_due(now).expect("an arm");
         assert!(core.answered(&arm, Some(status(false, Some("open-failed"))), now));
@@ -564,5 +574,97 @@ mod tests {
         );
         assert!(!core.answered(&arm, Some(status(false, Some("open-failed"))), now));
         assert_eq!(core.armed_and_open_failed(), (Some(true), false));
+    }
+
+    /// The grant the Studio holds: given while the Studio stays shown, the
+    /// microphone arms with no page change; revoked, it disarms.
+    #[test]
+    fn a_grant_given_while_the_studio_shows_arms_and_a_revoked_one_disarms() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        core.set_page(MeterPage::Studio, true);
+        let closed = WarmInputs {
+            access_open: false,
+            ..inputs()
+        };
+        core.follow(&closed, now);
+        assert!(!matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        // Granted in System Settings, read back when the window returns.
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        // Revoked: disarm.
+        assert!(core.follow(&closed, now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
+    }
+
+    /// A never-asked Mac (`NotDetermined`), a denied grant and grants not yet
+    /// read never arm: the backend must not open the microphone cold.
+    #[test]
+    fn a_never_asked_or_unread_grant_never_arms() {
+        use crate::desktop::permissions::MediaAccessSnapshot;
+        let media = |microphone| MediaAccessSnapshot {
+            camera: MediaAccessStatus::NotDetermined,
+            microphone,
+            screen: MediaAccessStatus::NotDetermined,
+        };
+        for status in [
+            MediaAccessStatus::NotDetermined,
+            MediaAccessStatus::Denied,
+            MediaAccessStatus::Restricted,
+            MediaAccessStatus::Unknown,
+        ] {
+            let access = access_open_of(Some(&media(status)));
+            assert!(!access, "{status:?}");
+            let now = Instant::now();
+            let mut core = WarmMicCore::default();
+            core.set_page(MeterPage::Studio, true);
+            core.set_page(MeterPage::Sources, true);
+            core.follow(
+                &WarmInputs {
+                    access_open: access,
+                    ..inputs()
+                },
+                now,
+            );
+            assert!(
+                !matches!(
+                    core.take_due(now).map(|due| due.action),
+                    Some(WarmAction::Arm { .. })
+                ),
+                "{status:?}"
+            );
+        }
+        assert!(!access_open_of(None));
+        assert!(access_open_of(Some(&media(MediaAccessStatus::Granted))));
+        assert!(access_open_of(Some(&media(
+            MediaAccessStatus::NotApplicable
+        ))));
+    }
+
+    /// `isBackendMeteredMicrophoneId`: CoreAudio everywhere it appears, a
+    /// PulseAudio/PipeWire source on Linux, a DirectShow one on Windows.
+    #[test]
+    fn the_backend_meters_coreaudio_pulse_on_linux_and_dshow_on_windows() {
+        use super::super::audio_actions::is_backend_metered_microphone_id as metered;
+        assert!(metered("microphone:coreaudio:42"));
+        assert_eq!(
+            metered("microphone:linux-pulse:616c73615f696e707574"),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            metered("microphone:windows-dshow:4d6963726f70686f6e65"),
+            cfg!(windows)
+        );
+        assert!(!metered("microphone:avfoundation:0"));
+        assert!(!metered(""));
     }
 }
