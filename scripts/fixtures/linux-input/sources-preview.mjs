@@ -1,5 +1,7 @@
 // Linux proof of the Studio Preview's words and the Sources and camera rows
-// (plan 260, Linux switch): P137 "Waiting for the first frame…" (the
+// (plan 260, Linux switch): P141 "Opening preview…" then "Preview failed"
+// when the surface is refused (within the 15 s budget) or never answers (at
+// its 30 s request deadline), P146 Retry preview, P137 "Waiting for the first frame…" (the
 // Studio's card while the Preview window waits for its first frame),
 // P138 the performance check's hold label, P414 the screen's facts line and
 // P581 the camera's Blur strength. The Preview's first frame is held by
@@ -41,7 +43,104 @@ const HOLD_FIRST_FRAME = {
     'preview.cpu.open': { delayMs: 60000 }
   }
 }
+// The Preview's surface refused at once, on every attempt.
+const REFUSE_SURFACE = {
+  'preview.surface.create': {
+    ok: false,
+    error: { code: 'lab-refused', message: 'The preview surface was refused (lab).' }
+  }
+}
+
 export const scenarios = [
+  {
+    id: 'p141-refused-surface',
+    rows: [
+      { row: 'P141', title: 'Preview failed when the surface is refused', verb: 'force-state' }
+    ],
+    act: async (_h, { ui, sleep, command, mitm }) => {
+      await ui.openTab('library')
+      await sleep(2500)
+      await mitm.set(REFUSE_SURFACE)
+      await ui.openTab('studio')
+      const t0 = Date.now()
+      const seen = []
+      let state = null
+      while (state?.phase !== 'fallback' && Date.now() - t0 < 40_000) {
+        await sleep(1000)
+        state = await command('preview-window-state')
+        if (seen.at(-1) !== state?.phase) seen.push(state?.phase)
+      }
+      const after = Math.round((Date.now() - t0) / 1000)
+      const failedTitle = named(await ui.tree(), 'Preview failed')
+      return {
+        checks: [
+          check(
+            'P141',
+            state?.phase === 'fallback' && failedTitle,
+            `surface refused every time: phases ${seen.join(' → ')}; after ${after} s: ${words(state)} (${said(failedTitle)})`
+          )
+        ]
+      }
+    },
+    cleanup: [{ clear: true }, { command: 'preview-retry', settleMs: 3000 }]
+  },
+  {
+    id: 'p141-p146-preview-failed-and-retry',
+    rows: [
+      {
+        row: 'P141',
+        title: 'Preview states ("Opening preview…", "Preview failed")',
+        verb: 'force-state'
+      },
+      { row: 'P146', title: '"Retry preview"', verb: 'click' }
+    ],
+    act: async (_h, { ui, sleep, command, mitm }) => {
+      // The Preview rests while no page shows it; it opens again (held) when
+      // the Studio comes back, and its surface never answers.
+      await ui.openTab('library')
+      await sleep(2500)
+      await mitm.set(HOLD_FIRST_FRAME.rpc)
+      await ui.openTab('studio')
+      const t0 = Date.now()
+      let opening = await command('preview-window-state')
+      for (let i = 0; i < 20 && opening?.phase === 'presenting'; i += 1) {
+        await sleep(500)
+        opening = await command('preview-window-state')
+      }
+      const openingNode = named(await ui.tree(), 'Opening preview…')
+      // The surface's request times out (30 s): "Preview failed".
+      let failed = opening
+      while (failed?.phase !== 'fallback' && Date.now() - t0 < 50_000) {
+        await sleep(1000)
+        failed = await command('preview-window-state')
+      }
+      const failedAfter = Math.round((Date.now() - t0) / 1000)
+      let tree = await ui.tree()
+      const failedTitle = named(tree, 'Preview failed')
+      const retry = find(tree, (n) => n.role === 'button' && n.label === 'Retry preview')
+      // Retry asks again: "Opening preview…" until that attempt fails too.
+      if (retry) await command('ui-click', { label: 'Retry preview', role: 'button' })
+      await sleep(1200)
+      const retried = await command('preview-window-state')
+      tree = await ui.tree()
+      const reopening = named(tree, 'Opening preview…')
+      return {
+        checks: [
+          check(
+            'P141',
+            openingNode && failed?.phase === 'fallback' && failedTitle,
+            `surface held: ${words(opening)} (${said(openingNode)}); after ${failedAfter} s: ${words(failed)} (${said(failedTitle)})`
+          ),
+          check(
+            'P146',
+            retry && ['disconnected', 'starting', 'healing'].includes(retried?.phase) && reopening,
+            `${said(retry)} pressed: ${words(retried)} (${said(reopening)})`
+          )
+        ]
+      }
+    },
+    cleanup: [{ clear: true }, { command: 'preview-retry', settleMs: 3000 }]
+  },
   {
     id: 'p137-waiting-first-frame',
     rows: [{ row: 'P137', title: '"Waiting for the first frame…"', verb: 'force-state' }],
