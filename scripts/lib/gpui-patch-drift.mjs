@@ -1,0 +1,165 @@
+// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple) are the crates.io crate with
+// Videorc's diff applied, and the diff lives beside each one (patches/<crate>.patch) so a newer
+// gpui-pre can be re-patched. This checks the two still agree: the registry crate, patched, gives
+// every file of the vendored tree exactly (`pnpm check:gpui-patches`). #2704 once changed the tree
+// without the patch.
+
+import { execFileSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, relative, sep } from 'node:path'
+
+/** The vendored crates this repo patches, each with its diff. */
+export const VENDORED_CRATES = Object.freeze([
+  { name: 'gpui-pre', tree: 'patches/gpui-pre', patch: 'patches/gpui-pre.patch' },
+  { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' }
+])
+
+/** Files cargo adds when it unpacks a crate; never in a vendored tree. */
+export const REGISTRY_ONLY = Object.freeze([
+  '.cargo-ok',
+  '.cargo_vcs_info.json',
+  'Cargo.toml.orig',
+  'Cargo.lock'
+])
+
+/** The `version` of a crate's `[package]`, from its Cargo.toml text. */
+export function packageVersion(cargoToml) {
+  const pkg = String(cargoToml).split(/^\[package\]\s*$/m)[1] ?? ''
+  const section = pkg.split(/^\[/m)[0]
+  const match = section.match(/^version\s*=\s*"([^"]+)"/m)
+  if (!match) throw new Error('Cargo.toml has no [package] version')
+  return match[1]
+}
+
+/** The files a unified diff changes (its `+++ b/…` paths, without the `b/`). */
+export function patchTargets(patchText) {
+  const targets = []
+  for (const line of String(patchText).split('\n')) {
+    const match = line.match(/^\+\+\+ b\/(\S+)/)
+    if (match && !targets.includes(match[1])) targets.push(match[1])
+  }
+  return targets
+}
+
+/** Every file under `dir`, as `/`-separated paths relative to it. */
+export function listFiles(dir) {
+  const out = []
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) walk(path)
+      else if (entry.isFile()) out.push(relative(dir, path).split(sep).join('/'))
+    }
+  }
+  walk(dir)
+  return out.sort()
+}
+
+/**
+ * What differs between the vendored tree and the patched registry crate. The vendored tree may
+ * leave registry files out (benches, docs, examples); every file it keeps must be byte-identical,
+ * and every file the patch changes must be kept.
+ * `vendored` and `patched` map relative paths to Buffers.
+ */
+export function compareTrees({ vendored, patched, targets = [] }) {
+  const problems = []
+  for (const [path, bytes] of vendored) {
+    if (REGISTRY_ONLY.includes(path)) continue
+    const expected = patched.get(path)
+    if (!expected) problems.push(`${path}: in the vendored tree, not in the patched crate`)
+    else if (!expected.equals(bytes)) problems.push(`${path}: differs from the patched crate`)
+  }
+  for (const path of targets) {
+    if (!vendored.has(path))
+      problems.push(`${path}: the patch changes it, the vendored tree lacks it`)
+  }
+  return problems
+}
+
+const readTree = (dir) =>
+  new Map(listFiles(dir).map((path) => [path, readFileSync(join(dir, path))]))
+
+/**
+ * The unpacked registry crate `name-version`: cargo's unpacked source, else its downloaded
+ * `.crate`, else a download from crates.io. Returns the directory.
+ */
+export async function registryCrate(name, version, { cargoHome, scratch, fetchImpl = fetch } = {}) {
+  const home = cargoHome ?? process.env.CARGO_HOME ?? join(homedir(), '.cargo')
+  const dirName = `${name}-${version}`
+  const registry = join(home, 'registry')
+  const indexes = (sub) =>
+    existsSync(join(registry, sub))
+      ? readdirSync(join(registry, sub)).map((i) => join(registry, sub, i))
+      : []
+  for (const index of indexes('src')) {
+    const dir = join(index, dirName)
+    if (existsSync(join(dir, 'Cargo.toml'))) return dir
+  }
+  const into = scratch ?? mkdtempSync(join(tmpdir(), 'gpui-patch-drift-'))
+  let crateFile = indexes('cache')
+    .map((index) => join(index, `${dirName}.crate`))
+    .find((file) => existsSync(file))
+  if (!crateFile) {
+    const url = `https://static.crates.io/crates/${name}/${dirName}.crate`
+    const response = await fetchImpl(url)
+    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
+    crateFile = join(into, `${dirName}.crate`)
+    writeFileSync(crateFile, Buffer.from(await response.arrayBuffer()))
+  }
+  execFileSync('tar', ['-xzf', crateFile, '-C', into])
+  return join(into, dirName)
+}
+
+/** Copies `from` to a scratch folder and applies `patchFile` there with `git apply`. */
+export function patchedCopy(from, patchFile, scratch) {
+  const dir = join(scratch, 'patched')
+  mkdirSync(dir, { recursive: true })
+  for (const path of listFiles(from)) {
+    const target = join(dir, path)
+    mkdirSync(join(target, '..'), { recursive: true })
+    writeFileSync(target, readFileSync(join(from, path)))
+  }
+  // GIT_CEILING_DIRECTORIES keeps git from finding a repository above the scratch folder, where
+  // `git apply` would resolve the paths against that repository's root instead.
+  execFileSync('git', ['apply', '--whitespace=nowarn', patchFile], {
+    cwd: dir,
+    stdio: 'pipe',
+    env: { ...process.env, GIT_CEILING_DIRECTORIES: scratch }
+  })
+  return dir
+}
+
+/** Checks one vendored crate. Returns `{ name, version, problems }`. */
+export async function checkVendoredCrate(root, spec, options = {}) {
+  const tree = join(root, spec.tree)
+  const patchFile = join(root, spec.patch)
+  const version = packageVersion(readFileSync(join(tree, 'Cargo.toml'), 'utf8'))
+  const scratch = mkdtempSync(join(tmpdir(), `gpui-patch-drift-${spec.name}-`))
+  try {
+    const source = await registryCrate(spec.name, version, { ...options, scratch })
+    let patched
+    try {
+      patched = patchedCopy(source, patchFile, scratch)
+    } catch (error) {
+      const why = String(error?.stderr ?? error?.message ?? error).trim()
+      return { name: spec.name, version, problems: [`${spec.patch} does not apply: ${why}`] }
+    }
+    const problems = compareTrees({
+      vendored: readTree(tree),
+      patched: readTree(patched),
+      targets: patchTargets(readFileSync(patchFile, 'utf8'))
+    })
+    return { name: spec.name, version, problems }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
