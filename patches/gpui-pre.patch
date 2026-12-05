@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, four Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, five Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1), and its disabled and read-only states (#2704).
@@ -12,6 +12,11 @@
 # 4. A fallback font keeps the requested weight, style and features. On
 #    Linux `.SystemUIFont` is IBM Plex Sans, which most desktops lack, and the
 #    bare fallback stack dropped `tnum` and asked for Regular (plan 260 S0.5).
+# 5. aria_active_descendant_of(&FocusHandle): an element is the active
+#    descendant of an owner that is not its ancestor while the owner holds
+#    focus, as aria-activedescendant on a combobox's input points into its
+#    listbox: the command palette's selected row is announced while the
+#    search field keeps focus (plan 260, the Linux Orca run 2026-12-05).
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -65,6 +70,25 @@
      pub(crate) fn is_enabled(&self) -> bool {
          !self.force_disabled
      }
+@@ -271,6 +278,18 @@
+         }
+     }
+ 
++    /// [`set_active_descendant`][Self::set_active_descendant] for a node
++    /// whose owner (the focused element) is not one of its ancestors: the
++    /// caller checked that the owner is focused (Videorc patch, plan 260).
++    pub(crate) fn set_active_descendant_of_focused(&mut self, node_id: NodeId) {
++        if self.nodes.node_is_focused(node_id) {
++            return;
++        }
++        if self.nodes.has_node(node_id) && self.nodes.focus.is_some() {
++            self.nodes.set_active_descendant(node_id);
++        }
++    }
++
+     /// Clear per-frame state and push the root node to start a new frame.
+     pub(crate) fn begin_frame(&mut self) {
+         self.focus_ids.clear();
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -7545,6 +7545,18 @@
@@ -239,3 +263,52 @@
  }
  
  #[cfg(test)]
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -1417,6 +1417,22 @@
+     /// focused, the claim is ignored.
+     fn aria_active_descendant(mut self) -> Self {
+         self.interactivity().report_active_descendant_focus = true;
++        self
++    }
++
++    /// Mark this element as the active descendant of `owner` while `owner`
++    /// holds focus, wherever `owner` sits in the tree: the web's
++    /// `aria-activedescendant` set on a combobox's text input that points
++    /// into its listbox, a sibling of the input rather than a descendant.
++    /// The input keeps keyboard focus (typing, the caret) while assistive
++    /// technology announces and highlights this element as focused.
++    ///
++    /// The element must also have a [`role`][Self::role] and an id. Unlike
++    /// [`aria_active_descendant`][Self::aria_active_descendant], no ancestor
++    /// needs focus; the claim holds only while `owner` itself is focused.
++    /// (Videorc patch: the command palette's results, plan 260.)
++    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
++        self.interactivity().active_descendant_of = Some(owner.clone());
+         self
+     }
+ 
+@@ -2285,6 +2301,7 @@
+         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
+     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
+     pub(crate) report_active_descendant_focus: bool,
++    pub(crate) active_descendant_of: Option<FocusHandle>,
+     pub(crate) override_role: Option<accesskit::Role>,
+     pub(crate) aria: AriaProperties,
+ 
+@@ -2441,6 +2458,15 @@
+                     .a11y
+                     .set_active_descendant(global_id.accesskit_node_id());
+             }
++        }
++        if let Some(owner) = self.active_descendant_of.as_ref()
++            && owner.is_focused(window)
++            && window.a11y.is_active()
++            && let Some(global_id) = global_id
++        {
++            window
++                .a11y
++                .set_active_descendant_of_focused(global_id.accesskit_node_id());
+         }
+         window.with_optional_element_state::<InteractiveElementState, _>(
+             global_id,

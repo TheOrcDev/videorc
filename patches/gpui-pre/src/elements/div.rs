@@ -1420,6 +1420,22 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as the active descendant of `owner` while `owner`
+    /// holds focus, wherever `owner` sits in the tree: the web's
+    /// `aria-activedescendant` set on a combobox's text input that points
+    /// into its listbox, a sibling of the input rather than a descendant.
+    /// The input keeps keyboard focus (typing, the caret) while assistive
+    /// technology announces and highlights this element as focused.
+    ///
+    /// The element must also have a [`role`][Self::role] and an id. Unlike
+    /// [`aria_active_descendant`][Self::aria_active_descendant], no ancestor
+    /// needs focus; the claim holds only while `owner` itself is focused.
+    /// (Videorc patch: the command palette's results, plan 260.)
+    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
+        self.interactivity().active_descendant_of = Some(owner.clone());
+        self
+    }
+
     /// Contribute synthetic accessibility nodes — nodes that don't correspond
     /// to any element — as children of this element's a11y node. For example,
     /// text runs describing an editor's text content.
@@ -2285,6 +2301,7 @@ pub struct Interactivity {
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
+    pub(crate) active_descendant_of: Option<FocusHandle>,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2441,6 +2458,15 @@ impl Interactivity {
                     .a11y
                     .set_active_descendant(global_id.accesskit_node_id());
             }
+        }
+        if let Some(owner) = self.active_descendant_of.as_ref()
+            && owner.is_focused(window)
+            && window.a11y.is_active()
+            && let Some(global_id) = global_id
+        {
+            window
+                .a11y
+                .set_active_descendant_of_focused(global_id.accesskit_node_id());
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
