@@ -1501,6 +1501,31 @@ enum Mode {
     Presenting { watch: PresentingWatch },
 }
 
+/// Whether opening the Preview has failed (P141/P146). The feed retries a
+/// session that failed every couple of seconds on its own, and each retry
+/// started the first-frame contract again, so a surface refused at once said
+/// "Opening preview…" forever and one that never answered said "Preview
+/// failed" only 15 s into the retry after its 30 s timeout. Electron's
+/// `surfaceFailed` says "Preview failed", with Retry, once the surface's open
+/// fails or times out, and keeps it until a frame or Retry. Here: a session
+/// failed since the opening began (the start, the last frame shown, or
+/// Retry), and the first-frame budget ran out. A surface that never answers
+/// fails at its request's 30 s deadline, as in Electron; one refused at once
+/// fails after the budget (15 s), not on the first of the feed's quiet
+/// retries. Waiting for the engine (no session tried) is never a failure.
+fn open_failed(failed_since_opening: u64, opening_ms: u64, budget_ms: u64) -> bool {
+    failed_since_opening > 0 && opening_ms >= budget_ms
+}
+
+/// The phase while the feed isn't connected.
+fn not_connected_phase(open_failed: bool) -> Phase {
+    if open_failed {
+        Phase::Fallback
+    } else {
+        Phase::Disconnected
+    }
+}
+
 async fn watchdog(
     telemetry: Arc<Mutex<Telemetry>>,
     commands: tokio::sync::mpsc::UnboundedSender<FeedCommand>,
@@ -1517,6 +1542,10 @@ async fn watchdog(
         ledger: Ledger::default(),
     };
     let mut was_connected = false;
+    // P141/P146: since when the feed has been trying to open (the start,
+    // the last loss, or Retry), and how many of its sessions had failed then.
+    let mut opening_since = Instant::now();
+    let mut failures_at_opening = 0_u64;
     let mut last_frames_rendered: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
     // The host hid the video at the last tick.
@@ -1554,11 +1583,27 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            // Retry preview while it can't open: "Opening preview…" again
+            // until a new attempt fails.
+            let rearmed = rearm.load(Ordering::Relaxed);
+            if rearmed != seen_rearm {
+                seen_rearm = rearmed;
+                opening_since = Instant::now();
+                failures_at_opening = t.failed_sessions;
+            }
             let reason = t
                 .last_error
                 .clone()
                 .unwrap_or_else(|| ENGINE_NOT_CONNECTED.to_string());
-            publish(base(Phase::Disconnected, Some(reason)), &mut current);
+            let failed = open_failed(
+                t.failed_sessions.saturating_sub(failures_at_opening),
+                opening_since.elapsed().as_millis() as u64,
+                Budgets::FIRST_FRAME.declare_fallback_after_ms,
+            );
+            publish(
+                base(not_connected_phase(failed), Some(reason)),
+                &mut current,
+            );
             continue;
         }
         if t.suspended || t.parked {
@@ -1573,6 +1618,9 @@ async fn watchdog(
             } else {
                 PARKED_REASON
             };
+            // Held down on purpose: the opening starts again at the resume.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
             publish(
                 base(Phase::Starting, Some(reason.to_string())),
                 &mut current,
@@ -1596,6 +1644,11 @@ async fn watchdog(
             resume_after_hidden(&mut mode);
         }
         let rearmed = rearm.load(Ordering::Relaxed);
+        if rearmed != seen_rearm {
+            // Retry preview: opening starts again too.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
+        }
         if !was_connected || rearmed != seen_rearm {
             // A fresh session, or Retry preview: the first-frame contract
             // starts again, its budget and its ladder from the top.
@@ -1661,6 +1714,13 @@ async fn watchdog(
                     false,
                 );
                 *ledger = next_ledger;
+                // A retry of a session that failed: still "Preview failed"
+                // until a frame shows (Electron keeps `failed` until then).
+                let failed = open_failed(
+                    t.failed_sessions.saturating_sub(failures_at_opening),
+                    opening_since.elapsed().as_millis() as u64,
+                    Budgets::FIRST_FRAME.declare_fallback_after_ms,
+                );
                 match assessment {
                     Assessment::Met => {
                         next_mode = Some(Mode::Presenting {
@@ -1668,10 +1728,18 @@ async fn watchdog(
                         });
                         base(Phase::Presenting, None)
                     }
+                    Assessment::Pending { reason } if failed => {
+                        base(Phase::Fallback, t.last_error.clone().or(Some(reason)))
+                    }
                     Assessment::Pending { reason } => base(Phase::Starting, Some(reason)),
                     Assessment::Heal { action, reason } => {
                         heal(action, &reason, &commands, &notify, &logger);
-                        base(Phase::Healing, Some(reason))
+                        let phase = if failed {
+                            Phase::Fallback
+                        } else {
+                            Phase::Healing
+                        };
+                        base(phase, Some(reason))
                     }
                     Assessment::Fallback { reason } => {
                         // Declared, with the blocked link; the presenting
@@ -1714,6 +1782,11 @@ async fn watchdog(
         };
         if let Some(next_mode) = next_mode {
             mode = next_mode;
+        }
+        if next.phase == Phase::Presenting {
+            // A frame shows: a later loss opens from here.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
         }
         publish(next, &mut current);
     }
@@ -1906,6 +1979,29 @@ mod tests {
         assert!(texture_showing(Route::Layer, to_layer));
         assert_eq!(towards_texture.target(), Route::Texture);
         assert_eq!(towards_layer.target(), Route::Layer);
+    }
+
+    #[test]
+    fn a_feed_that_cannot_open_says_preview_failed_after_the_budget() {
+        let budget = Budgets::FIRST_FRAME.declare_fallback_after_ms;
+        // Waiting for the engine: no session tried, however long.
+        assert!(!open_failed(0, budget * 4, budget));
+        // A surface refused at once: still opening within the budget...
+        assert!(!open_failed(3, budget - 1, budget));
+        // ...and failed once the budget ran out.
+        assert!(open_failed(3, budget, budget));
+        // A surface that never answers fails at its 30 s request deadline.
+        assert!(open_failed(1, 30_000, budget));
+        // The slot words: Electron's "Preview failed" (with Retry), else
+        // "Opening preview…".
+        assert_eq!(
+            crate::words::phase(not_connected_phase(true)),
+            Some(crate::words::FAILED)
+        );
+        assert_eq!(
+            crate::words::phase(not_connected_phase(false)),
+            Some(crate::words::OPENING)
+        );
     }
 
     #[test]

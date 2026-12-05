@@ -175,7 +175,9 @@ export const SMOKE_BACKEND_RPC_METHOD_NAMES = new Set([
   // (Linux plan 0020).
   'diagnostics.stats',
   'encoder_bridge.synthetic_record',
-  'recording.start_test'
+  'recording.start_test',
+  // P396: the join chime, rung as a join request rings it (debug backend).
+  'test.joinChime.ring'
 ])
 
 export type ValidatedSmokeBackendRpcRequest = {
