@@ -110,6 +110,9 @@ if (plan.typecheck) {
     )
   }
 }
+if (plan.gpuiPatches) {
+  checks.push(run('gpui patches', node, [join(root, 'scripts/check-gpui-patches.mjs')]))
+}
 const failed = (await Promise.all(checks)).filter((check) => !check.ok)
 for (const check of failed) {
   console.error(`\npre-push: ${check.label}:\n${check.output.trim()}`)
