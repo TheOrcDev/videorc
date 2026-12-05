@@ -1,7 +1,7 @@
 # gpui-pre 0.3.14, four Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
-#    driver gap 1).
+#    driver gap 1), and its disabled and read-only states (#2704).
 # 2. Window::activate_a11y_in_process: build the accessibility tree without
 #    assistive technology, for the in-process UI driver on Linux, where the
 #    switch is the desktop's AT-SPI flag (plan 260, L6).
@@ -15,7 +15,20 @@
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
-@@ -307,6 +307,20 @@
+@@ -259,6 +259,12 @@
+     }
+ 
+     // Boolean / enum states.
++    if node.is_disabled() {
++        aria.insert("disabled".into(), json!(true));
++    }
++    if node.is_read_only() {
++        aria.insert("read_only".into(), json!(true));
++    }
+     if let Some(v) = node.is_selected() {
+         aria.insert("selected".into(), json!(v));
+     }
+@@ -307,6 +313,20 @@
      }
      if let Some(v) = node.column_count() {
          aria.insert("column_count".into(), json!(v));
@@ -140,7 +153,7 @@
      /// Dispatches a key press that the focused native view has not seen yet, if
 --- a/src/text_system.rs
 +++ b/src/text_system.rs
-@@ -604,7 +604,16 @@
+@@ -604,7 +604,20 @@
              if let Some(font_id) = lookup_font(font) {
                  Some(font_id)
              } else {
@@ -149,16 +162,20 @@
 +                // features (Videorc plan 260 S0.5): on Linux `.SystemUIFont`
 +                // is "IBM Plex Sans", which most desktops lack, and the bare
 +                // stack entries dropped `tnum` and asked for Regular.
-+                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
++                let styled = self.fallback_font_stack.iter().find_map(|fallback| {
 +                    lookup_font(&Font {
 +                        family: fallback.family.clone(),
 +                        ..font.clone()
 +                    })
 +                });
++                // Never worse than before: when no family resolves with that
++                // weight, style or those features, the bare stack as it was.
++                let font_id =
++                    styled.or_else(|| self.fallback_font_stack.iter().find_map(&mut lookup_font));
                  if let Some(font_id) = font_id {
                      font_ids.with_upgraded(|font_ids| {
                          font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
-@@ -1300,19 +1309,29 @@
+@@ -1300,23 +1313,59 @@
      #[test]
      fn caches_resolved_font_fallbacks() {
          let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
@@ -192,3 +209,33 @@
  
          text_system.fallback_font_stack.clear();
          assert_eq!(text_system.resolve_font(&requested), FontId(42));
+     }
++
++    /// No fallback family has the requested weight, style or features: the
++    /// bare stack resolves as it did before, never a panic (Videorc S0.5).
++    #[test]
++    fn falls_back_to_the_bare_stack_when_no_styled_fallback_resolves() {
++        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
++        let mut requested = font("Missing Font").bold().italic();
++        requested.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
++        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
++        {
++            let mut font_ids = text_system.font_ids_by_font.write();
++            font_ids.insert(requested.clone(), missing.clone());
++            for fallback in &text_system.fallback_font_stack {
++                let styled = Font {
++                    family: fallback.family.clone(),
++                    ..requested.clone()
++                };
++                font_ids.insert(styled, missing.clone());
++                font_ids.insert(fallback.clone(), missing.clone());
++            }
++            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(7)));
++        }
++
++        assert_eq!(text_system.resolve_font(&requested), FontId(7));
++        assert_eq!(text_system.get_font_for_id(FontId(7)), Some(font("Arial")));
++    }
+ }
+ 
+ #[cfg(test)]

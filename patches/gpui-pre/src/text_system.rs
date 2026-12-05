@@ -608,12 +608,16 @@ impl TextSystem {
                 // features (Videorc plan 260 S0.5): on Linux `.SystemUIFont`
                 // is "IBM Plex Sans", which most desktops lack, and the bare
                 // stack entries dropped `tnum` and asked for Regular.
-                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
+                let styled = self.fallback_font_stack.iter().find_map(|fallback| {
                     lookup_font(&Font {
                         family: fallback.family.clone(),
                         ..font.clone()
                     })
                 });
+                // Never worse than before: when no family resolves with that
+                // weight, style or those features, the bare stack as it was.
+                let font_id =
+                    styled.or_else(|| self.fallback_font_stack.iter().find_map(&mut lookup_font));
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1335,6 +1339,32 @@ mod font_resolution_tests {
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    /// No fallback family has the requested weight, style or features: the
+    /// bare stack resolves as it did before, never a panic (Videorc S0.5).
+    #[test]
+    fn falls_back_to_the_bare_stack_when_no_styled_fallback_resolves() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let mut requested = font("Missing Font").bold().italic();
+        requested.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(requested.clone(), missing.clone());
+            for fallback in &text_system.fallback_font_stack {
+                let styled = Font {
+                    family: fallback.family.clone(),
+                    ..requested.clone()
+                };
+                font_ids.insert(styled, missing.clone());
+                font_ids.insert(fallback.clone(), missing.clone());
+            }
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(7)));
+        }
+
+        assert_eq!(text_system.resolve_font(&requested), FontId(7));
+        assert_eq!(text_system.get_font_for_id(FontId(7)), Some(font("Arial")));
     }
 }
 
