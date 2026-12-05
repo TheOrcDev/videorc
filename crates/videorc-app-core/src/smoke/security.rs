@@ -553,6 +553,8 @@ pub const SMOKE_BACKEND_RPC_METHOD_NAMES: &[&str] = &[
     "diagnostics.stats",
     "encoder_bridge.synthetic_record",
     "recording.start_test",
+    // P396: the join chime, rung as a join request rings it.
+    "test.joinChime.ring",
 ];
 
 /// A name the server accepts at all (anything else is a 400, as in
@@ -1905,6 +1907,7 @@ mod tests {
                 "diagnostics.stats",
                 "encoder_bridge.synthetic_record",
                 "recording.start_test",
+                "test.joinChime.ring",
             ])
         );
         assert_eq!(
