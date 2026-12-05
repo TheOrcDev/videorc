@@ -44,6 +44,13 @@ const ELECTRON_ONLY = [
     'drives the packaged Electron app (smoke:packaged:bundled has no GPUI form)'
   ],
   [
+    // `inspect-packaged-bundled-background` (#2818) answers only in a packaged
+    // app, as Electron main does; the rehearsal runs `target/<profile>`, which
+    // is never packaged (`smoke::shell::packaged`).
+    /^native Windows ScreenOnly D3D11 background-scene smoke$/,
+    'needs a packaged GPUI app (inspect-packaged-bundled-background answers only there); the rehearsal runs the cargo build'
+  ],
+  [
     /^protected physical Windows RTMP matrix \((?:forced D3D11\/MF|automatic default)\)$/,
     'requires an installed, signed Electron NSIS candidate for --gate (VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE)'
   ],
