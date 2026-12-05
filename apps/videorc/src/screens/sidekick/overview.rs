@@ -16,6 +16,7 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, size, text};
 use videorc_kit::tooltip::tooltip;
@@ -207,8 +208,13 @@ pub fn render_overview(
     let mut listen_words =
         field_text_xs(words::LISTEN_LABEL, words::listen_consent_sentence(), theme);
     if let Some(line) = state.allowance {
-        listen_words =
-            listen_words.child(div().type_scale(text::META).text_color(muted).child(line));
+        listen_words = listen_words.child(
+            div()
+                .type_scale(text::META)
+                .text_color(muted)
+                .tabular_nums()
+                .child(line),
+        );
     }
     let live_section = PanelSection::new("sidekick-live-section")
         .title(words::LIVE_SECTION_TITLE)

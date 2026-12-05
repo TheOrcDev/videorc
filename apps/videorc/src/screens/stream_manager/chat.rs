@@ -56,6 +56,7 @@ use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families;
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::user_error::{Failure, REMOVE_THE_MESSAGE, toast_user_error};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
@@ -3348,6 +3349,7 @@ impl Render for ChatPane {
                                             .items_center()
                                             .gap(px(3.))
                                             .text_size(px(11.))
+                                            .tabular_nums()
                                             .text_color(if counter_over {
                                                 foreground
                                             } else {

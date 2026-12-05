@@ -30,6 +30,7 @@ use smallvec::SmallVec;
 use crate::{
     badge::plate_shadows,
     chrome::box_shadow,
+    tabular_nums::{TabularNums, tabular_figures},
     theme::{Appearance, FONT, TypeScale, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Shadow, radius, size, text},
     tooltip::tooltip,
@@ -60,6 +61,7 @@ pub struct Segment {
     child: Option<AnyElement>,
     disabled: bool,
     tooltip: Option<SharedString>,
+    tabular_nums: bool,
 }
 
 impl Segment {
@@ -70,7 +72,15 @@ impl Segment {
             child: None,
             disabled: false,
             tooltip: None,
+            tabular_nums: false,
         }
+    }
+
+    /// The label's digits at one width (the option's `className:
+    /// 'tabular-nums'`, Clean cut's "5 min" lengths), measured that way too.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
+        self
     }
 
     /// Custom segment body (an icon for Orientation). The option's label
@@ -388,6 +398,9 @@ impl RenderOnce for SegmentedControl {
                 option.child.is_none().then(|| {
                     let mut font = gpui::font(FONT);
                     font.weight = FontWeight::MEDIUM;
+                    if option.tabular_nums {
+                        font.features = tabular_figures();
+                    }
                     let run = gpui::TextRun {
                         len: option.label.len(),
                         font,
@@ -430,9 +443,17 @@ impl RenderOnce for SegmentedControl {
                 let already = self.value.clone();
                 let radio_id = SharedString::from(format!("{key}/{index}"));
                 let tip = option.tooltip.clone();
-                let body = option
-                    .child
-                    .unwrap_or_else(|| option.label.clone().into_any_element());
+                let tabular = option.tabular_nums;
+                let body = option.child.unwrap_or_else(|| {
+                    if tabular {
+                        div()
+                            .tabular_nums()
+                            .child(option.label.clone())
+                            .into_any_element()
+                    } else {
+                        option.label.clone().into_any_element()
+                    }
+                });
 
                 let mut radio = gpui_base::Radio::new(radio_id)
                     .checked(checked)

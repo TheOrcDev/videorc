@@ -38,10 +38,16 @@ describe('pre-push-check', () => {
     assert.deepEqual(prePushPlan(files, files, scope), {
       format: ['apps/desktop/src/a.ts'],
       lint: ['apps/desktop/src/a.ts'],
-      typecheck: true
+      typecheck: true,
+      gpuiPatches: false
     })
     const rust = ['docs/x.md', 'crates/videorc-backend/src/main.rs']
-    assert.deepEqual(prePushPlan(rust, rust, scope), { format: [], lint: [], typecheck: false })
+    assert.deepEqual(prePushPlan(rust, rust, scope), {
+      format: [],
+      lint: [],
+      typecheck: false,
+      gpuiPatches: false
+    })
     const tsconfig = ['apps/desktop/tsconfig.web.json']
     assert.equal(prePushPlan(tsconfig, tsconfig, scope).typecheck, true)
   })
@@ -51,8 +57,23 @@ describe('pre-push-check', () => {
     assert.deepEqual(prePushPlan(deleted, [], new Set(deleted)), {
       format: [],
       lint: [],
-      typecheck: true
+      typecheck: true,
+      gpuiPatches: false
     })
+  })
+
+  it('checks the vendored GPUI crates against their patches when either changes', () => {
+    for (const file of [
+      'patches/gpui-pre.patch',
+      'patches/gpui-pre/src/text_system.rs',
+      'patches/gpui-pre-apple.patch',
+      'patches/gpui-pre-apple/src/text_system.rs'
+    ]) {
+      assert.equal(prePushPlan([file], [file], new Set()).gpuiPatches, true, file)
+    }
+    for (const file of ['patches/sonner@2.0.7.patch', 'patches/webrtc-sys-build/src/lib.rs']) {
+      assert.equal(prePushPlan([file], [file], new Set()).gpuiPatches, false, file)
+    }
   })
 
   it('reads the format:check globs', () => {

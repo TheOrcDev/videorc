@@ -82,6 +82,7 @@ pub struct CommandItem {
     selected: bool,
     disabled: bool,
     leading_icon: Option<IconName>,
+    accessibility_description: Option<SharedString>,
     children: Vec<AnyElement>,
     on_click: Option<ClickHandler>,
 }
@@ -93,6 +94,7 @@ impl CommandItem {
             selected: false,
             disabled: false,
             leading_icon: None,
+            accessibility_description: None,
             children: Vec::new(),
             on_click: None,
         }
@@ -103,6 +105,12 @@ impl CommandItem {
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// What a screen reader reads after the row's name (`aria-describedby`):
+    /// a disabled row's reason, which cmdk reads as part of the row's text.
+    pub fn accessibility_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessibility_description = Some(description.into());
         self
     }
     /// Leading 16 px glyph before the title (muted; foreground when selected).
@@ -140,6 +148,9 @@ impl RenderOnce for CommandItem {
         gpui_base::Button::new(self.id)
             .disabled(self.disabled)
             .accessibility_label(self.title.clone())
+            .when_some(self.accessibility_description, |row, description| {
+                row.aria_description(description)
+            })
             .w_full()
             // `CommandItem` never shrinks: `CommandList` is a capped scroll
             // column, and a shrinkable row there was squeezed to its text

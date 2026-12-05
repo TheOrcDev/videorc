@@ -60,7 +60,11 @@ impl Render for Tooltip {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().child(self.text.clone()))
+                        // The words take what the chip leaves and may shrink
+                        // below their one-line width, so a long tooltip wraps
+                        // inside the 320 px box (`max-w-xs`) instead of
+                        // running past it.
+                        .child(div().flex_1().min_w(px(0.0)).child(self.text.clone()))
                         .children(chip),
                 )
                 .max_w(px(320.0))

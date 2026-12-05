@@ -6,6 +6,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  APPIMAGE_ICON,
+  APPIMAGE_TOOLSET,
   APP_RUN,
   BACKEND,
   BRIDGE,
@@ -13,13 +15,16 @@ import {
   DESKTOP_ICON_FILE,
   EXECUTABLE,
   MANAGED_KEY,
+  STARTUP_WM_CLASS,
   URL_MIME_TYPE,
   URL_SCHEME,
+  appImageFileName,
   appRunScript,
   desktopEntryText,
   isElf,
   isPackageVersion,
   matchesFilter,
+  mksquashfsArgs,
   packageCopies
 } from './gpui-linux-package.mjs'
 
@@ -36,11 +41,13 @@ test('only release versions go into the package', () => {
 
 test('the desktop entry matches the core and Electron mime types', () => {
   const text = desktopEntryText({ version: '0.38.0' })
-  assert.ok(text.includes(`Exec=${EXECUTABLE} %U`))
-  assert.ok(text.includes(`TryExec=${EXECUTABLE}`))
+  // Electron's bundled entry: AppRun with links, no managed marker (an entry
+  // a tool installs from it is the tool's, never overwritten by the app).
+  assert.ok(text.includes(`Exec=${APP_RUN} %U`))
   assert.ok(text.includes('Icon=videorc'))
+  assert.ok(text.includes(`StartupWMClass=${STARTUP_WM_CLASS}`))
   assert.ok(text.includes(`MimeType=${URL_MIME_TYPE};`))
-  assert.ok(text.includes(`${MANAGED_KEY}=true`))
+  assert.equal(text.includes(MANAGED_KEY), false)
   assert.ok(text.includes('X-AppImage-Version=0.38.0'))
   assert.ok(text.endsWith('\n'))
 
@@ -147,4 +154,64 @@ test('isElf accepts ELF magic and refuses other headers', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("the AppImage is named as Electron's Linux release is", () => {
+  assert.equal(appImageFileName('0.42.0'), 'Videorc-0.42.0-linux-x64.AppImage')
+  const builder = fs.readFileSync(path.join(root, 'apps/desktop/electron-builder.yml'), 'utf8')
+  // artifactName: ${productName}-${version}-${os}-x64.${ext}
+  assert.ok(builder.includes('artifactName: ${productName}-${version}-${os}-x64.${ext}'))
+  assert.throws(() => appImageFileName('0.42'))
+})
+
+test("the AppImage toolset is Electron's pinned one", () => {
+  const builder = fs.readFileSync(path.join(root, 'apps/desktop/electron-builder.yml'), 'utf8')
+  const pinned = builder.match(/toolsets:\s*\n\s*appimage:\s*'([^']+)'/)
+  assert.ok(pinned, 'electron-builder.yml pins toolsets.appimage')
+  assert.equal(
+    APPIMAGE_TOOLSET.version,
+    pinned[1],
+    'bump APPIMAGE_TOOLSET (url, sha256, runtime digest) with electron-builder.yml'
+  )
+  assert.ok(APPIMAGE_TOOLSET.url.includes(`appimage@${APPIMAGE_TOOLSET.version}/`))
+  assert.ok(APPIMAGE_TOOLSET.url.endsWith(`/${APPIMAGE_TOOLSET.file}`))
+  assert.match(APPIMAGE_TOOLSET.sha256, /^[0-9a-f]{64}$/)
+  assert.match(APPIMAGE_TOOLSET.runtimeSha256, /^[0-9a-f]{64}$/)
+  assert.ok(APPIMAGE_TOOLSET.runtimeSize > 0)
+})
+
+test("mksquashfs gets electron-builder's arguments", () => {
+  assert.deepEqual(mksquashfsArgs({ stageDir: '/s', output: '/o', offset: 944632 }), [
+    '/s',
+    '/o',
+    '-offset',
+    '944632',
+    '-all-root',
+    '-noappend',
+    '-no-progress',
+    '-quiet',
+    '-no-xattrs',
+    '-no-fragments'
+  ])
+  assert.throws(() => mksquashfsArgs({ stageDir: '/s', output: '/o', offset: 0 }))
+})
+
+test('the hicolor icon is where AppImage tools look', () => {
+  assert.equal(APPIMAGE_ICON, `usr/share/icons/hicolor/256x256/apps/${DESKTOP_ICON_FILE}`)
+})
+
+test("the launcher entries name the GPUI app's window class, its app id", () => {
+  // Measured in the lab (2026-12-05): Wayland app_id and X11 WM_CLASS are both
+  // the app id; Electron's are `videorc` / `Videorc`.
+  const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
+  const appId = main.match(/const APP_ID: &str = "([^"]+)";/)
+  assert.ok(appId, 'apps/videorc/src/main.rs defines APP_ID')
+  assert.equal(STARTUP_WM_CLASS, appId[1])
+  const core = fs.readFileSync(
+    path.join(root, 'crates/videorc-app-core/src/desktop/linux/desktop_entry.rs'),
+    'utf8'
+  )
+  const coreClass = core.match(/pub const STARTUP_WM_CLASS: &str = "([^"]+)";/)
+  assert.ok(coreClass, 'desktop_entry.rs defines STARTUP_WM_CLASS')
+  assert.equal(coreClass[1], appId[1])
 })

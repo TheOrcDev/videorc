@@ -12,6 +12,7 @@ use videorc_app_core::livestream::details::Privacy;
 use videorc_kit::field::Field;
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
@@ -65,6 +66,7 @@ pub fn broadcast_info_fields(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
+                .tabular_nums()
                 .child(fields.title_counter),
         )
         .child(

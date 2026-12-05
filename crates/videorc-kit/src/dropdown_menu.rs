@@ -25,6 +25,7 @@ use crate::{
     motion::{floating, presence},
     popover::popup_glass,
     shortcut_keys::{ShortcutKeys, ShortcutStyle},
+    tabular_nums::TabularNums,
     theme::{Appearance, hsla, is_dark, resolve, with_alpha},
     tokens::{Theme, radius},
     tooltip::tooltip,
@@ -212,6 +213,8 @@ pub struct Menu {
     entries: Vec<Entry>,
     /// A fixed panel width (Electron's `w-56`, 224 px); else at least 128 px.
     width: Option<f32>,
+    /// Digits of one width in every row ([`Menu::tabular_nums`]).
+    tabular_nums: bool,
 }
 
 impl Menu {
@@ -229,6 +232,14 @@ impl Menu {
     /// A fixed panel width in px (Electron's `w-56` is 224).
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// The rows' digits at one width (`tabular-nums`): a menu of counts or
+    /// times (the Activity pane's narrow "Show" menu, a stacked marker's
+    /// times) lines its numbers up.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
         self
     }
 
@@ -523,6 +534,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         progress,
     } = panel;
     let width = menu.width;
+    let tabular = menu.tabular_nums;
     let (focus, item_focuses, highlighted, open_submenu) = nav.update(cx, |state, cx| {
         let items = state.ensure_items(menu.len(), cx);
         (state.focus.clone(), items, state.highlighted, state.submenu)
@@ -874,6 +886,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             .id("menu-scroll")
             .min_w(px(128.0))
             .when_some(width, |panel, width| panel.w(px(width)))
+            .when(tabular, |panel| panel.tabular_nums())
             .max_h(max_height)
             .overflow_y_scroll()
             .p(px(4.0))

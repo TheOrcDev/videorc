@@ -180,7 +180,7 @@ fn a_1080p60_stream_at_8_mbps_opens_saying_what_it_sends() {
     assert_eq!(plan.problem, None);
     assert!(
         plan.description
-            .contains("differs from your settings: 30 fps picture, 6 Mbps"),
+            .contains("(you asked for 60 fps and 8 Mbps)"),
         "{}",
         plan.description
     );
@@ -258,4 +258,67 @@ fn a_record_only_start_or_a_room_without_a_profile_is_never_blocked_here() {
         None
     );
     assert_eq!(talk_show_output_start_problem(&capture, None, true), None);
+}
+
+fn asked(width: u32, height: u32, fps: u32, video_kbps: u32) -> ManagedOutput {
+    ManagedOutput {
+        orientation: if width >= height {
+            "horizontal"
+        } else {
+            "vertical"
+        }
+        .into(),
+        width,
+        height,
+        fps,
+        video_kbps,
+        audio_kbps: None,
+    }
+}
+
+/// The note names what the settings asked for, not the value the room sends
+/// (that is already the sentence's): here the bitrate is the room's own, and
+/// only the 60 fps request differs.
+#[test]
+fn the_note_names_what_was_asked_when_only_fps_differs() {
+    let words = managed_profile_description(Some(&managed_output_profile(&[asked(
+        1920, 1080, 60, 6000,
+    )])));
+    assert!(
+        words.starts_with(
+            "Horizontal 1920×1080, 30 fps picture in a 60 fps stream, 6 Mbps H.264, AAC 160 kbps (you asked for 60 fps). "
+        ),
+        "{words}"
+    );
+    assert!(!words.contains("differs from your settings"), "{words}");
+}
+
+#[test]
+fn the_note_names_the_asked_bitrate_and_the_size_it_was_scaled_to() {
+    let words = managed_profile_description(Some(&managed_output_profile(&[asked(
+        1080, 1920, 30, 4500,
+    )])));
+    assert!(words.contains("Vertical 1080×1920, "), "{words}");
+    assert!(
+        words.contains("6 Mbps H.264, AAC 160 kbps (you asked for 4.5 Mbps). "),
+        "{words}"
+    );
+    let scaled =
+        managed_profile_description(Some(&managed_output_profile(&[asked(1280, 720, 60, 8000)])));
+    assert!(
+        scaled.contains("(you asked for 1280×720, 60 fps and 8 Mbps; scaled to 1920×1080)"),
+        "{scaled}"
+    );
+}
+
+/// No request of the same orientation: the plain wording, as before.
+#[test]
+fn without_a_matching_request_the_note_keeps_todays_wording() {
+    let mut profile = managed_output_profile(&[asked(1920, 1080, 60, 8000)]);
+    profile.requested[0].orientation = "vertical".into();
+    let words = managed_profile_description(Some(&profile));
+    assert!(
+        words.contains("(differs from your settings: 30 fps picture, 6 Mbps)"),
+        "{words}"
+    );
 }

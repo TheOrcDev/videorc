@@ -23,6 +23,7 @@ use smallvec::SmallVec;
 use crate::{
     chrome::focus_ring,
     section_label::SectionLabel,
+    tabular_nums::TabularNums,
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::{radius, size, text},
 };
@@ -38,7 +39,8 @@ pub trait GroupedRow: IntoElement {
 pub struct ListRow {
     id: ElementId,
     title: SharedString,
-    /// Normal-weight count after the semibold title ("Moments · 1").
+    /// Normal-weight count after the semibold title ("Moments · 1"), its
+    /// digits at one width (`font-normal tabular-nums`).
     title_count: Option<SharedString>,
     leading: Option<AnyElement>,
     icon: Option<AnyElement>,
@@ -65,6 +67,10 @@ pub struct ListRow {
     grouped: bool,
     on_click: Option<ClickHandler>,
     appearance: Option<Appearance>,
+    /// Digits of one width in the context ([`ListRow::tabular_context`]).
+    tabular_context: bool,
+    /// ... and in the meta ([`ListRow::tabular_meta`]).
+    tabular_meta: bool,
 }
 
 impl ListRow {
@@ -93,6 +99,8 @@ impl ListRow {
             grouped: false,
             on_click: None,
             appearance: None,
+            tabular_context: false,
+            tabular_meta: false,
         }
     }
 
@@ -142,6 +150,20 @@ impl ListRow {
     /// Right-aligned secondary metadata ("Command", "Connected").
     pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
         self.meta = Some(meta.into());
+        self
+    }
+
+    /// The context's digits at one width, as Electron's `<span
+    /// className="tabular-nums">` around a duration or a recording's facts.
+    pub fn tabular_context(mut self) -> Self {
+        self.tabular_context = true;
+        self
+    }
+
+    /// The meta's digits at one width, as Electron's
+    /// `<span className="tabular-nums">` around a time, a size or a count.
+    pub fn tabular_meta(mut self) -> Self {
+        self.tabular_meta = true;
         self
     }
 
@@ -234,6 +256,7 @@ impl GroupedRow for ListRow {
 
 impl RenderOnce for ListRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (tabular_context, tabular_meta) = (self.tabular_context, self.tabular_meta);
         let t = resolve(self.appearance, window, cx);
         let is_button = self.on_click.is_some();
         let interactive = self.interactive.unwrap_or(is_button) && !self.disabled;
@@ -275,6 +298,7 @@ impl RenderOnce for ListRow {
                     .children(self.title_count.map(|count| {
                         div()
                             .font_weight(FontWeight::NORMAL)
+                            .tabular_nums()
                             .child(format!(" · {count}"))
                     })),
             )
@@ -283,6 +307,7 @@ impl RenderOnce for ListRow {
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(hsla(t.muted_foreground))
+                    .when(tabular_context, |context| context.tabular_nums())
                     .child(context)
             }))
             .children(self.alias);
@@ -319,6 +344,7 @@ impl RenderOnce for ListRow {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
+                    .when(tabular_meta, |meta| meta.tabular_nums())
                     .child(meta)
             }))
             .children(self.meta_element);

@@ -49,6 +49,7 @@ use videorc_kit::list_row::GroupedList;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, text};
@@ -1014,7 +1015,7 @@ fn progress_row(step: u8, t: &Theme) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(12.))
-        .child(meta(view::progress(step), t))
+        .child(meta(view::progress(step), t).tabular_nums())
         .child(meter)
 }
 
@@ -1065,6 +1066,7 @@ fn counter(count: usize, max: usize, t: &Theme) -> impl IntoElement {
         .items_center()
         .gap(px(4.))
         .type_scale(text::META)
+        .tabular_nums()
         .text_color(hsla(if over {
             t.foreground
         } else {
@@ -1668,7 +1670,7 @@ fn create_step(
                             .child(Spinner::new("avatar-onboarding-working").size(16.))
                             .child(body_text(view::WORKING, hsla(t.muted_foreground))),
                     )
-                    .children(elapsed.map(|elapsed| meta(elapsed, t)))
+                    .children(elapsed.map(|elapsed| meta(elapsed, t).tabular_nums()))
                     .children(cancel),
             );
         }
@@ -1738,7 +1740,7 @@ fn create_step(
                         .title(failure),
                 );
             } else if let Some(allowance) = view::allowance_line(capabilities) {
-                column = column.child(meta(allowance, t));
+                column = column.child(meta(allowance, t).tabular_nums());
             }
         }
     }
@@ -1875,7 +1877,7 @@ fn pose_tiles(
         .flex_col()
         .gap(px(8.))
         .child(grid)
-        .children(images_left.map(|line| meta(line, t)))
+        .children(images_left.map(|line| meta(line, t).tabular_nums()))
 }
 
 // --- The footer ----------------------------------------------------------------

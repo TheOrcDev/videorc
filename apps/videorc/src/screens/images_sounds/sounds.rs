@@ -36,6 +36,7 @@ use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::select::Select;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
@@ -705,6 +706,7 @@ impl Render for SoundsPanel {
                         .line_height(px(16.))
                         .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(hsla(t.muted_foreground))
+                        .tabular_nums()
                         .child(format_db(volume_db as f32)),
                 );
 
@@ -780,6 +782,7 @@ impl Render for SoundsPanel {
                             }),
                     )
                     .context(duration)
+                    .tabular_context()
                     .child(mode_select)
                     .child(volume)
                     .child(key_select)

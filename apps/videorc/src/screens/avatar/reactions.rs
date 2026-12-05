@@ -19,6 +19,7 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::select::{Select, SelectSize};
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 use videorc_protocol::buddy_pet::{BuddyMotionSettings, BuddyTrigger};
@@ -373,7 +374,7 @@ pub(super) fn render_motion(
                 .justify_between()
                 .gap(px(12.))
                 .child(label_text("Motion", t))
-                .child(meta(format!("{}%", (shown * 100.0).round() as i32), t)),
+                .child(meta(format!("{}%", (shown * 100.0).round() as i32), t).tabular_nums()),
         )
         .child(
             div()

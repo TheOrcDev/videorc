@@ -8,6 +8,11 @@
 //   pnpm proof:parity --screens studio,sources      sweep gallery screens instead of the default 45 lines
 //   pnpm proof:parity --keywalk                     also walk Tab and Shift-Tab with injected keys (no OS focus)
 //   pnpm proof:parity --summarize <run dir>         rebuild the summary from existing records, no app
+//   pnpm proof:parity --mitm --scenarios <file>     the proof launch runs behind scripts/backend-mitm.mjs: the
+//                                                   scenarios file's `LAUNCH.initOverrides` apply from the first
+//                                                   frame, and steps `{ mitm: { method: override } }`,
+//                                                   `{ mitmClear: true }` and `{ event, payload }` force backend
+//                                                   replies and events (the seeding launch never runs behind it)
 //
 // Records go OUTSIDE the repo (`--out`, else $VIDEORC_PARITY_PROOF_DIR, else ~/videorc-parity-proof); a folder inside
 // the checkout is refused. States whose shots list the owner's open windows (PRIVATE_STATES) keep their records in
@@ -35,12 +40,14 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs'
+import net from 'node:net'
 import { homedir, loadavg, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
+import { createMitmControl } from './lib/backend-mitm.mjs'
 import { SCREENS, WINDOW, LOOKS } from './lib/gpui-gallery.mjs'
 import {
   PROOF_LOOKS,
@@ -86,6 +93,7 @@ const { values } = parseArgs({
     tabwalk: { type: 'boolean', default: false },
     keywalk: { type: 'boolean', default: false },
     camera: { type: 'boolean', default: false },
+    mitm: { type: 'boolean', default: false },
     'max-tabs': { type: 'string', default: '120' },
     'keep-private': { type: 'boolean', default: false },
     summarize: { type: 'string' },
@@ -109,6 +117,12 @@ const scenarioModule = await loadModule(values.scenarios, { SCENARIOS })
 const scenarioSet = scenarioModule.SCENARIOS ?? scenarioModule.default
 const rowModule = await loadModule(values.rows, { ROWS })
 const rowSet = rowModule.ROWS ?? rowModule.default
+const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
+if (launchOverrides && !values.mitm) {
+  throw new Error(
+    'The scenarios file has launch overrides (LAUNCH.initOverrides): run it with --mitm.'
+  )
+}
 
 // -- records ----------------------------------------------------------------------------------------------------------
 
@@ -239,9 +253,34 @@ const stateDir = mkdtempSync(join(tmpdir(), 'parity-proof-'))
 const shotsDir = join(stateDir, 'shots')
 mkdirSync(shotsDir, { recursive: true })
 
-const launchRaw = () =>
+const freePort = () =>
+  new Promise((resolvePort, rejectPort) => {
+    const server = net.createServer()
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolvePort(port))
+    })
+    server.on('error', rejectPort)
+  })
+// `--mitm`: the proof launch's backend proxy and its control client (the seeding launch never uses it).
+let mitm = null
+const mitmLaunch = async () => {
+  const controlPort = await freePort()
+  mitm = createMitmControl(controlPort)
+  return {
+    env: {
+      VIDEORC_REAL_BACKEND: bins.backend,
+      VIDEORC_MITM_CONTROL_PORT: String(controlPort),
+      ...(launchOverrides ? { VIDEORC_MITM_INIT_OVERRIDES: JSON.stringify(launchOverrides) } : {})
+    },
+    backend: join(repo, 'scripts', 'backend-mitm.mjs')
+  }
+}
+
+const launchRaw = (behindMitm = null) =>
   launchDevApp({
     env: {
+      ...(behindMitm?.env ?? {}),
       VIDEORC_APP: 'gpui',
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: stateDir,
@@ -254,7 +293,7 @@ const launchRaw = () =>
     },
     spawnSpec: {
       command: bins.app,
-      args: ['--backend', bins.backend, '--workspace', repo],
+      args: ['--backend', behindMitm?.backend ?? bins.backend, '--workspace', repo],
       cwd: repo
     },
     timeoutMs: 180_000,
@@ -265,8 +304,8 @@ const launchRaw = () =>
 // inside an event handler skips `finally`, and once left an app and its backend running under launchd). Nothing here
 // matches processes by name.
 const launched = new Set()
-const launch = async () => {
-  const started = await launchRaw()
+const launch = async (behindMitm = null) => {
+  const started = await launchRaw(behindMitm)
   launched.add(started)
   return started
 }
@@ -413,7 +452,7 @@ try {
   } finally {
     await seeding.stop()
   }
-  const app = await launch()
+  const app = await launch(values.mitm ? await mitmLaunch() : null)
   const smoke = app.connections['preview-motion-ready']
   const command = async (name, params = {}, timeoutMs = 30_000) => {
     try {
@@ -651,7 +690,12 @@ try {
           })
         } else await ui.type(step.type.selector, step.type.text)
       } else if (step.cmd) await runCommandStep(step, command)
-      else if (step.scroll)
+      else if (step.mitm || step.mitmClear || step.event) {
+        if (!mitm) throw new Error('A backend override or event step needs --mitm.')
+        if (step.mitmClear) await mitm.clear()
+        if (step.mitm) await mitm.set(step.mitm)
+        if (step.event) await mitm.push(step.event, step.payload ?? null)
+      } else if (step.scroll)
         await command('ui-scroll', {
           ...step.scroll,
           ...(windowName ? { window: windowName } : {})

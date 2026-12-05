@@ -34,7 +34,7 @@ use videorc_app_core::guests::stage_screens::{
     STAGE_MAX_SCREENS, add_screen, one_screen_stage, prune_stage_screens, remove_screen,
     screens_of, stage_sharers, two_screens_chosen, two_screens_stage,
 };
-use videorc_app_core::guests::tile::{host_circle, shows_away};
+use videorc_app_core::guests::tile::{host_circle, host_circle_rect, shows_away};
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, Heard, LayoutOption, RoomPerson, RoomScreen,
     bring_on_blocked_reason, close_room_asks_first, layout_options, layout_reasons_line,
@@ -771,13 +771,20 @@ impl ShowStage {
         t: &Theme,
         cx: &App,
     ) -> AnyElement {
-        let [left, top, width, height] = stage_rect_fraction(STAGE_CANVAS, tile.rect);
         let participant =
             room.and_then(|r| r.participants.iter().find(|p| p.identity == tile.identity));
         let name = person_name(tile, participant, host_identity);
         let camera_off = self.tile_camera_off(tile, host_identity, cx);
         let away = participant.is_some_and(|p| shows_away(p.away, camera_off));
         let circle = host_circle(tile, host_identity, room.and_then(|r| r.stage.host_shape));
+        // The host's circle is the one inscribed in the tile, as the program
+        // page clips it (P365); rounding the whole tile drew a pill.
+        let body_rect = if circle {
+            host_circle_rect(tile.rect)
+        } else {
+            tile.rect
+        };
+        let [left, top, width, height] = stage_rect_fraction(STAGE_CANVAS, body_rect);
         let muted_fg = hsla(t.video_ground_muted);
         let fg = hsla(t.video_ground_foreground);
         let source = if tile.kind == StageTileKind::Screen {
@@ -824,9 +831,10 @@ impl ShowStage {
                 self.portraits.person(
                     &tile.identity,
                     &frame,
+                    // The box it is drawn in: the circle's, for the host.
                     PictureSize {
-                        w: tile.rect.w as f64,
-                        h: tile.rect.h as f64,
+                        w: body_rect.w as f64,
+                        h: body_rect.h as f64,
                     },
                 )
             } else {

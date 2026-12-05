@@ -14,7 +14,8 @@
 //!   launch). Smoke and probe runs neither read nor write them
 //!   ([`persistence_enabled`]).
 //! - [`PreviewWindowPrefs`] and [`close_prefs`]: the detached Preview's
-//!   remembered state, for its window (L1).
+//!   remembered state, for its window (L1); [`electron_preview_crossover_patch`]:
+//!   Electron's mode-less state read as docked once, at the Linux crossover.
 //! - [`conform_content_to_aspect`] and [`preview_min_content_size`]: the
 //!   floating Preview follows the output's aspect (a vertical preset makes
 //!   it portrait), as Electron's `applyPreviewWindowAspect` does.
@@ -378,6 +379,40 @@ impl PreviewWindowPrefs {
     }
 }
 
+/// The GPUI app's mark in `preview-window.json` (plan 260 S5.0-X-LINUX):
+/// every write of this app carries it, so a file without it was written by
+/// Electron only, and [`electron_preview_crossover_patch`] runs once per
+/// profile. Electron merges the file the same way (`{ ...load(), ...patch }`),
+/// so a rollback to Electron keeps the mark.
+pub const PREVIEW_GPUI_MARK_KEY: &str = "gpuiAdopted";
+
+/// What the GPUI app writes the first time it opens an Electron profile's
+/// `preview-window.json` on Linux, or `None` when the file is not
+/// Electron's: absent or empty (a new install), or already carrying
+/// [`PREVIEW_GPUI_MARK_KEY`] (a state this app wrote itself, never touched).
+///
+/// Electron saves the mode only when the streamer presses Pop out or Show
+/// here (`setPreviewWindowMode`); a new install opens its Preview docked and
+/// writes just `{"open":true}` (measured on Warchief, 2026-12-05). Without
+/// a mode, `initialPreviewWindowMode` reads any remembered state as an
+/// install from before docking and floats it, so the GPUI app (on the same
+/// rule, [`PreviewWindowPrefs::existing_install`]) popped the Preview out of
+/// a Studio where the streamer last saw it docked. So the crossover reads a
+/// missing (or unknown) mode as docked and saves that choice. A mode
+/// Electron saved is the streamer's own and stays as it is.
+pub fn electron_preview_crossover_patch(prefs: &Map<String, Value>) -> Option<Map<String, Value>> {
+    if prefs.is_empty() || prefs.contains_key(PREVIEW_GPUI_MARK_KEY) {
+        return None;
+    }
+    let mut patch = Map::new();
+    patch.insert(PREVIEW_GPUI_MARK_KEY.into(), Value::Bool(true));
+    let saved = prefs.get("mode").and_then(Value::as_str);
+    if !matches!(saved, Some("docked" | "floating")) {
+        patch.insert("mode".into(), Value::from("docked"));
+    }
+    Some(patch)
+}
+
 /// `previewWindowClosePrefs`: the frame the window had, and `open: false`
 /// unless quitting closed it (a window quitting closes comes back).
 pub fn close_prefs(frame: Option<Rect>, app_quitting: bool) -> Map<String, Value> {
@@ -552,6 +587,44 @@ mod tests {
         // `alwaysOnTop` counts only when exactly true.
         let forged = patch(json!({"alwaysOnTop": "true"}));
         assert!(!PreviewWindowPrefs::from_json(&forged).always_on_top);
+    }
+
+    #[test]
+    fn electrons_mode_less_preview_state_reads_as_docked_once() {
+        let object = |value: Value| match value {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let patch = |value: Value| electron_preview_crossover_patch(&object(value));
+        // What a new Electron install leaves while its Preview is docked.
+        assert_eq!(
+            patch(json!({"open": true})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // Closed in Electron, or with a frame: still no mode, still docked.
+        assert_eq!(
+            patch(json!({"open": false, "frame": {"x": 1, "y": 2, "width": 640, "height": 360}})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // A mode Electron never writes reads as no mode.
+        assert_eq!(
+            patch(json!({"open": true, "mode": "attached"})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // A mode the streamer chose in Electron stays; only the mark is added.
+        for mode in ["floating", "docked"] {
+            assert_eq!(
+                patch(json!({"open": true, "mode": mode})),
+                Some(object(json!({"gpuiAdopted": true})))
+            );
+        }
+        // A new install, and every state this app wrote: never touched.
+        assert_eq!(patch(json!({})), None);
+        assert_eq!(patch(json!({"open": false, "gpuiAdopted": true})), None);
+        assert_eq!(
+            patch(json!({"open": true, "mode": "floating", "gpuiAdopted": true})),
+            None
+        );
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub enum GalleryShowStage {
     /// Room open, Ada sending an upright phone camera (a synthetic 720×1280
     /// picture): her tile draws it whole over its blurred fill (P365).
     Portrait,
+    /// [`Self::Portrait`] with the stage's `hostShape: circle`: the host's
+    /// tile is the circle inscribed in it (P365).
+    HostCircle,
     /// [`Self::Program`] whose page reports, just now, the stage this desktop
     /// sent: the Program state badge reads "Confirmed" (P386).
     ProgramConfirmed,
@@ -82,6 +85,7 @@ impl GalleryShowStage {
             "away" => Some(Self::Away),
             "program" => Some(Self::Program),
             "portrait" => Some(Self::Portrait),
+            "host-circle" => Some(Self::HostCircle),
             "program-confirmed" => Some(Self::ProgramConfirmed),
             "program-updating" => Some(Self::ProgramUpdating),
             "program-stale" => Some(Self::ProgramStale),
@@ -101,6 +105,7 @@ impl GalleryShowStage {
             Self::Away => "away",
             Self::Program => "program",
             Self::Portrait => "portrait",
+            Self::HostCircle => "host-circle",
             Self::ProgramConfirmed => "program-confirmed",
             Self::ProgramUpdating => "program-updating",
             Self::ProgramStale => "program-stale",
@@ -180,6 +185,7 @@ pub fn gallery_cloud_status_at(kind: GalleryShowStage, now_ms: i64) -> CloudStat
     status.room = Some(match kind {
         GalleryShowStage::None | GalleryShowStage::Closed => room_closed(),
         GalleryShowStage::Open | GalleryShowStage::Portrait => room_open(),
+        GalleryShowStage::HostCircle => room_host_circle(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
         GalleryShowStage::Joining => room_with_client("connecting"),
@@ -287,6 +293,14 @@ fn room_open() -> Value {
         "stageSet": true,
         "live": false,
     })
+}
+
+fn room_host_circle() -> Value {
+    let mut room = room_open();
+    if let Some(stage) = room.get_mut("stage").and_then(Value::as_object_mut) {
+        stage.insert("hostShape".into(), json!("circle"));
+    }
+    room
 }
 
 fn room_host_camera_off() -> Value {
@@ -459,6 +473,7 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
             monitor: None,
         }),
         GalleryShowStage::Portrait
+        | GalleryShowStage::HostCircle
         | GalleryShowStage::Joining
         | GalleryShowStage::Reconnecting
         | GalleryShowStage::Away => gallery_room_media(GalleryShowStage::Open),
@@ -516,7 +531,11 @@ pub fn gallery_room_presentation(kind: GalleryShowStage) -> Option<RoomPresentat
 
 /// The identity whose camera the `portrait` seed draws, if any.
 pub fn gallery_portrait_identity(kind: GalleryShowStage) -> Option<&'static str> {
-    (kind == GalleryShowStage::Portrait).then_some("g_ada")
+    matches!(
+        kind,
+        GalleryShowStage::Portrait | GalleryShowStage::HostCircle
+    )
+    .then_some("g_ada")
 }
 
 /// The `portrait` seed's camera: a 720×1280 upright picture, BGRA, a face
@@ -868,6 +887,28 @@ mod tests {
         assert!(h > w);
         assert_eq!(pixels.len(), (w * h * 4) as usize);
         assert!(gallery_room_media(GalleryShowStage::Portrait).is_some());
+    }
+
+    /// P365: `host-circle` is the portrait room with the host drawn as a circle.
+    #[test]
+    fn host_circle_is_the_portrait_room_with_a_circle_host() {
+        use crate::guests::wire::HostShape;
+
+        assert_eq!(
+            GalleryShowStage::parse("host-circle"),
+            Some(GalleryShowStage::HostCircle)
+        );
+        assert_eq!(GalleryShowStage::HostCircle.as_str(), "host-circle");
+        let status = gallery_cloud_status(GalleryShowStage::HostCircle);
+        let room = RoomStatus::from_value(status.room.as_ref().unwrap()).unwrap();
+        assert_eq!(room.stage.host_shape, Some(HostShape::Circle));
+        assert_eq!(
+            gallery_portrait_identity(GalleryShowStage::HostCircle),
+            Some("g_ada")
+        );
+        let open = gallery_cloud_status(GalleryShowStage::Open);
+        let open = RoomStatus::from_value(open.room.as_ref().unwrap()).unwrap();
+        assert_eq!(open.stage.host_shape, Some(HostShape::Rounded));
     }
 
     #[test]

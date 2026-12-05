@@ -26,6 +26,9 @@
 //   pnpm check:gpui-packaged-app [-- --app <Videorc.app|.dmg>] [--version X.Y.Z]
 //                                  [--allow-unsigned] [--release] [--notarized]
 //                                  [--bridge-version X.Y.Z]
+//
+// On Linux the same command checks the Linux package (the AppImage or its
+// AppDir): `check-gpui-packaged-app-linux.mjs`, plan 260 S5.1c.
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -321,9 +324,13 @@ function main() {
   }
 }
 
-try {
-  main()
-} catch (error) {
-  console.error(`check:gpui-packaged-app: ${error instanceof Error ? error.message : error}`)
-  process.exitCode = 1
+if (process.platform === 'linux') {
+  await import('./check-gpui-packaged-app-linux.mjs')
+} else {
+  try {
+    main()
+  } catch (error) {
+    console.error(`check:gpui-packaged-app: ${error instanceof Error ? error.message : error}`)
+    process.exitCode = 1
+  }
 }

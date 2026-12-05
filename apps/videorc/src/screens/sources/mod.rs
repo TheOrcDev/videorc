@@ -59,6 +59,7 @@ use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, size, text};
 
@@ -241,11 +242,12 @@ fn item_more(t: &Theme) -> gpui::Div {
         .pl(px(ITEM_INDENT))
 }
 
-/// `SourceFacts`: `text-xs text-muted-foreground`.
+/// `SourceFacts`: `text-xs text-muted-foreground tabular-nums`.
 fn facts_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
+        .tabular_nums()
         .child(static_text(words))
 }
 
@@ -287,11 +289,13 @@ fn labelled_switch(
         .child(switch.small(true))
 }
 
-/// A control row's readout: `font-mono text-xs text-muted-foreground`.
+/// A control row's readout: `font-mono text-xs text-muted-foreground
+/// tabular-nums`.
 fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .font_family(videorc_kit::FONT_MONO)
         .type_scale(text::META)
+        .tabular_nums()
         .whitespace_nowrap()
         .text_color(hsla(t.muted_foreground))
         .child(words.into())

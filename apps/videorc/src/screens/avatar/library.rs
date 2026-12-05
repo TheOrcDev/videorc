@@ -24,6 +24,7 @@ use videorc_kit::page::Gallery;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::Textarea;
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, text};
@@ -541,9 +542,12 @@ pub fn edit_dialog(
                             .accessibility_label(words::PERSONALITY_LABEL)
                             .invalid(personality > PERSONALITY_MAX_CHARS),
                     )
-                    .child(div().flex().justify_end().child(help(
-                        words::counter(personality, PERSONALITY_MAX_CHARS).into(),
-                    ))),
+                    .child(
+                        div().flex().justify_end().child(
+                            help(words::counter(personality, PERSONALITY_MAX_CHARS).into())
+                                .tabular_nums(),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -563,7 +567,10 @@ pub fn edit_dialog(
                             .gap(px(8.))
                             .child(help(words::ABOUT_HELP.into()))
                             .child(div().flex_1())
-                            .child(help(words::counter(context, CONTEXT_MAX_CHARS).into())),
+                            .child(
+                                help(words::counter(context, CONTEXT_MAX_CHARS).into())
+                                    .tabular_nums(),
+                            ),
                     ),
             );
     }

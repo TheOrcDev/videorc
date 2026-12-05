@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Plan 260 S5.1c: builds the GPUI app's Linux package, UNSIGNED, for local
-// runs. No signing, AppImage runtime pick, uploading or release workflow:
-// those are the owner's / L5 on ogre. This script only builds the runnable
-// directory (AppDir-shaped) that mirrors S5.1a's unsigned .app.
+// runs: the runnable AppDir that mirrors S5.1a's unsigned .app and, with
+// --appimage, the AppImage Electron's Linux users install
+// (`Videorc-<version>-linux-x64.AppImage` and its `.sha256`), built with
+// Electron's own pinned AppImage toolset. No signing, uploading or release
+// workflow: those are the owner's.
 //
 //   pnpm package:gpui:linux [-- --binaries DIR] [--out DIR] [--version X.Y.Z]
 //                              [--bridge FILE] [--ffmpeg DIR]
+//                              [--appimage] [--appimage-tools DIR]
 //
 // --binaries  the folder with Linux ELF `Videorc` and `videorc-backend`
 //             (default target/release; a CI `gpui-linux-x64` extract works)
@@ -16,32 +19,48 @@
 //             missing
 // --ffmpeg    the bundled FFmpeg folder (default vendor/ffmpeg/linux-x64);
 //             left out with a warning when missing (the backend then uses
-//             the ffmpeg on PATH)
+//             the ffmpeg on PATH); --appimage requires it and the bridge, as
+//             Electron's AppImage always carries FFmpeg
+// --appimage  also pack <out>/Videorc-<version>-linux-x64.AppImage (Linux
+//             x64 only) and its .sha256; read it back with
+//             `pnpm check:gpui-packaged-app` (the command is printed)
+// --appimage-tools  electron-builder's unpacked AppImage toolset (default:
+//             APPIMAGE_TOOLS_PATH, else downloaded once into
+//             target/gpui-package/appimage-tools and checked against its
+//             pinned sha256); its runtime must be the pinned one either way
 //
-// Assembling works on any host that can copy files. The binaries must be
-// Linux ELF (refuses Mach-O / PE). Launch proof needs Linux:
+// Assembling the tree works on any host that can copy files. The binaries
+// must be Linux ELF (refuses Mach-O / PE). Launch proof needs Linux:
 //   <out>/Videorc/Videorc --profile <dir>
-// or, once wrapped on ogre: appimagetool <out>/Videorc
+//   <out>/Videorc-<version>-linux-x64.AppImage --profile <dir>
 
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  APP_NAME,
+  APPIMAGE_ICON,
+  APPIMAGE_TOOLSET,
   APP_RUN,
   BACKEND,
   BRIDGE,
   DESKTOP_FILE,
+  DESKTOP_ICON_FILE,
+  DIR_ICON,
   EXECUTABLE,
   PACKAGE_DIR,
+  appImageFileName,
   appRunScript,
   desktopEntryText,
   isElf,
   isPackageVersion,
   matchesFilter,
+  mksquashfsArgs,
   packageCopies
 } from './lib/gpui-linux-package.mjs'
+import { formatSha256File } from './lib/linux-alpha-release.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -63,7 +82,11 @@ function parseArgs(argv) {
       case '--version':
       case '--bridge':
       case '--ffmpeg':
+      case '--appimage-tools':
         options[flag.slice(2)] = value()
+        break
+      case '--appimage':
+        options.appimage = true
         break
       case '-h':
       case '--help':
@@ -99,7 +122,111 @@ function copyFile(from, to) {
   fs.chmodSync(to, fs.statSync(from).mode & 0o777)
 }
 
-function main() {
+function sha256File(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', ...options })
+  if (result.status !== 0) {
+    const reason = result.error?.message ?? (result.stderr || result.stdout || '').trim()
+    throw new Error(`${path.basename(command)} failed (${result.status}): ${reason}`)
+  }
+  return result
+}
+
+/**
+ * electron-builder's AppImage toolset, unpacked: a folder given (argument or
+ * APPIMAGE_TOOLS_PATH, as electron-builder reads it), else the pinned
+ * tarball downloaded once into `target/` and checked against its sha256.
+ * Either way the x64 runtime must be the pinned one.
+ */
+async function appImageTools(given) {
+  let dir = given ? path.resolve(expandHome(given)) : null
+  if (!dir) {
+    dir = path.join(
+      root,
+      'target/gpui-package/appimage-tools',
+      APPIMAGE_TOOLSET.sha256.slice(0, 16)
+    )
+    if (!fs.existsSync(path.join(dir, APPIMAGE_TOOLSET.runtime))) {
+      const archive = `${dir}.tar.gz`
+      fs.mkdirSync(path.dirname(dir), { recursive: true })
+      if (!fs.existsSync(archive) || sha256File(archive) !== APPIMAGE_TOOLSET.sha256) {
+        console.log(`[package-gpui-linux] downloading ${APPIMAGE_TOOLSET.url}`)
+        const response = await fetch(APPIMAGE_TOOLSET.url)
+        if (!response.ok) throw new Error(`toolset download: HTTP ${response.status}`)
+        fs.writeFileSync(`${archive}.partial`, Buffer.from(await response.arrayBuffer()))
+        fs.renameSync(`${archive}.partial`, archive)
+      }
+      const digest = sha256File(archive)
+      if (digest !== APPIMAGE_TOOLSET.sha256) {
+        fs.rmSync(archive, { force: true })
+        throw new Error(
+          `the AppImage toolset's sha256 is ${digest}, pinned ${APPIMAGE_TOOLSET.sha256}`
+        )
+      }
+      const partial = `${dir}.partial`
+      fs.rmSync(partial, { recursive: true, force: true })
+      fs.mkdirSync(partial, { recursive: true })
+      run('tar', ['-xzf', archive, '-C', partial])
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.renameSync(partial, dir)
+    }
+  }
+  const runtime = path.join(dir, APPIMAGE_TOOLSET.runtime)
+  if (!fs.existsSync(runtime)) throw new Error(`no ${APPIMAGE_TOOLSET.runtime} in ${dir}`)
+  const runtimeDigest = sha256File(runtime)
+  if (runtimeDigest !== APPIMAGE_TOOLSET.runtimeSha256) {
+    throw new Error(
+      `${runtime} is not the pinned type2-runtime (sha256 ${runtimeDigest}, pinned ${APPIMAGE_TOOLSET.runtimeSha256})`
+    )
+  }
+  return {
+    runtime,
+    mksquashfs: path.join(dir, APPIMAGE_TOOLSET.mksquashfs),
+    desktopFileValidate: path.join(dir, APPIMAGE_TOOLSET.desktopFileValidate)
+  }
+}
+
+/**
+ * Packs the AppDir the way electron-builder packs Electron's
+ * (`appImageUtil.js`): squashfs at the runtime's length, then the runtime
+ * written over the first bytes, executable. No blockmap: Linux has no
+ * update feed for either app (plan 257 S19).
+ */
+async function buildAppImage({ packageRoot, out, version, toolsDir }) {
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    throw new Error(
+      '--appimage packs on Linux x64 (the runtime and mksquashfs are Linux x64 programs)'
+    )
+  }
+  const tools = await appImageTools(toolsDir)
+  run(tools.desktopFileValidate, [path.join(packageRoot, DESKTOP_FILE)])
+  const name = appImageFileName(version)
+  const output = path.join(out, name)
+  const partial = `${output}.partial`
+  fs.rmSync(partial, { force: true })
+  const runtime = fs.readFileSync(tools.runtime)
+  run(
+    tools.mksquashfs,
+    mksquashfsArgs({ stageDir: packageRoot, output: partial, offset: runtime.length }),
+    { cwd: packageRoot }
+  )
+  const handle = fs.openSync(partial, 'r+')
+  try {
+    fs.writeSync(handle, runtime, 0, runtime.length, 0)
+  } finally {
+    fs.closeSync(handle)
+  }
+  fs.chmodSync(partial, 0o755)
+  fs.renameSync(partial, output)
+  const digest = sha256File(output)
+  fs.writeFileSync(`${output}.sha256`, formatSha256File({ sha256: digest, filename: name }))
+  return { output, sha256: digest, size: fs.statSync(output).size }
+}
+
+async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
@@ -137,7 +264,7 @@ function main() {
   const warnings = []
   for (const copy of packageCopies({ root, binaries, bridge, ffmpeg })) {
     if (!fs.existsSync(copy.from)) {
-      if (copy.required) {
+      if (copy.required || options.appimage) {
         throw new Error(`missing ${copy.from} (for ${copy.to})`)
       }
       warnings.push(`left out ${copy.to}: ${copy.from} is missing`)
@@ -173,6 +300,10 @@ function main() {
   const appRun = path.join(partial, APP_RUN)
   fs.writeFileSync(appRun, appRunScript())
   fs.chmodSync(appRun, 0o755)
+  // The AppImage spec's icons, as electron-builder lays them out: the theme
+  // icon under usr/share and `.DirIcon` at the root (a relative link).
+  copyFile(path.join(partial, DESKTOP_ICON_FILE), path.join(partial, ...APPIMAGE_ICON.split('/')))
+  fs.symlinkSync(DESKTOP_ICON_FILE, path.join(partial, DIR_ICON))
 
   fs.rmSync(packageRoot, { recursive: true, force: true })
   fs.renameSync(partial, packageRoot)
@@ -183,13 +314,26 @@ function main() {
   console.log(
     `[package-gpui-linux] run on Linux: "${path.join(packageRoot, EXECUTABLE)}" --profile <dir>`
   )
+  if (!options.appimage) {
+    console.log(`[package-gpui-linux] add --appimage for ${appImageFileName(version)}`)
+    return
+  }
+  const appImage = await buildAppImage({
+    packageRoot,
+    out,
+    version,
+    toolsDir: options['appimage-tools'] ?? process.env.APPIMAGE_TOOLS_PATH?.trim() ?? null
+  })
   console.log(
-    `[package-gpui-linux] AppImage wrap (ogre): appimagetool "${packageRoot}" "${path.join(out, `${APP_NAME}-${version}-linux-x64.AppImage`)}"`
+    `[package-gpui-linux] ${appImage.output} (${appImage.size} bytes, sha256 ${appImage.sha256}, unsigned)`
+  )
+  console.log(
+    `[package-gpui-linux] check it: pnpm check:gpui-packaged-app -- --app "${appImage.output}" --version ${version}`
   )
 }
 
 try {
-  main()
+  await main()
 } catch (error) {
   console.error(`[package-gpui-linux] ${error instanceof Error ? error.message : error}`)
   process.exitCode = 1

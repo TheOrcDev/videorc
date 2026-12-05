@@ -41,6 +41,7 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, text};
 use videorc_protocol::buddy_pet::BuddyAvatar;
@@ -1241,7 +1242,7 @@ fn still_panel(
     if view == StillView::Draft
         && let Some(line) = images_left_line(screen.capabilities.as_ref())
     {
-        column = column.child(meta(line, t));
+        column = column.child(meta(line, t).tabular_nums());
     }
 
     if view == StillView::Working {
@@ -1266,7 +1267,7 @@ fn still_panel(
                         .child(Spinner::new("avatar-look-working").size(16.))
                         .child(WORKING_LINE),
                 )
-                .children(elapsed.map(|elapsed| meta(elapsed, t)))
+                .children(elapsed.map(|elapsed| meta(elapsed, t).tabular_nums()))
                 .child(
                     Button::new("avatar-look-cancel")
                         .variant(ButtonVariant::Ghost)
@@ -1519,7 +1520,7 @@ fn alive_panel(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>)
         );
     }
     if let Some(line) = pet_allowance_line(screen.capabilities.as_ref()) {
-        column = column.child(meta(line, t));
+        column = column.child(meta(line, t).tabular_nums());
     }
     if let Some(error) = screen.look_ui.import_error.clone() {
         column = column.child(

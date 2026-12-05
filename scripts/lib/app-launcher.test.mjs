@@ -35,6 +35,7 @@ import {
   macosLaunchServicesAppSpawnSpec,
   performanceAppSpawnSpec,
   prebuildDevBackend,
+  probeDarwinProcessIdentity,
   readMacosLaunchServicesAppOwnership,
   resolveMacosLaunchServicesAppPid,
   resolveSmokeAppDirs,
@@ -249,6 +250,22 @@ test('macOS LaunchServices cleanup signals only a matching captured process iden
   assert.deepEqual(result, { pid: 4242, state: 'terminated', signaled: true })
   assert.deepEqual(signals, [{ pid: 4242, signal: 'SIGTERM' }])
   assert.equal(probes.length, 0)
+})
+
+test('a Darwin process mid-exit, "(Videorc)" in ps, counts as exited, not as an unresolvable path', () => {
+  const ps = (comm) => () => `52578 Sat Dec  5 13:51:20 2026 ${comm}\n`
+  assert.equal(
+    probeDarwinProcessIdentity(52578, { execFile: ps('(Videorc)'), platform: 'darwin' }),
+    null
+  )
+  assert.throws(
+    () =>
+      probeDarwinProcessIdentity(52578, {
+        execFile: ps('/no/such/Videorc.app/Contents/MacOS/Videorc'),
+        platform: 'darwin'
+      }),
+    /could not be resolved/
+  )
 })
 
 test('macOS LaunchServices cleanup treats a reused PID as exited without signaling it', async () => {

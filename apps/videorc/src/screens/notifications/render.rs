@@ -137,6 +137,7 @@ impl Centre {
             hsla(tone_color(entry.tone, t)),
         ))
         .meta(time_words(entry, now()))
+        .tabular_meta()
         .map(|row| {
             if entry.read {
                 row
@@ -287,6 +288,7 @@ impl Render for Centre {
                 StatusBarAction::new("notification-bell", label)
                     .icon(icon(IconName::Bell, 14., color))
                     .text(count_text)
+                    .tabular_nums()
                     .pressed(open)
                     .tooltip("Notifications", Some("secondary-shift-b"))
             })

@@ -1393,6 +1393,12 @@ impl Render for CommandPalette {
                 item = item.icon(glyph);
             }
             if let Some(context) = row.context {
+                // A disabled row's context is why it is off ("This system
+                // cannot hide a window from screen capture."): cmdk reads it
+                // with the row, and gpui names no node from child text (P100).
+                if !row.enabled {
+                    item = item.accessibility_description(context);
+                }
                 item = item.child(
                     div()
                         .min_w(px(0.))

@@ -25,6 +25,7 @@ use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::settings_row::{SettingsGroup, SettingsRow};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
@@ -545,6 +546,7 @@ impl DestinationsPanel {
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .tabular_nums()
                     .when(reply_over, |row| {
                         row.child(icon(IconName::WarningCircle, 12., hsla(t.destructive)))
                     })
