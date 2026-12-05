@@ -3775,6 +3775,25 @@ impl MixWindowTrace {
         }
     }
 
+    /// Frames of the window the bus wrote as silence because the FIFO held
+    /// that chunk's write for 100 ms (`stale_written`), or `None` while a
+    /// write in the window is untraced or the bus has not written past it.
+    fn stale_written_frames(&self) -> Option<u64> {
+        if self.omitted_writes > 0 || !self.write_successor {
+            return None;
+        }
+        let (from, to) = self.window;
+        Some(
+            self.writes
+                .iter()
+                .filter_map(|(_, write)| {
+                    let stale = write.stale_from_frame?;
+                    Some(write.after.cursor.min(to).saturating_sub(stale.max(from)))
+                })
+                .sum(),
+        )
+    }
+
     // Called only after bus.finish(), borrowing the original finished PCM.
     // Missing samples are never filled with zeros. Runs close at the available
     // window end, including a run extending to the requested end.
@@ -12460,6 +12479,39 @@ mod mix_tests {
             .count()
     }
 
+    /// The fixture microphone (left sample `value`) fills `from..to`, except
+    /// the frames the bus wrote as silence because the FIFO held a chunk for
+    /// 100 ms (`stale_written`, plan 076: an output stall, never a source
+    /// loss). A busy host that starves the fixture reader can hold a write
+    /// anywhere, not only in the staged stall (a macOS runner wrote 64 frames
+    /// of a chunk and silenced the other 416). Every other frame must still
+    /// be the microphone, and at most two chunks (the Linux branch's
+    /// tolerance for the stalled stretch) may be silenced this way. A retired
+    /// microphone gives generated silence, never stale-written frames, so it
+    /// still fails here.
+    fn assert_microphone_window(
+        samples: &[f32],
+        from: usize,
+        to: usize,
+        value: f32,
+        stale_written: u64,
+        what: &str,
+    ) {
+        let frames = to - from;
+        let heard = frames_at(samples, from, to, value);
+        let held = usize::try_from(stale_written).unwrap();
+        assert_eq!(
+            heard + held,
+            frames,
+            "{what}: {heard} microphone frames and {held} written as silence for a held \
+             output, of {frames}"
+        );
+        assert!(
+            held <= 2 * CHUNK_FRAMES,
+            "{what}: {held} frames written as silence for a held output, more than two chunks"
+        );
+    }
+
     fn record_mix_boundary(session: &SessionAudio, name: &'static str) {
         let shared = session.handle.shared.lock().unwrap();
         if let Some(observation) = &shared.mix_observation {
@@ -12525,12 +12577,15 @@ mod mix_tests {
         for options in [SessionAudioOptions::default(), system_options()] {
             let epoch = Instant::now() + Duration::from_millis(100);
             let microphone = signal_packets(epoch, 0, 48_000 * 30, 480, |_| (0.2, 0.2));
-            let (bus, evidence) = start_observed_bus(
+            // The trace covers the "before" window, so a write the host held
+            // there is read from the bus's own accounting.
+            let (bus, evidence) = start_observed_bus_with_trace(
                 epoch,
                 Some(microphone),
                 AudioProcessingSettings::default(),
                 options,
                 Some((72_000, Duration::from_secs(3))),
+                Some((24_000, STALL_AT as u64)),
             )
             .await;
             let (losses, stalls, input_state, caught_up) =
@@ -12552,6 +12607,14 @@ mod mix_tests {
                 (0.2, 0.2),
                 0.0,
             );
+            let (held_before, held_after) = {
+                let evidence = evidence.lock().unwrap();
+                let traced = evidence.trace.as_ref().unwrap().stale_written_frames();
+                (
+                    traced.expect("every write before the stall was traced"),
+                    evidence.window_stale_frames,
+                )
+            };
             assert_eq!(losses, vec![], "not a source loss");
             assert_eq!(input_state, NativeAudioInputState::Live);
             if cfg!(target_os = "linux") {
@@ -12573,11 +12636,14 @@ mod mix_tests {
                 let lost: u64 = stalls.iter().map(|stall| stall.lost_ms).sum();
                 assert!(lost >= 1_000, "{stalls:?}");
             }
-            assert_eq!(frames_at(&samples, 24_000, 72_000, 0.2), 48_000, "before");
-            assert_eq!(
-                frames_at(&samples, caught_up + 48_000, caught_up + 96_000, 0.2),
-                48_000,
-                "the microphone is back after the stall"
+            assert_microphone_window(&samples, 24_000, STALL_AT, 0.2, held_before, "before");
+            assert_microphone_window(
+                &samples,
+                caught_up + 48_000,
+                caught_up + 96_000,
+                0.2,
+                held_after,
+                "the microphone is back after the stall",
             );
         }
     }
