@@ -10,6 +10,10 @@
 //!   Window → Preview closes it (P131, P1506, `open: false`): the Studio
 //!   says so, and the next launch opens it closed, docked or floating.
 //! - **alwaysOnTop**: Keep on top of other apps, off unless turned on.
+//! - **gpuiAdopted**: this app's mark, on every write. On Linux the first
+//!   launch over an Electron profile (a file without it) reads Electron's
+//!   mode-less state as docked, as the streamer last saw it
+//!   (`electron_preview_crossover_patch`, plan 260 S5.0-X-LINUX).
 //!
 //! Smoke and probe runs neither restore nor save (`persistence_enabled`);
 //! Keep on top still holds for the session there, in memory, so a smoke
@@ -22,8 +26,9 @@ use std::rc::Rc;
 use gpui::{App, Bounds, Pixels, Window, WindowBounds, px, size};
 use serde_json::{Map, Value};
 use videorc_app_core::desktop::window_frames::{
-    PREVIEW_WINDOW_PREFS_FILE, PreviewWindowPrefs, Rect, WindowPrefsFile,
-    clamp_restored_frame_to_work_area, close_prefs, persistence_enabled,
+    PREVIEW_GPUI_MARK_KEY, PREVIEW_WINDOW_PREFS_FILE, PreviewWindowPrefs, Rect, WindowPrefsFile,
+    clamp_restored_frame_to_work_area, close_prefs, electron_preview_crossover_patch,
+    persistence_enabled,
 };
 use videorc_app_core::{Level, Logger};
 
@@ -76,10 +81,55 @@ struct Inner {
 impl PreviewFrame {
     pub fn new(user_data_dir: &Path, logger: Logger) -> Self {
         let enabled = persistence_enabled(|name| std::env::var(name).ok());
-        Self::with_file(
+        let frame = Self::with_file(
             WindowPrefsFile::new(user_data_dir, PREVIEW_WINDOW_PREFS_FILE, enabled),
             logger,
-        )
+        );
+        // Plan 260 S5.0-X-LINUX: Linux crosses over by hand onto Electron's
+        // profile, before anything reads the mode. (macOS and Windows reach
+        // the GPUI app through Electron's updater; not decided for them.)
+        if cfg!(target_os = "linux") {
+            frame.adopt_electron_state();
+        }
+        frame
+    }
+
+    /// The first launch over an Electron profile: Electron's mode-less
+    /// Preview state reads as docked, as the streamer last saw it
+    /// (`electron_preview_crossover_patch`). A file this app wrote carries
+    /// its mark and is never touched; a smoke run's file is off.
+    pub fn adopt_electron_state(&self) {
+        let inner = self.inner.borrow();
+        if !inner.prefs.enabled() {
+            return;
+        }
+        let current = match inner.prefs.try_load() {
+            Ok(current) => current,
+            Err(error) => {
+                inner.logger.log(
+                    Level::Warn,
+                    &format!("[windows] Electron's preview state was not read: {error}"),
+                );
+                return;
+            }
+        };
+        let Some(patch) = electron_preview_crossover_patch(&current) else {
+            return;
+        };
+        let docked = patch.contains_key("mode");
+        drop(inner);
+        self.write(patch);
+        self.inner.borrow().logger.log(
+            Level::Info,
+            &format!(
+                "[windows] first launch over an Electron profile: its Preview state {}",
+                if docked {
+                    "had no mode and reads as docked"
+                } else {
+                    "keeps the mode the streamer chose"
+                }
+            ),
+        );
     }
 
     fn with_file(prefs: WindowPrefsFile, logger: Logger) -> Self {
@@ -135,10 +185,7 @@ impl PreviewFrame {
     /// Preview floats.
     pub fn opening(&self, cx: &App) -> Bounds<Pixels> {
         let saved = self.load().frame;
-        let mut patch = Map::new();
-        patch.insert("open".into(), Value::Bool(true));
-        patch.insert("mode".into(), Value::from("floating"));
-        self.write(patch);
+        self.opened_floating();
         let inner = self.inner.borrow();
         let Some(remembered) = inner.last.or(saved) else {
             return Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
@@ -153,6 +200,14 @@ impl PreviewFrame {
             &format!("[windows] preview frame restored: {frame:?} (saved {remembered:?})"),
         );
         bounds_of(frame)
+    }
+
+    /// The Preview opened in its own window: open, floating.
+    fn opened_floating(&self) {
+        let mut patch = Map::new();
+        patch.insert("open".into(), Value::Bool(true));
+        patch.insert("mode".into(), Value::from("floating"));
+        self.write(patch);
     }
 
     /// The window moved or resized; only a windowed frame counts.
@@ -196,10 +251,13 @@ impl PreviewFrame {
         patch
     }
 
-    fn write(&self, patch: Map<String, Value>) {
+    /// Every write carries this app's mark, so the crossover above never
+    /// reads a state this app wrote as Electron's.
+    fn write(&self, mut patch: Map<String, Value>) {
         if patch.is_empty() {
             return;
         }
+        patch.insert(PREVIEW_GPUI_MARK_KEY.into(), Value::Bool(true));
         let inner = self.inner.borrow();
         if let Err(error) = inner.prefs.save(patch) {
             inner.logger.log(
@@ -272,6 +330,74 @@ mod tests {
             Logger::silent(),
         );
         assert!(again.always_on_top());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn frame_over(dir: &Path, enabled: bool) -> PreviewFrame {
+        PreviewFrame::with_file(
+            WindowPrefsFile::new(dir, PREVIEW_WINDOW_PREFS_FILE, enabled),
+            Logger::silent(),
+        )
+    }
+
+    fn saved(dir: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(PREVIEW_WINDOW_PREFS_FILE)).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_first_launch_over_electrons_docked_preview_docks_it() {
+        let dir = std::env::temp_dir().join(format!("videorc-frame-xover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(PREVIEW_WINDOW_PREFS_FILE);
+        // Electron's new install, its Preview docked: no mode on disk.
+        std::fs::write(&file, r#"{"open":true}"#).unwrap();
+        let frame = frame_over(&dir, true);
+        assert!(frame.floats_at_launch(), "Electron's own rule floats it");
+        frame.adopt_electron_state();
+        assert!(!frame.floats_at_launch());
+        assert!(!frame.reopens_floating());
+        assert_eq!(
+            saved(&dir),
+            json!({ "open": true, "mode": "docked", "gpuiAdopted": true })
+        );
+        // Once: the streamer pops it out in this app, and the next launch
+        // keeps that, with no second read as docked.
+        frame.opened_floating();
+        frame.adopt_electron_state();
+        assert!(frame.floats_at_launch());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_state_this_app_wrote_is_never_read_as_electrons() {
+        let dir = std::env::temp_dir().join(format!("videorc-frame-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(PREVIEW_WINDOW_PREFS_FILE);
+        // A new install of this app: nothing to adopt, and its first write
+        // (Keep on top, before any mode) carries the mark.
+        let frame = frame_over(&dir, true);
+        frame.adopt_electron_state();
+        assert!(!file.exists());
+        frame.set_always_on_top(true);
+        frame.closed();
+        let own = saved(&dir);
+        assert_eq!(own["gpuiAdopted"], json!(true));
+        assert_eq!(own.get("mode"), None);
+        frame.adopt_electron_state();
+        assert_eq!(saved(&dir), own, "this app's mode-less state is untouched");
+        // A mode the streamer chose in Electron stays; only the mark lands.
+        std::fs::write(&file, r#"{"open":true,"mode":"floating"}"#).unwrap();
+        frame.adopt_electron_state();
+        assert_eq!(
+            saved(&dir),
+            json!({ "open": true, "mode": "floating", "gpuiAdopted": true })
+        );
+        assert!(frame.floats_at_launch());
+        // A smoke run's file is off: nothing read, nothing written.
+        std::fs::write(&file, r#"{"open":true}"#).unwrap();
+        frame_over(&dir, false).adopt_electron_state();
+        assert_eq!(saved(&dir), json!({ "open": true }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
