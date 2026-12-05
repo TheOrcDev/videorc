@@ -22,6 +22,14 @@ pub const DESKTOP_FILE_NAME: &str = "videorc.desktop";
 pub const URL_MIME_TYPE: &str = "x-scheme-handler/videorc";
 pub const DESKTOP_ICON_NAME: &str = "videorc";
 pub const MANAGED_KEY: &str = "X-Videorc-Managed";
+/// The class the GPUI app's windows carry: their Wayland `app_id` and X11
+/// `WM_CLASS` are the app id (`apps/videorc`'s `APP_ID`, kept from
+/// Electron's `appId` so portal grants carry over). GNOME and KDE tie a
+/// window to its launcher entry by `StartupWMClass` when the entry's file
+/// name (`videorc.desktop`, Electron's) is not the app id, so the entry must
+/// name this class or a pinned Videorc shows a generic icon after the
+/// crossover. Electron's entry says `Videorc`, its own window class.
+pub const STARTUP_WM_CLASS: &str = "dev.theorcdev.videorc";
 
 /// The AppImage file to register, or `None` when this run must not touch the
 /// desktop: an unpackaged build, a run that is not an AppImage (`$APPIMAGE`
@@ -139,7 +147,7 @@ pub fn build_desktop_entry(appimage_path: &str) -> Option<String> {
             "Terminal=false".to_string(),
             "Type=Application".to_string(),
             format!("Icon={DESKTOP_ICON_NAME}"),
-            "StartupWMClass=Videorc".to_string(),
+            format!("StartupWMClass={STARTUP_WM_CLASS}"),
             "Categories=AudioVideo;Video;".to_string(),
             format!("MimeType={URL_MIME_TYPE};"),
             format!("{MANAGED_KEY}=true"),
@@ -439,7 +447,7 @@ mod tests {
                 "Terminal=false",
                 "Type=Application",
                 "Icon=videorc",
-                "StartupWMClass=Videorc",
+                "StartupWMClass=dev.theorcdev.videorc",
                 "Categories=AudioVideo;Video;",
                 "MimeType=x-scheme-handler/videorc;",
                 "X-Videorc-Managed=true",
