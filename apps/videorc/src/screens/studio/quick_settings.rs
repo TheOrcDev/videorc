@@ -146,7 +146,8 @@ pub(super) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
                 )
             }),
         FramePoll::Empty => ViewerPoll::Empty,
-        FramePoll::Unchanged => ViewerPoll::Unchanged,
+        // A refused poll keeps the last frame, and is asked again.
+        FramePoll::Unchanged | FramePoll::Refused { .. } => ViewerPoll::Unchanged,
     }
 }
 

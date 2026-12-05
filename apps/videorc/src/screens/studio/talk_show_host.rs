@@ -131,6 +131,9 @@ fn host_poll(poll: FramePoll) -> HostPoll {
             ),
         FramePoll::Empty => HostPoll::Empty,
         FramePoll::Unchanged => HostPoll::Unchanged,
+        // Named once in the log (a stale token reads as a 401); the tile keeps
+        // what it has and its poller slows down.
+        FramePoll::Refused { status } => HostPoll::Undecodable(format!("refused: HTTP {status}")),
     }
 }
 
@@ -499,18 +502,17 @@ impl TalkShowRoomHost {
                         }
                         None => poll_camera_frame(port, &token, after).await,
                     };
-                    poll.map(|poll| viewer_poll(poll, mirror))
+                    // Live is read from the route's answer, before the
+                    // viewer folds a refused poll into "unchanged".
+                    poll.map(|poll| (poll_is_live(&poll), viewer_poll(poll, mirror)))
                 });
                 // A failed poll is asked again on the next round.
-                let poll = match job.await {
-                    Ok(Ok(poll)) => Ok(poll),
-                    Ok(Err(error)) => Err(format!("poll failed: {error:#}")),
-                    Err(error) => Err(format!("poll task failed: {error}")),
+                let (live, poll) = match job.await {
+                    Ok(Ok((live, poll))) => (live, Ok(poll)),
+                    Ok(Err(error)) => (false, Err(format!("poll failed: {error:#}"))),
+                    Err(error) => (false, Err(format!("poll task failed: {error}"))),
                 };
-                pace.after_round(matches!(
-                    poll,
-                    Ok(ViewerPoll::Frame(..) | ViewerPoll::Unchanged)
-                ));
+                pace.after_round(live);
                 if this
                     .update(cx, |host, cx| host.take_own_camera_poll(poll, cx))
                     .is_err()
