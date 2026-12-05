@@ -1450,7 +1450,11 @@ fn pane_tabs(
             .on_click(move |_, window, cx| on_pick(pane, window, cx))
             .children(dot_el)
             .child(pane.label())
-            .children(badge.map(|text| Badge::new(text).variant(BadgeVariant::Outline)));
+            .children(badge.map(|text| {
+                Badge::new(text)
+                    .variant(BadgeVariant::Outline)
+                    .tabular_nums()
+            }));
         if is_selected {
             tab.bg(linear_gradient(
                 180.0,

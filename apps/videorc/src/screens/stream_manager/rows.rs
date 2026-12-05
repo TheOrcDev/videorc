@@ -21,6 +21,7 @@ use videorc_app_core::stream_manager::removal::{
     ModerationOperation, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
 use videorc_app_core::stream_manager::rows::ManagerRow;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     ChatPlatform,
     avatar::Avatar,
@@ -367,6 +368,7 @@ fn row_body(
                     .flex_none()
                     .text_size(px(11.))
                     .opacity(0.7)
+                    .tabular_nums()
                     .when(live, |time| {
                         time.opacity(0.)
                             .group_hover(group.clone(), |style| style.opacity(0.7))

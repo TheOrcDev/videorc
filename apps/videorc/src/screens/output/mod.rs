@@ -53,6 +53,7 @@ use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::shortcut_recorder::ShortcutRecorder;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::text;
@@ -1607,6 +1608,7 @@ impl OutputPanel {
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .text_color(hsla(t.muted_foreground))
+                            .tabular_nums()
                             .child(model.disk_estimate.clone()),
                     ),
             );

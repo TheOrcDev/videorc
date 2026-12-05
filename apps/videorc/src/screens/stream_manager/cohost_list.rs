@@ -29,6 +29,7 @@ use videorc_kit::platform_glyph::PlatformMark;
 use videorc_kit::separator::Separator;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, size, text};
 use videorc_kit::tooltip::tooltip;
@@ -198,7 +199,11 @@ impl SidekickPane {
                         .id("cohost-status-unread")
                         .role(gpui::Role::Status)
                         .aria_label(format!("{count} new questions"))
-                        .child(Badge::new(count).variant(BadgeVariant::Outline)),
+                        .child(
+                            Badge::new(count)
+                                .variant(BadgeVariant::Outline)
+                                .tabular_nums(),
+                        ),
                 )
             })
             .when(opens, |pill| {
@@ -645,6 +650,7 @@ impl SidekickPane {
                     .flex_none()
                     .type_scale(text::META)
                     .text_color(muted)
+                    .tabular_nums()
                     .child(age)
             }))
             .on_click(cx.listener(move |pane, _, window, cx| {
@@ -714,6 +720,7 @@ impl SidekickPane {
                     .flex_none()
                     .type_scale(text::META)
                     .text_color(muted)
+                    .tabular_nums()
                     .child(age)
             }))
             .on_click(cx.listener(move |pane, _, window, cx| {
@@ -881,7 +888,10 @@ impl SidekickPane {
                 .into_any_element()
         };
         let more = (!older.is_empty()).then(|| {
-            ghost("answered-more", format!("+{}", older.len()))
+            Button::new("answered-more")
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Xs)
+                .child(div().tabular_nums().child(format!("+{}", older.len())))
                 .accessibility_label(pane_words::answered_more(older.len()))
                 .on_click(cx.listener(|pane, _, _, cx| {
                     pane.cohost.answered_open = !pane.cohost.answered_open;
@@ -927,10 +937,13 @@ impl SidekickPane {
                         .text_color(hsla(t.foreground))
                         .child(entry.name.clone()),
                 )
-                .children(
-                    age(&entry.first_seen_at, now)
-                        .map(|age| small(div()).flex_none().text_color(muted).child(age)),
-                )
+                .children(age(&entry.first_seen_at, now).map(|age| {
+                    small(div())
+                        .flex_none()
+                        .text_color(muted)
+                        .tabular_nums()
+                        .child(age)
+                }))
                 .child(
                     ghost(
                         SharedString::from(format!("say-hi-{author}-greeted")),
@@ -999,10 +1012,13 @@ impl SidekickPane {
                         .child(entry.name.clone()),
                 )
                 .children(chip)
-                .children(
-                    age(&entry.first_seen_at, now)
-                        .map(|age| small(div()).flex_none().text_color(muted).child(age)),
-                )
+                .children(age(&entry.first_seen_at, now).map(|age| {
+                    small(div())
+                        .flex_none()
+                        .text_color(muted)
+                        .tabular_nums()
+                        .child(age)
+                }))
                 .child(
                     ghost(
                         SharedString::from(format!("welcome-back-{person}-wave")),

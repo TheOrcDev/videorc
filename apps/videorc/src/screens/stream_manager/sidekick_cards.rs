@@ -45,6 +45,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::IconName;
 use videorc_kit::platform_glyph::PlatformMark;
 use videorc_kit::shortcut_keys::ShortcutKeys;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -945,8 +946,13 @@ impl SidekickPane {
             .glyph(card.glyph)
             .description(description);
         if let Some(timer) = card.timer.clone() {
-            alert =
-                alert.inline_action(div().text_color(muted).type_scale(text::META).child(timer));
+            alert = alert.inline_action(
+                div()
+                    .text_color(muted)
+                    .type_scale(text::META)
+                    .tabular_nums()
+                    .child(timer),
+            );
         }
         let id = card.id.clone();
         div()

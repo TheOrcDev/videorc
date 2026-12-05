@@ -25,6 +25,7 @@ use videorc_app_core::studio::families::{
 use videorc_app_core::studio::scene_on_stream::copy::SCREEN_HIDDEN;
 use videorc_app_core::studio::screen_views::{CardTone, WatchdogCardView, watchdog_card};
 use videorc_app_core::studio::timecode::format_timecode;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
@@ -783,6 +784,7 @@ impl RenderOnce for StatsBarElement {
                             .text_size(px(15.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
                             .when(cell.value == OFF_AIR || cell.value == NO_VALUE, |value| {
                                 value.text_color(muted)
                             })
@@ -886,14 +888,17 @@ impl RenderOnce for StatsBarElement {
                                                     row_label.clone(),
                                                 ),
                                             ))
-                                            .child(div().font_weight(FontWeight::MEDIUM).child(
-                                                static_text_with_id(
-                                                    SharedString::from(format!(
-                                                        "stat-detail-v-{stat_id}-{ix}"
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .tabular_nums()
+                                                    .child(static_text_with_id(
+                                                        SharedString::from(format!(
+                                                            "stat-detail-v-{stat_id}-{ix}"
+                                                        )),
+                                                        row_value.clone(),
                                                     )),
-                                                    row_value.clone(),
-                                                ),
-                                            ))
+                                            )
                                     },
                                 ))
                         })

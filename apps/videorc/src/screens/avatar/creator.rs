@@ -44,6 +44,7 @@ use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
@@ -1598,6 +1599,7 @@ pub(super) fn render_creator(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
+                .tabular_nums()
                 .child(static_text_with_id("avatar-creator-allowance", allowance)),
         );
     }
@@ -1828,7 +1830,10 @@ fn step_header(current: Step, t: &Theme) -> impl IntoElement {
         let mark = if position < index {
             icon(IconName::Check, 12., hsla(ink)).into_any_element()
         } else {
-            div().child((position + 1).to_string()).into_any_element()
+            div()
+                .tabular_nums()
+                .child((position + 1).to_string())
+                .into_any_element()
         };
         list = list.child(
             div()
@@ -2382,6 +2387,7 @@ fn build_step(
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
+                    .tabular_nums()
                     .child(static_text_with_id(
                         "avatar-creator-build-progress-text",
                         progress
@@ -2693,6 +2699,7 @@ fn review_step(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
+                .tabular_nums()
                 .child(static_text_with_id(
                     "avatar-creator-marked-count",
                     view::marked_line(view::marked_count(&marks, creation)),

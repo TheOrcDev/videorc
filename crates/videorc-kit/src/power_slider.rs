@@ -22,6 +22,7 @@ use crate::{
     icon::{IconName, icon},
     label::{Label, static_text_with_id},
     slider::{Slider, SliderState},
+    tabular_nums::TabularNums,
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::text,
 };
@@ -249,6 +250,7 @@ impl RenderOnce for PowerSlider {
             div()
                 .min_w(px(24.0))
                 .text_right()
+                .tabular_nums()
                 .text_size(px(14.0))
                 .line_height(px(20.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -357,6 +359,7 @@ impl RenderOnce for PowerSlider {
                 .h(px(16.0))
                 .type_scale(text::LABEL)
                 .font_weight(FontWeight::NORMAL)
+                .tabular_nums()
                 .text_color(hsla(t.muted_foreground))
                 .children(points.into_iter().enumerate().map(|(index, point)| {
                     let at = ((point.value.clamp(min, max) - min) / span).clamp(0.0, 1.0);

@@ -27,6 +27,7 @@ use videorc_kit::{
     shortcut_keys::ShortcutKeys,
     status_bar::{StatusBar, StatusBarHint},
     status_dot::{StatusDot, StatusTone},
+    tabular_nums::TabularNums,
     theme::{self, FONT, TypeScale, hsla, with_alpha},
     tokens::{Theme, radius, size, text},
     tooltip::tooltip,
@@ -177,6 +178,7 @@ fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div 
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
+        .tabular_nums()
         .child(
             StatusDot::new("sidebar-session-clock-dot")
                 .tone(tone)
@@ -2667,6 +2669,7 @@ impl Shell {
                     .flex_none()
                     .text_size(px(12.))
                     .line_height(px(16.))
+                    .tabular_nums()
                     .child(videorc_kit::label::static_text_with_id(
                         "status-bar-session-clock",
                         clock,

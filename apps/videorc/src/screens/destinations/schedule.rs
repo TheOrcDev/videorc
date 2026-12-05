@@ -28,6 +28,7 @@ use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
@@ -893,6 +894,7 @@ impl DestinationsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
+                    .tabular_nums()
                     .child(details::title_counter(&title_text)),
             )
             .child(

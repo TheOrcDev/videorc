@@ -4,6 +4,7 @@ use videorc_app_core::library::{
     copy,
     noise::{NoiseCleanupAction, latest_job_for_session},
 };
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     Checkbox, CheckboxChecked, MenuShortcut,
     alert::{Alert, AlertVariant},
@@ -987,8 +988,8 @@ impl LibraryScreen {
                     selection.into_any_element(),
                     name.into_any_element(),
                     scene.into_any_element(),
-                    meta(row.duration.clone()).into_any_element(),
-                    meta(row.size.clone()).into_any_element(),
+                    meta(row.duration.clone()).tabular_nums().into_any_element(),
+                    meta(row.size.clone()).tabular_nums().into_any_element(),
                     file,
                     actions.into_any_element(),
                 ],

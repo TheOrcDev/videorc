@@ -5,6 +5,7 @@
 use gpui::{App, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use crate::{
+    tabular_nums::TabularNums,
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::text,
 };
@@ -68,6 +69,7 @@ impl RenderOnce for SectionLabel {
             .children(self.count.map(|count| {
                 div()
                     .font_weight(gpui::FontWeight::NORMAL)
+                    .tabular_nums()
                     .child(SharedString::from(format!("\u{a0}· {count}")))
             }))
     }
