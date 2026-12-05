@@ -315,6 +315,26 @@ struct CloudClips {
     reading: bool,
 }
 
+/// What a `virtualCamera.set` answer does to the Videorc Camera switch
+/// (P675): the switch is free again, and a refusal (or an answer that isn't
+/// a status) sets the error line and leaves the status as it was.
+fn finish_camera_set(
+    pending: &mut bool,
+    status: &mut Option<VirtualCameraStatus>,
+    error: &mut Option<String>,
+    result: Result<Option<VirtualCameraStatus>, String>,
+) {
+    *pending = false;
+    match result {
+        Ok(Some(next)) => {
+            *status = Some(next);
+            *error = None;
+        }
+        Ok(None) => *error = Some("Couldn't update Videorc Camera".into()),
+        Err(message) => *error = Some(message),
+    }
+}
+
 pub struct OutputPanel {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
@@ -1329,19 +1349,17 @@ impl OutputPanel {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |panel, cx| {
-                panel.camera_pending = false;
-                match result {
-                    Ok(Ok(Some(status))) => {
-                        panel.camera_status = Some(status);
-                        panel.camera_error = None;
-                    }
-                    Ok(Ok(None)) => {
-                        panel.camera_error = Some("Couldn't update Videorc Camera".into())
-                    }
-                    Ok(Err(message)) => panel.camera_error = Some(message),
-                    Err(_) => panel.camera_error = Some("Couldn't update Videorc Camera".into()),
-                }
+                finish_camera_set(
+                    &mut panel.camera_pending,
+                    &mut panel.camera_status,
+                    &mut panel.camera_error,
+                    result.unwrap_or(Ok(None)),
+                );
                 panel.push_model(cx);
+                // A refused switch leaves the status (so the model) as it
+                // was, and `push_model` redraws only a changed model: the
+                // switch would stay busy and the error unread (P675).
+                cx.notify();
             });
         })
         .detach();
@@ -2324,5 +2342,60 @@ impl Render for OutputPanel {
                         .child(folder),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P675: a refused `virtualCamera.set` frees the switch and sets the
+    /// error line, and the status stays what it was.
+    #[test]
+    fn a_refused_camera_switch_is_free_again_and_says_why() {
+        let before = VirtualCameraStatus::default();
+        let mut pending = true;
+        let mut status = Some(before.clone());
+        let mut error = None;
+        finish_camera_set(
+            &mut pending,
+            &mut status,
+            &mut error,
+            Err("The camera could not start.".into()),
+        );
+        assert!(!pending, "the switch is free again");
+        assert_eq!(error.as_deref(), Some("The camera could not start."));
+        assert_eq!(status, Some(before));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_status_says_videorc_camera_could_not_update() {
+        let mut pending = true;
+        let mut status = None;
+        let mut error = None;
+        finish_camera_set(&mut pending, &mut status, &mut error, Ok(None));
+        assert!(!pending);
+        assert_eq!(error.as_deref(), Some("Couldn't update Videorc Camera"));
+        assert_eq!(status, None);
+    }
+
+    #[test]
+    fn an_accepted_switch_takes_the_new_status_and_clears_the_error() {
+        let next = VirtualCameraStatus {
+            on: true,
+            ..VirtualCameraStatus::default()
+        };
+        let mut pending = true;
+        let mut status = None;
+        let mut error = Some("old".to_string());
+        finish_camera_set(
+            &mut pending,
+            &mut status,
+            &mut error,
+            Ok(Some(next.clone())),
+        );
+        assert!(!pending);
+        assert_eq!(error, None);
+        assert_eq!(status, Some(next));
     }
 }
