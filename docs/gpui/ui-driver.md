@@ -54,6 +54,13 @@ element id or accessibility name; `ui-click {x,y}` and `ui-drag
 sources without a11y nodes); `ui-key` with no selector sends keys to
 whatever has the focus.
 
+**Timed scrolling:** `ui-scroll {…, dy, repeat}` sends `repeat` wheel steps
+(up to 600) and, above 1, builds and times each step's frame (layout,
+prepaint and paint on the UI thread, not the GPU's present). The answer
+adds `frameMs`: `count`, `mean`, `p50`, `p95`, `p99`, `max`, and how many
+frames missed 120 Hz (`over8_3`) and 60 Hz (`over16_7`). Issue #2786 item 4
+measured the long lists with it.
+
 ## The input harness (Linux switch, 2026-12-03)
 
 The parity sweeps on Linux stopped at lines that need more than "open the page

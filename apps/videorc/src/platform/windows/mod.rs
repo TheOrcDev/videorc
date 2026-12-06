@@ -39,6 +39,41 @@ pub fn set_app_user_model_id(app_id: &str) {
     }
 }
 
+/// How long this process has existed, in milliseconds: from its creation
+/// (`GetProcessTimes`) to now (`GetSystemTimePreciseAsFileTime`), so the
+/// loader's time before `main` counts. `None` when Windows does not answer.
+pub fn process_age_ms() -> Option<f64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: the current-process pseudo handle needs no closing, and every
+    // pointer is to a local FILETIME.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: writes one FILETIME.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    // FILETIME counts 100 ns ticks.
+    Some(ticks(now).checked_sub(ticks(created))? as f64 / 10_000.0)
+}
+
 /// The second launch grants foreground access to the primary before sending
 /// the handoff so the primary can focus its main window on receipt.
 pub fn allow_handoff_focus(pid: u32) {

@@ -111,6 +111,13 @@ use screens::studio::{
 const APP_ID: &str = "dev.theorcdev.videorc";
 
 fn main() -> Result<()> {
+    // Start-up timing: the main window's first frame is logged against this
+    // (issue #2786 item 4, first paint within 100 ms of the window opening).
+    let main_started = std::time::Instant::now();
+    #[cfg(target_os = "windows")]
+    let before_main_ms = platform::windows::process_age_ms();
+    #[cfg(not(target_os = "windows"))]
+    let before_main_ms: Option<f64> = None;
     // X11's one scale: Xft.dpi or GDK_SCALE, else 1, not the panel's
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
@@ -629,6 +636,7 @@ fn main() -> Result<()> {
     let follow_logger = logger.clone();
     let health_logger = logger.clone();
     let first_run_logger = logger.clone();
+    let startup_logger = logger.clone();
     let handoff_links = deep_links.clone();
     // The quit while on air: the guard follows the backend's events.
     let exit_events = client.subscribe();
@@ -881,6 +889,7 @@ fn main() -> Result<()> {
         // work area (minus the taskbar) at every scale.
         let (window_bounds, window_min_size) =
             app::frames::initial_bounds_and_min_size((1180.0, 780.0), (960.0, 660.0), cx);
+        let window_opening = std::time::Instant::now();
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(APP_ID.into()),
@@ -888,6 +897,14 @@ fn main() -> Result<()> {
                 ..videorc_kit::window::options(nav::window_title(PageId::Studio), window_bounds)
             },
             |window, cx| {
+                let startup_logger = startup_logger.clone();
+                window.on_next_frame(move |_, _| {
+                    startup_logger.info(app::startup::first_frame_line(
+                        main_started.elapsed(),
+                        window_opening.elapsed(),
+                        before_main_ms,
+                    ));
+                });
                 platform::install_title_bar_appearance_sync(window, cx);
                 let preview = preview::Preview::new(
                     preview::PreviewSetup {

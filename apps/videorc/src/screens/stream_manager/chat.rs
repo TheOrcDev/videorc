@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    IntoElement, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div,
-    prelude::*, px,
+    FollowMode, IntoElement, KeyBinding, ListAlignment, ListState, ScrollHandle, SharedString,
+    Subscription, Window, actions, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -356,7 +356,13 @@ pub struct ChatPane {
     pane_visible: bool,
     pane_unseen: Unseen,
     delivery_cursor: DeliveryCursor,
-    scroll: ScrollHandle,
+    /// The rows, in GPUI's variable-height `list`: only the rows on screen
+    /// are laid out and painted, as Electron's virtualized pane is
+    /// (`@tanstack/react-virtual`). A plain scroll laid out every row each
+    /// frame: 2,000 messages took about 210 ms a frame (#2786 item 4).
+    list: ListState,
+    /// The rows the list was last told about, in order.
+    list_rows: Vec<Arc<LiveChatMessage>>,
     /// The click in flight, the backend's card and a failure's reason.
     highlight: ChatHighlight,
     /// Clicks sent and not answered yet (`comments-window-command-trace`).
@@ -565,7 +571,8 @@ impl ChatPane {
             pane_visible: true,
             pane_unseen: Unseen::default(),
             delivery_cursor,
-            scroll: ScrollHandle::new(),
+            list: chat_list(cx),
+            list_rows: Vec::new(),
             highlight: ChatHighlight::default(),
             pending: 0,
             session_id,
@@ -1188,10 +1195,10 @@ impl ChatPane {
             self.unread = 0;
             self.incomplete = false;
             if self.following {
-                self.scroll.scroll_to_bottom();
-                // Before the list's first layout the scroll has no extent
-                // yet: scroll again on the next frames, once rows are laid
-                // out (Electron opens on the newest message).
+                self.list.set_follow_mode(FollowMode::Tail);
+                // Before the list's first layout the rows have no heights
+                // yet: hold the newest again on the next frames, once they
+                // are laid out (Electron opens on the newest message).
                 self.settle_scroll = 2;
             }
         } else {
@@ -1388,17 +1395,53 @@ impl ChatPane {
         .detach();
     }
 
+    /// Tells the list which rows came, went or changed since the last
+    /// frame, so it keeps the heights it already measured for the rest.
+    fn sync_list_rows(&mut self, shown: &[Arc<LiveChatMessage>]) {
+        let unchanged = self.list_rows.len() == shown.len()
+            && self
+                .list_rows
+                .iter()
+                .zip(shown)
+                .all(|(a, b)| Arc::ptr_eq(a, b));
+        if unchanged {
+            return;
+        }
+        {
+            let old_ids: Vec<&str> = self.list_rows.iter().map(|m| m.id.as_str()).collect();
+            let new_ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
+            for splice in view::row_splices(&old_ids, &new_ids) {
+                self.list.splice(splice.range, splice.count);
+            }
+            // A row that stayed but changed (an edit, a removal's state)
+            // is measured again; the rows on screen always are.
+            let before: HashMap<&str, &Arc<LiveChatMessage>> =
+                self.list_rows.iter().map(|m| (m.id.as_str(), m)).collect();
+            for (index, message) in shown.iter().enumerate() {
+                if before
+                    .get(message.id.as_str())
+                    .is_some_and(|old| !Arc::ptr_eq(old, message))
+                {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        self.list_rows = shown.to_vec();
+    }
+
     fn follow_newest(&mut self, cx: &mut Context<Self>) {
         self.following = true;
         self.unread = 0;
         self.incomplete = false;
-        self.scroll.scroll_to_bottom();
+        self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
 
+    /// After the streamer's own scroll (the list's scroll handler, deferred
+    /// until the list has let go of its state).
     fn note_scroll(&mut self, cx: &mut Context<Self>) {
-        let offset = self.scroll.offset();
-        let max = self.scroll.max_offset();
+        let offset = self.list.scroll_px_offset_for_scrollbar();
+        let max = self.list.max_offset_for_scrollbar();
         // GPUI scrolls with a negative Y; within 64 px of bottom means following
         // (Electron's CHAT_BOTTOM_THRESHOLD_PX, P970).
         let at_bottom =
@@ -2330,7 +2373,13 @@ impl ChatPane {
             return;
         };
         if let Some(index) = shown.iter().position(|m| m.id == next) {
-            self.scroll.scroll_to_item(index);
+            // The list holds the newest row while it follows: a move to an
+            // older row lets it go there (the next message brings it back
+            // while the pane still follows, as before).
+            if index + 1 < shown.len() {
+                self.list.pause_following_tail();
+            }
+            self.list.scroll_to_reveal_item(index);
         }
         self.active_id = Some(next);
         cx.stop_propagation();
@@ -2391,7 +2440,8 @@ impl ChatPane {
             return;
         };
         self.following = false;
-        self.scroll.scroll_to_item(index);
+        self.list.pause_following_tail();
+        self.list.scroll_to_reveal_item(index);
         cx.notify();
     }
 
@@ -2682,6 +2732,25 @@ impl ChatPane {
     }
 }
 
+/// The chat's row list: newest at the bottom and following it, and the
+/// streamer's own scroll told to the pane once the list lets go of its
+/// state (the pane reads the list's offsets then).
+fn chat_list(cx: &mut Context<ChatPane>) -> ListState {
+    let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+    list.set_follow_mode(FollowMode::Tail);
+    let pane = cx.weak_entity();
+    list.set_scroll_handler(move |_, _, cx| {
+        let pane = pane.clone();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |pane, cx| pane.note_scroll(cx));
+        });
+    });
+    list
+}
+
+/// How far beyond its edges the chat list measures rows.
+const LIST_OVERDRAW_PX: f32 = 256.;
+
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.painted_images.begin_frame();
@@ -2697,7 +2766,7 @@ impl Render for ChatPane {
         if self.settle_scroll > 0 {
             self.settle_scroll -= 1;
             if self.following {
-                self.scroll.scroll_to_bottom();
+                self.list.set_follow_mode(FollowMode::Tail);
             }
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
@@ -2720,7 +2789,13 @@ impl Render for ChatPane {
         let t = theme::resolve(None, window, cx);
         let border = hsla(t.border);
         let muted = hsla(t.muted_foreground);
-        let shown = chat_pane_messages(&self.messages, &self.filter, &self.mention_names);
+        let shown: Rc<Vec<Arc<LiveChatMessage>>> = Rc::new(
+            chat_pane_messages(&self.messages, &self.filter, &self.mention_names)
+                .into_iter()
+                .cloned()
+                .collect(),
+        );
+        self.sync_list_rows(&shown);
         let filtering = self.filter.filtering();
         let draft = self.draft.read(cx).value().to_string();
         let draft_len = draft_length(draft.trim());
@@ -3007,9 +3082,20 @@ impl Render for ChatPane {
                 .child(empty)
                 .into_any_element()
         } else {
-            let scroll = self.scroll.clone();
-            let this_scroll = this.clone();
             let can_reply = self.composer;
+            let rows = shown.clone();
+            let active_id = active_id.map(str::to_string);
+            let mention_names = Rc::new(mention_names);
+            let providers = Rc::new(providers);
+            let latest: Rc<HashMap<String, ModerationOperation>> = Rc::new(
+                latest
+                    .into_iter()
+                    .map(|(id, operation)| (id.to_string(), operation.clone()))
+                    .collect(),
+            );
+            let requesting = Rc::new(requesting);
+            let painted_images = self.painted_images.clone();
+            let row_callbacks = Rc::new(row_callbacks);
             div()
                 .id("chat-messages-host")
                 .flex_1()
@@ -3049,45 +3135,49 @@ impl Render for ChatPane {
                             this.focus_composer_from_list(window, cx);
                         }))
                         .size_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .px(px(4.))
-                        .py(px(4.))
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
                         .role(gpui::Role::List)
                         .aria_label(CHAT_MESSAGES)
-                        .on_scroll(move |_, _, app| {
-                            let _ = this_scroll.update(app, |pane, cx| pane.note_scroll(cx));
-                        })
-                        .children(shown.into_iter().map(|message| {
-                            let presentation = videorc_app_core::chat::highlight::presentation(
-                                &message.id,
-                                &highlight.state,
-                                highlight.applying_id.as_deref(),
-                                highlight.failure.as_ref(),
-                            );
-                            let operation = latest.get(message.id.as_str()).copied();
-                            let in_flight = requesting.iter().any(|id| id == &message.id);
-                            let active_focused =
-                                list_focused && active_id == Some(message.id.as_str());
-                            chat_row(
-                                t,
-                                message,
-                                presentation,
-                                live,
-                                can_reply,
-                                active_focused,
-                                &mention_names,
-                                &providers,
-                                operation,
-                                in_flight,
-                                &pictures,
-                                &self.painted_images,
-                                &row_callbacks,
-                            )
-                        })),
+                        .child(
+                            list(self.list.clone(), move |index, window, cx| {
+                                let Some(message) = rows.get(index) else {
+                                    return div().into_any_element();
+                                };
+                                let t = theme::resolve(None, window, cx);
+                                let presentation = videorc_app_core::chat::highlight::presentation(
+                                    &message.id,
+                                    &highlight.state,
+                                    highlight.applying_id.as_deref(),
+                                    highlight.failure.as_ref(),
+                                );
+                                let operation = latest.get(message.id.as_str());
+                                let in_flight = requesting.iter().any(|id| id == &message.id);
+                                let active_focused = list_focused
+                                    && active_id.as_deref() == Some(message.id.as_str());
+                                // The old column's 2 px gap, above every row but the first.
+                                div()
+                                    .w_full()
+                                    .when(index > 0, |row| row.pt(px(2.)))
+                                    .child(chat_row(
+                                        t,
+                                        message,
+                                        presentation,
+                                        live,
+                                        can_reply,
+                                        active_focused,
+                                        &mention_names,
+                                        &providers,
+                                        operation,
+                                        in_flight,
+                                        &pictures,
+                                        &painted_images,
+                                        &row_callbacks,
+                                    ))
+                                    .into_any_element()
+                            })
+                            .size_full()
+                            .px(px(4.))
+                            .py(px(4.)),
+                        ),
                 )
                 .when(show_jump, |host| {
                     let this = this.clone();

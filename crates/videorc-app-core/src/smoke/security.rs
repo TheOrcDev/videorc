@@ -860,6 +860,9 @@ pub const MAX_UI_WAIT_MS: u64 = 120_000;
 pub const MAX_UI_TYPE_CHARS: usize = 10_000;
 /// The largest scroll step, in logical points.
 pub const MAX_UI_SCROLL: f64 = 100_000.0;
+/// The most wheel steps one `ui-scroll` sends (`repeat`), each with its frame
+/// built and timed: 10 s of scrolling at 60 frames a second.
+pub const MAX_UI_SCROLL_REPEAT: u64 = 600;
 /// Window-point range for absolute `ui-click` / `ui-drag` coordinates.
 pub const MAX_UI_POINT: f64 = 100_000.0;
 /// How many move samples `ui-drag` may take between press and release.
@@ -1107,6 +1110,9 @@ pub enum UiDriverRequest {
         selector: Option<super::ui_tree::UiSelector>,
         dx: f64,
         dy: f64,
+        /// Wheel steps sent (1 unless `repeat`); above 1, each step's frame
+        /// is built and timed, and the answer carries the timings.
+        repeat: u64,
         timeout_ms: u64,
     },
     SetValue {
@@ -1490,7 +1496,7 @@ pub fn validate_ui_driver_request(
             Ok(UiDriverRequest::Modifiers { window, held })
         }
         "ui-scroll" => {
-            allow(&["timeoutMs", "dx", "dy"], true)?;
+            allow(&["timeoutMs", "dx", "dy", "repeat"], true)?;
             let delta = |key: &str| -> Result<f64, String> {
                 match params.get(key) {
                     None | Some(Value::Null) => Ok(0.0),
@@ -1504,11 +1510,23 @@ pub fn validate_ui_driver_request(
             if dx == 0.0 && dy == 0.0 {
                 return Err("ui-scroll needs a dx or dy.".into());
             }
+            let repeat = match params.get("repeat") {
+                None | Some(Value::Null) => 1,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|repeat| (1..=MAX_UI_SCROLL_REPEAT).contains(repeat))
+                    .ok_or_else(|| {
+                        format!(
+                            "ui-scroll's repeat is a whole number from 1 to {MAX_UI_SCROLL_REPEAT}."
+                        )
+                    })?,
+            };
             Ok(UiDriverRequest::Scroll {
                 window,
                 selector: UiSelector::parse(params)?,
                 dx,
                 dy,
+                repeat,
                 timeout_ms: timeout()?,
             })
         }
@@ -2253,9 +2271,23 @@ mod tests {
 
         assert!(matches!(
             ok("ui-scroll", json!({"dy": -120, "label": "Studio"})),
-            UiDriverRequest::Scroll { dx, dy, selector: Some(_), .. } if dx == 0.0 && dy == -120.0
+            UiDriverRequest::Scroll { dx, dy, repeat: 1, selector: Some(_), .. } if dx == 0.0 && dy == -120.0
         ));
         assert!(refused("ui-scroll", json!({})).contains("dx or dy"));
+        assert!(matches!(
+            ok("ui-scroll", json!({"dy": 40, "repeat": 600})),
+            UiDriverRequest::Scroll {
+                repeat: 600,
+                selector: None,
+                ..
+            }
+        ));
+        for repeat in [json!(0), json!(601), json!(2.5), json!("3")] {
+            assert!(
+                refused("ui-scroll", json!({"dy": 40, "repeat": repeat})).contains("repeat"),
+                "{repeat}"
+            );
+        }
 
         // `value` is the new value for ui-set-value, never a selector field.
         assert_eq!(
