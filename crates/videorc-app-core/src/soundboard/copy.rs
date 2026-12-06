@@ -102,6 +102,9 @@ pub const TAKEOVER_SILENCES: &str =
     "Takeover silences program speech; deliberately enabled music and sounds continue.";
 pub const PROGRAM_ROUTING_FOOTNOTE: &str = "Conversation audio is independent. Older program pages use all-program takeover silence. Program gain changes require a current routing-capable page.";
 
+/// A drop onto Sounds that holds a file the board can't play.
+pub const DROP_NOT_SOUNDS: &str = "Only WAV, MP3, M4A, OGG or FLAC files can become sounds.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
