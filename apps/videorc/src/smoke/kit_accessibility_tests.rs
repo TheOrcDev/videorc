@@ -528,9 +528,9 @@ fn session_menu_open(window: &mut VisualTestContext) -> bool {
 /// Enter and Space, beside the popover's Confirm binding that opened it from
 /// the keyboard before (#2944 review): one key must open it once (not open it
 /// and shut it again), Escape closes it, and the same key opens it again from
-/// the trigger. (A second Enter inside the open menu doesn't close it, with
-/// or without the listener: nothing in the menu is highlighted until an arrow
-/// key moves there; Electron's Radix menu highlights its first item.)
+/// the trigger. (A second Enter then runs the menu's first row, which a
+/// keyboard open highlights, as Radix: see
+/// `a_menu_opened_from_the_keyboard_highlights_its_first_row`.)
 #[gpui::test]
 fn enter_and_space_open_session_actions_and_the_bell_once(cx: &mut TestAppContext) {
     cx.update(videorc_kit::init);
