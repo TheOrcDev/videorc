@@ -41,6 +41,8 @@ mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
 mod camera_system_effect;
+#[cfg(any(target_os = "windows", test))]
+mod camera_yuyv;
 mod captions;
 mod capture_health;
 mod capture_input;

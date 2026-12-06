@@ -4950,9 +4950,85 @@ fn windows_camera_live_startup(
     }
 }
 
+/// What the Windows camera FFmpeg writes to its pipe (issue #2947). Packed
+/// 4:2:2 whenever the width allows it: FFmpeg then skips its BGRA
+/// conversion (most of its CPU) and pipes half the bytes, and the backend
+/// converts (`camera_yuyv`). An odd width can't hold whole YUYV pixel pairs
+/// and keeps the old BGRA pipe.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsCameraPipeFormat {
+    Yuyv422,
+    Bgra,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsCameraPipeFormat {
+    fn for_output((width, _height): (u32, u32)) -> Self {
+        if width.is_multiple_of(2) {
+            Self::Yuyv422
+        } else {
+            Self::Bgra
+        }
+    }
+
+    fn pix_fmt(self) -> &'static str {
+        match self {
+            Self::Yuyv422 => "yuyv422",
+            Self::Bgra => "bgra",
+        }
+    }
+
+    /// The bytes of one piped frame.
+    fn frame_len(self, (width, height): (u32, u32)) -> Option<usize> {
+        match self {
+            Self::Yuyv422 => crate::camera_yuyv::yuyv_frame_len(width, height),
+            Self::Bgra => (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4),
+        }
+    }
+}
+
+/// What a YUYV pipe's filter may skip for one attempt (issue #2947).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WindowsCameraYuyvFit {
+    /// The requested mode has the pipe's aspect, so scaling alone fills it.
+    same_aspect: bool,
+    /// The requested mode is untagged raw 4:2:x, which FFmpeg reads as video
+    /// range already: no range conversion is needed.
+    video_range_input: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_camera_yuyv_fit(
+    attempt: &WindowsCameraCaptureAttempt,
+    (width, height): (u32, u32),
+) -> WindowsCameraYuyvFit {
+    let WindowsCameraCaptureAttempt::Mode { mode, .. } = attempt else {
+        // The driver picks the format: it may be full-range MJPEG at any
+        // shape, so keep the range conversion and the pad.
+        return WindowsCameraYuyvFit::default();
+    };
+    WindowsCameraYuyvFit {
+        same_aspect: u64::from(mode.width) * u64::from(height)
+            == u64::from(mode.height) * u64::from(width),
+        video_range_input: matches!(
+            &mode.format,
+            DshowModeFormat::Raw(pixel_format)
+                if matches!(pixel_format.as_str(), "yuyv422" | "uyvy422" | "nv12" | "yuv420p")
+        ),
+    }
+}
+
 /// The FFmpeg arguments for one attempt. The scale stays even when the
 /// output is the mode's own size: the raw pipe has no frame header, so a
-/// camera that changes size mid-stream must not misalign the frames.
+/// camera that changes size mid-stream must not misalign the frames (a
+/// plain `scale=W:H` pins the size too: a later aspect change would stretch,
+/// never misalign). On a YUYV pipe the scale also brings full-range (MJPEG)
+/// frames to video range, the one range the backend's conversion reads; a
+/// YUYV mode at the pipe's size passes through it untouched.
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_preview_ffmpeg_args_for(
     config: &NativeCameraPreviewConfig,
@@ -4960,6 +5036,7 @@ fn windows_camera_preview_ffmpeg_args_for(
     (width, height): (u32, u32),
     fps: u32,
 ) -> Vec<String> {
+    let pipe = WindowsCameraPipeFormat::for_output((width, height));
     use crate::capture_input::WindowsDshowInputFormat;
 
     let mut args = vec![
@@ -5001,10 +5078,25 @@ fn windows_camera_preview_ffmpeg_args_for(
             "select='isnan(prev_selected_t)+gte(t-prev_selected_t+{WINDOWS_CAMERA_RATE_CAP_EPSILON_SECONDS:.6}\\,1/{fps})'"
         ));
     }
-    filters.push(format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-    ));
-    filters.push("format=bgra".to_string());
+    let fit = match pipe {
+        WindowsCameraPipeFormat::Yuyv422 => windows_camera_yuyv_fit(attempt, (width, height)),
+        WindowsCameraPipeFormat::Bgra => WindowsCameraYuyvFit::default(),
+    };
+    let out_range = if pipe == WindowsCameraPipeFormat::Yuyv422 && !fit.video_range_input {
+        ":out_range=tv"
+    } else {
+        ""
+    };
+    if fit.same_aspect {
+        // A plain scale pins every frame to the pipe's size on its own, and
+        // skips `pad`'s copy (8 points of a core at 1080p30).
+        filters.push(format!("scale={width}:{height}{out_range}"));
+    } else {
+        filters.push(format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease{out_range},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        ));
+    }
+    filters.push(format!("format={}", pipe.pix_fmt()));
     args.extend([
         "-an".to_string(),
         "-vf".to_string(),
@@ -5014,7 +5106,7 @@ fn windows_camera_preview_ffmpeg_args_for(
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
-        "bgra".to_string(),
+        pipe.pix_fmt().to_string(),
         "-".to_string(),
     ]);
     args
@@ -6707,6 +6799,12 @@ mod windows {
     ) -> CameraPreviewAttempt {
         let (width, height) = plan.output;
         let frame_len = plan.frame_len;
+        let pipe = WindowsCameraPipeFormat::for_output(plan.output);
+        let Some(pipe_len) = pipe.frame_len(plan.output) else {
+            return CameraPreviewAttempt::FailedBeforeFirstFrame(format!(
+                "{width}x{height} is too large"
+            ));
+        };
         let first_frame_timeout = plan.first_frame_timeout;
         let attempt_started_at = Instant::now();
         // Fixed before the spawn: a slow spawn spends this attempt's budget,
@@ -6765,10 +6863,27 @@ mod windows {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .frame_store
             .checkout_overwrite_buffer(frame_len);
+        // A YUYV pipe reads into its own buffer and converts into the BGRA
+        // one the store takes.
+        let mut pipe_buffer = match pipe {
+            WindowsCameraPipeFormat::Yuyv422 => vec![0; pipe_len],
+            WindowsCameraPipeFormat::Bgra => Vec::new(),
+        };
         let mut outcome = None;
         let mut read_error = None;
         loop {
-            match stdout.read_exact(&mut buffer) {
+            let read = match pipe {
+                WindowsCameraPipeFormat::Bgra => stdout.read_exact(&mut buffer),
+                WindowsCameraPipeFormat::Yuyv422 => stdout.read_exact(&mut pipe_buffer).map(|()| {
+                    crate::camera_yuyv::yuyv_bt601_video_to_bgra(
+                        &pipe_buffer,
+                        width as usize,
+                        height as usize,
+                        &mut buffer,
+                    );
+                }),
+            };
+            match read {
                 Ok(()) => {
                     if !startup_sent && !race.claim_live() {
                         // The deadline passed while this frame was still in
@@ -6797,8 +6912,9 @@ mod windows {
                         tracing::info!(
                             camera = %config.unique_id,
                             first_frame_ms = attempt_started_at.elapsed().as_millis() as u64,
-                            "Windows camera preview went live with {}, piped at {width}x{height}",
-                            plan.attempt.label()
+                            "Windows camera preview went live with {}, piped at {width}x{height} {}",
+                            plan.attempt.label(),
+                            pipe.pix_fmt()
                         );
                     }
                 }
@@ -11200,7 +11316,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_camera_preview_ffmpeg_args_emit_raw_bgra_frames() {
+    fn windows_camera_preview_ffmpeg_args_emit_raw_yuyv_frames() {
         let config = NativeCameraPreviewConfig {
             camera_id: "camera:windows-dshow:5553422043616d657261".to_string(),
             unique_id: "USB Camera".to_string(),
@@ -11230,9 +11346,110 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg.contains("scale=1920:1080")));
         assert!(!args.iter().any(|arg| arg.starts_with("fps=")));
-        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "bgra"]));
+        // Issue #2947: packed 4:2:2 in video range; the backend converts.
+        let filter = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-vf").then_some(pair[1].as_str()))
+            .expect("video filter");
+        assert!(filter.contains("force_original_aspect_ratio=decrease:out_range=tv,pad="));
+        assert!(filter.ends_with(",format=yuyv422"));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuyv422"]));
         assert!(args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
         assert_eq!(args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn windows_camera_pipe_is_yuyv_unless_the_width_is_odd() {
+        assert_eq!(
+            WindowsCameraPipeFormat::for_output((1280, 720)),
+            WindowsCameraPipeFormat::Yuyv422
+        );
+        assert_eq!(
+            WindowsCameraPipeFormat::Yuyv422.frame_len((1280, 720)),
+            Some(1280 * 720 * 2)
+        );
+        assert_eq!(
+            WindowsCameraPipeFormat::for_output((641, 480)),
+            WindowsCameraPipeFormat::Bgra
+        );
+        assert_eq!(
+            WindowsCameraPipeFormat::Bgra.frame_len((641, 480)),
+            Some(641 * 480 * 4)
+        );
+
+        let config = NativeCameraPreviewConfig {
+            camera_id: "camera:windows-dshow:5553422043616d657261".to_string(),
+            unique_id: "USB Camera".to_string(),
+            ffmpeg_path: "C:\\ffmpeg\\bin\\ffmpeg.exe".to_string(),
+            video: test_video(),
+            layout: test_layout(false),
+            studio_effects: Default::default(),
+        };
+        let args = windows_camera_preview_ffmpeg_args_for(
+            &config,
+            &WindowsCameraCaptureAttempt::ExactRate(30),
+            (641, 480),
+            30,
+        );
+        let filter = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-vf").then_some(pair[1].as_str()))
+            .expect("video filter");
+        assert!(!filter.contains("out_range"));
+        assert!(filter.ends_with(",format=bgra"));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "bgra"]));
+    }
+
+    #[test]
+    fn windows_camera_yuyv_pipe_skips_pad_and_range_only_when_the_mode_allows() {
+        let config = NativeCameraPreviewConfig {
+            camera_id: "camera:windows-dshow:5553422043616d657261".to_string(),
+            unique_id: "USB Camera".to_string(),
+            ffmpeg_path: "C:\\ffmpeg\\bin\\ffmpeg.exe".to_string(),
+            video: test_video(),
+            layout: test_layout(false),
+            studio_effects: Default::default(),
+        };
+        let filter_for = |format: DshowModeFormat, mode: (u32, u32), output: (u32, u32)| {
+            let attempt = WindowsCameraCaptureAttempt::Mode {
+                mode: test_dshow_mode(format, mode.0, mode.1, 5.0, 30.0),
+                fps: 30.0,
+                best_listed: true,
+            };
+            let args = windows_camera_preview_ffmpeg_args_for(&config, &attempt, output, 30);
+            args.windows(2)
+                .find_map(|pair| (pair[0] == "-vf").then(|| pair[1].clone()))
+                .expect("video filter")
+        };
+
+        // A raw YUYV mode at the pipe's aspect: scale only, no range step.
+        assert_eq!(
+            filter_for(yuy2(), (1920, 1080), (1920, 1080)),
+            "scale=1920:1080,format=yuyv422"
+        );
+        assert_eq!(
+            filter_for(yuy2(), (1920, 1080), (1280, 720)),
+            "scale=1280:720,format=yuyv422"
+        );
+        // MJPEG decodes to full range: the scale brings it to video range.
+        assert_eq!(
+            filter_for(DshowModeFormat::Mjpeg, (1280, 720), (1280, 720)),
+            "scale=1280:720:out_range=tv,format=yuyv422"
+        );
+        // A 4:3 mode in a 16:9 pipe keeps the pad.
+        assert_eq!(
+            filter_for(yuy2(), (640, 480), (1280, 720)),
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuyv422"
+        );
+        // A raw format outside the untagged 4:2:x set is converted to video range.
+        assert_eq!(
+            filter_for(
+                DshowModeFormat::Raw("bgr24".to_string()),
+                (1280, 720),
+                (1280, 720)
+            ),
+            "scale=1280:720:out_range=tv,format=yuyv422"
+        );
     }
 
     #[test]
