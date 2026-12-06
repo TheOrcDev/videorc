@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, DragMoveEvent, Entity, FocusHandle, Focusable, ImageSource, KeyDownEvent,
-    ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img,
+    AnyElement, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
+    KeyDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
@@ -34,6 +34,7 @@ use videorc_app_core::studio::scene_editor::{
     BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
 };
 use videorc_app_core::studio::scene_switch::SwitchRefusal;
+use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
 use videorc_app_core::{BackendClient, BackendState, Studio};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -65,6 +66,9 @@ pub type AppStudio = Studio<BackendClient>;
 
 /// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
 const BANNER_NAME_MAX_CHARS: usize = 40;
+
+/// One toast for a refused Takeovers drop, replaced by the next.
+const TAKEOVER_DROP_TOAST_ID: &str = "takeover-drop-refused";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropEdge {
@@ -357,7 +361,9 @@ impl ImagesPanel {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let connected = self.studio.is_connected();
         let snapshot = self.studio.snapshot();
-        let session_active = snapshot.session.phase.is_active();
+        // Electron's `isSessionActive`: a Clips-only ring is never a session.
+        let session_active =
+            snapshot.session.phase.is_active() && !snapshot.session.status.replay_only;
         let background_changed = self.background_active != snapshot.scenes.working_background;
         let registry_changed = self.registry != snapshot.background_registry;
         self.background_active = snapshot.scenes.working_background;
@@ -871,7 +877,7 @@ impl ImagesPanel {
     }
 
     fn import_takeovers(&mut self, cx: &mut Context<Self>) {
-        if self.takeover_importing || !self.connected || self.session_active {
+        if self.takeover_importing || !self.connected {
             return;
         }
         self.takeover_importing = true;
@@ -882,9 +888,6 @@ impl ImagesPanel {
             multiple: true,
             prompt: Some(assets::IMPORT_IMAGES.into()),
         });
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let paths = match picked.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
@@ -896,6 +899,43 @@ impl ImagesPanel {
                     return;
                 }
             };
+            let _ = this.update(cx, |panel, cx| panel.run_takeover_import(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Files dropped on Takeovers (Electron's `takeoverDropHandlers`): the
+    /// same import as "Import images…" once the drop passes Electron's
+    /// checks, or its refusal as a toast.
+    fn drop_takeovers(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() || self.takeover_importing || !self.connected {
+            return;
+        }
+        if let Some(refusal) = assets::dropped_takeover_refusal(&paths, |path| path.is_file()) {
+            let context = UserErrorContext {
+                action: "import",
+                object: "the images",
+            };
+            let failure = Failure::Sentence {
+                text: refusal,
+                warning: true,
+            };
+            if let Some(notice) = toast_user_error(failure, context, TAKEOVER_DROP_TOAST_ID) {
+                self.studio.post_notices(vec![notice]);
+            }
+            return;
+        }
+        self.takeover_importing = true;
+        cx.notify();
+        self.run_takeover_import(paths, cx);
+    }
+
+    /// Imports `paths` one by one; `takeover_importing` is already on.
+    fn run_takeover_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
             let job = runtime.spawn(async move {
                 let bootstrap = backend
                     .borrow()
@@ -2243,7 +2283,7 @@ impl Render for ImagesPanel {
                         icon(IconName::ImageSquare, 16., hsla(t.foreground)).into_any_element()
                     })
                     .child(label)
-                    .disabled(offline || self.takeover_importing || session_lock)
+                    .disabled(offline || self.takeover_importing)
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |panel, cx| panel.import_takeovers(cx));
                     })
@@ -2346,6 +2386,20 @@ impl Render for ImagesPanel {
                 _ => {}
             }
         }
+
+        // Electron's `useFileDrop`: only drags that carry files light the
+        // section up and reach the drop, and only while "Import images…" is on.
+        let takeovers_drop = if offline || self.takeover_importing {
+            div().child(takeovers_section)
+        } else {
+            let accent = hsla(t.accent);
+            div()
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(accent))
+                .on_drop(cx.listener(|panel, paths: &ExternalPaths, _, cx| {
+                    panel.drop_takeovers(paths.paths().to_vec(), cx)
+                }))
+                .child(takeovers_section)
+        };
 
         let (rename_title, rename_label, rename_save) = match self.rename_kind {
             RenameKind::Banner => (
@@ -2515,7 +2569,7 @@ impl Render for ImagesPanel {
                             // The sections are flush: each owns its gutter.
                             .child(backgrounds)
                             .child(banners_section)
-                            .child(takeovers_section),
+                            .child(takeovers_drop),
                     ),
                 ),
             )

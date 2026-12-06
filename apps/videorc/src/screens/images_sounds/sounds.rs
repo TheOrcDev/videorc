@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{Context, Entity, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, ExternalPaths, PathPromptOptions, SharedString, Window, div, prelude::*, px,
+};
 use serde_json::json;
 use tokio::sync::watch;
 use videorc_app_core::protocol::{Sound, SoundMode, SoundboardState};
@@ -41,6 +43,9 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// One toast for a refused Sounds drop, replaced by the next.
+const SOUND_DROP_TOAST_ID: &str = "sound-drop-refused";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoardState {
@@ -493,9 +498,6 @@ impl SoundsPanel {
             multiple: true,
             prompt: Some(soundboard::IMPORT.into()),
         });
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let paths = match picked.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
@@ -507,10 +509,49 @@ impl SoundsPanel {
                     return;
                 }
             };
-            let _ = this.update(cx, |panel, cx| {
-                panel.import_phase = ImportPhase::Importing;
-                cx.notify();
-            });
+            let _ = this.update(cx, |panel, cx| panel.run_sound_import(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Files dropped on Sounds: the same import as "Import sounds…" once
+    /// every file is one the picker offers, or the refusal as a toast.
+    fn drop_sounds(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty()
+            || soundboard::import_blocked_reason(
+                !self.connected,
+                self.import_phase,
+                self.sounds().len(),
+            )
+            .is_some()
+        {
+            return;
+        }
+        if let Some(refusal) = soundboard::dropped_sound_refusal(&paths, |path| path.is_file()) {
+            let context = UserErrorContext {
+                action: "import",
+                object: "the sounds",
+            };
+            let failure = Failure::Sentence {
+                text: refusal,
+                warning: true,
+            };
+            if let Some(notice) = toast_user_error(failure, context, SOUND_DROP_TOAST_ID) {
+                self.studio.post_notices(vec![notice]);
+            }
+            return;
+        }
+        self.run_sound_import(paths, cx);
+    }
+
+    /// Imports `paths` one by one, from the Importing phase back to Idle.
+    fn run_sound_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.import_phase = ImportPhase::Importing;
+        cx.notify();
+        let studio = self.studio.clone();
+        let runtime = self.runtime.clone();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
             let job = runtime.spawn(async move {
                 let bootstrap = backend
                     .borrow()
@@ -867,6 +908,21 @@ impl Render for SoundsPanel {
             section = section.child(div().flex().child(restore));
         }
 
+        // Only drags that carry files light the section up and reach the drop,
+        // and only while "Import sounds…" is on (as Takeovers, Electron's
+        // `useFileDrop`).
+        let sounds_drop = if import_reason.is_some() {
+            div().child(section)
+        } else {
+            let accent = hsla(t.accent);
+            div()
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(accent))
+                .on_drop(cx.listener(|panel, paths: &ExternalPaths, _, cx| {
+                    panel.drop_sounds(paths.paths().to_vec(), cx)
+                }))
+                .child(section)
+        };
+
         let rename_dialog = Dialog::new("sound-rename", &self.rename, soundboard::RENAME_TITLE)
             .size(DialogSize::Sm)
             .child(
@@ -923,7 +979,7 @@ impl Render for SoundsPanel {
                                     .text_color(hsla(t.muted_foreground))
                                     .child(soundboard::PAGE_DESCRIPTION),
                             )
-                            .child(section),
+                            .child(sounds_drop),
                     ),
                 ),
             )

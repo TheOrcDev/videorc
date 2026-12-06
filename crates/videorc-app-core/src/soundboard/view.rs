@@ -116,9 +116,56 @@ pub fn missing_starter_slugs(
         .collect()
 }
 
+/// Electron's `SOUND_IMPORT_EXTENSIONS` (`main/sound-files.ts`): what the
+/// Sounds picker offers, so what a drop may hold.
+pub const SOUND_IMPORT_EXTENSIONS: [&str; 9] = [
+    "wav", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "webm",
+];
+
+/// Files dropped on Sounds: every one an absolute path to a file the picker
+/// would offer. Answers the refusal to show, or `None` to import them all
+/// through the picker's own path (the backend keeps its own limits).
+pub fn dropped_sound_refusal(
+    paths: &[std::path::PathBuf],
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<&'static str> {
+    let sound = |path: &std::path::Path| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| SOUND_IMPORT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    };
+    paths
+        .iter()
+        .any(|path| !path.is_absolute() || !sound(path) || !is_file(path))
+        .then_some(copy::DROP_NOT_SOUNDS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sounds_drop_takes_only_files_the_picker_offers() {
+        let root = if cfg!(windows) { r"C:\drop" } else { "/drop" };
+        let at = |name: &str| std::path::Path::new(root).join(name);
+        let files = |_: &std::path::Path| true;
+        assert_eq!(
+            dropped_sound_refusal(&[at("ding.wav"), at("horn.MP3"), at("x.opus")], files),
+            None
+        );
+        assert_eq!(
+            dropped_sound_refusal(&[at("ding.wav"), at("photo.png")], files),
+            Some(copy::DROP_NOT_SOUNDS)
+        );
+        assert_eq!(
+            dropped_sound_refusal(&["relative.wav".into()], files),
+            Some(copy::DROP_NOT_SOUNDS)
+        );
+        assert_eq!(
+            dropped_sound_refusal(&[at("folder.wav")], |_| false),
+            Some(copy::DROP_NOT_SOUNDS)
+        );
+    }
 
     #[test]
     fn import_and_description() {
