@@ -319,3 +319,130 @@ fn a_page_title_is_a_focusable_level_one_heading(cx: &mut TestAppContext) {
     assert_eq!(node["label"], "Health");
     assert_eq!(node["level"], 1);
 }
+
+/// A kit menu as the Library row builds it (a KebabMenu over DropdownMenu):
+/// its first row is off, so the first row that acts is the second.
+struct KeyboardMenu {
+    ran: Rc<Cell<bool>>,
+}
+
+impl Render for KeyboardMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let ran = self.ran.clone();
+        div().size_full().child(
+            videorc_kit::kebab_menu::KebabMenu::new(
+                "actions-keyboard",
+                vec![
+                    videorc_kit::kebab_menu::KebabMenuItem::new("export", "Export MP4", |_, _| {})
+                        .disabled(true),
+                    videorc_kit::kebab_menu::KebabMenuItem::new(
+                        "markers",
+                        "Markers",
+                        move |_, _| ran.set(true),
+                    ),
+                ],
+            )
+            .label("Session actions"),
+        )
+    }
+}
+
+fn menu_key(window: &mut VisualTestContext, key: &str) {
+    let keystroke =
+        window.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+    window.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    window.simulate_event(KeyUpEvent { keystroke });
+    window.run_until_parked();
+}
+
+/// The node the tree reports focused (GPUI's focus), as role and name.
+fn focused_node(window: &mut VisualTestContext) -> Option<(String, String)> {
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let id = dump["gpui_focus"].as_str()?.to_string();
+    let aria = &dump["nodes"][&id]["aria"];
+    Some((
+        aria["role"].as_str().unwrap_or_default().to_string(),
+        aria["label"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+fn open_keyboard_menu(cx: &mut TestAppContext) -> (Rc<Cell<bool>>, &mut VisualTestContext) {
+    let ran = Rc::new(Cell::new(false));
+    let (_, window) = cx.add_window_view({
+        let ran = ran.clone();
+        move |_, _| KeyboardMenu { ran }
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let trigger = UiSelector::label("Session actions");
+    for _ in 0..6 {
+        if trigger.find(&tree(window)).is_some_and(|node| node.focused) {
+            break;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    assert!(
+        trigger.find(&tree(window)).unwrap().focused,
+        "the trigger holds the focus"
+    );
+    (ran, window)
+}
+
+/// Radix's `DropdownMenu` from the keyboard: Enter, Space or Down on the
+/// trigger opens the menu with its first row that acts highlighted and
+/// focused (a screen reader reads it), and the next Enter runs it.
+#[gpui::test]
+fn a_menu_opened_from_the_keyboard_highlights_its_first_row(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space", "down"] {
+        let (ran, window) = open_keyboard_menu(cx);
+        menu_key(window, key);
+        assert_eq!(
+            focused_node(window),
+            Some(("MenuItem".to_string(), "Markers".to_string())),
+            "{key}: the first row that acts is focused (the off row is skipped)"
+        );
+        menu_key(window, "enter");
+        assert!(ran.get(), "{key}: the next Enter ran Markers");
+        assert!(
+            UiSelector::label("Markers").find(&tree(window)).is_none(),
+            "{key}: the menu closed after running it"
+        );
+    }
+}
+
+/// A pointer open highlights nothing, as Radix: the panel holds the focus.
+#[gpui::test]
+fn a_menu_opened_with_the_pointer_highlights_nothing(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (ran, window) = open_keyboard_menu(cx);
+    let snapshot = tree(window);
+    let trigger = UiSelector::label("Session actions")
+        .find(&snapshot)
+        .unwrap();
+    let bounds = trigger.bounds.unwrap();
+    window.simulate_click(
+        point(
+            px((bounds.x + bounds.width / 2.0) as f32),
+            px((bounds.y + bounds.height / 2.0) as f32),
+        ),
+        Modifiers::default(),
+    );
+    let focused = focused_node(window);
+    assert_ne!(
+        focused.as_ref().map(|(role, _)| role.as_str()),
+        Some("MenuItem"),
+        "no row is focused after a pointer open: {focused:?}"
+    );
+    assert!(
+        UiSelector::label("Markers").find(&tree(window)).is_some(),
+        "the menu is open"
+    );
+    assert!(!ran.get());
+}
