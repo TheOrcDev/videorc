@@ -2404,8 +2404,14 @@ impl<B: StudioBackend> Studio<B> {
         self.read_live_chat().await;
     }
 
-    /// `refreshDevices` and the scene: the Sources page's Refresh.
+    /// `refreshDevices` and the scene: the Sources page's Refresh. A Linux
+    /// portal share whose dialog ended without a share (cancelled, closed
+    /// unexpectedly, unanswered) is asked again once the devices are read
+    /// (`screenShareNeedsAsking`, then `refreshPreview`'s screen start; P403):
+    /// re-picking the same row changes nothing, so Refresh is the way back.
     pub async fn refresh_sources(&self) -> Result<(), RpcError> {
+        // Judged before the read, as the renderer judges it at the click.
+        let ask_again = self.screen_share_needs_asking();
         let (devices, scene) = tokio::join!(self.backend.devices(), self.backend.scene());
         let result = {
             let mut inner = self.lock();
@@ -2423,7 +2429,31 @@ impl<B: StudioBackend> Studio<B> {
         self.flush_scene_writes().await;
         // S1.6b part 5a: the working sources against the list.
         self.reconcile_working_sources().await;
+        if ask_again && result.is_ok() {
+            self.start_picked_screen_capture().await;
+        }
         result
+    }
+
+    /// `screenShareNeedsAsking` for the selected screen or window (the
+    /// window first, as `windowId ?? screenId`) and the screen's last status.
+    fn screen_share_needs_asking(&self) -> bool {
+        let selected = {
+            let inner = self.lock();
+            let sources = &inner.capture.config["sources"];
+            sources["windowId"]
+                .as_str()
+                .or_else(|| sources["screenId"].as_str())
+                .map(str::to_owned)
+        };
+        let state = self
+            .telemetry_now()
+            .preview_screen
+            .as_ref()
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        sources_page::screen_share_needs_asking(selected.as_deref(), state.as_deref())
     }
 
     /// Record: a local take, never a stream.

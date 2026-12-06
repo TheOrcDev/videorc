@@ -294,6 +294,8 @@ export function createUiDriver(
       if (options.via) params.via = options.via
       if (options.button) params.button = options.button
       if (options.modifiers) params.modifiers = options.modifiers
+      // GPUI: presses in a row, numbered as the OS numbers them (2: double-click).
+      if (options.clickCount) params.clickCount = options.clickCount
       return send('ui-click', params, ms)
     }
     if (options.button === 'right') {

@@ -446,6 +446,9 @@ pub struct Telemetry {
     pub frame_width: u32,
     pub frame_height: u32,
     pub last_error: Option<String>,
+    /// Feed sessions that failed (the surface or its sockets didn't open):
+    /// the watchdog's "Preview failed" while the feed keeps retrying.
+    pub failed_sessions: u64,
     /// When the presenter last committed a frame (S2.3b: the placement
     /// authority decays without presents, as Electron's does).
     pub last_commit_at: Option<Instant>,
@@ -1046,6 +1049,7 @@ async fn run(
                     .log(Level::Error, &format!("[preview] feed failed: {error:#}"));
                 if let Ok(mut t) = telemetry.lock() {
                     t.last_error = Some(format!("{error:#}"));
+                    t.failed_sessions += 1;
                 }
             }
         }
