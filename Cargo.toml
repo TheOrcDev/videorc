@@ -75,8 +75,12 @@ qrcode = { version = "0.14", default-features = false }
 #    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
 #    dropped XIM for the session), and the IC is focused when it is made (on
 #    the window focused then) and unfocused on FocusOut, so an input method
-#    chosen before the first key applies. The diff is
-#    `patches/gpui-pre-linux.patch`. Drop it when a gpui-pre release has it.
+#    chosen before the first key applies. And variable font weights: Linux
+#    draws text with our copy of gpui_wgpu's CosmicTextSystem, which shapes
+#    and draws each weight a face's `wght` axis covers, so Medium, Semibold
+#    and Bold of Adwaita Sans (and other variable families) stop drawing
+#    Regular. The diff is `patches/gpui-pre-linux.patch`. Drop each part
+#    when a gpui-pre release has it.
 #
 # Not a GPUI patch (D1's count is GPUI's): webrtc-sys-build 0.3.21, the
 # crate that downloads the prebuilt libwebrtc the backend links on macOS,

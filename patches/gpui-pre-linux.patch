@@ -1,5 +1,6 @@
-# gpui-pre-linux 0.3.14, one Videorc patch. Drop it when a gpui-pre release
-# carries the same lines upstream (the code is Zed's gpui_linux).
+# gpui-pre-linux 0.3.14, two Videorc patches. Drop each when a gpui-pre
+# release carries the same lines upstream (the code is Zed's gpui_linux and
+# gpui_wgpu).
 # 1. X11 IME through XIM (plan 260 S0.5). FocusIn sent CreateIc, FocusOut
 #    ResetIc, and a frame with a focused text input SetIcValues, with input
 #    method and IC 0 while Open was still in flight: fcitx5 answered
@@ -11,6 +12,22 @@
 #    focuses, not after a FocusOut, and the IC is pointed at the focused
 #    window first if focus moved during the handshake. FocusOut unfocuses the
 #    IC (XIM_UNSET_IC_FOCUS).
+# 2. Variable font weights (plan 260 S0.5). Linux re-exported gpui_wgpu's
+#    CosmicTextSystem, which loads every face at its default instance and
+#    draws with no variation coordinates, so Medium, Semibold and Bold of a
+#    variable family (Adwaita Sans, the Linux system UI font here) all drew
+#    Regular. src/linux/cosmic_text_system.rs is our copy of gpui-pre-wgpu
+#    0.3.14's src/cosmic_text_system.rs, and its diff below is against that
+#    file (`pnpm check:gpui-patches` copies it in before applying this
+#    patch). A variable face gets a loaded instance for each weight asked of
+#    it (clamped to its `wght` axis, as cosmic-text shapes it), shaped and
+#    drawn at that weight, unless the face as stored already is that weight;
+#    a glyph cosmic-text drew from a fallback face uses the instance at the
+#    weight it was shaped with. swash's shared coordinate buffer is set on
+#    every draw (it is never cleared, so a face drawn without coordinates
+#    after an instance took the instance's weight). The crate gains
+#    gpui_wgpu's own text dependencies, at the same versions, and its
+#    `font-kit` feature.
 #
 --- a/src/linux/x11/client.rs
 +++ b/src/linux/x11/client.rs
@@ -191,3 +208,387 @@
      }
  
      fn handle_commit(
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -35,6 +35,8 @@
+ zed-rev = "f126950f9d3b62666f97437ae5d4ccac2272c4db"
+ 
+ [features]
++# Videorc: gpui_wgpu's, for the text system copy in src/linux.
++font-kit = ["dep:font-kit"]
+ default = [
+     "wayland",
+     "x11",
+@@ -46,6 +48,13 @@
+ test-support = ["gpui/test-support"]
+ wayland = [
+     "dep:accesskit_unix",
++    "dep:cosmic-text",
++    "font-kit",
++    "dep:itertools",
++    "dep:profiling",
++    "dep:swash",
++    "dep:unicode-bidi",
++    "dep:unicode-segmentation",
+     "gpui_wgpu",
+     "ashpd/wayland",
+     "calloop-wayland-source",
+@@ -63,6 +72,13 @@
+ ]
+ x11 = [
+     "dep:accesskit_unix",
++    "dep:cosmic-text",
++    "font-kit",
++    "dep:itertools",
++    "dep:profiling",
++    "dep:swash",
++    "dep:unicode-bidi",
++    "dep:unicode-segmentation",
+     "gpui_wgpu",
+     "ashpd",
+     "as-raw-xcb-connection",
+@@ -120,6 +136,38 @@
+ version = "=0.3.14"
+ package = "gpui-pre-collections"
+ 
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.cosmic-text]
++version = "0.19.0"
++optional = true
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.font-kit]
++version = "0.14.1-zed"
++optional = true
++default-features = false
++package = "zed-font-kit"
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.itertools]
++version = "0.14.0"
++optional = true
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.profiling]
++version = "1"
++optional = true
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-bidi]
++version = "0.3.18"
++features = ["hardcoded-data"]
++optional = true
++default-features = false
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.swash]
++version = "0.2.6"
++optional = true
++
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-segmentation]
++version = "1.10"
++optional = true
++
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.filedescriptor]
+ version = "0.8.2"
+ optional = true
+--- a/src/linux/text_system.rs
++++ b/src/linux/text_system.rs
+@@ -1 +1,5 @@
+-pub(crate) use gpui_wgpu::CosmicTextSystem;
++// Videorc plan 260 S0.5: our copy of gpui_wgpu's CosmicTextSystem, which
++// draws variable fonts at the weight asked for (see the file's head).
++#[path = "cosmic_text_system.rs"]
++mod cosmic_text_system;
++pub(crate) use cosmic_text_system::CosmicTextSystem;
+--- a/src/linux/cosmic_text_system.rs
++++ b/src/linux/cosmic_text_system.rs
+@@ -1,3 +1,15 @@
++// Videorc plan 260 S0.5: our copy of gpui-pre-wgpu 0.3.14's
++// `cosmic_text_system.rs` (this crate's `font-kit` feature is gpui_wgpu's),
++// so a variable font draws the weight asked for.
++// Upstream loads every face at its default instance and rasterizes with no
++// variation coordinates, so Medium, Semibold and Bold of a variable family
++// (Adwaita Sans, Inter, Noto Sans on many desktops) all drew Regular. Each
++// requested weight a face's `wght` axis covers now gets its own loaded
++// instance, shaped and drawn at that weight. Drop this copy, and the
++// re-export in text_system.rs goes back to gpui_wgpu, when a gpui-pre
++// release does the same.
++#![allow(dead_code)]
++
+ use anyhow::{Context as _, Ok, Result};
+ use collections::HashMap;
+ use cosmic_text::{
+@@ -54,6 +66,9 @@
+     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
+     loaded_fonts: Vec<LoadedFont>,
+     loaded_font_ids_by_key: HashMap<LoadedFontKey, FontId>,
++    /// Videorc: a variable face's instance for a weight, by the face's
++    /// `FontId` and the weight.
++    variable_instances: HashMap<(FontId, u16), FontId>,
+     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
+     /// for every font face in a family.
+     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
+@@ -68,6 +83,25 @@
+     /// resolved at load time so `layout_line` shares one chain across faces.
+     /// `Arc` keeps clone cheap on the per-run hot path.
+     user_fallback_chain: Arc<[(FontId, SharedString)]>,
++    /// Videorc: the `wght` this instance of a variable face is drawn at;
++    /// `None` for a face as stored.
++    variable_weight: Option<Weight>,
++}
++
++impl LoadedFont {
++    /// Videorc: the normalized variation coordinates of this instance, for
++    /// swash's metrics (empty for a face as stored).
++    fn coords(&self) -> SmallVec<[swash::NormalizedCoord; 4]> {
++        match self.variable_weight {
++            Some(weight) => self
++                .font
++                .as_swash()
++                .variations()
++                .normalized_coords([("wght", weight.0 as f32)])
++                .collect(),
++            None => SmallVec::new(),
++        }
++    }
+ }
+ 
+ struct FontMatchProperties {
+@@ -112,7 +146,8 @@
+             cosmic_text::Style::Italic => gpui::FontStyle::Italic,
+             cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
+         };
+-        Ok((gpui::FontWeight(face.weight.0 as f32), style))
++        let weight = font.variable_weight.unwrap_or(face.weight);
++        Ok((gpui::FontWeight(weight.0 as f32), style))
+     }
+ 
+     /// Builds reports for unresolved source indices after an outer text system
+@@ -138,6 +173,7 @@
+             pending_glyph_images: HashMap::default(),
+             loaded_fonts: Vec::new(),
+             loaded_font_ids_by_key: HashMap::default(),
++            variable_instances: HashMap::default(),
+             font_ids_by_family_cache: HashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
+@@ -157,6 +193,7 @@
+             pending_glyph_images: HashMap::default(),
+             loaded_fonts: Vec::new(),
+             loaded_font_ids_by_key: HashMap::default(),
++            variable_instances: HashMap::default(),
+             font_ids_by_family_cache: HashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
+@@ -204,8 +241,9 @@
+         };
+ 
+         let ix = find_best_match(font, candidates, &state)?;
++        let font_id = candidates[ix];
+ 
+-        Ok(candidates[ix])
++        Ok(state.variable_instance(font_id, font.weight))
+     }
+ 
+     fn prewarm_fonts(&self, font_ids: &[FontId]) {
+@@ -213,13 +251,9 @@
+     }
+ 
+     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+-        let metrics = self
+-            .0
+-            .read()
+-            .loaded_font(font_id)
+-            .font
+-            .as_swash()
+-            .metrics(&[]);
++        let state = self.0.read();
++        let loaded_font = state.loaded_font(font_id);
++        let metrics = loaded_font.font.as_swash().metrics(&loaded_font.coords());
+ 
+         FontMetrics {
+             units_per_em: metrics.units_per_em as u32,
+@@ -239,7 +273,9 @@
+ 
+     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+         let lock = self.0.read();
+-        let glyph_metrics = lock.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
++        let loaded_font = lock.loaded_font(font_id);
++        let coords = loaded_font.coords();
++        let glyph_metrics = loaded_font.font.as_swash().glyph_metrics(&coords);
+         let glyph_id = glyph_id.0 as u16;
+         Ok(Bounds {
+             origin: point(0.0, 0.0),
+@@ -284,6 +320,58 @@
+ }
+ 
+ impl CosmicTextSystemState {
++    /// Videorc: the instance of `font_id`'s face at `weight` when the face is
++    /// variable (a `wght` axis), clamped to the axis as cosmic-text shapes
++    /// it; `font_id` itself when the face as stored already draws that weight
++    /// (the axis default, and the weight the face reports to the shaper).
++    fn variable_instance(&mut self, font_id: FontId, weight: gpui::FontWeight) -> FontId {
++        let loaded_font = &self.loaded_fonts[font_id.0];
++        if loaded_font.variable_weight.is_some() {
++            return font_id;
++        }
++        let database_id = loaded_font.font.id();
++        let Some(axis) = loaded_font
++            .font
++            .as_swash()
++            .variations()
++            .find(|axis| axis.tag() == swash::tag_from_bytes(b"wght"))
++        else {
++            return font_id;
++        };
++        let (min, max, default) = (axis.min_value(), axis.max_value(), axis.default_value());
++        if min.is_nan() || max.is_nan() || min > max || weight.0.is_nan() {
++            return font_id;
++        }
++        let requested = weight.0.clamp(min, max).round() as u16;
++        let stored = self
++            .font_system
++            .db()
++            .face(database_id)
++            .map(|face| face.weight.0);
++        if f32::from(requested) == default.round() && stored == Some(requested) {
++            return font_id;
++        }
++        if let Some(&instance) = self.variable_instances.get(&(font_id, requested)) {
++            return instance;
++        }
++        let Some(font) = self.font_system.get_font(database_id, Weight(requested)) else {
++            return font_id;
++        };
++        let loaded_font = &self.loaded_fonts[font_id.0];
++        let instance = LoadedFont {
++            font,
++            features: loaded_font.features.clone(),
++            is_known_emoji_font: loaded_font.is_known_emoji_font,
++            user_fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
++            variable_weight: Some(Weight(requested)),
++        };
++        let instance_id = FontId(self.loaded_fonts.len());
++        self.loaded_fonts.push(instance);
++        self.variable_instances
++            .insert((font_id, requested), instance_id);
++        instance_id
++    }
++
+     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
+         &self.loaded_fonts[font_id.0]
+     }
+@@ -303,7 +391,7 @@
+             primary_family_name: first_family.0.clone().into(),
+             stretch: face.stretch,
+             style: face.style,
+-            weight: face.weight,
++            weight: loaded_font.variable_weight.unwrap_or(face.weight),
+             features: loaded_font.features.clone(),
+             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
+         })
+@@ -438,6 +526,7 @@
+                 features: cosmic_features.clone(),
+                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
+                 user_fallback_chain: Arc::clone(&user_fallback_chain),
++                variable_weight: None,
+             });
+             self.loaded_font_ids_by_key.insert(key, font_id);
+         }
+@@ -446,7 +535,9 @@
+     }
+ 
+     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+-        let glyph_metrics = self.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
++        let loaded_font = self.loaded_font(font_id);
++        let coords = loaded_font.coords();
++        let glyph_metrics = loaded_font.font.as_swash().glyph_metrics(&coords);
+         Ok(Size {
+             width: glyph_metrics.advance_width(glyph_id.0 as u16),
+             height: glyph_metrics.advance_height(glyph_id.0 as u16),
+@@ -515,6 +606,7 @@
+     ) -> Result<swash::scale::image::Image> {
+         let loaded_font = &self.loaded_fonts[params.font_id.0];
+         let font_ref = loaded_font.font.as_swash();
++        let coords = loaded_font.coords();
+         let pixel_size = f32::from(params.font_size);
+ 
+         let subpixel_offset = Vector::new(
+@@ -522,11 +614,16 @@
+             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+         );
+ 
++        // Videorc: always set the coordinates, none included. swash's builder
++        // shares one coordinate buffer across fonts and does not clear it, so
++        // a face drawn without them after a variable instance took that
++        // instance's weight.
+         let mut scaler = self
+             .swash_scale_context
+             .builder(font_ref)
+             .size(pixel_size * params.scale_factor)
+             .hint(true)
++            .normalized_coords(&coords)
+             .build();
+ 
+         let sources: &[Source] = if params.is_emoji {
+@@ -564,11 +661,10 @@
+     /// current use of this field is for the *input* of `layout_line`, and so it's fine to use
+     /// `font_id_for_cosmic_id` when computing the *output* of `layout_line`.
+     fn font_id_for_cosmic_id(&mut self, id: cosmic_text::fontdb::ID) -> Result<FontId> {
+-        if let Some(ix) = self
+-            .loaded_fonts
+-            .iter()
+-            .position(|loaded_font| loaded_font.font.id() == id)
+-        {
++        // Videorc: the face as stored, never one of its weight instances.
++        if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
++            loaded_font.variable_weight.is_none() && loaded_font.font.id() == id
++        }) {
+             Ok(FontId(ix))
+         } else {
+             let font = self
+@@ -587,6 +683,7 @@
+                 features: CosmicFontFeatures::new(),
+                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
+                 user_fallback_chain: Arc::from(Vec::new()),
++                variable_weight: None,
+             });
+ 
+             Ok(font_id)
+@@ -788,14 +885,14 @@
+         });
+ 
+         let mut runs: Vec<ShapedRun> = Vec::new();
++        // Videorc: the last (face, shaped weight) mapped to its instance.
++        let mut last_instance: Option<((FontId, u16), FontId)> = None;
+         for glyph in &layout.glyphs {
+             let mut font_id = FontId(glyph.metadata);
+-            let mut loaded_font = self.loaded_font(font_id);
+-            if loaded_font.font.id() != glyph.font_id {
++            if self.loaded_font(font_id).font.id() != glyph.font_id {
+                 match self.font_id_for_cosmic_id(glyph.font_id) {
+                     std::result::Result::Ok(resolved_id) => {
+                         font_id = resolved_id;
+-                        loaded_font = self.loaded_font(font_id);
+                     }
+                     Err(error) => {
+                         log::warn!(
+@@ -806,6 +903,23 @@
+                     }
+                 }
+             }
++            // Videorc: a glyph from a face as stored (a fallback, from the
++            // user's chain or the system's) draws from the instance at the
++            // weight cosmic-text shaped it with, so its outline matches its
++            // advance.
++            if self.loaded_font(font_id).variable_weight.is_none() {
++                let key = (font_id, glyph.font_weight.0);
++                font_id = match last_instance {
++                    Some((last_key, instance)) if last_key == key => instance,
++                    _ => {
++                        let instance =
++                            self.variable_instance(font_id, gpui::FontWeight(f32::from(key.1)));
++                        last_instance = Some((key, instance));
++                        instance
++                    }
++                };
++            }
++            let loaded_font = self.loaded_font(font_id);
+             let is_emoji = loaded_font.is_known_emoji_font;
+ 
+             // HACK: Prevent crash caused by variation selectors.

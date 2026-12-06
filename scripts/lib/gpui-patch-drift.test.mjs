@@ -78,6 +78,13 @@ test('the repo checks every vendored GPUI crate, each beside its patch', () => {
       ['gpui-pre-linux', 'patches/gpui-pre-linux', 'patches/gpui-pre-linux.patch']
     ]
   )
+  assert.deepEqual(VENDORED_CRATES.find((spec) => spec.name === 'gpui-pre-linux').copies, [
+    {
+      crate: 'gpui-pre-wgpu',
+      from: 'src/cosmic_text_system.rs',
+      to: 'src/linux/cosmic_text_system.rs'
+    }
+  ])
 })
 
 test('packageVersion reads [package] version, not a dependency version', () => {
@@ -139,6 +146,52 @@ test('a tree changed without its patch fails by file (the #2704 drift)', async (
     assert.deepEqual(problems, ['src/lib.rs: differs from the patched crate'])
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+/** fixture() plus a sibling crate, fake-wgpu 0.1.0, whose src/text.rs the tree copies to src/copy.rs. */
+function fixtureWithCopy({ vendoredCopy }) {
+  const COPY_PATCH = [
+    '--- a/src/copy.rs',
+    '+++ b/src/copy.rs',
+    '@@ -1,2 +1,2 @@',
+    ' fn shape() {}',
+    '-fn draw() {}',
+    '+fn draw() { weight(); }',
+    ''
+  ].join('\n')
+  const made = fixture({ patch: `${PATCH}${COPY_PATCH}` })
+  const sibling = join(made.cargoHome, 'registry/src/index.example/fake-wgpu-0.1.0')
+  write(join(sibling, 'Cargo.toml'), CARGO.replace('fake-gpui', 'fake-wgpu'))
+  write(join(sibling, 'src/text.rs'), 'fn shape() {}\nfn draw() {}\n')
+  if (vendoredCopy !== undefined)
+    write(join(made.root, 'patches/fake-gpui/src/copy.rs'), vendoredCopy)
+  return made
+}
+
+const COPY_SPEC = {
+  ...SPEC,
+  copies: [{ crate: 'fake-wgpu', from: 'src/text.rs', to: 'src/copy.rs' }]
+}
+
+test('a file copied from a sibling crate is checked against that crate plus the patch', async () => {
+  const good = fixtureWithCopy({ vendoredCopy: 'fn shape() {}\nfn draw() { weight(); }\n' })
+  const drifted = fixtureWithCopy({ vendoredCopy: 'fn shape() {}\nfn draw() { bold(); }\n' })
+  const missing = fixtureWithCopy({})
+  try {
+    assert.deepEqual((await checkVendoredCrate(good.root, COPY_SPEC, good)).problems, [])
+    assert.deepEqual((await checkVendoredCrate(drifted.root, COPY_SPEC, drifted)).problems, [
+      'src/copy.rs: differs from the patched crate'
+    ])
+    assert.deepEqual((await checkVendoredCrate(missing.root, COPY_SPEC, missing)).problems, [
+      'src/copy.rs: the patch changes it, the vendored tree lacks it'
+    ])
+    const wrongFile = { ...COPY_SPEC, copies: [{ ...COPY_SPEC.copies[0], from: 'src/gone.rs' }] }
+    assert.deepEqual((await checkVendoredCrate(good.root, wrongFile, good)).problems, [
+      'src/copy.rs: fake-wgpu 0.1.0 has no src/gone.rs to copy'
+    ])
+  } finally {
+    for (const { base } of [good, drifted, missing]) rmSync(base, { recursive: true, force: true })
   }
 })
 
