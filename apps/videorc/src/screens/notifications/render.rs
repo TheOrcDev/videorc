@@ -291,6 +291,13 @@ impl Render for Centre {
                     .tabular_nums()
                     .pressed(open)
                     .tooltip("Notifications", Some("secondary-shift-b"))
+                    // The list opens on the press the popover hears, so with
+                    // no click listener the bell's accessibility node had no
+                    // default action (VoiceOver's "press", Narrator's Toggle
+                    // found nothing; #2786). An empty listener gives the node
+                    // its Click action, which GPUI answers with a pointer press
+                    // at the bell: the press that opens the list.
+                    .on_click(|_, _, _| {})
             })
             .on_open_change(move |open, _, cx| {
                 let _ = changed.update(cx, |this, cx| this.set_open(open, cx));

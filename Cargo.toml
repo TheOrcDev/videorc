@@ -68,7 +68,9 @@ qrcode = { version = "0.14", default-features = false }
 #    `patches/gpui-pre.patch`. Drop each part when a gpui-pre release has it.
 #    Also (S0.5): a fallback font keeps the requested weight, style and
 #    features, so `tnum` keeps digits one width under `.SystemUIFont` on Linux
-#    (IBM Plex Sans there, rarely installed, so always a fallback).
+#    (IBM Plex Sans there, rarely installed, so always a fallback). And, for
+#    tests only (`test-support`), `Window::simulate_a11y_action`, which sends
+#    an accessibility action through GPUI's own handling.
 #
 # Not a GPUI patch (D1's count is GPUI's): webrtc-sys-build 0.3.21, the
 # crate that downloads the prebuilt libwebrtc the backend links on macOS,
