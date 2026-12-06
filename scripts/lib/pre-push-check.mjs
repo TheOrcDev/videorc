@@ -25,7 +25,7 @@ export function pushRanges(stdin, fallbackBase) {
 const LINTABLE_RE = /\.(ts|tsx|js|jsx|mjs|cjs)$/
 const TYPECHECKED_RE = /^apps\/desktop\/(src\/|electron\.vite\.config\.ts$|tsconfig[^/]*\.json$)/
 // A vendored GPUI crate or its diff (`pnpm check:gpui-patches`).
-const GPUI_PATCH_RE = /^patches\/gpui-pre(-apple)?(\/|\.patch$)/
+const GPUI_PATCH_RE = /^patches\/gpui-pre(-apple|-linux)?(\/|\.patch$)/
 
 /**
  * What to run (paths relative to the repo root). `changed` includes deleted

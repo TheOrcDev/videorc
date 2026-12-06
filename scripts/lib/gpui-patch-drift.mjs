@@ -1,8 +1,8 @@
-// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple) are the crates.io crate with
-// Videorc's diff applied, and the diff lives beside each one (patches/<crate>.patch) so a newer
-// gpui-pre can be re-patched. This checks the two still agree: the registry crate, patched, gives
-// every file of the vendored tree exactly (`pnpm check:gpui-patches`). #2704 once changed the tree
-// without the patch.
+// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple, patches/gpui-pre-linux) are
+// the crates.io crate with Videorc's diff applied, and the diff lives beside each one
+// (patches/<crate>.patch) so a newer gpui-pre can be re-patched. This checks each pair still
+// agrees: the registry crate, patched, gives every file of the vendored tree exactly
+// (`pnpm check:gpui-patches`). #2704 once changed the tree without the patch.
 
 import { execFileSync } from 'node:child_process'
 import {
@@ -21,7 +21,8 @@ import { join, relative, sep } from 'node:path'
 /** The vendored crates this repo patches, each with its diff. */
 export const VENDORED_CRATES = Object.freeze([
   { name: 'gpui-pre', tree: 'patches/gpui-pre', patch: 'patches/gpui-pre.patch' },
-  { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' }
+  { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' },
+  { name: 'gpui-pre-linux', tree: 'patches/gpui-pre-linux', patch: 'patches/gpui-pre-linux.patch' }
 ])
 
 /** How long the crates.io download may take. */

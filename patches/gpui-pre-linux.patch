@@ -1,0 +1,193 @@
+# gpui-pre-linux 0.3.14, one Videorc patch. Drop it when a gpui-pre release
+# carries the same lines upstream (the code is Zed's gpui_linux).
+# 1. X11 IME through XIM (plan 260 S0.5). FocusIn sent CreateIc, FocusOut
+#    ResetIc, and a frame with a focused text input SetIcValues, with input
+#    method and IC 0 while Open was still in flight: fcitx5 answered
+#    BadProtocol and GPUI dropped XIM for the session, so every key went in
+#    raw. None is sent before the handshake has made the IC. And the IC is
+#    focused when it is made (XIM_SET_IC_FOCUS): without it fcitx5 learnt the
+#    focused IC only from the first key, so an input method chosen before any
+#    key applied to no context. Only the answer to the latest CreateIc
+#    focuses, not after a FocusOut, and the IC is pointed at the focused
+#    window first if focus moved during the handshake. FocusOut unfocuses the
+#    IC (XIM_UNSET_IC_FOCUS).
+#
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -267,6 +267,10 @@
+         }
+         if state.keyboard_focused_window == Some(x_window) {
+             state.keyboard_focused_window = None;
++            // Videorc plan 260 S0.5: no focused window for the IC.
++            if let Some(handler) = state.xim_handler.as_mut() {
++                handler.window_focused = false;
++            }
+         }
+         if state.cursor_hidden_window == Some(x_window) {
+             state.cursor_hidden_window = None;
+@@ -292,6 +296,11 @@
+             state.ximc = Some(ximc);
+             return;
+         };
++        // Videorc plan 260 S0.5: no IC yet (see enable_ime).
++        if !xim_handler.connected {
++            state.restore_xim(ximc, xim_handler);
++            return;
++        }
+         let scaled_bounds = bounds.scale(state.scale_factor);
+         let ic_attributes = ximc
+             .build_ic_attributes()
+@@ -820,9 +829,18 @@
+             return;
+         }
+ 
+-        let Some((mut ximc, xim_handler)) = state.take_xim() else {
++        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
+             return;
+         };
++        // Videorc plan 260 S0.5: the handshake (Open, then CreateIc) has not
++        // finished; its answer points the IC at the focused window and
++        // focuses it (XimHandler::handle_create_ic). An IC request with no
++        // input method yet gets an error back that ends XIM for the session
++        // (fcitx5: BadProtocol).
++        if !xim_handler.connected {
++            state.restore_xim(ximc, xim_handler);
++            return;
++        }
+         let mut ic_attributes = ximc
+             .build_ic_attributes()
+             .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+@@ -852,8 +870,12 @@
+                     });
+             }
+         }
+-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
+-            .ok();
++        if ximc
++            .create_ic(xim_handler.im_id, ic_attributes.build())
++            .is_ok()
++        {
++            xim_handler.ic_requested(xim_handler.window);
++        }
+         let mut state = self.0.borrow_mut();
+         state.restore_xim(ximc, xim_handler);
+     }
+@@ -863,7 +885,10 @@
+         state.composing = false;
+         if let Some(mut ximc) = state.ximc.take() {
+             if let Some(xim_handler) = state.xim_handler.as_ref() {
+-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
++                // Not before the handshake has made an IC (see enable_ime).
++                if xim_handler.connected {
++                    ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
++                }
+             } else {
+                 log::error!("bug: xim handler not set in reset_ime");
+             }
+@@ -1064,6 +1089,7 @@
+                 state.keyboard_focused_window = Some(event.event);
+                 if let Some(handler) = state.xim_handler.as_mut() {
+                     handler.window = event.event;
++                    handler.window_focused = true;
+                 }
+                 drop(state);
+                 self.enable_ime();
+@@ -1075,6 +1101,18 @@
+                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                 state.keyboard_focused_window = None;
++                // Videorc plan 260 S0.5: pair XIM_SET_IC_FOCUS with
++                // XIM_UNSET_IC_FOCUS here, not in reset_ime (which also runs
++                // on a click inside the window while composing).
++                if state.has_xim()
++                    && let Some((mut ximc, mut xim_handler)) = state.take_xim()
++                {
++                    xim_handler.window_focused = false;
++                    if xim_handler.connected {
++                        ximc.unset_focus(xim_handler.im_id, xim_handler.ic_id).ok();
++                    }
++                    state.restore_xim(ximc, xim_handler);
++                }
+                 if let Some(compose_state) = state.compose_state.as_mut() {
+                     compose_state.reset();
+                 }
+--- a/src/linux/x11/xim_handler.rs
++++ b/src/linux/x11/xim_handler.rs
+@@ -15,6 +15,14 @@
+     pub connected: bool,
+     pub window: xproto::Window,
+     pub last_callback_event: Option<XimCallbackEvent>,
++    /// Videorc plan 260 S0.5: false from a FocusOut until the next FocusIn.
++    /// True at start: an X server with no window manager may never send
++    /// FocusIn, and keys still reach the window.
++    pub window_focused: bool,
++    /// CreateIc requests not yet answered, and the window the latest one was
++    /// made for (the server answers them in order).
++    pub ic_requests: u16,
++    pub ic_window: xproto::Window,
+ }
+ 
+ impl XimHandler {
+@@ -25,8 +33,17 @@
+             connected: false,
+             window: Default::default(),
+             last_callback_event: None,
++            window_focused: true,
++            ic_requests: 0,
++            ic_window: Default::default(),
+         }
+     }
++
++    /// Videorc plan 260 S0.5: records a CreateIc request made for `window`.
++    pub fn ic_requested(&mut self, window: xproto::Window) {
++        self.ic_requests = self.ic_requests.saturating_add(1);
++        self.ic_window = window;
++    }
+ }
+ 
+ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler {
+@@ -52,18 +69,40 @@
+             .push(AttributeName::ClientWindow, self.window)
+             .push(AttributeName::FocusWindow, self.window)
+             .build();
+-        client.create_ic(input_method_id, ic_attributes)
++        client.create_ic(input_method_id, ic_attributes)?;
++        self.ic_requested(self.window);
++        Ok(())
+     }
+ 
+     fn handle_create_ic(
+         &mut self,
+-        _client: &mut C,
+-        _input_method_id: u16,
++        client: &mut C,
++        input_method_id: u16,
+         input_context_id: u16,
+     ) -> Result<(), ClientError> {
+         self.connected = true;
+         self.ic_id = input_context_id;
+-        Ok(())
++        // Videorc plan 260 S0.5: tell the input method this IC has focus
++        // (XIM_SET_IC_FOCUS). Without it fcitx5 learns the focused IC only
++        // from the first key, so an input method chosen before any key
++        // applies to no context. Only the answer to the latest request, and
++        // not after a FocusOut: focus can move, or leave, while the
++        // handshake is in flight (enable_ime makes no IC before it). If it
++        // moved, the IC is pointed at the focused window first.
++        self.ic_requests = self.ic_requests.saturating_sub(1);
++        if self.ic_requests > 0 || !self.window_focused {
++            return Ok(());
++        }
++        if self.ic_window != self.window {
++            let ic_attributes = client
++                .build_ic_attributes()
++                .push(AttributeName::ClientWindow, self.window)
++                .push(AttributeName::FocusWindow, self.window)
++                .build();
++            client.set_ic_values(input_method_id, input_context_id, ic_attributes)?;
++            self.ic_window = self.window;
++        }
++        client.set_focus(input_method_id, input_context_id)
+     }
+ 
+     fn handle_commit(
