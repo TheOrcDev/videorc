@@ -199,7 +199,7 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         relayQueue.async {
             self.relay.sinkStopped()
             self.sinkClient = nil
-            let counters = self.newest.counters
+            let counters = self.newest.takeCounters()
             cameraLog.info("relay: \(counters.ticks) ticks, \(counters.repeats) repeats, \(counters.superseded) superseded")
             self.newest.reset()
             // The word reset to `unknown` with the sink: say so, or a client
@@ -215,14 +215,21 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         guard relay.sinkStreaming, let client = sinkClient else {
             return
         }
+        let session = relay.sinkSession
         sinkStreamSource.stream.consumeSampleBuffer(from: client) { [weak self] sampleBuffer, sequenceNumber, _, _, error in
             guard let self else {
                 return
             }
             self.relayQueue.async {
+                // A completion still in flight when the producer let go (or
+                // after it came back, which armed its own loop) changes
+                // nothing: no live picture, no held buffer, no second loop.
+                guard self.relay.accepts(session: session) else {
+                    return
+                }
                 if let sampleBuffer {
                     let now = CMClockGetTime(CMClockGetHostTimeClock())
-                    self.relay.pushed(at: now.seconds)
+                    self.relay.pushed(at: now.seconds, session: session)
                     if self.relay.sourceClients.isStreaming {
                         self.newest.arrived(sampleBuffer)
                     }
@@ -239,6 +246,9 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                     }
                     // A failed consume without a buffer must not spin.
                     self.relayQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                        guard self.relay.accepts(session: session) else {
+                            return
+                        }
                         self.consumeNextSinkBuffer()
                     }
                 }
@@ -292,6 +302,9 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             }
             sampleBuffer = retimed
         case .still(let still):
+            // The producer went quiet: let its last buffer go now rather
+            // than hold the surface until it pushes again or viewers leave.
+            newest.reset()
             guard let rendered = stills.sampleBuffer(for: still, presentationTime: now, duration: frameDuration) else {
                 cameraLog.error("could not render the \(String(describing: still), privacy: .public) still")
                 return

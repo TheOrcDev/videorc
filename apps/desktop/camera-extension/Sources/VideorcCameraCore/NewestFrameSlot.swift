@@ -21,7 +21,11 @@ public struct NewestFrameSlot<Frame> {
         /// Arrivals replaced by a newer one before any tick sent them.
         public var superseded = 0
 
-        public init() {}
+        public init(ticks: Int = 0, repeats: Int = 0, superseded: Int = 0) {
+            self.ticks = ticks
+            self.repeats = repeats
+            self.superseded = superseded
+        }
     }
 
     public init() {}
@@ -47,7 +51,14 @@ public struct NewestFrameSlot<Frame> {
         return frame
     }
 
-    /// The producer let go of the sink: never send its last buffer again.
+    /// The counters since the last take, zeroed: one sink session's worth.
+    public mutating func takeCounters() -> Counters {
+        defer { counters = Counters() }
+        return counters
+    }
+
+    /// The producer let go of the sink, went quiet, or nobody watches: never
+    /// send its last buffer again, and stop holding it (its IOSurface).
     public mutating func reset() {
         frame = nil
         pending = 0

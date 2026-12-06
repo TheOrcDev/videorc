@@ -28,6 +28,16 @@ final class NewestFrameSlotTests: XCTestCase {
         XCTAssertEqual(slot.counters.ticks, 2)
     }
 
+    func testTakingTheCountersZeroesThemForTheNextSinkSession() {
+        var slot = NewestFrameSlot<Int>()
+        slot.arrived(1)
+        slot.arrived(2)
+        _ = slot.tick()
+        _ = slot.tick()
+        XCTAssertEqual(slot.takeCounters(), .init(ticks: 2, repeats: 1, superseded: 1))
+        XCTAssertEqual(slot.counters, .init())
+    }
+
     func testResetForgetsTheProducersLastFrame() {
         var slot = NewestFrameSlot<Int>()
         slot.arrived(1)
