@@ -30,6 +30,10 @@
 //!   `studio-screen-privacy {hidden}` (Hide screen as the streamer's own).
 //!   `studio-scene-apply {id, wait: false}` answers at once.
 //!
+//! - `windows-live-audio-harness {action, …}`: the Windows live microphone
+//!   smoke's actions on the Studio, while `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE=1`
+//!   ([`super::windows_live_audio`]).
+//!
 //! The rest of [`STUDIO_COMMANDS`](super::STUDIO_COMMANDS) answer "not
 //! supported" by name until they land here.
 
@@ -39,6 +43,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use super::windows_live_audio::{self, Request as LiveAudioRequest};
 use super::{CommandFuture, SmokeCommandHandler};
 use crate::desktop::global_shortcuts::scene_for_action;
 use crate::editor::inspector::camera_shape_patch;
@@ -120,6 +125,7 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-avatar-parity-seed",
     #[cfg(debug_assertions)]
     "studio-scene-banners-parity-seed",
+    "windows-live-audio-harness",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -135,14 +141,30 @@ const SETTINGS_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_SESSION_WAIT_MS: u64 = 30_000;
 /// The longest wait a smoke may ask for.
 const MAX_WAIT_MS: u64 = 5 * 60_000;
+/// How long the live audio harness's Record or Stop may take (the Windows
+/// smoke's own command timeout is longer).
+const LIVE_AUDIO_SESSION_WAIT: Duration = Duration::from_secs(120);
 
 pub struct StudioSmoke {
     studio: Arc<AppStudio>,
+    /// `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE=1`: `windows-live-audio-harness`
+    /// answers ([`super::windows_live_audio`]).
+    windows_live_audio: bool,
 }
 
 impl StudioSmoke {
     pub fn new(studio: Arc<AppStudio>) -> Self {
-        Self { studio }
+        Self {
+            studio,
+            windows_live_audio: false,
+        }
+    }
+
+    /// The Windows live microphone smoke's harness on (the app's
+    /// `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE` switch).
+    pub fn with_windows_live_audio(mut self, on: bool) -> Self {
+        self.windows_live_audio = on;
+        self
     }
 }
 
@@ -1994,6 +2016,130 @@ impl StudioSmoke {
     }
 }
 
+impl StudioSmoke {
+    /// `windows-live-audio-harness` ([`windows_live_audio`]): one checked
+    /// action, answered with the harness's state.
+    async fn windows_live_audio(&self, params: Map<String, Value>) -> Result<Value, String> {
+        if !self.windows_live_audio {
+            return Err(windows_live_audio::UNAVAILABLE.to_string());
+        }
+        let request = windows_live_audio::validate(&params).ok_or(windows_live_audio::INVALID)?;
+        match request {
+            LiveAudioRequest::Configure {
+                screen_id,
+                camera_id,
+                microphone_id,
+            } => {
+                self.settings_ready().await?;
+                let snapshot = self.studio.snapshot();
+                let devices = &snapshot.sources.devices.devices;
+                let screen =
+                    windows_live_audio::available_device(devices, &screen_id, DeviceKind::Screen)?
+                        .clone();
+                let camera =
+                    windows_live_audio::available_device(devices, &camera_id, DeviceKind::Camera)?
+                        .clone();
+                let microphone = windows_live_audio::available_device(
+                    devices,
+                    &microphone_id,
+                    DeviceKind::Microphone,
+                )?
+                .clone();
+                // A new, controlled scenario: an earlier warning is not its
+                // baseline (the start is the readiness gate).
+                self.studio.reset_live_audio_smoke();
+                self.studio
+                    .update_capture_config(|config| {
+                        windows_live_audio::configure_capture(config, &screen, &camera, &microphone)
+                    })
+                    .await
+                    .map_err(|error| format!("The capture config was not saved: {error}"))?;
+            }
+            LiveAudioRequest::Start => {
+                match self.studio.start_recording().await {
+                    StartOutcome::Started => {}
+                    StartOutcome::Refused { message } => {
+                        return Err(format!("Record was refused: {message}"));
+                    }
+                    StartOutcome::Busy => {
+                        return Err(
+                            "Record: a session is active or a start is in flight.".to_string()
+                        );
+                    }
+                }
+                wait_for(
+                    self.studio.watch(),
+                    LIVE_AUDIO_SESSION_WAIT,
+                    "the take to run",
+                    |snapshot| {
+                        snapshot.session.phase == SessionPhase::Recording
+                            && snapshot.session.status.session_id.is_some()
+                    },
+                )
+                .await?;
+            }
+            LiveAudioRequest::SetAudio {
+                microphone_gain_db,
+                microphone_muted,
+            } => {
+                self.stage_microphone(microphone_gain_db, microphone_muted)?;
+                self.flush_microphone().await;
+            }
+            LiveAudioRequest::RapidBurst => {
+                for (index, (gain_db, muted)) in windows_live_audio::BURST.into_iter().enumerate() {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(
+                            windows_live_audio::BURST_STEP_MS,
+                        ))
+                        .await;
+                    }
+                    self.stage_microphone(gain_db, muted)?;
+                }
+                self.flush_microphone().await;
+            }
+            LiveAudioRequest::Stop => {
+                if !self.studio.stop().await {
+                    return Err(format!(
+                        "Stop failed: {}",
+                        state_json(&self.studio.snapshot())
+                    ));
+                }
+                wait_for(
+                    self.studio.watch(),
+                    LIVE_AUDIO_SESSION_WAIT,
+                    "the session to end",
+                    |snapshot| !session_active(snapshot.session.phase),
+                )
+                .await?;
+            }
+            LiveAudioRequest::State => {}
+        }
+        Ok(windows_live_audio::state_json(
+            &self.studio.snapshot(),
+            &self.studio.live_audio_telemetry(),
+        ))
+    }
+
+    fn stage_microphone(&self, gain_db: f32, muted: bool) -> Result<(), String> {
+        self.studio
+            .stage_microphone_values(gain_db, muted)
+            .map_err(|error| format!("The microphone settings were not saved: {}", error.message))
+    }
+
+    /// The store takes the staged write; one it keeps in the journal (the
+    /// engine away) still counts, as for the Studio's own controls.
+    async fn flush_microphone(&self) {
+        if let Err(error) = self.studio.flush_settings().await
+            && !crate::studio::settings_write_kept(&error)
+        {
+            eprintln!(
+                "[smoke] windows-live-audio-harness: the microphone write was not saved: {}",
+                error.message
+            );
+        }
+    }
+}
+
 impl SmokeCommandHandler for StudioSmoke {
     fn handles(&self, command: &str) -> bool {
         STUDIO_SMOKE_COMMANDS.contains(&command)
@@ -2003,6 +2149,7 @@ impl SmokeCommandHandler for StudioSmoke {
         Box::pin(async move {
             match command {
                 "enable-synthetic-source" => self.enable_synthetic_source(params).await,
+                windows_live_audio::COMMAND => self.windows_live_audio(params).await,
                 "gallery-seed-show-stage" => self.gallery_seed_show_stage(params).await,
                 "gallery-seed-vertical-stream" => self.gallery_seed_vertical_stream(params).await,
                 "scheduled-state" => Ok(scheduled_state_json(&self.studio.scheduled_now())),

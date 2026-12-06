@@ -44,6 +44,7 @@ pub mod security;
 pub mod server;
 pub mod studio;
 pub mod ui_tree;
+pub mod windows_live_audio;
 
 use std::net::SocketAddr;
 
