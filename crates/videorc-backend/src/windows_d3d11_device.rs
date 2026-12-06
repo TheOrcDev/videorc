@@ -4898,7 +4898,7 @@ mod runtime {
                         },
                         Instant::now(),
                     )
-                    .map_err(|error| failed("Map", error))
+                    .map_err(|error| failed("copy or Map", error))
             });
         match stepped {
             Ok(Some(read_back)) => readback.publish(read_back),

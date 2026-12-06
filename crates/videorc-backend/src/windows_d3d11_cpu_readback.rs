@@ -15,6 +15,7 @@
 //! row copy then hold a quarter of the bytes, and so does the ring's writer,
 //! which takes the frame as it is (`at_ring_size`).
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::Win32::Foundation::E_POINTER;
@@ -25,11 +26,12 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob, ID3DInclude,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIEWPORT, ID3D11BlendState, ID3D11ClassLinkage, ID3D11DepthStencilView, ID3D11Device,
-    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11ClassLinkage,
+    ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
+    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
@@ -93,8 +95,7 @@ impl HalfPass {
         let mut target_view = None;
         let mut vertex = None;
         let mut pixel = None;
-        let vertex_code = compile(c"HalfVs", c"vs_5_0")?;
-        let pixel_code = compile(c"HalfPs", c"ps_5_0")?;
+        let (vertex_code, pixel_code) = shader_code()?;
         // SAFETY: valid descriptors, bytecode and out pointers, on the media
         // thread that owns `device`.
         unsafe {
@@ -104,11 +105,11 @@ impl HalfPass {
                 .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
             device.CreateRenderTargetView(target, None, Some(&mut target_view))?;
             device.CreateVertexShader(
-                &vertex_code,
+                vertex_code,
                 None::<&ID3D11ClassLinkage>,
                 Some(&mut vertex),
             )?;
-            device.CreatePixelShader(&pixel_code, None::<&ID3D11ClassLinkage>, Some(&mut pixel))?;
+            device.CreatePixelShader(pixel_code, None::<&ID3D11ClassLinkage>, Some(&mut pixel))?;
         }
         let missing = || windows::core::Error::from(E_POINTER);
         Ok(Self {
@@ -166,6 +167,27 @@ impl HalfPass {
     }
 }
 
+/// The pass's vertex and pixel shader bytecode, compiled once: the source
+/// never changes, so neither does the result (a failure included). A lost
+/// device that remakes the read-back each frame does not recompile.
+fn shader_code() -> windows::core::Result<(&'static [u8], &'static [u8])> {
+    type Compiled = Result<(Vec<u8>, Vec<u8>), (windows::core::HRESULT, String)>;
+    static CODE: OnceLock<Compiled> = OnceLock::new();
+    let compiled = CODE.get_or_init(|| {
+        let both = || -> windows::core::Result<(Vec<u8>, Vec<u8>)> {
+            Ok((
+                compile(c"HalfVs", c"vs_5_0")?,
+                compile(c"HalfPs", c"ps_5_0")?,
+            ))
+        };
+        both().map_err(|error| (error.code(), error.message()))
+    });
+    match compiled {
+        Ok((vertex, pixel)) => Ok((vertex, pixel)),
+        Err((code, message)) => Err(windows::core::Error::new(*code, message.as_str())),
+    }
+}
+
 fn compile(entry: &std::ffi::CStr, target: &std::ffi::CStr) -> windows::core::Result<Vec<u8>> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -198,14 +220,22 @@ fn compile(entry: &std::ffi::CStr, target: &std::ffi::CStr) -> windows::core::Re
 }
 
 fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: a blob's pointer and size describe its own live buffer.
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    // SAFETY: a valid blob.
+    let (pointer, size) = unsafe { (blob.GetBufferPointer(), blob.GetBufferSize()) };
+    if pointer.is_null() || size == 0 {
+        return &[];
     }
+    // SAFETY: a blob's non-null pointer and size describe its own live
+    // buffer, which lives as long as the blob.
+    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }
 }
 
+/// A compiler message, without the NUL `D3DCompile` leaves at its end.
 fn blob_text(blob: &ID3DBlob) -> String {
-    String::from_utf8_lossy(blob_bytes(blob)).trim().to_string()
+    String::from_utf8_lossy(blob_bytes(blob))
+        .trim_matches(char::from(0))
+        .trim()
+        .to_string()
 }
 
 pub(crate) struct FrameMetadata {
@@ -305,31 +335,40 @@ impl WindowsD3d11CpuReadback {
         let (width, height) = (descriptor.Width, descriptor.Height);
         let program = (program_width.min(width), program_height.min(height));
         let halved = ring_size(program.0, program.1);
-        let half = if halved == program {
-            None
+        let readable = descriptor.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0;
+        let (half, not_halved) = if halved == program {
+            (None, None)
+        } else if !readable {
+            (
+                None,
+                Some("the Preview texture is not bound for shader reads".to_string()),
+            )
         } else {
             match HalfPass::create(device, halved.0, halved.1) {
-                Ok(pass) => Some(pass),
-                Err(error) => {
-                    tracing::warn!(
-                        "CPU preview read-back: halving on the GPU failed ({error}); reading back {}x{} and halving on the CPU",
-                        program.0,
-                        program.1
-                    );
-                    None
-                }
+                Ok(pass) => (Some(pass), None),
+                Err(error) => (None, Some(error.to_string())),
             }
         };
         if let Some(pass) = &half {
             descriptor.Width = pass.width;
             descriptor.Height = pass.height;
         }
+        // Made before the warning: when the device is gone this fails too,
+        // and the caller reports that once instead of a warning per frame.
+        let staging = staging_pair(device, descriptor)?;
+        if let Some(reason) = not_halved {
+            tracing::warn!(
+                "CPU preview read-back: not halving on the GPU ({reason}); reading back {}x{} and halving on the CPU",
+                program.0,
+                program.1
+            );
+        }
         Ok(Self {
             width,
             height,
             program,
             half,
-            staging: staging_pair(device, descriptor)?,
+            staging,
             pending: [None, None],
             next: 0,
             copies: 0,
@@ -449,7 +488,15 @@ impl WindowsD3d11CpuReadback {
         let mut descriptor = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a valid texture and out pointer.
         unsafe { texture.GetDesc(&mut descriptor) };
-        self.staging = staging_pair(device, descriptor)?;
+        self.staging = staging_pair(device, descriptor).map_err(|staging| {
+            windows::core::Error::new(
+                staging.code(),
+                format!(
+                    "halving on the GPU failed to draw ({error}), then making full-size staging failed: {}",
+                    staging.message()
+                ),
+            )
+        })?;
         self.half = None;
         self.pending = [None, None];
         self.next = 0;
@@ -549,8 +596,8 @@ mod tests {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_SUBRESOURCE_DATA, D3D11CreateDevice,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11CreateDevice,
     };
 
     fn device() -> (ID3D11Device, ID3D11DeviceContext) {
@@ -836,15 +883,14 @@ mod tests {
 
     #[test]
     fn a_pass_that_cannot_draw_falls_back_to_full_frames_and_keeps_them_coming() {
-        // CodeRabbit on #2956: a texture the pass cannot read (no shader
-        // resource binding) made every step fail, so no frame came back.
+        // CodeRabbit on #2956: a draw that failed (here the source view, for
+        // a texture of the same size the pass cannot read) failed every step,
+        // so no frame came back.
         let (device, context) = device();
+        let readable = holding(&device, (1300, 4), &[0; 1300 * 4 * 4]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &readable, 1300, 4).unwrap();
+        assert!(readback.half.is_some(), "the GPU pass is made");
         let texture = filled(&device, &context, (1300, 4), [0.0, 0.0, 1.0, 1.0]);
-        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 1300, 4).unwrap();
-        assert!(
-            readback.half.is_some(),
-            "the pass needs no source to be made"
-        );
         let frame = step_until_frame(&mut readback, &context, &texture, (1300, 4));
         assert!(readback.half.is_none(), "the failed pass is dropped");
         assert!(readback.fits(1300, 4, 1300, 4));
@@ -855,5 +901,30 @@ mod tests {
         // And the next frames keep coming.
         let next = step_until_frame(&mut readback, &context, &texture, (1300, 4));
         assert_eq!((next.width, next.height), (1300, 4));
+    }
+
+    #[test]
+    fn a_texture_shaders_cannot_read_is_halved_on_the_cpu_from_the_start() {
+        // Second review on #2956: without the shader-resource binding the
+        // pass would be made and then fail on every draw.
+        let (device, context) = device();
+        let texture = filled(&device, &context, (1300, 4), [0.0, 1.0, 0.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 1300, 4).unwrap();
+        assert!(
+            readback.half.is_none(),
+            "no GPU pass for an unreadable texture"
+        );
+        let frame = step_until_frame(&mut readback, &context, &texture, (1300, 4));
+        assert!(!frame.at_ring_size);
+        assert_eq!((frame.width, frame.height), (1300, 4));
+        assert_eq!(&frame.bgra[..4], &[0, 255, 0, 255]); // BGRA green
+    }
+
+    #[test]
+    fn the_pass_shaders_compile_once() {
+        let first = shader_code().unwrap();
+        let second = shader_code().unwrap();
+        assert!(std::ptr::eq(first.0, second.0), "compiled once");
+        assert!(!first.0.is_empty() && !first.1.is_empty());
     }
 }
