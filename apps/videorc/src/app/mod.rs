@@ -30,6 +30,7 @@ pub mod shell;
 pub mod sleep;
 #[cfg(target_os = "macos")]
 pub mod speech;
+pub mod startup;
 pub mod tab_focus;
 pub mod titlebar;
 pub mod update_chip;

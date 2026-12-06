@@ -36,9 +36,10 @@
 //!   as GPUI's `platform` modifier is.
 //! - `ui-modifiers {held}`: the modifier keys now held with no key pressed
 //!   (`["control"]` holds Ctrl, `[]` lets go), as a window hears Ctrl alone.
-//! - `ui-scroll {…selector?, dx?, dy?}`: a wheel scroll at the element's
-//!   centre (or the window's); positive `dy` reveals what is below, as a DOM
-//!   `deltaY` does.
+//! - `ui-scroll {…selector?, dx?, dy?, repeat?}`: a wheel scroll at the
+//!   element's centre (or the window's); positive `dy` reveals what is below,
+//!   as a DOM `deltaY` does. `repeat` above 1 sends that many steps and times
+//!   each step's frame build (`frameMs`: percentiles and missed frames).
 //! - `ui-set-value {…selector, value}`: the field emptied and the value
 //!   typed (see the gaps).
 //! - `ui-appearance` and `ui-toast`: the shell's ([`super::ShellSmoke`]).
@@ -513,7 +514,11 @@ fn look(
             })))
         }
         UiDriverRequest::Scroll {
-            selector, dx, dy, ..
+            selector,
+            dx,
+            dy,
+            repeat,
+            ..
         } => {
             let position = match selector {
                 Some(selector) => {
@@ -535,18 +540,30 @@ fn look(
             // centre leaves no row hovered (Electron's shooter sets
             // `scrollTop`; the gallery's shots compare to that).
             let pointer = window.mouse_position();
-            window.dispatch_event(
-                PlatformInput::Scroll(ScrollEvent {
-                    position,
-                    // A DOM `deltaY` above zero reveals what is below; GPUI's
-                    // wheel delta moves the content the other way.
-                    delta: ScrollDelta::Pixels(point(px(-*dx as f32), px(-*dy as f32))),
-                    modifiers: Modifiers::none(),
-                    touch_phase: TouchPhase::Moved,
-                    source: ScrollSource::Pointer,
-                }),
-                cx,
-            );
+            // `repeat` above 1: each wheel step's frame is built and timed
+            // (layout, prepaint and paint on the UI thread, not presented),
+            // which is what makes a long list stutter.
+            let mut frames = Vec::with_capacity(if *repeat > 1 { *repeat as usize } else { 0 });
+            for _ in 0..*repeat {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        // A DOM `deltaY` above zero reveals what is below; GPUI's
+                        // wheel delta moves the content the other way.
+                        delta: ScrollDelta::Pixels(point(px(-*dx as f32), px(-*dy as f32))),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+                if *repeat > 1 {
+                    window.refresh();
+                    let started = Instant::now();
+                    window.draw(cx).clear(cx);
+                    frames.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pointer,
@@ -555,14 +572,39 @@ fn look(
                 }),
                 cx,
             );
-            Ok(Attempt::Done(
-                json!({ "scrolled": true, "dx": dx, "dy": dy }),
-            ))
+            let mut answer = json!({ "scrolled": true, "dx": dx, "dy": dy });
+            if *repeat > 1 {
+                answer["repeat"] = json!(repeat);
+                answer["frameMs"] = frame_stats(&mut frames);
+            }
+            Ok(Attempt::Done(answer))
         }
         UiDriverRequest::Appearance(_) | UiDriverRequest::Toast(_) => {
             unreachable!("the shell answers these")
         }
     }
+}
+
+/// A timed scroll's frame build times (ms): the percentiles, the slowest and
+/// how many missed a 120 Hz and a 60 Hz frame.
+fn frame_stats(frames: &mut [f64]) -> Value {
+    frames.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        let index = ((frames.len() as f64 - 1.0) * q).round() as usize;
+        frames.get(index).copied().unwrap_or(0.0)
+    };
+    let round = |ms: f64| (ms * 100.0).round() / 100.0;
+    let mean = frames.iter().sum::<f64>() / frames.len().max(1) as f64;
+    json!({
+        "count": frames.len(),
+        "mean": round(mean),
+        "p50": round(at(0.5)),
+        "p95": round(at(0.95)),
+        "p99": round(at(0.99)),
+        "max": round(frames.last().copied().unwrap_or(0.0)),
+        "over8_3": frames.iter().filter(|ms| **ms > 1000.0 / 120.0).count(),
+        "over16_7": frames.iter().filter(|ms| **ms > 1000.0 / 60.0).count(),
+    })
 }
 
 /// `ui-type` and `ui-set-value`: the target focused (a click, then the next
@@ -1066,6 +1108,22 @@ mod tests {
                 .expect("the visible text names the tooltip");
             assert_eq!(tooltip.role, "tooltip");
         }
+    }
+
+    #[test]
+    fn a_timed_scroll_reports_percentiles_and_missed_frames() {
+        let mut frames: Vec<f64> = (1..=100).map(f64::from).collect();
+        frames.reverse();
+        let stats = frame_stats(&mut frames);
+        assert_eq!(stats["count"], 100);
+        assert_eq!(stats["p50"], 51.0);
+        assert_eq!(stats["p95"], 95.0);
+        assert_eq!(stats["max"], 100.0);
+        assert_eq!(stats["mean"], 50.5);
+        // 9..=100 miss a 120 Hz frame (8.33 ms), 17..=100 a 60 Hz one.
+        assert_eq!(stats["over8_3"], 92);
+        assert_eq!(stats["over16_7"], 84);
+        assert_eq!(frame_stats(&mut [])["max"], 0.0);
     }
 
     #[test]
