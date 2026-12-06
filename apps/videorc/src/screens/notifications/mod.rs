@@ -553,6 +553,11 @@ impl Centre {
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.set_open(!self.open, cx);
     }
+    /// Whether the list is open (the accessibility tests).
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.open == open {
             return;

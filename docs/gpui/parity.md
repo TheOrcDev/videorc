@@ -1964,7 +1964,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1298 | Banner rename input (Enter / Esc) | Renames a banner | `renderer/components/banners-section.tsx:382` | [x] | [ ] | [x] |
 | P1299 | Banner empty "No banners yet" / "Loading banners…" / offline alert | Empty and offline states | `renderer/components/banners-section.tsx:204` | [x] | [ ] | [x] |
 | P1300 | Confirm "Delete banner?" | Deletes a banner | `renderer/components/banners-section.tsx:215` | [x] | [ ] | [x] |
-| P1301 | Section "Takeovers" + "Import images…" (also drag-drop files) | Imports full-frame takeover images | `renderer/components/takeover-screens-section.tsx:112` | [x] | [ ] | [x] |
+| P1301 | Section "Takeovers" + "Import images…" (also drag-drop files) | Imports full-frame takeover images *(was ticked with no drop at all, #2786; the drop comes with #2938, ticked again once a file dragged in from the desktop is proven)* | `renderer/components/takeover-screens-section.tsx:112` | [ ] | [ ] | [ ] |
 | P1302 | Quiet alert (editing blocked while recording or live) | Explains the lock | `renderer/components/takeover-screens-section.tsx:152` | [x] | [ ] | [x] |
 | P1303 | Takeover tile: "Takeover name" input + "Save takeover name" | Renames a takeover | `renderer/components/takeover-screens-section.tsx:426` | [x] | [ ] | [x] |
 | P1304 | "Move earlier" / "Move later" (Alt+←/→, drag) | Reorders takeovers | `renderer/components/takeover-screens-section.tsx:452` | [x] | [ ] | [x] |
