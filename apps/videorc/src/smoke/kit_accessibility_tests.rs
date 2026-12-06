@@ -468,3 +468,77 @@ fn the_default_action_opens_session_actions_and_the_bell(cx: &mut TestAppContext
     window.run_until_parked();
     window.update(|_, cx| assert!(bell.read(cx).open, "Click opened the bell's list"));
 }
+
+fn press_key(window: &mut VisualTestContext, key: &str) {
+    let keystroke =
+        window.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+    window.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    window.simulate_event(KeyUpEvent { keystroke });
+    window.run_until_parked();
+}
+
+/// Moves the focus along the Tab order until the control named `label` holds it.
+fn focus_named(window: &mut VisualTestContext, label: &str) {
+    let selector = UiSelector::label(label);
+    for _ in 0..12 {
+        if selector
+            .find(&tree(window))
+            .is_some_and(|node| node.focused)
+        {
+            return;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    panic!("{label} never took the focus");
+}
+
+fn session_menu_open(window: &mut VisualTestContext) -> bool {
+    labels_with_role(window, "MenuItem").contains(&"Markers".to_string())
+}
+
+/// The empty click listener gives the trigger GPUI's own keyboard click on
+/// Enter and Space, beside the popover's Confirm binding that opened it from
+/// the keyboard before (#2944 review): one key must open it once (not open it
+/// and shut it again), Escape closes it, and the same key opens it again from
+/// the trigger. (A second Enter inside the open menu doesn't close it, with
+/// or without the listener: nothing in the menu is highlighted until an arrow
+/// key moves there; Electron's Radix menu highlights its first item.)
+#[gpui::test]
+fn enter_and_space_open_session_actions_and_the_bell_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space"] {
+        let (_, window) = cx.add_window_view(|_, _| ActionButtons);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        focus_named(window, "Session actions");
+        press_key(window, key);
+        assert!(
+            session_menu_open(window),
+            "{key} opened Session actions once"
+        );
+        press_key(window, "escape");
+        assert!(!session_menu_open(window), "Escape closed Session actions");
+        focus_named(window, "Session actions");
+        press_key(window, key);
+        assert!(
+            session_menu_open(window),
+            "{key} opened Session actions again"
+        );
+
+        let (bell, window) = cx.add_window_view(|_, _| Bell { open: false });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        focus_named(window, "Notifications");
+        press_key(window, key);
+        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list once"));
+        press_key(window, "escape");
+        window.update(|_, cx| assert!(!bell.read(cx).open, "Escape closed the bell's list"));
+        focus_named(window, "Notifications");
+        press_key(window, key);
+        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list again"));
+    }
+}
