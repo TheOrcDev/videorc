@@ -1492,6 +1492,45 @@ mod tests {
             assert_eq!(&leased.pixels()[..4], &[200, 100, 0, 255]);
         }
 
+        // A frame the GPU already halved, still wider than 1280 (a 4K
+        // program's 1920 wide), is copied as it is: the ring takes its own
+        // size, not half of it.
+        let mut halved = Vec::new();
+        for _ in 0..1300 * 2 {
+            halved.extend_from_slice(&[10, 20, 30, 255]);
+        }
+        readback.publish(ReadbackFrame {
+            id: 0,
+            sequence: 41,
+            width: 1300,
+            height: 2,
+            bgra: halved,
+            at_ring_size: true,
+            scene_revision: Some(78),
+            source_live: true,
+            captured_at: Instant::now(),
+        });
+        let ring = wait_ring(1300);
+        assert_eq!(ring.height, 2);
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+            name: ring.handle.clone(),
+            bytes: ring.bytes,
+        })
+        .unwrap();
+        assert!(matches!(
+            reader.wait_newer(0, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::NewFrame(_)
+        ));
+        {
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.source_sequence, 41);
+            assert_eq!(leased.scene_revision, Some(78));
+            assert_eq!(&leased.pixels()[..4], &[10, 20, 30, 255]);
+            let pixels = leased.pixels();
+            assert_eq!(&pixels[pixels.len() - 4..], &[10, 20, 30, 255]);
+        }
+
         // A compositor frame while the read-back is fresh is not written:
         // the ring keeps the session's size.
         store.lock().unwrap().publish(
@@ -1507,7 +1546,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let status = service.status();
-            assert_eq!(status.ring.map(|ring| ring.width), Some(641));
+            assert_eq!(status.ring.map(|ring| ring.width), Some(1300));
             if status.frames_idle > idle_before {
                 break;
             }

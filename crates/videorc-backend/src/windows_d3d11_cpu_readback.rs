@@ -256,6 +256,26 @@ fn free_slot(pending: [Option<u64>; 2], next: usize) -> Option<usize> {
         .find(|&slot| pending[slot].is_none())
 }
 
+/// Two CPU-readable staging textures shaped like `descriptor`.
+fn staging_pair(
+    device: &ID3D11Device,
+    mut descriptor: D3D11_TEXTURE2D_DESC,
+) -> windows::core::Result<[ID3D11Texture2D; 2]> {
+    descriptor.MipLevels = 1;
+    descriptor.ArraySize = 1;
+    descriptor.Usage = D3D11_USAGE_STAGING;
+    descriptor.BindFlags = 0;
+    descriptor.MiscFlags = 0;
+    descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    let make = || -> windows::core::Result<ID3D11Texture2D> {
+        let mut staging = None;
+        // SAFETY: a valid descriptor and out pointer on the media thread.
+        unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
+        staging.ok_or_else(|| windows::core::Error::from(E_POINTER))
+    };
+    Ok([make()?, make()?])
+}
+
 /// A BGRA texture's size, or `None` for any other format.
 pub(crate) fn bgra_size(texture: &ID3D11Texture2D) -> Option<(u32, u32)> {
     let mut descriptor = D3D11_TEXTURE2D_DESC::default();
@@ -304,24 +324,12 @@ impl WindowsD3d11CpuReadback {
             descriptor.Width = pass.width;
             descriptor.Height = pass.height;
         }
-        descriptor.MipLevels = 1;
-        descriptor.ArraySize = 1;
-        descriptor.Usage = D3D11_USAGE_STAGING;
-        descriptor.BindFlags = 0;
-        descriptor.MiscFlags = 0;
-        descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let make = || -> windows::core::Result<ID3D11Texture2D> {
-            let mut staging = None;
-            // SAFETY: a valid descriptor and out pointer on the media thread.
-            unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
-            staging.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
-        };
         Ok(Self {
             width,
             height,
             program,
             half,
-            staging: [make()?, make()?],
+            staging: staging_pair(device, descriptor)?,
             pending: [None, None],
             next: 0,
             copies: 0,
@@ -375,6 +383,18 @@ impl WindowsD3d11CpuReadback {
         let due = self
             .last_copy
             .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
+        if due && free_slot(self.copy_numbers(), self.next).is_some() {
+            let failed = match &self.half {
+                Some(pass) => pass
+                    .draw(context, texture)
+                    .err()
+                    .map(|error| (pass.device.clone(), error)),
+                None => None,
+            };
+            if let Some((device, error)) = failed {
+                self.read_back_full_frames(&device, texture, &error)?;
+            }
+        }
         let slot = free_slot(self.copy_numbers(), self.next);
         if let (true, Some(slot)) = (due, slot) {
             // SAFETY (each call): same-device textures of one size and
@@ -385,9 +405,8 @@ impl WindowsD3d11CpuReadback {
             // measured).
             match &self.half {
                 Some(pass) => {
-                    pass.draw(context, texture)?;
-                    // SAFETY: see above; the pass's target has the staging
-                    // textures' size and format.
+                    // SAFETY: see above; the pass has just drawn into its
+                    // target, which has the staging textures' size and format.
                     unsafe { context.CopyResource(&self.staging[slot], &pass.target) };
                     frame.width = pass.width;
                     frame.height = pass.height;
@@ -410,6 +429,31 @@ impl WindowsD3d11CpuReadback {
             self.next = 1 - slot;
         }
         Ok(mapped)
+    }
+
+    /// The GPU pass failed to draw: from now on the full program is read back
+    /// and the ring's writer halves it, as when the pass cannot be made.
+    /// Copies still pending in the halved staging textures go with them; a
+    /// frame this step has already mapped is kept.
+    fn read_back_full_frames(
+        &mut self,
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+        error: &windows::core::Error,
+    ) -> windows::core::Result<()> {
+        tracing::warn!(
+            "CPU preview read-back: halving on the GPU failed to draw ({error}); reading back {}x{} and halving on the CPU",
+            self.program.0,
+            self.program.1
+        );
+        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a valid texture and out pointer.
+        unsafe { texture.GetDesc(&mut descriptor) };
+        self.staging = staging_pair(device, descriptor)?;
+        self.half = None;
+        self.pending = [None, None];
+        self.next = 0;
+        Ok(())
     }
 
     fn copy_numbers(&self) -> [Option<u64>; 2] {
@@ -788,5 +832,28 @@ mod tests {
         // Pixel (0, 0) averages texels (0, 0), (1, 0), (0, 1), (1, 1).
         let blue = [0u32, 1, 1600, 1601].map(|i| i % 251).iter().sum::<u32>();
         assert_eq!(frame.bgra[..4], [((blue + 2) / 4) as u8, 50, 100, 255]);
+    }
+
+    #[test]
+    fn a_pass_that_cannot_draw_falls_back_to_full_frames_and_keeps_them_coming() {
+        // CodeRabbit on #2956: a texture the pass cannot read (no shader
+        // resource binding) made every step fail, so no frame came back.
+        let (device, context) = device();
+        let texture = filled(&device, &context, (1300, 4), [0.0, 0.0, 1.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 1300, 4).unwrap();
+        assert!(
+            readback.half.is_some(),
+            "the pass needs no source to be made"
+        );
+        let frame = step_until_frame(&mut readback, &context, &texture, (1300, 4));
+        assert!(readback.half.is_none(), "the failed pass is dropped");
+        assert!(readback.fits(1300, 4, 1300, 4));
+        assert!(!frame.at_ring_size, "the ring's writer halves it");
+        assert_eq!((frame.width, frame.height), (1300, 4));
+        assert_eq!(frame.bgra.len(), 1300 * 4 * 4);
+        assert_eq!(&frame.bgra[..4], &[255, 0, 0, 255]); // BGRA blue
+        // And the next frames keep coming.
+        let next = step_until_frame(&mut readback, &context, &texture, (1300, 4));
+        assert_eq!((next.width, next.height), (1300, 4));
     }
 }
