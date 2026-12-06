@@ -15,9 +15,13 @@
 //!   one of two staging textures and maps the previous copy with
 //!   `D3D11_MAP_FLAG_DO_NOT_WAIT`, so a frame the GPU has not finished is
 //!   skipped, never waited for (one frame of latency).
-//! - **Latest wins.** The media thread copies the mapped BGRA rows at full
-//!   size. [`CpuPreviewReadback::publish`] keeps only the newest frame and
-//!   wakes the ring writer. The writer halves large frames on its own thread.
+//! - **A quarter of the bytes.** A Preview the ring halves ([`ring_size`])
+//!   is halved on the GPU first, so the copy, the map and the writer move
+//!   the ring's size, never the program's (`at_ring_size`). Where that pass
+//!   cannot run, the full frame comes back and the writer halves it.
+//! - **Latest wins.** The media thread copies the mapped BGRA rows.
+//!   [`CpuPreviewReadback::publish`] keeps only the newest frame and wakes
+//!   the ring writer.
 //!
 //! Process-wide: the media thread has no `AppState`, and there is one
 //! Preview ring per process.
@@ -46,6 +50,9 @@ pub(crate) struct ReadbackFrame {
     pub(crate) height: u32,
     /// Tight BGRA rows, `width * 4` bytes each.
     pub(crate) bgra: Vec<u8>,
+    /// Already at the ring's size (halved on the GPU): the writer copies it
+    /// as it is instead of halving it again.
+    pub(crate) at_ring_size: bool,
     pub(crate) scene_revision: Option<u64>,
     pub(crate) source_live: bool,
     pub(crate) captured_at: Instant,
@@ -150,14 +157,25 @@ pub(crate) fn ring_size(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-/// Writes `frame` into `dest` (tight BGRA rows at [`ring_size`]); `false`
-/// when the sizes don't agree.
+impl ReadbackFrame {
+    /// The size this frame takes in the ring.
+    pub(crate) fn ring_dimensions(&self) -> (u32, u32) {
+        if self.at_ring_size {
+            (self.width, self.height)
+        } else {
+            ring_size(self.width, self.height)
+        }
+    }
+}
+
+/// Writes `frame` into `dest` (tight BGRA rows at its
+/// [`ReadbackFrame::ring_dimensions`]); `false` when the sizes don't agree.
 pub(crate) fn write_ring_bgra(frame: &ReadbackFrame, dest: &mut [u8]) -> bool {
     let (width, height) = (frame.width as usize, frame.height as usize);
     if frame.bgra.len() < width * height * 4 {
         return false;
     }
-    let (out_width, out_height) = ring_size(frame.width, frame.height);
+    let (out_width, out_height) = frame.ring_dimensions();
     let (out_width, out_height) = (out_width as usize, out_height as usize);
     if dest.len() < out_width * out_height * 4 {
         return false;
@@ -207,6 +225,7 @@ mod tests {
             width,
             height,
             bgra,
+            at_ring_size: false,
             scene_revision: Some(3),
             source_live: true,
             captured_at: Instant::now(),
@@ -281,6 +300,19 @@ mod tests {
         assert!(write_ring_bgra(&large, &mut dest));
         assert_eq!(&dest[..4], &[15, 30, 200, 255]);
         assert_eq!(&dest[dest.len() - 4..], &[15, 30, 200, 255]);
+    }
+
+    #[test]
+    fn a_frame_already_at_the_rings_size_is_copied_not_halved_again() {
+        // A 4K program halved on the GPU arrives as 1920x1080: the ring takes
+        // it as it is, not a quarter of it again.
+        let mut halved = frame(1282, 2, |x, y| [x as u8, y as u8, 7, 255]);
+        assert_eq!(halved.ring_dimensions(), (641, 1));
+        halved.at_ring_size = true;
+        assert_eq!(halved.ring_dimensions(), (1282, 2));
+        let mut dest = vec![0; 1282 * 2 * 4];
+        assert!(write_ring_bgra(&halved, &mut dest));
+        assert_eq!(dest, halved.bgra);
     }
 
     #[test]

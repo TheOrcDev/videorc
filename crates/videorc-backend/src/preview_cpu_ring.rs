@@ -546,7 +546,7 @@ impl Writer {
     }
 
     fn write_readback_frame(&mut self, frame: &ReadbackFrame) {
-        let (width, height) = crate::preview_cpu_readback::ring_size(frame.width, frame.height);
+        let (width, height) = frame.ring_dimensions();
         let ring_fits = self
             .ring
             .as_ref()
@@ -1467,6 +1467,7 @@ mod tests {
             width: 1282,
             height: 4,
             bgra,
+            at_ring_size: false,
             scene_revision: Some(77),
             source_live: false,
             captured_at: Instant::now(),

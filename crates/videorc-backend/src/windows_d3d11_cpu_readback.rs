@@ -9,17 +9,204 @@
 //! session's encoders never queue behind the Preview. A copy is never made
 //! over one still unread: while both are in flight, copies wait, so a GPU
 //! slower than the Preview's rate still returns every copy it finishes.
+//!
+//! A Preview the ring halves (above 1280 wide, `ring_size`) is halved here
+//! on the GPU first ([`HalfPass`]): the staging textures, the map and the
+//! row copy then hold a quarter of the bytes, and so does the ring's writer,
+//! which takes the frame as it is (`at_ring_size`).
 
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Graphics::Direct3D::Fxc::{
+    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob, ID3DInclude,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIEWPORT, ID3D11BlendState, ID3D11ClassLinkage, ID3D11DepthStencilView, ID3D11Device,
+    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+use windows::core::PCSTR;
 
-use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame};
+use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame, ring_size};
+
+/// One full-screen triangle; each output pixel is the mean of the 2x2 block
+/// under it, rounded half up in whole 8-bit levels, exactly as
+/// `write_ring_bgra` rounds on the CPU (`(a + b + c + d + 2) / 4`). `Load`
+/// reads texels, never filters, so no sampler state is involved.
+const HALF_PASS_SHADER: &str = r#"
+Texture2D<float4> program : register(t0);
+
+float4 HalfVs(uint id : SV_VertexID) : SV_Position {
+    float2 corner = float2((id << 1) & 2, id & 2);
+    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+uint4 Levels(int2 texel) {
+    return uint4(round(program.Load(int3(texel, 0)) * 255.0));
+}
+
+float4 HalfPs(float4 position : SV_Position) : SV_Target {
+    int2 texel = int2(position.xy) * 2;
+    uint4 sum = Levels(texel) + Levels(texel + int2(1, 0))
+        + Levels(texel + int2(0, 1)) + Levels(texel + int2(1, 1));
+    return float4((sum + 2) / 4) / 255.0;
+}
+"#;
+
+/// The Preview halved on the GPU, before the copy to staging.
+struct HalfPass {
+    device: ID3D11Device,
+    width: u32,
+    height: u32,
+    target: ID3D11Texture2D,
+    target_view: ID3D11RenderTargetView,
+    vertex: ID3D11VertexShader,
+    pixel: ID3D11PixelShader,
+}
+
+impl HalfPass {
+    fn create(device: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<Self> {
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut target = None;
+        let mut target_view = None;
+        let mut vertex = None;
+        let mut pixel = None;
+        let vertex_code = compile(c"HalfVs", c"vs_5_0")?;
+        let pixel_code = compile(c"HalfPs", c"ps_5_0")?;
+        // SAFETY: valid descriptors, bytecode and out pointers, on the media
+        // thread that owns `device`.
+        unsafe {
+            device.CreateTexture2D(&descriptor, None, Some(&mut target))?;
+            let target = target
+                .as_ref()
+                .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            device.CreateRenderTargetView(target, None, Some(&mut target_view))?;
+            device.CreateVertexShader(
+                &vertex_code,
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut vertex),
+            )?;
+            device.CreatePixelShader(&pixel_code, None::<&ID3D11ClassLinkage>, Some(&mut pixel))?;
+        }
+        let missing = || windows::core::Error::from(E_POINTER);
+        Ok(Self {
+            device: device.clone(),
+            width,
+            height,
+            target: target.ok_or_else(missing)?,
+            target_view: target_view.ok_or_else(missing)?,
+            vertex: vertex.ok_or_else(missing)?,
+            pixel: pixel.ok_or_else(missing)?,
+        })
+    }
+
+    /// Draws `program` halved into the pass's target. Sets every piece of
+    /// state it uses and unbinds its views, as the compositor's passes do.
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        program: &ID3D11Texture2D,
+    ) -> windows::core::Result<()> {
+        let mut program_view: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: the Preview texture is a same-device BGRA texture bound
+        // for shader reads (the compositor's target contract).
+        unsafe {
+            self.device
+                .CreateShaderResourceView(program, None, Some(&mut program_view))
+        }?;
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.width as f32,
+            Height: self.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        // SAFETY: objects of one device, on the thread that owns its
+        // immediate context.
+        unsafe {
+            context.OMSetRenderTargets(
+                Some(&[Some(self.target_view.clone())]),
+                None::<&ID3D11DepthStencilView>,
+            );
+            context.RSSetViewports(Some(&[viewport]));
+            context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vertex, None);
+            context.PSSetShader(&self.pixel, None);
+            context.PSSetShaderResources(0, Some(&[program_view]));
+            context.OMSetBlendState(None::<&ID3D11BlendState>, None, u32::MAX);
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+        }
+        Ok(())
+    }
+}
+
+fn compile(entry: &std::ffi::CStr, target: &std::ffi::CStr) -> windows::core::Result<Vec<u8>> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source is a live `&str` of the given length; the names are
+    // NUL-terminated.
+    let compiled = unsafe {
+        D3DCompile(
+            HALF_PASS_SHADER.as_ptr().cast(),
+            HALF_PASS_SHADER.len(),
+            PCSTR(c"windows_d3d11_cpu_readback.hlsl".as_ptr().cast()),
+            None,
+            None::<&ID3DInclude>,
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(target.as_ptr().cast()),
+            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(error) = compiled {
+        let detail = errors.as_ref().map(blob_text).unwrap_or_default();
+        return Err(windows::core::Error::new(
+            error.code(),
+            format!("compiling {} failed: {detail}", entry.to_string_lossy()),
+        ));
+    }
+    let code = code.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+    Ok(blob_bytes(&code).to_vec())
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: a blob's pointer and size describe its own live buffer.
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+}
+
+fn blob_text(blob: &ID3DBlob) -> String {
+    String::from_utf8_lossy(blob_bytes(blob)).trim().to_string()
+}
 
 pub(crate) struct FrameMetadata {
     pub(crate) sequence: u64,
@@ -38,8 +225,14 @@ struct Pending {
 
 /// The two staging textures for one Preview size.
 pub(crate) struct WindowsD3d11CpuReadback {
+    /// The Preview texture's size.
     width: u32,
     height: u32,
+    /// The program's size within it, which decides the halving.
+    program: (u32, u32),
+    /// Present while the ring halves this program and the GPU pass could be
+    /// made; the staging textures then hold the halved frame.
+    half: Option<HalfPass>,
     staging: [ID3D11Texture2D; 2],
     pending: [Option<Pending>; 2],
     /// The texture the next copy goes into when both are free.
@@ -76,14 +269,41 @@ pub(crate) fn bgra_size(texture: &ID3D11Texture2D) -> Option<(u32, u32)> {
 }
 
 impl WindowsD3d11CpuReadback {
-    /// Two staging textures shaped like `texture` (BGRA, one sample).
+    /// Two staging textures shaped like `texture` (BGRA, one sample), or
+    /// like the ring's halved size when the program (`program_width` by
+    /// `program_height` of it) is halved on the GPU. If the GPU pass cannot
+    /// be made, the full frame is read back and the ring's writer halves it.
     pub(crate) fn create(
         device: &ID3D11Device,
         texture: &ID3D11Texture2D,
+        program_width: u32,
+        program_height: u32,
     ) -> windows::core::Result<Self> {
         let mut descriptor = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a valid texture and out pointer.
         unsafe { texture.GetDesc(&mut descriptor) };
+        let (width, height) = (descriptor.Width, descriptor.Height);
+        let program = (program_width.min(width), program_height.min(height));
+        let halved = ring_size(program.0, program.1);
+        let half = if halved == program {
+            None
+        } else {
+            match HalfPass::create(device, halved.0, halved.1) {
+                Ok(pass) => Some(pass),
+                Err(error) => {
+                    tracing::warn!(
+                        "CPU preview read-back: halving on the GPU failed ({error}); reading back {}x{} and halving on the CPU",
+                        program.0,
+                        program.1
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(pass) = &half {
+            descriptor.Width = pass.width;
+            descriptor.Height = pass.height;
+        }
         descriptor.MipLevels = 1;
         descriptor.ArraySize = 1;
         descriptor.Usage = D3D11_USAGE_STAGING;
@@ -97,8 +317,10 @@ impl WindowsD3d11CpuReadback {
             staging.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
         };
         Ok(Self {
-            width: descriptor.Width,
-            height: descriptor.Height,
+            width,
+            height,
+            program,
+            half,
             staging: [make()?, make()?],
             pending: [None, None],
             next: 0,
@@ -107,9 +329,18 @@ impl WindowsD3d11CpuReadback {
         })
     }
 
-    /// Whether these staging textures take a `width`×`height` texture.
-    pub(crate) fn fits(&self, width: u32, height: u32) -> bool {
-        self.width == width && self.height == height
+    /// Whether these staging textures take a `width`×`height` texture whose
+    /// program is `program_width`×`program_height`.
+    pub(crate) fn fits(
+        &self,
+        width: u32,
+        height: u32,
+        program_width: u32,
+        program_height: u32,
+    ) -> bool {
+        self.width == width
+            && self.height == height
+            && self.program == (program_width.min(width), program_height.min(height))
     }
 
     /// One Preview frame (`width`×`height` of `texture` are the program):
@@ -146,18 +377,31 @@ impl WindowsD3d11CpuReadback {
             .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
         let slot = free_slot(self.copy_numbers(), self.next);
         if let (true, Some(slot)) = (due, slot) {
-            // SAFETY: same-device textures of one size and format (`fits`),
-            // on the thread that owns the immediate context. The flush hands
-            // the copy to the GPU now: left in the context's command buffer,
-            // the next step's non-blocking map would find it still pending
-            // until some other work flushed it (about 4 fps, measured).
-            unsafe {
-                context.CopyResource(&self.staging[slot], texture);
-                context.Flush();
+            // SAFETY (each call): same-device textures of one size and
+            // format (`fits`), on the thread that owns the immediate context.
+            // The flush hands the copy to the GPU now: left in the context's
+            // command buffer, the next step's non-blocking map would find it
+            // still pending until some other work flushed it (about 4 fps,
+            // measured).
+            match &self.half {
+                Some(pass) => {
+                    pass.draw(context, texture)?;
+                    // SAFETY: see above; the pass's target has the staging
+                    // textures' size and format.
+                    unsafe { context.CopyResource(&self.staging[slot], &pass.target) };
+                    frame.width = pass.width;
+                    frame.height = pass.height;
+                }
+                None => {
+                    // SAFETY: see above.
+                    unsafe { context.CopyResource(&self.staging[slot], texture) };
+                    frame.width = frame.width.min(self.width);
+                    frame.height = frame.height.min(self.height);
+                }
             }
+            // SAFETY: see above.
+            unsafe { context.Flush() };
             self.copies += 1;
-            frame.width = frame.width.min(self.width);
-            frame.height = frame.height.min(self.height);
             self.pending[slot] = Some(Pending {
                 copy: self.copies,
                 frame,
@@ -229,6 +473,7 @@ impl WindowsD3d11CpuReadback {
             width: frame.width,
             height: frame.height,
             bgra,
+            at_ring_size: self.half.is_some(),
             scene_revision: frame.scene_revision,
             source_live: frame.source_live,
             captured_at: frame.captured_at,
@@ -260,10 +505,9 @@ mod tests {
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11RenderTargetView,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_SUBRESOURCE_DATA, D3D11CreateDevice,
     };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     fn device() -> (ID3D11Device, ID3D11DeviceContext) {
         let mut device = None;
@@ -320,9 +564,11 @@ mod tests {
         let (device, context) = device();
         let red = filled(&device, &context, (64, 36), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(bgra_size(&red), Some((64, 36)));
-        let mut readback = WindowsD3d11CpuReadback::create(&device, &red).unwrap();
-        assert!(readback.fits(64, 36));
-        assert!(!readback.fits(64, 37));
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &red, 64, 36).unwrap();
+        assert!(readback.half.is_none(), "a 64-wide Preview is not halved");
+        assert!(readback.fits(64, 36, 64, 36));
+        assert!(!readback.fits(64, 37, 64, 37));
+        assert!(!readback.fits(64, 36, 32, 36));
         let now = Instant::now();
         let first = readback
             .step(
@@ -378,6 +624,7 @@ mod tests {
         };
         assert_eq!(frame.scene_revision, scene_revision);
         assert_eq!(frame.source_live, frame.sequence == 1);
+        assert!(!frame.at_ring_size);
         assert_eq!((frame.width, frame.height), (64, 36));
         assert_eq!(frame.bgra.len(), 64 * 36 * 4);
         assert_eq!(&frame.bgra[..4], &pixel);
@@ -388,7 +635,7 @@ mod tests {
     fn copies_are_paced_to_the_previews_rate() {
         let (device, context) = device();
         let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
-        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture).unwrap();
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 16, 16).unwrap();
         let now = Instant::now();
         let frame = |sequence| FrameMetadata {
             width: 16,
@@ -410,5 +657,136 @@ mod tests {
         let due = now + READBACK_INTERVAL;
         readback.step(&context, &texture, frame(3), due).unwrap();
         assert_eq!(readback.copies, 2, "the next copy is due");
+    }
+
+    /// A Preview texture (render target and shader resource, as the
+    /// compositor makes it) holding `bgra`.
+    fn holding(device: &ID3D11Device, (width, height): (u32, u32), bgra: &[u8]) -> ID3D11Texture2D {
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&descriptor, Some(&data), Some(&mut texture)) }.unwrap();
+        texture.unwrap()
+    }
+
+    fn step_until_frame(
+        readback: &mut WindowsD3d11CpuReadback,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        (width, height): (u32, u32),
+    ) -> ReadbackFrame {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut sequence = 0;
+        loop {
+            sequence += 1;
+            let at = Instant::now() + READBACK_INTERVAL * sequence;
+            let metadata = FrameMetadata {
+                width,
+                height,
+                sequence: u64::from(sequence),
+                scene_revision: None,
+                source_live: true,
+                captured_at: at,
+            };
+            if let Some(frame) = readback.step(context, texture, metadata, at).unwrap() {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_large_preview_is_halved_on_the_gpu_into_the_bytes_the_cpu_would_make() {
+        // Odd sizes drop the last column and row, as `ring_size` does. Every
+        // channel varies per pixel, and the sums cover the rounding ties.
+        let (width, height) = (1283, 7);
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        let mut state = 0x2545_f491_u32;
+        for _ in 0..width * height * 4 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            bgra.push((state >> 24) as u8);
+        }
+        let (device, context) = device();
+        let texture = holding(&device, (width, height), &bgra);
+        let mut readback =
+            WindowsD3d11CpuReadback::create(&device, &texture, width, height).unwrap();
+        assert!(readback.half.is_some(), "the GPU pass is made");
+        let frame = step_until_frame(&mut readback, &context, &texture, (width, height));
+        assert!(frame.at_ring_size);
+        assert_eq!((frame.width, frame.height), ring_size(width, height));
+        assert_eq!((frame.width, frame.height), (641, 3));
+
+        let full = ReadbackFrame {
+            id: 0,
+            sequence: 0,
+            width,
+            height,
+            bgra,
+            at_ring_size: false,
+            scene_revision: None,
+            source_live: true,
+            captured_at: Instant::now(),
+        };
+        let mut expected = vec![0; (641 * 3 * 4) as usize];
+        assert!(crate::preview_cpu_readback::write_ring_bgra(
+            &full,
+            &mut expected
+        ));
+        assert_eq!(frame.bgra.len(), expected.len());
+        let differing = frame
+            .bgra
+            .iter()
+            .zip(&expected)
+            .filter(|(gpu, cpu)| gpu != cpu)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "GPU and CPU halving differ in {differing} bytes"
+        );
+        // The ring copies it as it is.
+        let mut ring = vec![0; expected.len()];
+        assert!(crate::preview_cpu_readback::write_ring_bgra(
+            &frame, &mut ring
+        ));
+        assert_eq!(ring, expected);
+    }
+
+    #[test]
+    fn a_program_smaller_than_its_texture_is_halved_from_the_program() {
+        // 1400x8 of a 1600x10 texture: the ring takes 700x4.
+        let (device, context) = device();
+        let bgra: Vec<u8> = (0..1600 * 10)
+            .flat_map(|i: u32| [(i % 251) as u8, 50, 100, 255])
+            .collect();
+        let texture = holding(&device, (1600, 10), &bgra);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 1400, 8).unwrap();
+        assert!(readback.fits(1600, 10, 1400, 8));
+        let frame = step_until_frame(&mut readback, &context, &texture, (1400, 8));
+        assert_eq!((frame.width, frame.height), (700, 4));
+        assert_eq!(frame.bgra.len(), 700 * 4 * 4);
+        // Pixel (0, 0) averages texels (0, 0), (1, 0), (0, 1), (1, 1).
+        let blue = [0u32, 1, 1600, 1601].map(|i| i % 251).iter().sum::<u32>();
+        assert_eq!(frame.bgra[..4], [((blue + 2) / 4) as u8, 50, 100, 255]);
     }
 }

@@ -4867,14 +4867,17 @@ mod runtime {
                         "CPU preview read-back: the Preview texture is not single-sample BGRA",
                     )
                 })?;
-                if !media_runtime
-                    .cpu_readback
-                    .as_ref()
-                    .is_some_and(|staging| staging.fits(width, height))
-                {
+                if !media_runtime.cpu_readback.as_ref().is_some_and(|staging| {
+                    staging.fits(width, height, metadata.width, metadata.height)
+                }) {
                     media_runtime.cpu_readback = Some(
-                        WindowsD3d11CpuReadback::create(device.raw_device(), texture)
-                            .map_err(|error| failed("staging CreateTexture2D", error))?,
+                        WindowsD3d11CpuReadback::create(
+                            device.raw_device(),
+                            texture,
+                            metadata.width,
+                            metadata.height,
+                        )
+                        .map_err(|error| failed("staging CreateTexture2D", error))?,
                     );
                 }
                 let staging = media_runtime
