@@ -1323,9 +1323,14 @@ fn main() -> Result<()> {
                 }),
                 // The Studio's commands: the test pattern, its state, Record
                 // and Stop (the rest answer "not supported" by name).
-                studio: Some(Arc::new(videorc_app_core::smoke::StudioSmoke::new(
-                    studio.clone(),
-                ))),
+                studio: Some(Arc::new(
+                    videorc_app_core::smoke::StudioSmoke::new(studio.clone())
+                        .with_windows_live_audio(
+                            std::env::var(videorc_app_core::smoke::vars::WINDOWS_LIVE_AUDIO)
+                                .as_deref()
+                                == Ok("1"),
+                        ),
+                )),
                 // `runtime-info`: the support bundle's `runtimeInfo`, crash
                 // records included.
                 windows: vec![Arc::new(smoke::runtime_info::RuntimeInfoCommand::new(

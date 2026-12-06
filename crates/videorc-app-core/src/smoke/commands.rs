@@ -135,6 +135,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-stream-manager-parity-seed",
     #[cfg(debug_assertions)]
     "studio-watchdog-seed",
+    "windows-live-audio-harness",
 ];
 
 /// Every command the app's window handlers take, Electron's names and the
