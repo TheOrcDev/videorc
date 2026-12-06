@@ -11,9 +11,12 @@ use videorc_kit::{
     command::{CommandInput, InputState},
     field::Field,
     kbd::{Kbd, kbd_group},
+    kebab_menu::{KebabMenu, KebabMenuItem},
     power_slider::{PowerSlider, PowerSliderMark},
     settings_row::SettingsRow,
+    shortcut_keys::ShortcutKeys,
     slider::SliderState,
+    status_bar::{StatusBar, StatusBarHint},
     status_dot::StatusDot,
     theme::AppearanceOverride,
     toast::{ToastData, ToastKind, Toaster},
@@ -318,4 +321,224 @@ fn a_page_title_is_a_focusable_level_one_heading(cx: &mut TestAppContext) {
     assert_eq!(node["role"], "Heading");
     assert_eq!(node["label"], "Health");
     assert_eq!(node["level"], 1);
+}
+
+/// Narrator and VoiceOver gaps (#2786, #2542): the Library row's "Session
+/// actions" opened its menu on a press with no click listener, so its node had
+/// no default action; the status bar's Notes and Stream Manager are pressed
+/// toggles with one. Each must be a named button that offers Click (GPUI
+/// answers it with a pointer press at the button).
+struct ActionButtons;
+
+impl Render for ActionButtons {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .child(
+                KebabMenu::new(
+                    "actions-session",
+                    vec![KebabMenuItem::new("markers", "Markers", |_, _| {})],
+                )
+                .label("Session actions"),
+            )
+            .child(
+                StatusBar::new()
+                    .child(
+                        StatusBarHint::new(
+                            "notes",
+                            "Notes",
+                            ShortcutKeys::keystrokes("cmd-shift-n"),
+                        )
+                        .pressed(false)
+                        .on_click(|_, _, _| {}),
+                    )
+                    .child(
+                        StatusBarHint::new(
+                            "stream-manager",
+                            "Stream Manager",
+                            ShortcutKeys::keystrokes("cmd-shift-j"),
+                        )
+                        .pressed(true)
+                        .on_click(|_, _, _| {}),
+                    ),
+            )
+    }
+}
+
+#[gpui::test]
+fn session_actions_notes_and_stream_manager_offer_a_default_action(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|_, _| ActionButtons);
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let nodes = dump["nodes"].as_object().unwrap();
+    for label in ["Session actions", "Notes", "Stream Manager"] {
+        let node = nodes
+            .values()
+            .map(|node| &node["aria"])
+            .find(|aria| aria["label"] == label)
+            .unwrap_or_else(|| panic!("no node named {label:?}"));
+        assert_eq!(node["role"], "Button", "{label} is a button");
+        let actions = node["on_action"].as_array().cloned().unwrap_or_default();
+        assert!(
+            actions.iter().any(|action| action == "Click"),
+            "{label} offers Click, has {actions:?}"
+        );
+    }
+}
+
+/// The notification bell as the status bar builds it (`notifications/render.rs`):
+/// a controlled popover whose trigger is a status-bar action with an empty
+/// click listener, so the bell's node offers Click.
+struct Bell {
+    open: bool,
+}
+
+impl Render for Bell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let changed = cx.entity().downgrade();
+        div().size_full().child(
+            videorc_kit::popover::Popover::new("notifications")
+                .flush()
+                .open(self.open)
+                .anchor(gpui::Anchor::BottomRight)
+                .width(380.)
+                .trigger_with(move |open, _, _| {
+                    videorc_kit::status_bar_action::StatusBarAction::new(
+                        "notification-bell",
+                        "Notifications",
+                    )
+                    .text("3")
+                    .pressed(open)
+                    .on_click(|_, _, _| {})
+                })
+                .on_open_change(move |open, _, cx| {
+                    let _ = changed.update(cx, |bell, cx| {
+                        bell.open = open;
+                        cx.notify();
+                    });
+                })
+                .content(|_, _| div().child("No notifications yet")),
+        )
+    }
+}
+
+fn labels_with_role(window: &mut VisualTestContext, role: &str) -> Vec<String> {
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    dump["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|node| node["aria"]["role"] == role)
+        .filter_map(|node| node["aria"]["label"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// VoiceOver's press and Narrator's Invoke send AccessKit's Click action; the
+/// harness sends the same request through GPUI's own handling (no pointer
+/// event from the test), and the menu and the bell's list must open.
+#[gpui::test]
+fn the_default_action_opens_session_actions_and_the_bell(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|_, _| ActionButtons);
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    assert!(
+        !labels_with_role(window, "MenuItem").contains(&"Markers".to_string()),
+        "the menu starts closed"
+    );
+    assert!(window.update(|window, cx| {
+        window.simulate_a11y_action("Session actions", gpui::AccessibleAction::Click, cx)
+    }));
+    assert!(
+        labels_with_role(window, "MenuItem").contains(&"Markers".to_string()),
+        "Click opened Session actions: {:?}",
+        labels_with_role(window, "MenuItem")
+    );
+
+    let (bell, window) = cx.add_window_view(|_, _| Bell { open: false });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    assert!(window.update(|window, cx| {
+        window.simulate_a11y_action("Notifications", gpui::AccessibleAction::Click, cx)
+    }));
+    window.run_until_parked();
+    window.update(|_, cx| assert!(bell.read(cx).open, "Click opened the bell's list"));
+}
+
+fn press_key(window: &mut VisualTestContext, key: &str) {
+    let keystroke =
+        window.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+    window.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    window.simulate_event(KeyUpEvent { keystroke });
+    window.run_until_parked();
+}
+
+/// Moves the focus along the Tab order until the control named `label` holds it.
+fn focus_named(window: &mut VisualTestContext, label: &str) {
+    let selector = UiSelector::label(label);
+    for _ in 0..12 {
+        if selector
+            .find(&tree(window))
+            .is_some_and(|node| node.focused)
+        {
+            return;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    panic!("{label} never took the focus");
+}
+
+fn session_menu_open(window: &mut VisualTestContext) -> bool {
+    labels_with_role(window, "MenuItem").contains(&"Markers".to_string())
+}
+
+/// The empty click listener gives the trigger GPUI's own keyboard click on
+/// Enter and Space, beside the popover's Confirm binding that opened it from
+/// the keyboard before (#2944 review): one key must open it once (not open it
+/// and shut it again), Escape closes it, and the same key opens it again from
+/// the trigger. (A second Enter inside the open menu doesn't close it, with
+/// or without the listener: nothing in the menu is highlighted until an arrow
+/// key moves there; Electron's Radix menu highlights its first item.)
+#[gpui::test]
+fn enter_and_space_open_session_actions_and_the_bell_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space"] {
+        let (_, window) = cx.add_window_view(|_, _| ActionButtons);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        focus_named(window, "Session actions");
+        press_key(window, key);
+        assert!(
+            session_menu_open(window),
+            "{key} opened Session actions once"
+        );
+        press_key(window, "escape");
+        assert!(!session_menu_open(window), "Escape closed Session actions");
+        focus_named(window, "Session actions");
+        press_key(window, key);
+        assert!(
+            session_menu_open(window),
+            "{key} opened Session actions again"
+        );
+
+        let (bell, window) = cx.add_window_view(|_, _| Bell { open: false });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        focus_named(window, "Notifications");
+        press_key(window, key);
+        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list once"));
+        press_key(window, "escape");
+        window.update(|_, cx| assert!(!bell.read(cx).open, "Escape closed the bell's list"));
+        focus_named(window, "Notifications");
+        press_key(window, key);
+        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list again"));
+    }
 }

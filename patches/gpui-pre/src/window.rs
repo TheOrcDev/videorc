@@ -7582,6 +7582,34 @@ impl Window {
             .push((action, Box::new(listener)));
     }
 
+    /// Send `action` to the last frame's node named `label`, as assistive
+    /// technology does (VoiceOver's press, Narrator's Invoke), through the
+    /// same handling: the node's own listener, else GPUI's built-in one.
+    /// False when no node has that name. Test support (Videorc patch: proves
+    /// a control's default action in the gpui test harness, whose platform
+    /// window has no accessibility adapter).
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub fn simulate_a11y_action(
+        &mut self,
+        label: &str,
+        action: accesskit::Action,
+        cx: &mut App,
+    ) -> bool {
+        let Some(target_node) = self.a11y.node_labelled(label) else {
+            return false;
+        };
+        self.handle_a11y_action(
+            accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            },
+            cx,
+        );
+        true
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         // Take listeners out temporarily so the closures can borrow Window
