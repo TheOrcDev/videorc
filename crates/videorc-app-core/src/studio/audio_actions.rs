@@ -572,6 +572,51 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    // --- the Windows live microphone smoke ---
+
+    /// What the live queue sent and heard back since the last reset.
+    pub fn live_audio_telemetry(&self) -> live_audio::LiveAudioTelemetry {
+        self.lock().live_audio_telemetry.clone()
+    }
+
+    /// A new smoke scenario starts: the counts go back to zero and the
+    /// Studio's warning goes (Electron's harness `configure` clears both).
+    pub fn reset_live_audio_smoke(&self) {
+        {
+            let mut inner = self.lock();
+            inner.live_audio_telemetry = live_audio::LiveAudioTelemetry::default();
+            inner.last_error = None;
+        }
+        self.publish();
+    }
+
+    /// The microphone's Gain and mute set together as one control write
+    /// (Electron's harness `applyAudio`), the sync's pass run and the drive
+    /// woken, without waiting for the store: a burst of these coalesces on
+    /// the queue the way a Gain drag does. The caller flushes the store
+    /// ([`Self::flush_settings`]) once the burst is done.
+    pub fn stage_microphone_values(&self, gain_db: f32, muted: bool) -> Result<(), RpcError> {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            self.stage_capture_config(inner, |config| {
+                capture_config::set_path(
+                    config,
+                    &["audio", "microphoneGainDb"],
+                    Some(json!(gain_db)),
+                );
+                capture_config::set_path(
+                    config,
+                    &["audio", "microphoneMuted"],
+                    Some(Value::Bool(muted)),
+                );
+            })?;
+            self.stage_live_audio_and_kick(inner);
+        }
+        self.publish();
+        Ok(())
+    }
+
     // --- the live audio sync (plan 069) ---
 
     /// The sync's pass under the lock, its pin-back staged in the same step
@@ -659,10 +704,18 @@ impl<B: StudioBackend> Studio<B> {
                 claim.armed = false;
                 return;
             };
+            self.lock().live_audio_telemetry.record_request();
             let answer = self
                 .backend
                 .audio_processing_update(requested.clone())
                 .await;
+            self.lock()
+                .live_audio_telemetry
+                .record_settled(live_audio::SettledUpdate::of(
+                    &requested,
+                    answer.as_ref().ok(),
+                    answer.as_ref().err().map(|error| error.message.as_str()),
+                ));
             let staged = self.settle_live_audio(token, &requested, answer);
             self.publish();
             if staged {
