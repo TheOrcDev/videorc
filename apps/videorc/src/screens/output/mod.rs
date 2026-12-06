@@ -230,8 +230,7 @@ impl OutputModel {
         let video = &capture.video;
         let vertical = capture.layout.layout_preset.is_vertical();
         let preset = preset_id(&video.preset);
-        let session_locked =
-            snapshot.session.phase.is_active() && !snapshot.session.status.replay_only;
+        let session_locked = snapshot.session.owns_transport();
         let record_enabled = capture.record_enabled;
         let quality_locked = session_locked || !record_enabled;
         let (disk_estimate, disk_detail) = clips_copy::disk_use(

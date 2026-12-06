@@ -351,8 +351,7 @@ impl SourcesAudioView {
             .cloned()
             .unwrap_or(Value::Null);
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let bus_active = snapshot.system_audio.audio_bus_active;
         let live = levels.live_at(now);
         let platform = inputs.platform;

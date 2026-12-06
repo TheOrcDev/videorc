@@ -459,6 +459,24 @@ pub struct SessionView {
     pub live_streaming: Option<StreamingSettings>,
 }
 
+impl SessionView {
+    /// `sessionOwnsTransport`: a recording or livestream runs. The Clips
+    /// ring that runs by default (`replay_only`, plan 181) is no session.
+    pub fn owns_transport(&self) -> bool {
+        self.phase.is_active() && !self.status.replay_only
+    }
+
+    /// Electron's `isSessionActive`: what the pages that lock "while you
+    /// record or stream" read. A recording or livestream, or Record, Go Live
+    /// or Stop pressed and not yet answered; never the Clips ring alone.
+    /// (Electron's talk-show room counts too; the pages that care read the
+    /// room themselves.) `phase.is_active()` stays for what the ring's
+    /// capture really holds (the captions feed, the audio bus).
+    pub fn is_session_active(&self) -> bool {
+        self.owns_transport() || self.start_pending || self.stop_pending
+    }
+}
+
 /// The persisted settings, as the pages read them (S3.0d).
 #[derive(Debug, Clone)]
 pub struct SettingsView {
@@ -3770,10 +3788,7 @@ impl<B: StudioBackend> Studio<B> {
                 muted: snapshot.settings.capture.audio.microphone_muted,
                 gain_db: f64::from(snapshot.settings.capture.audio.microphone_gain_db),
                 keep_microphone_warm: snapshot.settings.studio.keep_microphone_warm(),
-                bus_owns: (session.phase.is_active() && !session.status.replay_only)
-                    || session.start_pending
-                    || session.stop_pending
-                    || snapshot.system_audio.audio_bus_active,
+                bus_owns: session.is_session_active() || snapshot.system_audio.audio_bus_active,
             };
             let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
             snapshot.warm_microphone = inner.warm_mic.status.clone();
@@ -4148,6 +4163,48 @@ pub fn build_start_params(
 mod tests {
     use super::*;
     use videorc_protocol::streaming::{StreamMode, StreamTargetSettings};
+
+    /// #2939: the Clips ring that runs at launch is not a session to the
+    /// pages; a recording, a livestream or a pressed Record or Stop is.
+    #[test]
+    fn the_clips_ring_alone_is_no_session_to_the_pages() {
+        use super::test_support::{ready_snapshot, set_status};
+        let mut snapshot = ready_snapshot();
+        let running = |replay_only: bool, stream: bool| RecordingStatus {
+            state: RecordingState::Recording,
+            session_id: Some("s".to_string()),
+            replay_only,
+            stream_url: stream.then(|| "rtmp://127.0.0.1/live".to_string()),
+            ..session::initial_status()
+        };
+
+        assert!(!snapshot.session.owns_transport());
+        assert!(!snapshot.session.is_session_active());
+
+        set_status(&mut snapshot, running(true, false));
+        assert!(snapshot.session.phase.is_active(), "the ring captures");
+        assert!(!snapshot.session.owns_transport());
+        assert!(!snapshot.session.is_session_active());
+
+        snapshot.session.start_pending = true;
+        assert!(
+            snapshot.session.is_session_active(),
+            "Record pressed over the ring"
+        );
+        assert!(!snapshot.session.owns_transport());
+        snapshot.session.start_pending = false;
+
+        set_status(&mut snapshot, running(false, false));
+        assert!(snapshot.session.owns_transport());
+        assert!(snapshot.session.is_session_active());
+
+        set_status(&mut snapshot, running(false, true));
+        assert!(snapshot.session.owns_transport());
+
+        set_status(&mut snapshot, running(true, false));
+        snapshot.session.stop_pending = true;
+        assert!(snapshot.session.is_session_active(), "Stop pressed");
+    }
 
     /// The backend re-sends an unchanged `replay.state` every second: only a
     /// changed one re-publishes the snapshot, and the first one after a

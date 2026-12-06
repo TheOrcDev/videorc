@@ -1087,7 +1087,9 @@ impl CommandPalette {
                 }),
             );
         }
-        if !s.session.phase.is_active() {
+        // `firstRunReplayLocked`: setup waits for a recording or livestream,
+        // never the Clips ring.
+        if !s.session.is_session_active() {
             rows.push(
                 Row::new(
                     "setup",

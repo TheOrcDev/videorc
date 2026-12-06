@@ -571,7 +571,7 @@ impl DestinationsPanel {
         let cloud = self.studio.cloud_now();
         self.cloud = cloud_view::section_view(
             cloud.status.as_ref(),
-            self.studio.snapshot().session.phase.is_active(),
+            self.studio.snapshot().session.is_session_active(),
             self.studio.cloud_upload_plan().as_ref(),
         );
         self.details = self.studio.details_now();
@@ -2037,13 +2037,13 @@ impl Render for DestinationsPanel {
                     now_ms,
                 );
                 #[cfg(debug_assertions)]
-                let session_active = self.studio.snapshot().session.phase.is_active()
+                let session_active = self.studio.snapshot().session.is_session_active()
                     || details
                         .smoke_discord
                         .as_ref()
                         .is_some_and(|s| s.session_active);
                 #[cfg(not(debug_assertions))]
-                let session_active = self.studio.snapshot().session.phase.is_active();
+                let session_active = self.studio.snapshot().session.is_session_active();
                 #[cfg(debug_assertions)]
                 let smoke_connecting = details.smoke_discord.as_ref().is_some_and(|s| s.connecting);
                 #[cfg(not(debug_assertions))]

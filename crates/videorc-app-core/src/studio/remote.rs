@@ -265,9 +265,7 @@ fn state_word(state: &RecordingState) -> &'static str {
 /// `isSessionActive`: a session owns the transport, or a start or a stop is
 /// on its way. A Clips ring's replay-only session is not one.
 pub fn session_active(snapshot: &StudioSnapshot) -> bool {
-    let session = &snapshot.session;
-    let owns = session.phase.is_active() && !session.status.replay_only;
-    owns || session.start_pending || session.stop_pending
+    snapshot.session.is_session_active()
 }
 
 /// `remoteOutputIntent`: what the session records and streams, or, idle,

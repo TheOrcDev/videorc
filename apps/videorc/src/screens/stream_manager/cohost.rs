@@ -435,9 +435,10 @@ impl SidekickPane {
         live
     }
 
-    /// Recording or streaming (`onAir`).
+    /// Recording or streaming (`onAir`); the dashboard calls the Clips ring
+    /// alone off air.
     pub(super) fn on_air(&self) -> bool {
-        self.studio.watch().borrow().session.phase.is_active()
+        self.studio.watch().borrow().session.owns_transport()
     }
 
     /// Asked to start, not reading yet (`cohostStarting`).

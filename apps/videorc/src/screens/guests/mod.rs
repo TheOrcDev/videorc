@@ -273,7 +273,7 @@ impl GuestsPanel {
         let full_profile = full_output_profile(cloud.status.as_ref());
         let output_plan = talk_show_outputs::talk_show_output_plan(&snapshot.settings.capture_doc);
         let connected = self.studio.is_connected();
-        let session_active = snapshot.session.phase.is_active();
+        let session_active = snapshot.session.is_session_active();
         if self.facts != facts
             || self.profile != profile
             || self.full_profile != full_profile

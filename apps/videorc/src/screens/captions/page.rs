@@ -295,7 +295,7 @@ impl CaptionsPanel {
         let view = c::page(&c::PageInputs {
             capture,
             status: &status,
-            session_active: snapshot.session.phase.is_active(),
+            session_active: snapshot.session.is_session_active(),
             room_open: feed.room_open(),
             gate: &gate,
             platform: feed::platform(),

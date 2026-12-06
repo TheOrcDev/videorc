@@ -171,9 +171,7 @@ impl PageMemory {
 /// owns no recording/live transport. Explicit start/stop requests still lock
 /// setup while the backend's status catches up.
 pub fn session_locks_setup(session: &crate::studio::SessionView) -> bool {
-    (session.phase.is_active() && !crate::studio::session::session_is_replay_only(&session.status))
-        || session.start_pending
-        || session.stop_pending
+    session.is_session_active()
 }
 
 /// What the page reads besides its memory.

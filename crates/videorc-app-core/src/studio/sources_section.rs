@@ -299,8 +299,7 @@ impl SourcesSectionView {
         let discovery_pending = !matches!(snapshot.connection, Connection::Connected { .. })
             || !snapshot.sources.devices_known;
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let camera_reason = snapshot.source_reasons[1].clone();
         let camera_id = text(&sources, "cameraId");
         let picker = picker_view(&PickerInput {
