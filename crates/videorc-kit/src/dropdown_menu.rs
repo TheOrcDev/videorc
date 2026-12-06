@@ -384,12 +384,26 @@ pub(crate) struct MenuNav {
     item_focuses: Vec<FocusHandle>,
     highlighted: Option<usize>,
     submenu: Option<usize>,
+    /// The highlighted row takes the focus once its handle exists (a menu
+    /// opened from the keyboard, see [`MenuNav::open_from_keyboard`]).
+    focus_highlighted: bool,
 }
 
 impl MenuNav {
     pub(crate) fn reset(&mut self) {
         self.highlighted = None;
         self.submenu = None;
+        self.focus_highlighted = false;
+    }
+
+    /// A menu opened from the keyboard (Enter, Space or Down on its trigger)
+    /// highlights its first row that acts and focuses it, so a screen reader
+    /// reads it and the next Enter runs it, as Radix's `DropdownMenu` does. A
+    /// pointer open highlights nothing.
+    pub(crate) fn open_from_keyboard(&mut self, menu: &Menu) {
+        self.highlighted = menu.first();
+        self.submenu = None;
+        self.focus_highlighted = self.highlighted.is_some();
     }
 
     pub(crate) fn has_submenu(&self) -> bool {
@@ -427,6 +441,7 @@ pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> 
         item_focuses: Vec::new(),
         highlighted: None,
         submenu: None,
+        focus_highlighted: false,
     })
 }
 
@@ -535,10 +550,27 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
     } = panel;
     let width = menu.width;
     let tabular = menu.tabular_nums;
-    let (focus, item_focuses, highlighted, open_submenu) = nav.update(cx, |state, cx| {
-        let items = state.ensure_items(menu.len(), cx);
-        (state.focus.clone(), items, state.highlighted, state.submenu)
-    });
+    let (focus, item_focuses, highlighted, open_submenu, focus_highlighted) =
+        nav.update(cx, |state, cx| {
+            let items = state.ensure_items(menu.len(), cx);
+            let focus_highlighted = std::mem::take(&mut state.focus_highlighted);
+            (
+                state.focus.clone(),
+                items,
+                state.highlighted,
+                state.submenu,
+                focus_highlighted,
+            )
+        });
+    // A keyboard open: the first row takes the focus after the popover's own
+    // focus lands on the panel.
+    if focus_highlighted
+        && let Some(handle) = highlighted
+            .and_then(|index| item_focuses.get(index))
+            .cloned()
+    {
+        window.defer(cx, move |window, cx| handle.focus(window, cx));
+    }
     let focused_index = item_focuses.iter().enumerate().find_map(|(index, handle)| {
         (menu.can_highlight(index) && handle.is_focused(window)).then_some(index)
     });
@@ -965,14 +997,23 @@ impl RenderOnce for DropdownMenu {
             .track_focus(&focus)
             .on_open_change({
                 let nav = nav.clone();
-                move |now_open, _, cx| {
+                let open = open.clone();
+                let build = build.clone();
+                move |now_open, window, cx| {
                     let now_open = *now_open;
                     open.update(cx, |open, cx| {
                         *open = now_open;
                         cx.notify();
                     });
+                    let keyboard = now_open && window.last_input_was_keyboard();
+                    let menu = keyboard
+                        .then(|| build.as_ref().map(|build| build(window, cx)))
+                        .flatten();
                     nav.update(cx, |nav, cx| {
                         nav.reset();
+                        if let Some(menu) = &menu {
+                            nav.open_from_keyboard(menu);
+                        }
                         cx.notify();
                     });
                 }
@@ -1006,7 +1047,23 @@ impl RenderOnce for DropdownMenu {
         if let Some(trigger) = self.trigger {
             popover = trigger(popover);
         }
-        popover
+        // Down on the closed menu's trigger opens it as Enter and Space do
+        // (Radix's `DropdownMenu`), through the popover's own Confirm, so it
+        // counts as a keyboard open. The open panel takes Down itself.
+        div()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "down"
+                    && !event.keystroke.modifiers.modified()
+                    && !*open.read(cx)
+                {
+                    window.dispatch_action(
+                        Box::new(gpui_base::actions::Confirm { secondary: false }),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            })
+            .child(popover)
     }
 }
 
