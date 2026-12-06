@@ -62,7 +62,9 @@ qrcode = { version = "0.14", default-features = false }
 #    `Window::activate_a11y_in_process` so the driver builds the tree on Linux,
 #    where the switch is the desktop's AT-SPI flag (L6), and
 #    `NativeView::set_ignores_mouse` so the wheel over the docked Preview
-#    scrolls the page as in Electron (L1). The diff is
+#    scrolls the page as in Electron (L1), and
+#    `aria_active_descendant_of` so the command palette's selected row is
+#    announced while the search field keeps focus (the Orca run). The diff is
 #    `patches/gpui-pre.patch`. Drop each part when a gpui-pre release has it.
 #    Also (S0.5): a fallback font keeps the requested weight, style and
 #    features, so `tnum` keeps digits one width under `.SystemUIFont` on Linux
