@@ -364,64 +364,83 @@ impl Render for ActionButtons {
     }
 }
 
-#[gpui::test]
-fn session_actions_notes_and_stream_manager_offer_a_default_action(cx: &mut TestAppContext) {
-    cx.update(videorc_kit::init);
-    let (_, window) = cx.add_window_view(|_, _| ActionButtons);
-    window.update(|window, _| window.activate_a11y_in_process());
+fn assert_button_offers_click(window: &mut VisualTestContext, label: &str) {
     window.run_until_parked();
     let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
     let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
     let nodes = dump["nodes"].as_object().unwrap();
+    let node = nodes
+        .values()
+        .map(|node| &node["aria"])
+        .find(|aria| aria["label"] == label)
+        .unwrap_or_else(|| panic!("no node named {label:?}"));
+    assert_eq!(node["role"], "Button", "{label} is a button");
+    let actions = node["on_action"].as_array().cloned().unwrap_or_default();
+    assert!(
+        actions.iter().any(|action| action == "Click"),
+        "{label} offers Click, has {actions:?}"
+    );
+}
+
+#[gpui::test]
+fn session_actions_notes_stream_manager_and_the_bell_offer_a_default_action(
+    cx: &mut TestAppContext,
+) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|_, _| ActionButtons);
+    window.update(|window, _| window.activate_a11y_in_process());
     for label in ["Session actions", "Notes", "Stream Manager"] {
-        let node = nodes
-            .values()
-            .map(|node| &node["aria"])
-            .find(|aria| aria["label"] == label)
-            .unwrap_or_else(|| panic!("no node named {label:?}"));
-        assert_eq!(node["role"], "Button", "{label} is a button");
-        let actions = node["on_action"].as_array().cloned().unwrap_or_default();
-        assert!(
-            actions.iter().any(|action| action == "Click"),
-            "{label} offers Click, has {actions:?}"
-        );
+        assert_button_offers_click(window, label);
     }
+    let (_runtime, _, window) = notification_centre(cx);
+    assert_button_offers_click(window, "Notifications");
 }
 
-/// The notification bell as the status bar builds it (`notifications/render.rs`):
-/// a controlled popover whose trigger is a status-bar action with an empty
-/// click listener, so the bell's node offers Click.
-struct Bell {
-    open: bool,
+/// The real notification centre (`screens::notifications::Centre`), whose bell
+/// is the status bar's (#2944 review: a hand-copied bell left the real one
+/// untested). Its Hub reads a Studio whose backend never starts, and the
+/// window isn't "main", so it posts no system notifications. The runtime must
+/// outlive the window.
+fn notification_centre(
+    cx: &mut TestAppContext,
+) -> (
+    tokio::runtime::Runtime,
+    Entity<crate::screens::notifications::Centre>,
+    &mut VisualTestContext,
+) {
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let hub = {
+        let _entered = runtime.enter();
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+        let studio = std::sync::Arc::new(Studio::new(
+            std::sync::Arc::new(client),
+            StudioConfig::default(),
+        ));
+        let handle = runtime.handle().clone();
+        cx.new(|cx| crate::screens::notifications::Hub::new(studio, handle, backend, None, cx))
+    };
+    let (centre, window) = cx.add_window_view(|window, cx| {
+        crate::screens::notifications::Centre::new(hub, "stream-manager", window, cx)
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    (runtime, centre, window)
 }
 
-impl Render for Bell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let changed = cx.entity().downgrade();
-        div().size_full().child(
-            videorc_kit::popover::Popover::new("notifications")
-                .flush()
-                .open(self.open)
-                .anchor(gpui::Anchor::BottomRight)
-                .width(380.)
-                .trigger_with(move |open, _, _| {
-                    videorc_kit::status_bar_action::StatusBarAction::new(
-                        "notification-bell",
-                        "Notifications",
-                    )
-                    .text("3")
-                    .pressed(open)
-                    .on_click(|_, _, _| {})
-                })
-                .on_open_change(move |open, _, cx| {
-                    let _ = changed.update(cx, |bell, cx| {
-                        bell.open = open;
-                        cx.notify();
-                    });
-                })
-                .content(|_, _| div().child("No notifications yet")),
-        )
-    }
+fn centre_open(
+    window: &mut VisualTestContext,
+    centre: &Entity<crate::screens::notifications::Centre>,
+) -> bool {
+    window.run_until_parked();
+    window.update(|_, cx| centre.read(cx).is_open())
 }
 
 fn labels_with_role(window: &mut VisualTestContext, role: &str) -> Vec<String> {
@@ -459,14 +478,19 @@ fn the_default_action_opens_session_actions_and_the_bell(cx: &mut TestAppContext
         labels_with_role(window, "MenuItem")
     );
 
-    let (bell, window) = cx.add_window_view(|_, _| Bell { open: false });
-    window.update(|window, _| window.activate_a11y_in_process());
-    window.run_until_parked();
+    // A node that doesn't offer the action gets nothing (as assistive
+    // technology only offers a node's supported actions), so these tests
+    // fail when a listener is removed.
+    assert!(!window.update(|window, cx| {
+        window.simulate_a11y_action("Session actions", gpui::AccessibleAction::Decrement, cx)
+    }));
+
+    let (_runtime, centre, window) = notification_centre(cx);
+    assert!(!centre_open(window, &centre), "the list starts closed");
     assert!(window.update(|window, cx| {
         window.simulate_a11y_action("Notifications", gpui::AccessibleAction::Click, cx)
     }));
-    window.run_until_parked();
-    window.update(|_, cx| assert!(bell.read(cx).open, "Click opened the bell's list"));
+    assert!(centre_open(window, &centre), "Click opened the bell's list");
 }
 
 fn press_key(window: &mut VisualTestContext, key: &str) {
@@ -529,16 +553,23 @@ fn enter_and_space_open_session_actions_and_the_bell_once(cx: &mut TestAppContex
             "{key} opened Session actions again"
         );
 
-        let (bell, window) = cx.add_window_view(|_, _| Bell { open: false });
-        window.update(|window, _| window.activate_a11y_in_process());
-        window.run_until_parked();
+        let (_runtime, centre, window) = notification_centre(cx);
         focus_named(window, "Notifications");
         press_key(window, key);
-        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list once"));
+        assert!(
+            centre_open(window, &centre),
+            "{key} opened the bell's list once"
+        );
         press_key(window, "escape");
-        window.update(|_, cx| assert!(!bell.read(cx).open, "Escape closed the bell's list"));
+        assert!(
+            !centre_open(window, &centre),
+            "Escape closed the bell's list"
+        );
         focus_named(window, "Notifications");
         press_key(window, key);
-        window.update(|_, cx| assert!(bell.read(cx).open, "{key} opened the bell's list again"));
+        assert!(
+            centre_open(window, &centre),
+            "{key} opened the bell's list again"
+        );
     }
 }

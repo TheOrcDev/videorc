@@ -21,29 +21,32 @@
 #    an accessibility action to a node by its name through GPUI's own
 #    handling, as VoiceOver's press or Narrator's Invoke does, so a test can
 #    prove a control's default action (the gpui test window has no adapter).
+#    Only to a node that supports the action, as assistive technology only
+#    offers those: it returns false and sends nothing otherwise.
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
-@@ -94,6 +94,18 @@
+@@ -94,6 +94,19 @@
      #[cfg(debug_assertions)]
      pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
          self.last_node_info = node_info.clone();
 +    }
 +
-+    /// The node in the last tree update with this accessible name (test
-+    /// support: send it an action as assistive technology would).
++    /// The node in the last tree update with this accessible name that offers
++    /// `action` (test support: send it the action as assistive technology
++    /// would, which only offers a node's supported actions).
 +    #[cfg(any(test, feature = "test-support"))]
-+    pub(crate) fn node_labelled(&self, label: &str) -> Option<NodeId> {
++    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
 +        let update = self.last_tree_update.as_ref()?;
 +        update
 +            .nodes
 +            .iter()
-+            .find(|(_, node)| node.label() == Some(label))
++            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
 +            .map(|(id, _)| *id)
      }
  
      /// Serialize the last tree update to a readable JSON string. Node ids are
-@@ -259,6 +271,12 @@
+@@ -259,6 +272,12 @@
      }
  
      // Boolean / enum states.
@@ -56,7 +59,7 @@
      if let Some(v) = node.is_selected() {
          aria.insert("selected".into(), json!(v));
      }
-@@ -309,6 +327,20 @@
+@@ -309,6 +328,20 @@
          aria.insert("column_count".into(), json!(v));
      }
  
@@ -79,24 +82,28 @@
      serde_json::Value::Object(map)
 --- a/src/window/a11y.rs
 +++ b/src/window/a11y.rs
-@@ -211,6 +211,13 @@
-     /// for more commentary.
-     pub(crate) fn sync_active_flag(&mut self) {
+@@ -213,6 +213,13 @@
          self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
-+    }
-+
+     }
+ 
 +    /// Videorc plan 260 (patch): switch the tree on without assistive
 +    /// technology, for an in-process UI driver where the platform's switch is
 +    /// the desktop's (Linux's AT-SPI). The next frame builds the tree.
 +    pub(crate) fn force_active(&mut self) {
 +        self.active_flag.store(true, Ordering::SeqCst);
-     }
- 
++    }
++
      pub(crate) fn is_enabled(&self) -> bool {
-@@ -271,6 +278,24 @@
-         }
+         !self.force_disabled
      }
- 
+@@ -267,8 +274,27 @@
+             return;
+         }
+         if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
++            self.nodes.set_active_descendant(node_id);
++        }
++    }
++
 +    /// [`set_active_descendant`][Self::set_active_descendant] for a node
 +    /// whose owner (the focused element) is not one of its ancestors: the
 +    /// caller checked that the owner is focused (Videorc patch, plan 260).
@@ -105,27 +112,24 @@
 +            return;
 +        }
 +        if self.nodes.has_node(node_id) && self.nodes.focus.is_some() {
-+            self.nodes.set_active_descendant(node_id);
-+        }
+             self.nodes.set_active_descendant(node_id);
+         }
 +    }
 +
-+    /// The last frame's node with this accessible name (test support).
++    /// The last frame's node with this accessible name that offers `action`
++    /// (test support).
 +    #[cfg(any(test, feature = "test-support"))]
-+    pub(crate) fn node_labelled(&self, label: &str) -> Option<NodeId> {
-+        self.debug.node_labelled(label)
-+    }
-+
++    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
++        self.debug.node_labelled(label, action)
+     }
+ 
      /// Clear per-frame state and push the root node to start a new frame.
-     pub(crate) fn begin_frame(&mut self) {
-         self.focus_ids.clear();
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -7545,6 +7545,18 @@
-     /// See the [accessibility guide](crate::_accessibility) for an overview.
-     pub fn is_a11y_active(&self) -> bool {
+@@ -7547,6 +7547,18 @@
          self.a11y.is_active()
-+    }
-+
+     }
+ 
 +    /// Videorc plan 260 (patch): builds this window's accessibility tree as
 +    /// if assistive technology had asked for it, for an in-process UI driver
 +    /// on a platform whose switch belongs to the desktop (Linux's AT-SPI
@@ -136,10 +140,12 @@
 +            self.a11y.force_active();
 +            self.refresh();
 +        }
-     }
- 
++    }
++
      /// Debug representation of the last frame's accessibility information.
-@@ -7568,6 +7580,34 @@
+     pub fn debug_a11y_tree_json(&self) -> Option<String> {
+         self.a11y.debug_tree_json()
+@@ -7568,6 +7580,36 @@
              .entry(node_id)
              .or_default()
              .push((action, Box::new(listener)));
@@ -148,9 +154,11 @@
 +    /// Send `action` to the last frame's node named `label`, as assistive
 +    /// technology does (VoiceOver's press, Narrator's Invoke), through the
 +    /// same handling: the node's own listener, else GPUI's built-in one.
-+    /// False when no node has that name. Test support (Videorc patch: proves
-+    /// a control's default action in the gpui test harness, whose platform
-+    /// window has no accessibility adapter).
++    /// Assistive technology only offers a node's supported actions, so this
++    /// dispatches nothing and returns false unless a node with that name
++    /// supports `action`. Test support (Videorc patch: proves a control's
++    /// default action in the gpui test harness, whose platform window has no
++    /// accessibility adapter).
 +    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 +    pub fn simulate_a11y_action(
 +        &mut self,
@@ -158,7 +166,7 @@
 +        action: accesskit::Action,
 +        cx: &mut App,
 +    ) -> bool {
-+        let Some(target_node) = self.a11y.node_labelled(label) else {
++        let Some(target_node) = self.a11y.node_labelled(label, action) else {
 +            return false;
 +        };
 +        self.handle_a11y_action(

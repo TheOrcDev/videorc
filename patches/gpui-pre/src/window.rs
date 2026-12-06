@@ -7585,9 +7585,11 @@ impl Window {
     /// Send `action` to the last frame's node named `label`, as assistive
     /// technology does (VoiceOver's press, Narrator's Invoke), through the
     /// same handling: the node's own listener, else GPUI's built-in one.
-    /// False when no node has that name. Test support (Videorc patch: proves
-    /// a control's default action in the gpui test harness, whose platform
-    /// window has no accessibility adapter).
+    /// Assistive technology only offers a node's supported actions, so this
+    /// dispatches nothing and returns false unless a node with that name
+    /// supports `action`. Test support (Videorc patch: proves a control's
+    /// default action in the gpui test harness, whose platform window has no
+    /// accessibility adapter).
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
     pub fn simulate_a11y_action(
         &mut self,
@@ -7595,7 +7597,7 @@ impl Window {
         action: accesskit::Action,
         cx: &mut App,
     ) -> bool {
-        let Some(target_node) = self.a11y.node_labelled(label) else {
+        let Some(target_node) = self.a11y.node_labelled(label, action) else {
             return false;
         };
         self.handle_a11y_action(

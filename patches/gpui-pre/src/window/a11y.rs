@@ -290,10 +290,11 @@ impl A11y {
         }
     }
 
-    /// The last frame's node with this accessible name (test support).
+    /// The last frame's node with this accessible name that offers `action`
+    /// (test support).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn node_labelled(&self, label: &str) -> Option<NodeId> {
-        self.debug.node_labelled(label)
+    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
+        self.debug.node_labelled(label, action)
     }
 
     /// Clear per-frame state and push the root node to start a new frame.

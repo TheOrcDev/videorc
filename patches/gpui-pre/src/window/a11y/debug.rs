@@ -96,15 +96,16 @@ impl A11yDebug {
         self.last_node_info = node_info.clone();
     }
 
-    /// The node in the last tree update with this accessible name (test
-    /// support: send it an action as assistive technology would).
+    /// The node in the last tree update with this accessible name that offers
+    /// `action` (test support: send it the action as assistive technology
+    /// would, which only offers a node's supported actions).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn node_labelled(&self, label: &str) -> Option<NodeId> {
+    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
         let update = self.last_tree_update.as_ref()?;
         update
             .nodes
             .iter()
-            .find(|(_, node)| node.label() == Some(label))
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
             .map(|(id, _)| *id)
     }
 
