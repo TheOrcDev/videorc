@@ -16,7 +16,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    Action, Anchor, AnyElement, App, ElementId, Entity, FocusHandle, Hsla, IntoElement,
+    Action, Anchor, AnyElement, App, ClickEvent, ElementId, Entity, FocusHandle, Hsla, IntoElement,
     KeyDownEvent, Role, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
 };
 
@@ -384,26 +384,27 @@ pub(crate) struct MenuNav {
     item_focuses: Vec<FocusHandle>,
     highlighted: Option<usize>,
     submenu: Option<usize>,
-    /// The highlighted row takes the focus once its handle exists (a menu
-    /// opened from the keyboard, see [`MenuNav::open_from_keyboard`]).
-    focus_highlighted: bool,
+    /// Opened from the keyboard: the panel's next draw highlights the first
+    /// row that acts and focuses it (see [`MenuNav::open_from_keyboard`]).
+    keyboard_open: bool,
 }
 
 impl MenuNav {
     pub(crate) fn reset(&mut self) {
         self.highlighted = None;
         self.submenu = None;
-        self.focus_highlighted = false;
+        self.keyboard_open = false;
     }
 
     /// A menu opened from the keyboard (Enter, Space or Down on its trigger)
     /// highlights its first row that acts and focuses it, so a screen reader
     /// reads it and the next Enter runs it, as Radix's `DropdownMenu` does. A
-    /// pointer open highlights nothing.
-    pub(crate) fn open_from_keyboard(&mut self, menu: &Menu) {
-        self.highlighted = menu.first();
+    /// pointer open highlights nothing. The panel picks the row as it draws,
+    /// from the menu it builds anyway.
+    pub(crate) fn open_from_keyboard(&mut self) {
+        self.highlighted = None;
         self.submenu = None;
-        self.focus_highlighted = self.highlighted.is_some();
+        self.keyboard_open = true;
     }
 
     pub(crate) fn has_submenu(&self) -> bool {
@@ -441,7 +442,7 @@ pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> 
         item_focuses: Vec::new(),
         highlighted: None,
         submenu: None,
-        focus_highlighted: false,
+        keyboard_open: false,
     })
 }
 
@@ -481,6 +482,25 @@ fn activate(
             cx.notify();
         }),
         _ => {}
+    }
+}
+
+/// A row's click: the pointer, or assistive technology's Click (GPUI answers
+/// it with a pointer press). Enter and Space belong to the panel's keys, which
+/// activate the focused row on key down; GPUI's own keyboard click on the
+/// focused row (on key up) would run it a second time, and a checkbox or radio
+/// row, which keeps the menu open, flipped straight back (#2946 review).
+fn activate_on_click(
+    event: &ClickEvent,
+    menu: &Menu,
+    index: usize,
+    nav: &Entity<MenuNav>,
+    exits: &PanelExits,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !matches!(event, ClickEvent::Keyboard(_)) {
+        activate(menu, index, nav, exits, window, cx);
     }
 }
 
@@ -550,21 +570,25 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
     } = panel;
     let width = menu.width;
     let tabular = menu.tabular_nums;
-    let (focus, item_focuses, highlighted, open_submenu, focus_highlighted) =
+    let (focus, item_focuses, highlighted, open_submenu, keyboard_open) =
         nav.update(cx, |state, cx| {
             let items = state.ensure_items(menu.len(), cx);
-            let focus_highlighted = std::mem::take(&mut state.focus_highlighted);
+            let keyboard_open = std::mem::take(&mut state.keyboard_open);
+            if keyboard_open {
+                // `first` only lands on a row that `can_highlight`.
+                state.highlighted = menu.first();
+            }
             (
                 state.focus.clone(),
                 items,
                 state.highlighted,
                 state.submenu,
-                focus_highlighted,
+                keyboard_open,
             )
         });
     // A keyboard open: the first row takes the focus after the popover's own
     // focus lands on the panel.
-    if focus_highlighted
+    if keyboard_open
         && let Some(handle) = highlighted
             .and_then(|index| item_focuses.get(index))
             .cloned()
@@ -676,8 +700,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                             let menu = menu.clone();
                             let nav = nav.clone();
                             let exits = exits.clone();
-                            row.on_click(move |_, window, cx| {
-                                activate(&menu, index, &nav, &exits, window, cx)
+                            row.on_click(move |event, window, cx| {
+                                activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
                         .when_some(reason, |row, reason| row.tooltip(tooltip(reason)))
@@ -731,8 +755,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                             let menu = menu.clone();
                             let nav = nav.clone();
                             let exits = exits.clone();
-                            row.on_click(move |_, window, cx| {
-                                activate(&menu, index, &nav, &exits, window, cx)
+                            row.on_click(move |event, window, cx| {
+                                activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
                         .child(label.clone())
@@ -998,7 +1022,6 @@ impl RenderOnce for DropdownMenu {
             .on_open_change({
                 let nav = nav.clone();
                 let open = open.clone();
-                let build = build.clone();
                 move |now_open, window, cx| {
                     let now_open = *now_open;
                     open.update(cx, |open, cx| {
@@ -1006,13 +1029,10 @@ impl RenderOnce for DropdownMenu {
                         cx.notify();
                     });
                     let keyboard = now_open && window.last_input_was_keyboard();
-                    let menu = keyboard
-                        .then(|| build.as_ref().map(|build| build(window, cx)))
-                        .flatten();
                     nav.update(cx, |nav, cx| {
                         nav.reset();
-                        if let Some(menu) = &menu {
-                            nav.open_from_keyboard(menu);
+                        if keyboard {
+                            nav.open_from_keyboard();
                         }
                         cx.notify();
                     });

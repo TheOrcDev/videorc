@@ -700,3 +700,104 @@ fn a_menu_opened_with_the_pointer_highlights_nothing(cx: &mut TestAppContext) {
     );
     assert!(!ran.get());
 }
+
+/// A checkbox menu as Stream Manager's Filters builds it: the menu stays open
+/// when a row toggles. `changes` counts the row's runs.
+struct CheckMenu {
+    checked: Rc<Cell<bool>>,
+    changes: Rc<Cell<u32>>,
+}
+
+impl Render for CheckMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (checked, changes) = (self.checked.clone(), self.changes.clone());
+        div().size_full().child(
+            videorc_kit::dropdown_menu::DropdownMenu::new("filters-keyboard")
+                .trigger(Button::new("filters").label("Filters"))
+                .menu(move |_, _| {
+                    let (set, changes) = (checked.clone(), changes.clone());
+                    videorc_kit::dropdown_menu::Menu::new().checkbox(
+                        "Chat",
+                        checked.get(),
+                        move |value, window, _| {
+                            set.set(value);
+                            changes.set(changes.get() + 1);
+                            // The open menu rebuilds with the new value, as
+                            // the app's own state change redraws it.
+                            window.refresh();
+                        },
+                    )
+                }),
+        )
+    }
+}
+
+fn check_menu(cx: &mut TestAppContext) -> (Rc<Cell<bool>>, Rc<Cell<u32>>, &mut VisualTestContext) {
+    let (checked, changes) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let (_, window) = cx.add_window_view({
+        let (checked, changes) = (checked.clone(), changes.clone());
+        move |_, _| CheckMenu { checked, changes }
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let trigger = UiSelector::label("Filters");
+    for _ in 0..6 {
+        if trigger.find(&tree(window)).is_some_and(|node| node.focused) {
+            break;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    assert!(trigger.find(&tree(window)).unwrap().focused);
+    (checked, changes, window)
+}
+
+/// One Enter or Space on a checkbox row toggles it once (#2946 review): the
+/// panel ran the row on key down, and GPUI's keyboard click on the focused row
+/// ran it again on key up, so a row in a menu that stays open flipped back.
+#[gpui::test]
+fn one_key_on_a_checkbox_row_opened_from_the_keyboard_toggles_it_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space"] {
+        let (checked, changes, window) = check_menu(cx);
+        menu_key(window, "enter");
+        assert_eq!(
+            focused_node(window),
+            Some(("MenuItemCheckBox".to_string(), "Chat".to_string()))
+        );
+        menu_key(window, key);
+        assert_eq!(changes.get(), 1, "{key} ran the row once");
+        assert!(checked.get(), "{key} checked Chat");
+        assert!(
+            UiSelector::label("Chat").find(&tree(window)).is_some(),
+            "the menu stays open"
+        );
+        menu_key(window, key);
+        assert_eq!(changes.get(), 2, "a second {key} ran it once more");
+        assert!(!checked.get(), "a second {key} unchecked Chat");
+    }
+}
+
+/// The same after a pointer open, then Down to the row and Enter (the arrow
+/// path, which had the double run on main before the keyboard open existed).
+#[gpui::test]
+fn down_then_enter_on_a_checkbox_row_toggles_it_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (checked, changes, window) = check_menu(cx);
+    let snapshot = tree(window);
+    let bounds = UiSelector::label("Filters")
+        .find(&snapshot)
+        .unwrap()
+        .bounds
+        .unwrap();
+    window.simulate_click(
+        point(
+            px((bounds.x + bounds.width / 2.0) as f32),
+            px((bounds.y + bounds.height / 2.0) as f32),
+        ),
+        Modifiers::default(),
+    );
+    menu_key(window, "down");
+    menu_key(window, "enter");
+    assert_eq!(changes.get(), 1, "Down then Enter ran the row once");
+    assert!(checked.get());
+}
