@@ -272,15 +272,16 @@ pub mod encoder {
 // ── Separate source recordings (plan 157) ─────────────────────────────────
 
 /// `separateSourceRecordingsSupported` (`lib/capture.ts`): release test 146,
-/// plan 0001. Only macOS writes the Screen and Camera files, so elsewhere
-/// the row shows with its switch off and locked, and says why.
+/// plan 0001. macOS (VideoToolbox) and Windows (Media Foundation, #1631)
+/// write the Screen and Camera files, so on Linux the row shows with its
+/// switch off and locked, and says why.
 pub fn separate_source_supported(platform: &str) -> bool {
-    platform == "darwin"
+    matches!(platform, "darwin" | "win32")
 }
 
 /// `separateSourceRecordingsIneligibilityCopy('unsupported-platform')`.
 pub const SEPARATE_SOURCE_UNSUPPORTED: &str =
-    "Works on Mac only for now. On this computer every recording is the Combined file.";
+    "Works on Mac and Windows only for now. On this computer every recording is the Combined file.";
 
 /// The Output page's "Separate source recordings" switch: what it shows,
 /// whether it is locked, and the warning line under the description.
@@ -320,27 +321,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn separate_source_recordings_show_off_and_locked_off_the_mac() {
-        for platform in ["win32", "linux"] {
+    fn separate_source_recordings_show_off_and_locked_on_linux() {
+        assert_eq!(
+            separate_source_switch("linux", true, false),
+            SeparateSourceSwitch {
+                checked: false,
+                disabled: true,
+                note: Some(SEPARATE_SOURCE_UNSUPPORTED),
+            }
+        );
+        // macOS and Windows (#1631) follow the setting and the Save lock.
+        for platform in ["darwin", "win32"] {
             assert_eq!(
                 separate_source_switch(platform, true, false),
                 SeparateSourceSwitch {
-                    checked: false,
-                    disabled: true,
-                    note: Some(SEPARATE_SOURCE_UNSUPPORTED),
+                    checked: true,
+                    disabled: false,
+                    note: None,
                 },
                 "{platform}"
             );
+            assert!(separate_source_switch(platform, false, true).disabled);
         }
-        assert_eq!(
-            separate_source_switch("darwin", true, false),
-            SeparateSourceSwitch {
-                checked: true,
-                disabled: false,
-                note: None,
-            }
-        );
-        assert!(separate_source_switch("darwin", false, true).disabled);
     }
 
     fn video(width: u32, height: u32, fps: u32) -> VideoSettings {
