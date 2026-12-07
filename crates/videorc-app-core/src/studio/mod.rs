@@ -366,6 +366,12 @@ pub struct StudioConfig {
     /// they land after a restart too (`AppPaths::ui_settings_journal_file`).
     /// `None` keeps them in memory only.
     pub settings_journal: Option<PathBuf>,
+    /// Electron's `localStorage` folder in this profile
+    /// ([`settings::electron_local_storage_dir`]). While it is there and the
+    /// store was never filled from it, settings writes stay in memory
+    /// ([`settings::holds_writes_for_electron_migration`]). `None`: never
+    /// held.
+    pub electron_local_storage: Option<PathBuf>,
     /// S3.0d: `new Date().toISOString()`, for the timestamps the capture
     /// config's loader gives the default stream cards (tests pin it).
     pub clock: fn() -> String,
@@ -390,6 +396,7 @@ impl Default for StudioConfig {
             logger: Logger::silent(),
             writer_id: format!("studio:{}", uuid::Uuid::new_v4()),
             settings_journal: None,
+            electron_local_storage: None,
             clock: now_iso,
             app_version: None,
             withhold_device_defaults: true,
@@ -819,6 +826,11 @@ struct Inner {
     journal: SettingsJournal,
     settings_retry_step: usize,
     settings_retry_due: Option<Instant>,
+    /// Electron's `localStorage` was on disk at start
+    /// ([`StudioConfig::electron_local_storage`]).
+    electron_local_storage: bool,
+    /// The held-settings notice was shown this run.
+    settings_hold_noticed: bool,
     /// The capture config as the Studio holds it.
     capture: CaptureMemory,
     /// The other settings views, read again only when the cache changed.
@@ -1057,17 +1069,27 @@ impl Inner {
                 ));
             }
         }
+        // Held: in the cache only, never journaled, so nothing reaches the
+        // store this run or the next.
+        let held = self.settings_held();
         for write in writes {
             match write {
                 SettingWrite::Put { key, value } => {
                     self.settings.put_local(key, value.clone());
-                    self.journal.put(key, value.clone());
+                    if !held {
+                        self.journal.put(key, value.clone());
+                    }
                 }
                 SettingWrite::Delete { key } => {
                     self.settings.delete_local(key);
-                    self.journal.delete(key);
+                    if !held {
+                        self.journal.delete(key);
+                    }
                 }
             }
+        }
+        if held {
+            return Ok(());
         }
         if let Err(error) = self.journal.save() {
             logger.warn(format!(
@@ -1075,6 +1097,28 @@ impl Inner {
             ));
         }
         Ok(())
+    }
+
+    /// Settings writes stay in memory: the store was never filled from the
+    /// Electron `localStorage` still on disk
+    /// ([`settings::holds_writes_for_electron_migration`]).
+    fn settings_held(&self) -> bool {
+        self.settings.hydrated()
+            && settings::holds_writes_for_electron_migration(
+                self.settings.local_storage_migrated(),
+                self.electron_local_storage,
+            )
+    }
+
+    /// The held-settings notice, once a run.
+    fn take_settings_hold_notice(&mut self) -> Option<NoticeCommand> {
+        if self.settings_hold_noticed || !self.settings_held() {
+            return None;
+        }
+        self.settings_hold_noticed = true;
+        Some(NoticeCommand::Show(
+            crate::notices::earlier_settings_not_carried_over(),
+        ))
     }
 }
 
@@ -1231,6 +1275,11 @@ impl<B: StudioBackend> Studio<B> {
             journal: SettingsJournal::open(config.settings_journal.clone()),
             settings_retry_step: 0,
             settings_retry_due: None,
+            electron_local_storage: config
+                .electron_local_storage
+                .as_deref()
+                .is_some_and(std::path::Path::is_dir),
+            settings_hold_noticed: false,
             capture: CaptureMemory::new(config.clock),
             views: None,
             backgrounds: None,
@@ -2150,6 +2199,7 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => {}
             }
+            commands.extend(inner.take_settings_hold_notice());
             inner.bootstrapped = true;
             (effects, commands)
         };
@@ -3436,6 +3486,11 @@ impl<B: StudioBackend> Studio<B> {
                         "The settings store has no snapshot yet; the change is saved once it answers.",
                     ));
                 }
+                if inner.settings_held() {
+                    // Writes a previous run journaled wait too: sent now,
+                    // they would beat Electron's migration to the store.
+                    return Ok(());
+                }
                 if !matches!(inner.connection, Connection::Connected { .. }) {
                     return Err(RpcError::new(
                         "ui.settings.set",
@@ -3509,7 +3564,7 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         let snapshot = self.settings_snapshot().await;
-        {
+        let notice = {
             let mut inner = self.lock();
             match snapshot {
                 Ok(snapshot) => {
@@ -3522,8 +3577,10 @@ impl<B: StudioBackend> Studio<B> {
                     self.schedule_settings_retry(&mut inner);
                 }
             }
-        }
+            inner.take_settings_hold_notice()
+        };
         self.publish();
+        self.post(notice.into_iter().collect());
         let _ = self.flush_settings().await;
     }
 

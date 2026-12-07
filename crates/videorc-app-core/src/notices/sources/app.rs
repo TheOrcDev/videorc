@@ -174,6 +174,22 @@ pub fn app_crashed_previously(_record: &crate::app_crash_log::AppCrashRecord) ->
     }
 }
 
+/// An earlier Videorc's scenes and settings wait in its own storage and this
+/// app holds its settings writes (`studio::settings::
+/// holds_writes_for_electron_migration`, W131). Warning-toned, so the bell
+/// counts it (news never does) while nothing pops up at launch; no button,
+/// since nothing here fixes it.
+pub fn earlier_settings_held(title: &str, detail: Option<&str>) -> Input {
+    Input {
+        key: crate::notices::ids::EARLIER_SETTINGS.into(),
+        kind: "backend-error".into(),
+        title: title.into(),
+        detail: detail.map(str::to_string),
+        once: true,
+        ..Input::default()
+    }
+}
+
 /// `publishBackgroundProblem`: something Videorc tried on its own failed;
 /// it waits behind the bell, and the same failure again is one counted
 /// entry. One Videorc cannot explain joins the backend's own.
@@ -355,6 +371,22 @@ pub fn app_press(key: &str, action_id: &str) -> Option<AppPress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_earlier_settings_count_on_the_bell_without_a_button() {
+        let notice = crate::notices::earlier_settings_not_carried_over();
+        let entry = earlier_settings_held(&notice.title, notice.description.as_deref());
+        assert_eq!(entry.key, crate::notices::ids::EARLIER_SETTINGS);
+        assert_eq!(entry.title, "Your earlier scenes aren't here yet");
+        assert!(entry.detail.as_deref().unwrap().contains("aren't saved"));
+        assert!(entry.actions.is_empty());
+        let kind = crate::notices::kinds::find(&entry.kind).expect("a registered kind");
+        assert_eq!(
+            kind.tone,
+            Tone::Warning,
+            "the bell counts a warning, never news"
+        );
+    }
 
     #[test]
     fn an_agent_activity_row_with_a_notice_becomes_one_entry_per_agent_and_tool() {
