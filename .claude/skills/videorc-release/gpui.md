@@ -1,18 +1,17 @@
-# The GPUI release (DRAFT: owner approval needed)
+# The GPUI release
 
-> **Status: a draft, not in force.** The owner has not approved this file. Until
-> they do, an agent running the `videorc-release` skill must not run, prepare or
-> offer any step below: the skill's other sections (Electron on macOS, Windows,
-> Linux) are unchanged and are the only releases it cuts. Plan 260 step 7 says each
-> change to a release, sign or promote workflow, and the skill learning the GPUI
-> app, is approved by the owner first. This draft changes no workflow and no script.
+> **Status: approved by the owner (Q210, 7 December 2026).** This changes no
+> workflow. The skill's other sections (Electron on macOS, Windows, Linux) are
+> unchanged.
 >
 > **How to read it.** **OWNER ONLY** marks a step an agent prepares and stops at:
-> signing and notarising, any upload, any Vercel or workflow change, anything on
-> the release Mac's keychain, the clean macOS account run, announcements. Every
-> other step is a command or a check an agent may run on a candidate that is not
-> being published. "(missing)" marks something this release needs that no
-> maintained script does yet: the owner decides who builds it.
+> any upload, any Vercel, feed or workflow change, the version bump, the Electron
+> bridge release, the clean macOS account run, certificate renewal and keychain
+> changes, announcements. Agents build, sign, notarise and staple GPUI release
+> candidates themselves (owner, 3 and 7 December 2026). Every other step is a
+> command or a check an agent may run on a candidate that is not being published.
+> "(missing)" marks something this release needs that no maintained script does
+> yet.
 
 Plan 260 (`plans/260-gpui-rewrite.md`) replaces the Electron app with the GPUI
 app. The switch is one release (S5.5): the **bridge build**, an Electron build,
@@ -30,9 +29,9 @@ plan 260 and are not covered here.
 | Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...` | exists; ad hoc by default, a Developer ID with `--identity`                                                                   |
 | DMG: `pnpm dmg:gpui:macos`                                                       | exists; unsigned, not notarised                                                                                               |
 | Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`            | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                           |
-| `--bridge-version <V>` on that check                                             | **not on main**: the I7 fix, draft #2614                                                                                      |
+| `--bridge-version <V>` on that check                                             | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                              |
 | Notarise and staple the GPUI app and DMG                                         | (missing) no script; Electron's `staple-dmg.mjs` reads `apps/desktop/release/*.dmg` only                                      |
-| The update zip and `latest-mac.yml` for the GPUI app                             | (missing) no maintained script; only the rehearsal generator `updateInfoYaml` in `scripts/lib/fake-update-feed.mjs`           |
+| The update zip and `latest-mac.yml` for the GPUI app                             | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)                 |
 | Upload to `updates/gpui/macos/` on every origin                                  | (missing) `release:upload:macos` writes Electron's `updates/macos/`                                                           |
 | The bridge's marker file in the Electron build's resources                       | (missing) S5.5's packaging step; nothing adds it today, and `updater-bridge.test.ts` fails the day something does by accident |
 | The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                  | web PR #211 (draft), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                                                   |
@@ -59,9 +58,10 @@ running one (`AppUpdater.js:339-360`). So:
   the GPUI app's (at `V'`, a later commit). The version source moves out of
   `apps/desktop` in Phase 6.
 
-The packaged-app check enforces it once #2614 is merged:
+The packaged-app check enforces it:
 `pnpm check:gpui-packaged-app -- --release --bridge-version <V>` refuses a bundle
-at or below `V`. Until then the rule is this paragraph and nothing else.
+at or below `V` (`scripts/lib/gpui-bridge-version.mjs`, tested against
+electron-updater's own comparison).
 
 ## The order
 
@@ -100,50 +100,51 @@ same, and no step may be skipped.
 
 ## Build, sign, notarise, check (macOS arm64)
 
-Prerequisites, all **OWNER ONLY** to provide: the macOS prerequisites of this skill
-(`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` from `~/.videorc-release.env`; the
-Developer ID identity `Uros Miric (C2PA37RB58)` in the keychain; the one
+Prerequisites, all provided and renewed by the owner: the macOS prerequisites of
+this skill (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` from `~/.videorc-release.env`;
+the Developer ID identity `Uros Miric (C2PA37RB58)` in the keychain; the one
 provisioning profile `VIDEORC_MACOS_PROFILE_APP` for the Videorc Camera extension),
 plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 `runtime_shaders`, a development build that `--release` refuses.
 
-1. Release-profile binaries on the release Mac: `Videorc` (the GPUI app) and
-   `videorc-backend`, with `videorc-mcp`, in one folder (default `target/release`).
-   The backend path waits while Videorc is streaming live (`package:backend:macos`
-   does); never bypass that wait unless the owner asks. The Videorc Camera
-   extension is embedded and signed from the same profile as Electron's.
+1. Release-profile binaries on the release Mac: `pnpm build:gpui:macos:release`
+   (#2817) builds `Videorc` (the GPUI app), `videorc-backend` and `videorc-mcp` into
+   one folder (default `target/release`) and the Videorc Camera extension. It
+   waits while Videorc is streaming live (`wait-until-not-live.mjs`); never bypass
+   that wait unless the owner asks. The extension is embedded and signed from the
+   same profile as Electron's.
 2. `pnpm package:gpui:macos -- --binaries target/release --out <dir> --version <V'>`
    builds `Videorc.app` **unsigned**.
-3. **Sign, OWNER ONLY** (keychain):
+3. **Sign** (an agent may, owner 3 December 2026):
    `pnpm sign:gpui:macos:local -- --app <dir>/Videorc.app --identity "Developer ID Application: Uros Miric (C2PA37RB58)"`.
    Inside out, never `--deep`, hardened runtime everywhere, the app's entitlements
    on the main executable only and the five-key inherit plist on every helper.
-4. **Notarise and staple, OWNER ONLY, (missing script):** Apple's `notarytool`
-   with `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and team `C2PA37RB58`, wait for
-   `Accepted`, then `stapler staple` the **app**. Staple before the zip below, or
-   the zip carries an unstapled app.
+4. **Notarise and staple (missing script):** Apple's `notarytool` with `APPLE_ID`,
+   `APPLE_APP_SPECIFIC_PASSWORD` and team `C2PA37RB58`, wait for `Accepted`, then
+   `stapler staple` the **app**. Staple before the zip below, or the zip carries an
+   unstapled app.
 5. DMG for the download page: `pnpm dmg:gpui:macos -- --app <dir>/Videorc.app`,
-   then sign, notarise and staple the DMG itself **(OWNER ONLY, missing script;
+   then sign, notarise and staple the DMG itself **(missing script;
    `staple-dmg.mjs` is Electron's).**
 6. Read it back, on the app and on the DMG:
    `pnpm check:gpui-packaged-app -- --app <Videorc.app|.dmg> --version <V'> --release --notarized --bridge-version <V>`.
    It must pass with no problem: every code object signed by the Developer ID of
    team `C2PA37RB58`, the layout whole, entitlements exact, Gatekeeper accepting it
-   as notarised, each staple valid, and `V'` above `V` (`--bridge-version` needs
-   #2614). `--allow-unsigned` and an ad hoc signature fail `--release`.
+   as notarised, each staple valid, and `V'` above `V`. `--allow-unsigned` and an
+   ad hoc signature fail `--release`.
 7. Also on the signed build: `pnpm smoke:virtual-camera`, and the Screen Recording
    prompt appearing once with a single entry. Real-screen, camera and microphone
    gates need the owner's OK and a quiet Mac.
-8. **The update zip and its feed file (missing).** electron-updater downloads a
-   zip of the stapled app and checks its SHA-512 and size against the feed file.
-   Zip the stapled app as Electron's does (`ditto -c -k --keepParent Videorc.app
-Videorc-<V'>-mac-arm64.zip`) and write `latest-mac.yml` in electron-builder's
-   shape: `version`, `files` (`url`, `sha512` in base64, `size`), `path`, `sha512`,
-   `releaseDate`. The shape the GPUI updater reads is pinned by
-   `crates/videorc-updater/src/feed.rs` (`MACOS_FEED` and
-   `reads_what_the_rehearsal_feed_writes`); `scripts/lib/fake-update-feed.mjs`
-   (`updateInfoYaml`) writes exactly that for rehearsals. The updater reads the
-   file named by `path` (the zip); a DMG listed in `files` is never downloaded.
+8. **The update zip and its feed file:**
+   `pnpm feed:gpui -- --app <dir>/Videorc.app --out <feed dir>`, on the stapled
+   app. It writes `Videorc-<V'>-mac-arm64.zip` (a `ditto` archive, as Electron's)
+   and `latest-mac.yml` in electron-builder's shape, refuses a version that is not
+   a plain `x.y.z` and never overwrites a file without `--force`. electron-updater
+   downloads the zip and checks its SHA-512 and size against the feed file. The
+   shape the GPUI updater reads is pinned by `crates/videorc-updater/src/feed.rs`
+   (`MACOS_FEED`, `reads_what_the_rehearsal_feed_writes` and a golden of this
+   generator's output in `protocol-fixtures/gpui-update-feed/`). The updater reads
+   the file named by `path` (the zip); a DMG listed in `files` is never downloaded.
 
 ## Publishing (OWNER ONLY, every step)
 
@@ -155,13 +156,13 @@ Videorc-<V'>-mac-arm64.zip`) and write `latest-mac.yml` in electron-builder's
   would be offered to every installed Electron build. Immutable release bytes are
   never overwritten.
 - An upload script for this prefix does not exist (missing): `release:upload:macos`
-  is Electron's and must not be pointed at the GPUI files by hand. A new or
-  extended script is a release-script change the owner approves first.
+  is Electron's and must not be pointed at the GPUI files by hand. The owner
+  approved building one (Q210, 7 December 2026).
 - While the switch is off the route answers 404, so check the objects with the
   uploader's own HEAD/GET checks on each origin, not through videorc.com.
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
-  second origin (`docs/downloads.md`, "The GPUI app's feed").
+  second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").
 
 ## Switching on and verifying (OWNER ONLY)
 
@@ -199,9 +200,10 @@ Videorc-<V'>-mac-arm64.zip`) and write `latest-mac.yml` in electron-builder's
 - GPUI files live under `updates/gpui/` only. A GPUI action never moves an Electron
   pointer, and an Electron release never moves a GPUI one.
 - `V'` is strictly above `V`, plain `x.y.z`, no tag or metadata doing the work.
-- A signed build that fails `check:gpui-packaged-app --release --notarized` is not
-  a release. An ad hoc or `runtime_shaders` build never ships.
-- Never run a signing, notarising, upload or Vercel step on an agent's own
+- A signed build that fails `pnpm check:gpui-packaged-app -- --release --notarized`
+  is not a release. An ad hoc or `runtime_shaders` build never ships.
+- Agents build, sign, notarise and staple candidates (owner, 3 and 7 December
+  2026). Never run an upload, Vercel, feed or workflow step on an agent's own
   initiative: the owner runs them, and the owner approves each change to a release,
   sign or promote workflow before it is written.
 - The signed crossover run (step 4) is what makes the bridge release safe; a dry

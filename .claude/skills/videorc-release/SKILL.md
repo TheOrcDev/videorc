@@ -349,14 +349,14 @@ announcement (see section 6). Hold that post until then. Never print
   removes the hook, the entitlements split and the validator checks together.
   A shipped camera problem rolls forward with a higher version.
 
-## GPUI release (DRAFT: owner approval needed)
+## GPUI release
 
-`gpui.md` in this folder drafts how the GPUI app (plan 260) is built, signed,
-notarised, published to `updates/gpui/*` and switched on, the bridge-version rule
-(review I7) and its order against the Electron bridge release, with every
-owner-only step marked. **It is a draft and not in force:** until the owner approves
-it, do not run, prepare or offer any step in it, and keep releasing only what the
-sections above describe.
+`gpui.md` in this folder is how the GPUI app (plan 260) is built, signed,
+notarised, published to `updates/gpui/*` and switched on: the bridge-version rule
+(review I7), its order against the Electron bridge release, and every owner-only
+step marked. The owner approved it on 7 December 2026 (Q210). Agents build, sign,
+notarise and staple GPUI candidates; uploads, the feed switch, workflow changes,
+the version bump, the Electron bridge release and announcements stay the owner's.
 
 ## Hard-won rules
 
