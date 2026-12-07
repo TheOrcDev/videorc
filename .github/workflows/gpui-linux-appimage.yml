@@ -83,6 +83,27 @@ jobs:
             libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev \
             desktop-file-utils xz-utils
 
+      - name: Install clang 21 for libwebrtc
+        # webrtc-sys (LiveKit libwebrtc, the room host since #1838) refuses a
+        # clang older than 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101).
+        # ubuntu-24.04 ships clang 18, and this job stays on 24.04 for the
+        # glibc 2.39 floor, so clang 21 comes from apt.llvm.org. The signing
+        # key is checked against its published fingerprint before apt trusts
+        # it, and only clang-21 is installed from that source.
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/apt.llvm.org.asc"
+          fingerprint="$(gpg --show-keys --with-colons "$RUNNER_TEMP/apt.llvm.org.asc" | awk -F: '/^fpr:/ { print $10; exit }')"
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -D -m 0644 "$RUNNER_TEMP/apt.llvm.org.asc" /etc/apt/keyrings/apt.llvm.org.asc
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+          clang++-21 --version
+
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
