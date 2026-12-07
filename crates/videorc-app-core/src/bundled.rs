@@ -40,6 +40,11 @@ pub const FFMPEG_IN_RESOURCES: &str = "ffmpeg/bin/ffmpeg.exe";
 /// Where the backend takes FFmpeg from (Electron's main sets it to the
 /// bundled one); FFprobe is found beside it.
 pub const BUNDLED_FFMPEG_PATH_ENV: &str = "VIDEORC_BUNDLED_FFMPEG_PATH";
+/// Plan 255: the SRT Camera's libsrt (macOS `mac.extraResources`:
+/// `vendor/libsrt/current` to `libsrt`).
+pub const LIBSRT_IN_RESOURCES: &str = "libsrt/lib/libsrt.dylib";
+/// Where the backend loads libsrt from (Electron's main sets it on macOS).
+pub const BUNDLED_LIBSRT_PATH_ENV: &str = "VIDEORC_BUNDLED_LIBSRT_PATH";
 
 /// The same folders in the checkout (electron-builder's `from:`).
 pub const BACKGROUNDS_IN_WORKSPACE: &str = "apps/desktop/src/renderer/src/assets/backgrounds";
@@ -182,6 +187,13 @@ pub fn bundled_ffmpeg(resources: &Path) -> Option<PathBuf> {
     ffmpeg.is_file().then_some(ffmpeg)
 }
 
+/// The package's libsrt, for [`BUNDLED_LIBSRT_PATH_ENV`]: `None` outside a
+/// package (a dev backend finds the checkout's) or when the package has none.
+pub fn bundled_libsrt(resources: &Path) -> Option<PathBuf> {
+    let libsrt = resources.join(LIBSRT_IN_RESOURCES);
+    libsrt.is_file().then_some(libsrt)
+}
+
 /// A dev build's FFmpeg on Windows: the pinned vendor build in the checkout
 /// (`pnpm ffmpeg:fetch:windows`), so a dev run uses the exact binary a
 /// package ships, as Electron's dev main does (`resolvePackagedFfmpegBinDir`).
@@ -310,6 +322,17 @@ mod tests {
         std::fs::create_dir_all(ffmpeg.parent().unwrap()).unwrap();
         std::fs::write(&ffmpeg, b"").unwrap();
         assert_eq!(bundled_ffmpeg(&root), Some(ffmpeg));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_package_hands_the_backend_its_own_libsrt() {
+        let root = std::env::temp_dir().join(format!("videorc-libsrt-{}", std::process::id()));
+        assert_eq!(bundled_libsrt(&root), None);
+        let libsrt = root.join(LIBSRT_IN_RESOURCES);
+        std::fs::create_dir_all(libsrt.parent().unwrap()).unwrap();
+        std::fs::write(&libsrt, b"").unwrap();
+        assert_eq!(bundled_libsrt(&root), Some(libsrt));
         let _ = std::fs::remove_dir_all(root);
     }
 

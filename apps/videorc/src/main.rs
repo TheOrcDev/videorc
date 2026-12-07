@@ -338,6 +338,17 @@ fn main() -> Result<()> {
             ffmpeg.to_string_lossy().into_owned(),
         ));
     }
+    // Plan 255: the package's libsrt for the SRT Camera, as Electron's main
+    // hands it over; a release backend tries no other path.
+    if let Some(libsrt) = resources
+        .as_deref()
+        .and_then(videorc_app_core::bundled::bundled_libsrt)
+    {
+        launch.extra_env.push((
+            videorc_app_core::bundled::BUNDLED_LIBSRT_PATH_ENV.to_string(),
+            libsrt.to_string_lossy().into_owned(),
+        ));
+    }
     launch.path_prepend = bundled_ffmpeg
         .as_deref()
         .and_then(std::path::Path::parent)

@@ -61,6 +61,11 @@ stops or sets up a sender.
   decode".
 - Go Live asks first when the SRT Camera is in the scene with no signal.
   Recording does not ask.
+- A camera background effect applies to the sender's picture, never to the
+  still, so its words stay readable.
+- A recording or stream setting that takes the legacy FFmpeg capture path
+  (more than 30 fps outside the measured sizes, such as 4K at 60 fps) can't
+  use the SRT Camera: the start is refused and says so.
 
 ## What a sender can expect
 

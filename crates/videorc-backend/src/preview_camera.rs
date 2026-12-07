@@ -5798,12 +5798,23 @@ fn publish_bgra_frame(
     next_buffer
 }
 
+/// Plan 255: what the SRT Camera's pacer publishes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrtPicture {
+    /// The sender's picture: it takes the camera's background effect.
+    Sender,
+    /// Videorc's own still: never the camera's, so no effect hides its text.
+    Still,
+}
+
 /// Plan 255: one SRT Camera frame or still from its pacer, counted like a
 /// capture callback so cadence checks and recovery see a live camera.
 /// False when an effect's stage took it: it reaches the store later.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn publish_srt_frame(
     shared: &Arc<StdMutex<PreviewCameraShared>>,
+    picture: SrtPicture,
     width: u32,
     height: u32,
     bytes: Vec<u8>,
@@ -5825,7 +5836,7 @@ fn publish_srt_frame(
     }
     let frame_bytes = bytes.len() as u64;
     let sequence = guard.frames_captured;
-    if guard.effect.is_armed() {
+    if picture == SrtPicture::Sender && guard.effect.is_armed() {
         let pixels = match pixel_buffer {
             #[cfg(target_os = "macos")]
             Some(pixel_buffer) => effect_stage::EffectPixels::PixelBuffer(pixel_buffer),
@@ -6066,7 +6077,6 @@ mod srt {
                         .to_string(),
                 ),
             });
-            let zero_copy = should_skip_camera_capture_cpu_copy(true);
             let mut still: Option<((String, bool), Vec<u8>)> = None;
             // Frames in a row whose pixels could not be read: one warning per
             // streak, as a readable frame resets it.
@@ -6076,6 +6086,10 @@ mod srt {
                 Arc::clone(&stop),
                 fps,
                 |frame: &DecodedFrame| {
+                    // Plan 260 S1.8c: while a room keeps the camera (the
+                    // backend publishes it), the frames keep their CPU bytes.
+                    let zero_copy = should_skip_camera_capture_cpu_copy(true)
+                        && !crate::room_camera_source::kept_for_room();
                     let bytes = if zero_copy {
                         Vec::new()
                     } else {
@@ -6097,6 +6111,7 @@ mod srt {
                     };
                     super::publish_srt_frame(
                         &camera,
+                        super::SrtPicture::Sender,
                         frame.width,
                         frame.height,
                         bytes,
@@ -6117,7 +6132,14 @@ mod srt {
                     };
                     // Copied before the lock: the compositor reads frames under it.
                     let bytes = bgra.clone();
-                    super::publish_srt_frame(&camera, STILL_WIDTH, STILL_HEIGHT, bytes, None);
+                    super::publish_srt_frame(
+                        &camera,
+                        super::SrtPicture::Still,
+                        STILL_WIDTH,
+                        STILL_HEIGHT,
+                        bytes,
+                        None,
+                    );
                 },
             );
             let _ = receiver.join();

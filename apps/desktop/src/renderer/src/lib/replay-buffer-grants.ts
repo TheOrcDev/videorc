@@ -6,6 +6,7 @@ import {
   type CaptureConfig
 } from '@/lib/capture'
 import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from '@/lib/source-status'
+import { isSrtCameraId } from '@/lib/srt-camera-id'
 
 /**
  * Clips arm at launch (plan 199), and a buffer-only session opens the same
@@ -40,8 +41,12 @@ export function replayStartWaitsForGrant({
   layoutPreset: string
 }): string | null {
   const usesScreen = sources.captureOff !== true && needsGrant(sources.screenId ?? sources.windowId)
+  // The SRT Camera opens no camera device, so macOS never asks for its grant.
   const usesCamera =
-    sources.cameraOff !== true && needsGrant(sources.cameraId) && layoutPreset !== 'screen-only'
+    sources.cameraOff !== true &&
+    needsGrant(sources.cameraId) &&
+    !isSrtCameraId(sources.cameraId) &&
+    layoutPreset !== 'screen-only'
   const usesMicrophone = sources.microphoneOff !== true && needsGrant(sources.microphoneId)
   if (!usesScreen && !usesCamera && !usesMicrophone) return null
   if (!mediaAccess) return 'Waiting for the permission state.'

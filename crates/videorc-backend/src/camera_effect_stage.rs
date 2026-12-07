@@ -1506,20 +1506,34 @@ mod tests {
         }
     }
 
-    /// Plan 255: the SRT Camera's frames and stills take the same stage.
+    /// Plan 255: the SRT Camera's sender frames take the same stage; its
+    /// own still (no camera pixels) is stored as is, so its text stays readable.
     #[test]
     fn invariant_1_holds_for_the_srt_camera() {
+        use super::super::{SrtPicture, publish_srt_frame};
+        const STILL: u8 = 0x5A;
         let mut harness = Harness::new();
         let raw = || vec![RAW; (W * H * 4) as usize];
         assert!(
-            super::super::publish_srt_frame(&harness.shared, W, H, raw(), None),
+            publish_srt_frame(&harness.shared, SrtPicture::Sender, W, H, raw(), None),
             "Off stores the frame at once"
         );
         harness.apply(CameraBackgroundMode::Blur);
+        let still = vec![STILL; (W * H * 4) as usize];
+        assert!(publish_srt_frame(
+            &harness.shared,
+            SrtPicture::Still,
+            W,
+            H,
+            still,
+            None
+        ));
+        assert_eq!(harness.latest_tag(), Some(STILL));
         for frame in 0..10 {
             // The stage stores it later: no frame news for the canvas pacer.
-            assert!(!super::super::publish_srt_frame(
+            assert!(!publish_srt_frame(
                 &harness.shared,
+                SrtPicture::Sender,
                 W,
                 H,
                 raw(),

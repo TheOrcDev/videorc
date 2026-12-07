@@ -3688,6 +3688,34 @@ fn refuse_legacy_start_with_camera_effect(
     Ok(())
 }
 
+/// Plan 255: what a session refused for the SRT Camera says.
+pub const SRT_CAMERA_UNAVAILABLE_LEGACY: &str =
+    "The SRT Camera can't run with this recording setting. Choose another camera or 30 fps.";
+
+/// What a refused legacy start says after the exact copy.
+pub const SRT_CAMERA_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens cameras itself and can't receive SRT.";
+
+/// Plan 255: the legacy FFmpeg graph opens a camera device itself, and the
+/// SRT Camera is no device: it would record a test pattern in its place.
+fn refuse_legacy_start_with_srt_camera(
+    use_encoder_bridge: bool,
+    params: &StartSessionParams,
+) -> Result<()> {
+    let srt_camera = params
+        .sources
+        .camera_id
+        .as_deref()
+        .is_some_and(crate::srt_camera::is_srt_camera_id);
+    if !use_encoder_bridge && srt_camera {
+        bail!(
+            "{} {}",
+            SRT_CAMERA_UNAVAILABLE_LEGACY,
+            SRT_CAMERA_LEGACY_START_DETAIL
+        );
+    }
+    Ok(())
+}
+
 /// `Some(session_id)` while a session that reads the display directly runs:
 /// `screen.hide` refuses with [`crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY`]
 /// and `screen.privacy.get` says why.
@@ -5184,6 +5212,7 @@ async fn start_session_with_timeline(
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
@@ -33676,6 +33705,27 @@ mod tests {
             key: None,
         });
         layout
+    }
+
+    /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT
+    /// Camera's place, so it is refused; the bridge and other cameras start.
+    #[test]
+    fn a_legacy_start_with_the_srt_camera_is_refused() {
+        let mut params = base_params(true, false);
+        assert!(refuse_legacy_start_with_srt_camera(false, &params).is_ok());
+
+        params.sources.camera_id = Some(crate::srt_camera::SRT_CAMERA_ID.to_string());
+        let error = refuse_legacy_start_with_srt_camera(false, &params)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("{SRT_CAMERA_UNAVAILABLE_LEGACY} {SRT_CAMERA_LEGACY_START_DETAIL}")
+        );
+        assert!(
+            refuse_legacy_start_with_srt_camera(true, &params).is_ok(),
+            "the bridge reads the SRT Camera's frames"
+        );
     }
 
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the
