@@ -4,6 +4,7 @@
 //! Pages, Windows, Scenes, Sounds, Avatar, Sidekick, Settings, Appearance),
 //! each under its heading; a row's value is the footer's words and what
 //! search matches, its context follows the title, its key sits at the end.
+use crate::app::a11y_disabled::A11yDisabledExt as _;
 use gpui::{
     Context, Entity, EntityInputHandler, EventEmitter, Focusable, ScrollHandle, SharedString,
     Window, div, prelude::*, px,
@@ -1436,6 +1437,7 @@ impl Render for CommandPalette {
                 index,
                 SharedString::from(row.label.clone()),
                 selected,
+                (!row.enabled).then_some(row.context),
                 &search_focus,
                 item,
             ));
@@ -1495,11 +1497,15 @@ impl Render for CommandPalette {
 /// One result as an option node around its row: named by the row's label,
 /// selected with it, and the search field's active descendant while it is
 /// the selected one, so a screen reader reads it as the arrows reach it.
+/// A row that is off is an option that is off, with why as its description
+/// (cmdk's `aria-disabled` item reads its context with it, P100): the option
+/// is what a screen reader reads, not the row inside it.
 /// The box adds no layout: it is the row's full width and never shrinks.
 pub(crate) fn result_option(
     index: usize,
     label: SharedString,
     selected: bool,
+    off: Option<Option<&'static str>>,
     search_focus: &gpui::FocusHandle,
     row: impl IntoElement,
 ) -> impl IntoElement {
@@ -1508,12 +1514,16 @@ pub(crate) fn result_option(
         .role(gpui::Role::ListBoxOption)
         .aria_label(label)
         .aria_selected(selected)
+        .when_some(off.flatten(), |option, reason| {
+            option.aria_description(reason)
+        })
         .when(selected, |option| {
             option.aria_active_descendant_of(search_focus)
         })
         .w_full()
         .flex_none()
         .child(row)
+        .a11y_disabled(off.is_some())
 }
 
 /// `studioChatOn`: Chat in Studio unless it was turned off.
