@@ -7,6 +7,7 @@ import { bridgeConstants } from './bridge-rehearsal.mjs'
 import {
   accountView,
   bridgeAppEnv,
+  canonicalJson,
   compareStates,
   DEV_API_BASE_MARKER,
   fakeCloudBackendProblems,
@@ -16,6 +17,7 @@ import {
   parseCodesign,
   PROBE_SETTINGS,
   qualification,
+  same,
   seedFailures,
   honoursApiOverride,
   settingsView,
@@ -345,4 +347,29 @@ test('--sign-in fake is refused before any backend starts when one would reach a
     problems[0],
     /^gpui \(\/release\/videorc-backend\) is a release build, pinned to videorc\.com/
   )
+})
+
+test('settings compare as JSON: object key order never matters, array order does', () => {
+  const set = {
+    active: 'a',
+    list: [{ id: 'a', name: 'n', layers: [1, 2], nested: { z: 1, b: [{ y: null, x: 0 }] } }]
+  }
+  // What a backend without serde_json preserve_order reads back: keys sorted.
+  const read = {
+    active: 'a',
+    list: [{ id: 'a', layers: [1, 2], name: 'n', nested: { b: [{ x: 0, y: null }], z: 1 } }]
+  }
+  assert.equal(same(set, read), true)
+  assert.equal(canonicalJson(read), canonicalJson(set))
+  assert.equal(same({ list: [1, 2] }, { list: [2, 1] }), false)
+  assert.equal(same({ a: 1 }, { a: 1, b: undefined }), true)
+  assert.equal(same({ a: 1 }, { a: '1' }), false)
+  assert.equal(same(undefined, null), false)
+})
+
+test('a seed read back with sorted keys is not a seed failure', () => {
+  const sortedScenes = JSON.parse(canonicalJson(PROBE_SETTINGS.put['crossover.scenes']))
+  const entries = { ...PROBE_SETTINGS.put, 'crossover.scenes': sortedScenes }
+  delete entries['crossover.removed']
+  assert.deepEqual(seedFailures({ settings: { entries }, account: { status: 'signed-in' } }), [])
 })

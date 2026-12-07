@@ -138,7 +138,28 @@ export function grantsView(deviceList) {
   }
 }
 
-const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+/**
+ * JSON with every object's keys sorted, recursively. Object key order carries no
+ * meaning, and the backend's own order depends on how it was built: serde_json's
+ * `preserve_order` reaches videorc-backend only through a whole-workspace build
+ * (gpui-pre turns it on), so a `-p videorc-backend` build reads objects back
+ * with sorted keys. Array order still counts.
+ */
+export function canonicalJson(value) {
+  const sort = (item) =>
+    Array.isArray(item)
+      ? item.map(sort)
+      : item && typeof item === 'object'
+        ? Object.fromEntries(
+            Object.keys(item)
+              .sort()
+              .map((key) => [key, sort(item[key])])
+          )
+        : item
+  return JSON.stringify(sort(value))
+}
+
+export const same = (left, right) => canonicalJson(left) === canonicalJson(right)
 
 /**
  * Before against after, item by item. `ok` only when every item is the same.
