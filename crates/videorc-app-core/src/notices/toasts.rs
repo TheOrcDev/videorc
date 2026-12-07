@@ -1669,8 +1669,9 @@ pub fn nothing_to_clip(state: ClipsState, enabled: bool, blocked_reason: Option<
     request.id(ids::CLIPS).finish()
 }
 
-/// An earlier Videorc's scenes and settings are still in its own storage,
-/// which this app can't read yet, so its writes are held
+/// An earlier Videorc's scenes and settings are still in its own storage
+/// and this run could not carry them over (`studio::local_storage_import`,
+/// which logs why), so its writes are held
 /// (`settings::holds_writes_for_electron_migration`): said once a run. The
 /// app puts it behind the bell (`sources::app::earlier_settings_held`): a
 /// warning, so the bell counts it, while nothing pops up at launch.
@@ -1678,7 +1679,7 @@ pub fn earlier_settings_not_carried_over() -> Notice {
     ToastRequest::warning("Your earlier scenes aren't here yet")
         .id(ids::EARLIER_SETTINGS)
         .description(
-            "Your scenes and settings from the previous version of Videorc are kept safe, but this version can't bring them over yet. Until it can, changes to scenes and settings here aren't saved.",
+            "Videorc couldn't bring over your scenes and settings from the previous version this time. They're kept safe, and it tries again each time it starts; the app log says why. Until then, changes to scenes and settings here aren't saved.",
         )
         .finish()
 }

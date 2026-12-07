@@ -10,6 +10,13 @@
 //! only read, never written, locked or compacted (an Electron that still
 //! runs keeps its own lock).
 //!
+//! **Checked first.** rusty-leveldb reads a damaged folder as a shorter one
+//! (a bad log or manifest record ends its recovery quietly, a bad table
+//! block is skipped, and its compaction on open rewrites a damaged table
+//! without it), which would mark a partial copy migrated. So CURRENT, its
+//! manifest, the live tables and the logs recovery replays are all checked
+//! against their checksums before anything is opened (`check_live_files`).
+//!
 //! **Chromium's framing.** A `file://` page's entry is keyed
 //! `_file://` + `0x00` + the script key; the script key and the value each
 //! start with a format byte: `0x01` Latin-1, `0x00` UTF-16LE (Chromium
@@ -21,7 +28,7 @@
 //! it is, at most 256 keys and 12 MiB a batch, `ifAbsent`, and the last
 //! batch marks the migration done only when every key was copied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
@@ -75,69 +82,25 @@ pub struct LocalStorage {
 
 /// Reads Electron's `localStorage` folder (`dir`) without changing it.
 pub fn read_local_storage(dir: &Path) -> Result<LocalStorage, String> {
+    let files = read_folder(dir)?;
+    check_live_files(&files)?;
     let env = MemEnv::new();
     let root = Path::new("/local-storage");
-    let mut total: u64 = 0;
-    let listing = std::fs::read_dir(dir).map_err(|error| format!("can't list it: {error}"))?;
-    for entry in listing {
-        let entry = entry.map_err(|error| format!("can't list it: {error}"))?;
-        let name = entry.file_name();
-        let kind = entry
-            .file_type()
-            .map_err(|error| format!("can't read {name:?}: {error}"))?;
-        // Chromium's own lock stays where it is: the copy needs none.
-        if !kind.is_file() || name == "LOCK" {
-            continue;
-        }
-        let bytes =
-            std::fs::read(entry.path()).map_err(|error| format!("can't read {name:?}: {error}"))?;
-        total += bytes.len() as u64;
-        if total > MAX_FOLDER_BYTES {
-            return Err(format!(
-                "it is larger than {} MiB",
-                MAX_FOLDER_BYTES / 1024 / 1024
-            ));
-        }
-        // rusty-leveldb's recovery stops quietly at a bad record.
-        if name.to_string_lossy().ends_with(".log") {
-            check_log(&bytes).map_err(|error| format!("{name:?} is damaged: {error}"))?;
-        }
+    for (name, bytes) in &files {
         let mut copy = env
-            .open_writable_file(&root.join(&name))
+            .open_writable_file(&root.join(name))
             .map_err(|error| format!("can't copy {name:?}: {error}"))?;
-        copy.write_all(&bytes)
+        copy.write_all(bytes)
             .and_then(|()| copy.flush())
             .map_err(|error| format!("can't copy {name:?}: {error}"))?;
     }
-    let env: Rc<Box<dyn Env>> = Rc::new(Box::new(env));
     let options = Options {
-        env: Rc::clone(&env),
+        env: Rc::new(Box::new(env)),
         create_if_missing: false,
         ..Options::default()
     };
-    // Opening fails on a live table that is missing, and leaves only the
-    // live tables in the copy; its iterator skips a block that fails its
-    // checksum, so each live table is checked first.
+    // Opening may compact; every table and log it reads was checked above.
     let mut db = DB::open(root, options).map_err(|error| format!("can't open it: {error}"))?;
-    let children = env
-        .children(root)
-        .map_err(|error| format!("can't list the copy: {error}"))?;
-    for child in children {
-        let name = child.file_name().map_or_else(
-            || child.to_string_lossy().into_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        if !(name.ends_with(".ldb") || name.ends_with(".sst")) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        let mut file = env
-            .open_sequential_file(&root.join(&name))
-            .map_err(|error| format!("can't read {name:?}: {error}"))?;
-        std::io::Read::read_to_end(&mut file, &mut bytes)
-            .map_err(|error| format!("can't read {name:?}: {error}"))?;
-        check_table(&bytes).map_err(|error| format!("{name:?} is damaged: {error}"))?;
-    }
     let mut iter = db
         .new_iter()
         .map_err(|error| format!("can't read it: {error}"))?;
@@ -163,6 +126,143 @@ pub fn read_local_storage(dir: &Path) -> Result<LocalStorage, String> {
     Ok(storage)
 }
 
+/// Every file of the folder but Chromium's own lock (the copy needs none),
+/// by name.
+fn read_folder(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    let mut total: u64 = 0;
+    let listing = std::fs::read_dir(dir).map_err(|error| format!("can't list it: {error}"))?;
+    for entry in listing {
+        let entry = entry.map_err(|error| format!("can't list it: {error}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("can't read {name:?}: {error}"))?;
+        if !kind.is_file() || name == "LOCK" {
+            continue;
+        }
+        let bytes =
+            std::fs::read(entry.path()).map_err(|error| format!("can't read {name:?}: {error}"))?;
+        total += bytes.len() as u64;
+        if total > MAX_FOLDER_BYTES {
+            return Err(format!(
+                "it is larger than {} MiB",
+                MAX_FOLDER_BYTES / 1024 / 1024
+            ));
+        }
+        files.insert(name, bytes);
+    }
+    Ok(files)
+}
+
+/// rusty-leveldb reads a damaged folder as a shorter one: it stops quietly
+/// at a bad log or manifest record, skips a table block that fails its
+/// checksum, and its compaction on open can rewrite a damaged table into a
+/// valid one. So before it opens anything, every file the database is made
+/// of is checked: CURRENT, the manifest it names (every record), each table
+/// that manifest keeps live (every block), and each log it replays.
+fn check_live_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let manifest = files
+        .get("CURRENT")
+        .and_then(|current| std::str::from_utf8(current).ok())
+        .and_then(|current| current.strip_suffix('\n'))
+        .filter(|name| {
+            name.strip_prefix("MANIFEST-")
+                .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .ok_or("its CURRENT file is missing or damaged")?;
+    let records = files
+        .get(manifest)
+        .ok_or_else(|| format!("{manifest:?} is missing"))
+        .and_then(|bytes| {
+            log_records(bytes).map_err(|error| format!("{manifest:?} is damaged: {error}"))
+        })?;
+    let live = LiveFiles::from_manifest(&records)
+        .map_err(|error| format!("{manifest:?} is damaged: {error}"))?;
+    for number in &live.tables {
+        let name = [format!("{number:06}.ldb"), format!("{number:06}.sst")]
+            .into_iter()
+            .find(|name| files.contains_key(name))
+            .ok_or_else(|| format!("table {number:06} is missing"))?;
+        check_table(&files[&name]).map_err(|error| format!("{name:?} is damaged: {error}"))?;
+    }
+    for (name, bytes) in files {
+        let Some(number) = name
+            .strip_suffix(".log")
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        // The logs recovery replays (LevelDB's `DBImpl::Recover`).
+        if number >= live.log_number || number == live.prev_log_number {
+            log_records(bytes).map_err(|error| format!("{name:?} is damaged: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// What the manifest's version edits leave live.
+#[derive(Debug, Default)]
+struct LiveFiles {
+    tables: BTreeSet<u64>,
+    log_number: u64,
+    prev_log_number: u64,
+}
+
+impl LiveFiles {
+    /// Each record is one `VersionEdit` (LevelDB's `version_edit.cc`).
+    fn from_manifest(records: &[Vec<u8>]) -> Result<Self, String> {
+        let mut live = Self::default();
+        let mut by_level = BTreeSet::new();
+        for edit in records {
+            let damaged = || "a version edit is damaged".to_string();
+            let mut at = 0;
+            let number = |at: &mut usize| {
+                varint(edit, at)
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or_else(damaged)
+            };
+            let skip_slice = |at: &mut usize| {
+                let length = varint(edit, at).ok_or_else(damaged)?;
+                *at = at
+                    .checked_add(length)
+                    .filter(|&end| end <= edit.len())
+                    .ok_or_else(damaged)?;
+                Ok::<(), String>(())
+            };
+            while at < edit.len() {
+                match number(&mut at)? {
+                    1 => skip_slice(&mut at)?,
+                    2 => live.log_number = number(&mut at)?,
+                    3 | 4 => {
+                        number(&mut at)?;
+                    }
+                    5 => {
+                        number(&mut at)?;
+                        skip_slice(&mut at)?;
+                    }
+                    6 => {
+                        let level = number(&mut at)?;
+                        by_level.remove(&(level, number(&mut at)?));
+                    }
+                    7 => {
+                        let level = number(&mut at)?;
+                        let file = number(&mut at)?;
+                        number(&mut at)?;
+                        skip_slice(&mut at)?;
+                        skip_slice(&mut at)?;
+                        by_level.insert((level, file));
+                    }
+                    9 => live.prev_log_number = number(&mut at)?,
+                    tag => return Err(format!("a version edit has tag {tag}")),
+                }
+            }
+        }
+        live.tables = by_level.into_iter().map(|(_, file)| file).collect();
+        Ok(live)
+    }
+}
+
 /// LevelDB's stored checksum: crc32c, masked.
 fn checksum_matches(data: &[u8], stored: u32) -> bool {
     crc32c::crc32c(data)
@@ -185,32 +285,65 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<usize> {
     None
 }
 
-/// Every record of a write-ahead log has its checksum: 32 KiB blocks of
-/// `crc (4) | length (2) | type (1) | data`, the crc over type and data;
-/// a block's tail too short for a header, or zeroed, is padding.
-fn check_log(bytes: &[u8]) -> Result<(), String> {
+/// The records of a log (a write-ahead log or a manifest), each checked:
+/// 32 KiB blocks of `crc (4) | length (2) | type (1) | data`, the crc over
+/// type and data, a record split across blocks as first, middle and last
+/// fragments. A block's tail too short for a header is zeros, and a zeroed
+/// header is where writing stopped: everything after it must be zeros too.
+fn log_records(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     const BLOCK: usize = 32 * 1024;
     const HEADER: usize = 7;
-    for (index, block) in bytes.chunks(BLOCK).enumerate() {
+    let mut records = Vec::new();
+    let mut partial: Option<Vec<u8>> = None;
+    'blocks: for (index, block) in bytes.chunks(BLOCK).enumerate() {
         let mut at = 0;
-        while block.len() - at >= HEADER {
+        while at < block.len() {
+            let offset = index * BLOCK + at;
+            if block.len() - at < HEADER {
+                if block[at..].iter().any(|&byte| byte != 0) {
+                    return Err(format!("the padding at byte {offset} is not zeros"));
+                }
+                break;
+            }
             let header = &block[at..at + HEADER];
             if header.iter().all(|&byte| byte == 0) {
-                break;
+                if bytes[offset..].iter().any(|&byte| byte != 0) {
+                    return Err(format!(
+                        "an empty record at byte {offset} has data after it"
+                    ));
+                }
+                break 'blocks;
             }
             let length = usize::from(u16::from_le_bytes([header[4], header[5]]));
             let end = at + HEADER + length;
             let stored = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
             if end > block.len() || !checksum_matches(&block[at + 6..end], stored) {
-                return Err(format!(
-                    "a record at byte {} fails its checksum",
-                    index * BLOCK + at
-                ));
+                return Err(format!("a record at byte {offset} fails its checksum"));
+            }
+            let data = &block[at + HEADER..end];
+            let out_of_order = || format!("a record at byte {offset} is out of order");
+            match header[6] {
+                1 if partial.is_none() => records.push(data.to_vec()),
+                2 if partial.is_none() => partial = Some(data.to_vec()),
+                3 => partial
+                    .as_mut()
+                    .ok_or_else(out_of_order)?
+                    .extend_from_slice(data),
+                4 => {
+                    let mut record = partial.take().ok_or_else(out_of_order)?;
+                    record.extend_from_slice(data);
+                    records.push(record);
+                }
+                1 | 2 => return Err(out_of_order()),
+                kind => return Err(format!("a record at byte {offset} has type {kind}")),
             }
             at = end;
         }
     }
-    Ok(())
+    if partial.is_some() {
+        return Err("its last record is cut short".to_string());
+    }
+    Ok(records)
 }
 
 /// A table block at `offset`, `size` long: its checksum (over the block and
@@ -218,7 +351,7 @@ fn check_log(bytes: &[u8]) -> Result<(), String> {
 fn table_block(table: &[u8], offset: usize, size: usize) -> Result<Vec<u8>, String> {
     let end = offset
         .checked_add(size)
-        .filter(|end| end + 5 <= table.len())
+        .filter(|end| end.checked_add(5).is_some_and(|tail| tail <= table.len()))
         .ok_or_else(|| format!("a block at byte {offset} runs past the end"))?;
     let stored = u32::from_le_bytes([
         table[end + 1],
@@ -566,10 +699,47 @@ mod tests {
         );
     }
 
-    /// rusty-leveldb skips a table block that fails its checksum and stops
-    /// its log recovery quietly at a bad record: either would read as a
-    /// complete `localStorage` with keys missing, so the read refuses both,
-    /// and a missing table.
+    /// The `videorc.*` keys rusty-leveldb reads from `dir` on its own,
+    /// with no checks: what a damaged folder would migrate as without them.
+    fn unchecked_keys(dir: &Path) -> Vec<String> {
+        let env: Rc<Box<dyn Env>> = Rc::new(Box::new(MemEnv::new()));
+        let root = Path::new("/unchecked");
+        for (name, bytes) in read_folder(dir).unwrap() {
+            let mut file = env.open_writable_file(&root.join(name)).unwrap();
+            file.write_all(&bytes).unwrap();
+        }
+        let options = Options {
+            env,
+            create_if_missing: false,
+            ..Options::default()
+        };
+        let mut db = DB::open(root, options).unwrap();
+        let mut iter = db.new_iter().unwrap();
+        let mut keys = Vec::new();
+        while iter.advance() {
+            let (key, _) = iter.current().unwrap();
+            if let Some(name) = key
+                .strip_prefix(FILE_ORIGIN_PREFIX)
+                .and_then(decode_chromium_string)
+                .filter(|name| name.starts_with(LOCAL_STORAGE_PREFIX))
+            {
+                keys.push(name);
+            }
+        }
+        keys
+    }
+
+    fn flip(dir: &Path, file: &str, at: usize) {
+        let path = dir.join(file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[at] ^= 0x20;
+        std::fs::write(&path, bytes).unwrap();
+    }
+
+    /// rusty-leveldb skips a table block that fails its checksum, and stops
+    /// its log and manifest recovery quietly at a bad record: each would
+    /// read as a complete `localStorage` with keys missing, so the read
+    /// refuses them, and a missing table.
     #[test]
     fn a_damaged_or_incomplete_folder_is_an_error_never_a_shorter_read() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -581,31 +751,173 @@ mod tests {
                 std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
             }
             damage(dir.path());
-            read_local_storage(dir.path())
+            dir
         };
-        let flip = |file: &'static str, at: usize| {
-            move |dir: &Path| {
-                let path = dir.join(file);
-                let mut bytes = std::fs::read(&path).unwrap();
-                bytes[at] ^= 0x20;
-                std::fs::write(&path, bytes).unwrap();
-            }
-        };
-        assert!(copy(&|_| {}).is_ok(), "an intact copy reads");
+        assert!(
+            read_local_storage(copy(&|_| {}).path()).is_ok(),
+            "an intact copy reads"
+        );
 
-        let table = copy(&flip("000005.ldb", 200)).unwrap_err();
+        let table =
+            read_local_storage(copy(&|dir| flip(dir, "000005.ldb", 200)).path()).unwrap_err();
         assert!(
             table.contains("000005.ldb") && table.contains("checksum"),
             "{table}"
         );
-        let log = copy(&flip("000004.log", 30)).unwrap_err();
+        let log = read_local_storage(copy(&|dir| flip(dir, "000004.log", 30)).path()).unwrap_err();
         assert!(
             log.contains("000004.log") && log.contains("checksum"),
             "{log}"
         );
-        let missing =
-            copy(&|dir| std::fs::remove_file(dir.join("000005.ldb")).unwrap()).unwrap_err();
-        assert!(missing.contains("can't open it"), "{missing}");
+        let missing = read_local_storage(
+            copy(&|dir| std::fs::remove_file(dir.join("000005.ldb")).unwrap()).path(),
+        )
+        .unwrap_err();
+        assert!(missing.contains("table 000005 is missing"), "{missing}");
+
+        // The manifest's second edit (bytes 41 to 124) adds the table:
+        // rusty-leveldb alone recovers the first edit only and reads none
+        // of the settings.
+        let manifest = copy(&|dir| flip(dir, "MANIFEST-000001", 100));
+        assert!(
+            unchecked_keys(manifest.path()).is_empty(),
+            "the premise: an unchecked read is empty"
+        );
+        let error = read_local_storage(manifest.path()).unwrap_err();
+        assert!(
+            error.contains("MANIFEST-000001") && error.contains("checksum"),
+            "{error}"
+        );
+        let current = read_local_storage(
+            copy(&|dir| std::fs::write(dir.join("CURRENT"), b"MANI").unwrap()).path(),
+        )
+        .unwrap_err();
+        assert!(current.contains("CURRENT"), "{current}");
+    }
+
+    /// Opening a folder with four level-0 tables after its log is
+    /// recovered compacts them, and rusty-leveldb's compaction skips a
+    /// block that fails its checksum and writes a valid table without it.
+    /// Each live table is checked before the open, so a damaged one fails.
+    #[test]
+    fn a_damaged_table_the_open_would_compact_away_is_an_error() {
+        let key = |name: &str| [FILE_ORIGIN_PREFIX, &latin1(name)].concat();
+        let env: Rc<Box<dyn Env>> = Rc::new(Box::new(MemEnv::new()));
+        let root = Path::new("/written");
+        {
+            // Small memtables: each round flushes a table that overlaps
+            // the last, so they stack up on level 0. The padding sorts
+            // after the settings, so they share the table's first block.
+            let options = Options {
+                env: Rc::clone(&env),
+                write_buffer_size: 64 * 1024,
+                ..Options::default()
+            };
+            let mut db = DB::open(root, options).unwrap();
+            for round in 0..5 {
+                db.put(&key("videorc.a"), &latin1("a")).unwrap();
+                db.put(&key(&format!("videorc.round{round}")), &latin1("r"))
+                    .unwrap();
+                db.put(&key("videorc.z"), &latin1("z")).unwrap();
+                db.put(&key("zz.pad"), &latin1(&"p".repeat(70_000)))
+                    .unwrap();
+                db.put(&key("zz.next"), &latin1("n")).unwrap();
+            }
+            db.close().unwrap();
+        }
+        {
+            // More than the reader's 4 MiB memtable left in the log: its
+            // recovery writes level-0 tables, then compacts on open.
+            let options = Options {
+                env: Rc::clone(&env),
+                write_buffer_size: 64 * 1024 * 1024,
+                ..Options::default()
+            };
+            let mut db = DB::open(root, options).unwrap();
+            for n in 0..72 {
+                db.put(&key(&format!("zz.log{n:02}")), &latin1(&"q".repeat(65_536)))
+                    .unwrap();
+            }
+            db.close().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut tables = Vec::new();
+        for name in env.children(root).unwrap() {
+            let name = name.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "LOCK" || name.starts_with("LOG") {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            let mut file = env.open_sequential_file(&root.join(&name)).unwrap();
+            std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+            std::fs::write(dir.path().join(&name), bytes).unwrap();
+            if name.ends_with(".ldb") {
+                tables.push(name);
+            }
+        }
+        let intact = read_local_storage(dir.path()).unwrap();
+        assert_eq!(intact.entries.len(), 7, "a, z and five rounds");
+
+        // The premise: opening an intact copy compacts written tables away.
+        let copy: Rc<Box<dyn Env>> = Rc::new(Box::new(MemEnv::new()));
+        let opened = Path::new("/opened");
+        for (name, bytes) in read_folder(dir.path()).unwrap() {
+            let mut file = copy.open_writable_file(&opened.join(name)).unwrap();
+            file.write_all(&bytes).unwrap();
+        }
+        let options = Options {
+            env: Rc::clone(&copy),
+            create_if_missing: false,
+            ..Options::default()
+        };
+        drop(DB::open(opened, options).unwrap());
+        let left: Vec<_> = copy
+            .children(opened)
+            .unwrap()
+            .iter()
+            .map(|name| name.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let compacted = tables
+            .iter()
+            .find(|table| !left.contains(table))
+            .expect("the open compacts a written table away");
+
+        flip(dir.path(), compacted, 10);
+        assert!(
+            unchecked_keys(dir.path()).len() < 7,
+            "the premise: unchecked, the damaged block's keys are dropped"
+        );
+        let error = read_local_storage(dir.path()).unwrap_err();
+        assert!(
+            error.contains(compacted.as_str()) && error.contains("checksum"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_log_is_its_records_then_zeros_only() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/electron-0371-local-storage/000004.log");
+        let record = std::fs::read(fixture).unwrap();
+        let count = log_records(&record).unwrap().len();
+        let padded = [record.as_slice(), &[0; 100]].concat();
+        assert_eq!(log_records(&padded).unwrap().len(), count, "zeros after it");
+        // A zeroed header where LevelDB's reader stops quietly, with a
+        // record after it.
+        let hidden = [&[0; 7], record.as_slice()].concat();
+        let error = log_records(&hidden).unwrap_err();
+        assert!(error.contains("byte 0 has data after it"), "{error}");
+        let mut torn = record.clone();
+        torn.truncate(record.len() - 1);
+        assert!(log_records(&torn).is_err(), "a torn last record");
+    }
+
+    #[test]
+    fn a_table_block_past_the_end_is_an_error_not_an_overflow() {
+        let table = [0_u8; 64];
+        assert!(table_block(&table, 0, usize::MAX - 2).is_err());
+        assert!(table_block(&table, usize::MAX, 1).is_err());
+        assert!(table_block(&table, 60, 0).is_err());
     }
 
     #[test]

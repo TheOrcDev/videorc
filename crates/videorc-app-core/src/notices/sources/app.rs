@@ -378,7 +378,9 @@ mod tests {
         let entry = earlier_settings_held(&notice.title, notice.description.as_deref());
         assert_eq!(entry.key, crate::notices::ids::EARLIER_SETTINGS);
         assert_eq!(entry.title, "Your earlier scenes aren't here yet");
-        assert!(entry.detail.as_deref().unwrap().contains("aren't saved"));
+        let detail = entry.detail.as_deref().unwrap();
+        assert!(detail.contains("aren't saved"));
+        assert!(detail.contains("the app log says why"), "{detail}");
         assert!(entry.actions.is_empty());
         let kind = crate::notices::kinds::find(&entry.kind).expect("a registered kind");
         assert_eq!(
