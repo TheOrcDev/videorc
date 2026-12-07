@@ -3706,7 +3706,12 @@ fn refuse_legacy_start_with_srt_camera(
         .camera_id
         .as_deref()
         .is_some_and(crate::srt_camera::is_srt_camera_id);
-    if !use_encoder_bridge && srt_camera {
+    // The legacy graph's screen-only scenes open no camera.
+    let screen_only = matches!(
+        params.layout.layout_preset,
+        LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+    );
+    if !use_encoder_bridge && srt_camera && !screen_only {
         bail!(
             "{} {}",
             SRT_CAMERA_UNAVAILABLE_LEGACY,
@@ -33726,6 +33731,14 @@ mod tests {
             refuse_legacy_start_with_srt_camera(true, &params).is_ok(),
             "the bridge reads the SRT Camera's frames"
         );
+        for preset in [LayoutPreset::ScreenOnly, LayoutPreset::VerticalScreenOnly] {
+            params.layout.layout_preset = preset;
+            assert!(
+                refuse_legacy_start_with_srt_camera(false, &params).is_ok(),
+                "{:?} opens no camera",
+                params.layout.layout_preset
+            );
+        }
     }
 
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the

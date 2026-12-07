@@ -6137,6 +6137,9 @@ pub struct VirtualCameraPlatformReportParams {
     pub message: Option<String>,
 }
 
+/// Plan 255: the SRT Camera's device id, as the backend lists it.
+pub const SRT_CAMERA_ID: &str = "camera:srt-input";
+
 /// Plan 255 D11: how the sender reaches this computer. It sets the SRT
 /// receive latency; there is no free number.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -65,7 +65,7 @@ stops or sets up a sender.
   still, so its words stay readable.
 - A recording or stream setting that takes the legacy FFmpeg capture path
   (more than 30 fps outside the measured sizes, such as 4K at 60 fps) can't
-  use the SRT Camera: the start is refused and says so.
+  show the SRT Camera: a start whose scene shows it is refused and says so.
 
 ## What a sender can expect
 

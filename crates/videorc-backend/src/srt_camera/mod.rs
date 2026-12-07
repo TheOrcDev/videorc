@@ -35,7 +35,7 @@ use std::time::Instant;
 use crate::protocol::{SrtCameraStatus, SrtInputState};
 use settings::{SrtInputSettings, camera_name, connection_latency_ms};
 
-pub const SRT_CAMERA_ID: &str = "camera:srt-input";
+pub use crate::protocol::SRT_CAMERA_ID;
 pub const SRT_INPUT_CHANGED_EVENT: &str = "srtInput.changed";
 
 pub fn is_srt_camera_id(camera_id: &str) -> bool {
