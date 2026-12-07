@@ -139,6 +139,19 @@ pub fn unsaved_label(changes: usize) -> String {
     )
 }
 
+/// The review header's count after its durations: " · 1 cut", " · 3 cuts";
+/// a Condensed review counts the parts it keeps (" · 1 part").
+pub fn review_count_label(cuts: usize, kept_parts: Option<usize>) -> String {
+    let (count, noun) = match kept_parts {
+        Some(parts) => (parts, "part"),
+        None => (cuts, "cut"),
+    };
+    format!(
+        " · {}",
+        crate::format::plural(i64::try_from(count).unwrap_or(i64::MAX), noun, None)
+    )
+}
+
 // --- Consent ---------------------------------------------------------------------
 
 /// What asked for consent: the "every recording" switch, or one cut.
@@ -1619,5 +1632,14 @@ mod tests {
         assert_eq!(consent_title(&start), "Make a clean cut?");
         assert_eq!(consent_accept(&ConsentAsk::Auto), "Allow and turn on");
         assert_eq!(consent_accept(&start), "Allow and make it");
+    }
+
+    #[test]
+    fn review_count_label_says_one_cut_and_one_part() {
+        assert_eq!(review_count_label(0, None), " · 0 cuts");
+        assert_eq!(review_count_label(1, None), " · 1 cut");
+        assert_eq!(review_count_label(3, None), " · 3 cuts");
+        assert_eq!(review_count_label(5, Some(1)), " · 1 part");
+        assert_eq!(review_count_label(5, Some(4)), " · 4 parts");
     }
 }
