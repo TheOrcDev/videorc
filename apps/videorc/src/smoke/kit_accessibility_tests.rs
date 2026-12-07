@@ -573,3 +573,231 @@ fn enter_and_space_open_session_actions_and_the_bell_once(cx: &mut TestAppContex
         );
     }
 }
+
+/// A kit menu as the Library row builds it (a KebabMenu over DropdownMenu):
+/// its first row is off, so the first row that acts is the second.
+struct KeyboardMenu {
+    ran: Rc<Cell<bool>>,
+}
+
+impl Render for KeyboardMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let ran = self.ran.clone();
+        div().size_full().child(
+            videorc_kit::kebab_menu::KebabMenu::new(
+                "actions-keyboard",
+                vec![
+                    videorc_kit::kebab_menu::KebabMenuItem::new("export", "Export MP4", |_, _| {})
+                        .disabled(true),
+                    videorc_kit::kebab_menu::KebabMenuItem::new(
+                        "markers",
+                        "Markers",
+                        move |_, _| ran.set(true),
+                    ),
+                ],
+            )
+            .label("Session actions"),
+        )
+    }
+}
+
+fn menu_key(window: &mut VisualTestContext, key: &str) {
+    let keystroke =
+        window.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+    window.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    window.simulate_event(KeyUpEvent { keystroke });
+    window.run_until_parked();
+}
+
+/// The node the tree reports focused (GPUI's focus), as role and name.
+fn focused_node(window: &mut VisualTestContext) -> Option<(String, String)> {
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let id = dump["gpui_focus"].as_str()?.to_string();
+    let aria = &dump["nodes"][&id]["aria"];
+    Some((
+        aria["role"].as_str().unwrap_or_default().to_string(),
+        aria["label"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+fn open_keyboard_menu(cx: &mut TestAppContext) -> (Rc<Cell<bool>>, &mut VisualTestContext) {
+    let ran = Rc::new(Cell::new(false));
+    let (_, window) = cx.add_window_view({
+        let ran = ran.clone();
+        move |_, _| KeyboardMenu { ran }
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let trigger = UiSelector::label("Session actions");
+    for _ in 0..6 {
+        if trigger.find(&tree(window)).is_some_and(|node| node.focused) {
+            break;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    assert!(
+        trigger.find(&tree(window)).unwrap().focused,
+        "the trigger holds the focus"
+    );
+    (ran, window)
+}
+
+/// Radix's `DropdownMenu` from the keyboard: Enter, Space or Down on the
+/// trigger opens the menu with its first row that acts highlighted and
+/// focused (a screen reader reads it), and the next Enter runs it.
+#[gpui::test]
+fn a_menu_opened_from_the_keyboard_highlights_its_first_row(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space", "down"] {
+        let (ran, window) = open_keyboard_menu(cx);
+        menu_key(window, key);
+        assert_eq!(
+            focused_node(window),
+            Some(("MenuItem".to_string(), "Markers".to_string())),
+            "{key}: the first row that acts is focused (the off row is skipped)"
+        );
+        menu_key(window, "enter");
+        assert!(ran.get(), "{key}: the next Enter ran Markers");
+        assert!(
+            UiSelector::label("Markers").find(&tree(window)).is_none(),
+            "{key}: the menu closed after running it"
+        );
+    }
+}
+
+/// A pointer open highlights nothing, as Radix: the panel holds the focus.
+#[gpui::test]
+fn a_menu_opened_with_the_pointer_highlights_nothing(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (ran, window) = open_keyboard_menu(cx);
+    let snapshot = tree(window);
+    let trigger = UiSelector::label("Session actions")
+        .find(&snapshot)
+        .unwrap();
+    let bounds = trigger.bounds.unwrap();
+    window.simulate_click(
+        point(
+            px((bounds.x + bounds.width / 2.0) as f32),
+            px((bounds.y + bounds.height / 2.0) as f32),
+        ),
+        Modifiers::default(),
+    );
+    let focused = focused_node(window);
+    assert_ne!(
+        focused.as_ref().map(|(role, _)| role.as_str()),
+        Some("MenuItem"),
+        "no row is focused after a pointer open: {focused:?}"
+    );
+    assert!(
+        UiSelector::label("Markers").find(&tree(window)).is_some(),
+        "the menu is open"
+    );
+    assert!(!ran.get());
+}
+
+/// A checkbox menu as Stream Manager's Filters builds it: the menu stays open
+/// when a row toggles. `changes` counts the row's runs.
+struct CheckMenu {
+    checked: Rc<Cell<bool>>,
+    changes: Rc<Cell<u32>>,
+}
+
+impl Render for CheckMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (checked, changes) = (self.checked.clone(), self.changes.clone());
+        div().size_full().child(
+            videorc_kit::dropdown_menu::DropdownMenu::new("filters-keyboard")
+                .trigger(Button::new("filters").label("Filters"))
+                .menu(move |_, _| {
+                    let (set, changes) = (checked.clone(), changes.clone());
+                    videorc_kit::dropdown_menu::Menu::new().checkbox(
+                        "Chat",
+                        checked.get(),
+                        move |value, window, _| {
+                            set.set(value);
+                            changes.set(changes.get() + 1);
+                            // The open menu rebuilds with the new value, as
+                            // the app's own state change redraws it.
+                            window.refresh();
+                        },
+                    )
+                }),
+        )
+    }
+}
+
+fn check_menu(cx: &mut TestAppContext) -> (Rc<Cell<bool>>, Rc<Cell<u32>>, &mut VisualTestContext) {
+    let (checked, changes) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let (_, window) = cx.add_window_view({
+        let (checked, changes) = (checked.clone(), changes.clone());
+        move |_, _| CheckMenu { checked, changes }
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let trigger = UiSelector::label("Filters");
+    for _ in 0..6 {
+        if trigger.find(&tree(window)).is_some_and(|node| node.focused) {
+            break;
+        }
+        window.update(|window, cx| window.focus_next(cx));
+    }
+    assert!(trigger.find(&tree(window)).unwrap().focused);
+    (checked, changes, window)
+}
+
+/// One Enter or Space on a checkbox row toggles it once (#2946 review): the
+/// panel ran the row on key down, and GPUI's keyboard click on the focused row
+/// ran it again on key up, so a row in a menu that stays open flipped back.
+#[gpui::test]
+fn one_key_on_a_checkbox_row_opened_from_the_keyboard_toggles_it_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    for key in ["enter", "space"] {
+        let (checked, changes, window) = check_menu(cx);
+        menu_key(window, "enter");
+        assert_eq!(
+            focused_node(window),
+            Some(("MenuItemCheckBox".to_string(), "Chat".to_string()))
+        );
+        menu_key(window, key);
+        assert_eq!(changes.get(), 1, "{key} ran the row once");
+        assert!(checked.get(), "{key} checked Chat");
+        assert!(
+            UiSelector::label("Chat").find(&tree(window)).is_some(),
+            "the menu stays open"
+        );
+        menu_key(window, key);
+        assert_eq!(changes.get(), 2, "a second {key} ran it once more");
+        assert!(!checked.get(), "a second {key} unchecked Chat");
+    }
+}
+
+/// The same after a pointer open, then Down to the row and Enter (the arrow
+/// path, which had the double run on main before the keyboard open existed).
+#[gpui::test]
+fn down_then_enter_on_a_checkbox_row_toggles_it_once(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (checked, changes, window) = check_menu(cx);
+    let snapshot = tree(window);
+    let bounds = UiSelector::label("Filters")
+        .find(&snapshot)
+        .unwrap()
+        .bounds
+        .unwrap();
+    window.simulate_click(
+        point(
+            px((bounds.x + bounds.width / 2.0) as f32),
+            px((bounds.y + bounds.height / 2.0) as f32),
+        ),
+        Modifiers::default(),
+    );
+    menu_key(window, "down");
+    menu_key(window, "enter");
+    assert_eq!(changes.get(), 1, "Down then Enter ran the row once");
+    assert!(checked.get());
+}
