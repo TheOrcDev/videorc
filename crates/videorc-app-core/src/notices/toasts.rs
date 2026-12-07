@@ -360,6 +360,7 @@ pub mod ids {
     pub const GLOBAL_SHORTCUTS_CONFLICT: &str = "global-shortcuts-conflict";
     pub const CLIPS: &str = "clips";
     pub const CLIP_MARKED: &str = "clip-marked";
+    pub const EARLIER_SETTINGS: &str = "earlier-settings";
 }
 
 /// `revealInFileManagerLabel`: this computer's file manager.
@@ -1666,6 +1667,20 @@ pub fn nothing_to_clip(state: ClipsState, enabled: bool, blocked_reason: Option<
         )
     };
     request.id(ids::CLIPS).finish()
+}
+
+/// An earlier Videorc's scenes and settings are still in its own storage,
+/// which this app can't read yet, so its writes are held
+/// (`settings::holds_writes_for_electron_migration`): said once a run. The
+/// app puts it behind the bell (`sources::app::earlier_settings_held`): a
+/// warning, so the bell counts it, while nothing pops up at launch.
+pub fn earlier_settings_not_carried_over() -> Notice {
+    ToastRequest::warning("Your earlier scenes aren't here yet")
+        .id(ids::EARLIER_SETTINGS)
+        .description(
+            "Your scenes and settings from the previous version of Videorc are kept safe, but this version can't bring them over yet. Until it can, changes to scenes and settings here aren't saved.",
+        )
+        .finish()
 }
 
 /// `showClipsCouldNotStart`.
