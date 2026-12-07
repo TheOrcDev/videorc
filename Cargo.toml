@@ -89,11 +89,23 @@ qrcode = { version = "0.14", default-features = false }
 # (plan 260 review 2026-11-28, I10). The diff is
 # `patches/webrtc-sys-build.patch`; `scripts/lib/libwebrtc-pin.test.mjs` fails if a LiveKit
 # bump moves off 0.3.21 and leaves the download unchecked.
+#
+# Not a GPUI patch either: global-hotkey 0.7.0, the app's global shortcuts on
+# macOS, Windows and Linux X11. Its X11 thread checked for (un)register
+# requests only every 50 ms while each request blocks the app's main thread,
+# so X11 start-up spent about 450 ms registering the default keys and every
+# shortcut change froze the app. Our copy waits on the channel instead
+# (`recv_timeout`); the diff is `patches/global-hotkey.patch`, touches only
+# the X11 backend (compiled on Linux and the BSDs, never macOS or Windows), and
+# `pnpm check:gpui-patches` checks it like the GPUI ones. Upstream (0.11.0,
+# and its `dev` branch) still polls; `scripts/lib/global-hotkey-patch.test.mjs`
+# fails if a bump leaves the patch unused.
 [patch.crates-io]
 gpui-pre-apple = { path = "patches/gpui-pre-apple" }
 gpui-pre = { path = "patches/gpui-pre" }
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 webrtc-sys-build = { path = "patches/webrtc-sys-build" }
+global-hotkey = { path = "patches/global-hotkey" }
 
 # Disable incremental codegen for dev builds. On macOS arm64, stale incremental
 # serde codegen artifacts have produced invalid links for the backend binary.

@@ -293,7 +293,16 @@ fn events_processor(thread_rx: Receiver<ThreadMessage>) -> Result<(), String> {
             }
         }
 
-        if let Ok(msg) = thread_rx.try_recv() {
+        // Videorc patch: wait up to 50 ms for the next message instead of
+        // checking once and then sleeping 50 ms. (Un)register blocks its
+        // caller until this thread answers, so each call cost up to 50 ms
+        // (about 450 ms of the app's X11 start-up). X events are still
+        // drained at least every 50 ms, as before.
+        let msg = thread_rx.recv_timeout(std::time::Duration::from_millis(50));
+        if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) = msg {
+            return Ok(());
+        }
+        if let Ok(msg) = msg {
             match msg {
                 ThreadMessage::RegisterHotKey(hotkey, tx) => {
                     let _ = tx.send(register_hotkey(&conn, root, &mut hotkeys, hotkey));
@@ -322,8 +331,6 @@ fn events_processor(thread_rx: Receiver<ThreadMessage>) -> Result<(), String> {
                 }
             }
         }
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
