@@ -316,8 +316,21 @@ impl Render for OffResult {
                 &focus,
                 Button::new(("row", 1usize)).label(OFF_ROW).disabled(true),
             ))
+            // Off with no reason to give (a row that needs a connection, say).
+            .child(crate::screens::command_palette::result_option(
+                2,
+                OFF_NO_REASON_ROW.into(),
+                false,
+                Some(None),
+                &focus,
+                Button::new(("row", 2usize))
+                    .label(OFF_NO_REASON_ROW)
+                    .disabled(true),
+            ))
     }
 }
+
+const OFF_NO_REASON_ROW: &str = "Go live…";
 
 /// The option a screen reader reads for a row that is off says so, and why
 /// (cmdk's `aria-disabled` item with its context): before, the option node
@@ -347,6 +360,14 @@ fn a_palette_result_that_is_off_is_an_option_that_is_off_with_its_reason(cx: &mu
         .unwrap();
     assert!(on.enabled);
     assert_eq!(on.description, None);
+    // Off with no reason: disabled, and nothing made up to say why.
+    let off_no_reason = UiSelector::label(OFF_NO_REASON_ROW)
+        .find_all(&tree)
+        .into_iter()
+        .find(|node| node.role == "list-box-option")
+        .unwrap();
+    assert!(!off_no_reason.enabled);
+    assert_eq!(off_no_reason.description, None);
 }
 
 /// Every page's title is a level-1 heading named by the page (Electron's

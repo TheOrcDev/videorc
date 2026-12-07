@@ -1499,7 +1499,9 @@ impl Render for CommandPalette {
 /// the selected one, so a screen reader reads it as the arrows reach it.
 /// A row that is off is an option that is off, with why as its description
 /// (cmdk's `aria-disabled` item reads its context with it, P100): the option
-/// is what a screen reader reads, not the row inside it.
+/// is what a screen reader reads, not the row inside it. `off`: `None` a
+/// working row, `Some(None)` off with no reason, `Some(Some(reason))` off
+/// with its reason.
 /// The box adds no layout: it is the row's full width and never shrinks.
 pub(crate) fn result_option(
     index: usize,
