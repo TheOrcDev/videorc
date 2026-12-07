@@ -22,6 +22,7 @@ import {
   parseCaptureMediaClock,
   parseFfmpegMaxVolume,
   projectWallTimeToMediaSeconds,
+  rendererLaunchSyncSettled,
   selectWindowsDshowCamera,
   selectWindowsDshowMicrophone,
   windowsMicrophonePath
@@ -51,6 +52,7 @@ const holdMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_HOLD_MS ?? 3_500)
 const listenerBindMs = Number(process.env.VIDEORC_SMOKE_LISTENER_BIND_MS ?? 1_500)
 const sourceWarmupMs = Number(process.env.VIDEORC_WINDOWS_SOURCE_WARMUP_MS ?? 30_000)
 const stopRaceTimeoutMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_STOP_RACE_MS ?? 15_000)
+const launchSyncMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_LAUNCH_SYNC_MS ?? 5_000)
 const basePort = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_RTMP_PORT ?? 12935)
 const preferredMicrophoneId = process.env.VIDEORC_WINDOWS_LIVE_AUDIO_MICROPHONE_ID
 const preferredCameraId = process.env.VIDEORC_WINDOWS_LIVE_AUDIO_CAMERA_ID
@@ -322,9 +324,7 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
     await sleep(listenerBindMs)
   }
 
-  const rendererBaseline = rendererDriver
-    ? await rendererCommand(rendererDriver.smoke, { action: 'state' })
-    : null
+  const rendererBaseline = rendererDriver ? await settledRendererBaseline(rendererDriver) : null
   if (rendererBaseline?.lastError) {
     throw new Error(
       `[${scenario.label}] renderer was already reporting: ${rendererBaseline.lastError}`
@@ -516,6 +516,21 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
     windows,
     artifacts: artifactEvidence,
     diagnostics
+  }
+}
+
+/**
+ * The renderer's state before the smoke starts its session, read once the
+ * microphone sync a Clips ring is owed at launch has settled (see
+ * `rendererLaunchSyncSettled`). The wait is bounded: after it the untouched
+ * start is judged against whatever the baseline says, as before.
+ */
+async function settledRendererBaseline(rendererDriver) {
+  const deadline = Date.now() + launchSyncMs
+  for (;;) {
+    const state = await rendererCommand(rendererDriver.smoke, { action: 'state' })
+    if (rendererLaunchSyncSettled(state) || state.lastError || Date.now() >= deadline) return state
+    await sleep(100)
   }
 }
 

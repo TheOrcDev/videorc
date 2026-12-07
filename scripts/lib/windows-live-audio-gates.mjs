@@ -65,6 +65,23 @@ export function windowsMicrophonePath({ sessionLogs = [], statsSamples = [] }) {
 }
 
 /**
+ * Whether the renderer has finished the microphone sync it owes at launch.
+ * A Clips ring that runs before the smoke starts anything is a session too,
+ * and the renderer sends a session it did not start the microphone state
+ * once (`liveAudioProcessingSessionSyncDecision`). Until that update has
+ * settled, a baseline read of the renderer's counters is too early: the
+ * update would land after it and be counted against the untouched start.
+ */
+export function rendererLaunchSyncSettled(state) {
+  const telemetry = state?.telemetry
+  if (!telemetry || telemetry.requestedCount !== telemetry.settledCount) return false
+  const recording = state.recording
+  // A session that is still starting counts: its update comes once it runs.
+  const session = recording?.state !== 'idle' && recording?.sessionId
+  return !session || telemetry.lastSettled?.requested?.sessionId === session
+}
+
+/**
  * The rapid burst's RPC count. A DirectShow command takes about two seconds,
  * so four writes 20 ms apart must coalesce to the one in flight plus the
  * newest. The audio bus answers in a few milliseconds, so each write may

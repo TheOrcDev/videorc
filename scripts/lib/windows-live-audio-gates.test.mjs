@@ -14,6 +14,7 @@ import {
   parseCaptureMediaClock,
   parseFfmpegMaxVolume,
   projectWallTimeToMediaSeconds,
+  rendererLaunchSyncSettled,
   selectWindowsDshowCamera,
   selectWindowsDshowMicrophone,
   windowsMicrophonePath
@@ -233,6 +234,47 @@ describe('windowsMicrophonePath', () => {
         windowsMicrophonePath({ sessionLogs: [shape], statsSamples: [{ micCapturedFrames: 1 }] }),
       /one microphone path/
     )
+  })
+})
+
+describe('rendererLaunchSyncSettled', () => {
+  const telemetry = (requestedCount, settledCount, sessionId = null) => ({
+    requestedCount,
+    settledCount,
+    lastSettled: sessionId ? { requested: { sessionId }, applied: true } : null
+  })
+  const ring = { state: 'recording', sessionId: 'ring-1' }
+
+  it('is settled at once when nothing runs and nothing is in flight', () => {
+    const idle = { recording: { state: 'idle', sessionId: null }, telemetry: telemetry(0, 0) }
+    assert.equal(rendererLaunchSyncSettled(idle), true)
+  })
+
+  it('waits for the update a running Clips ring is owed', () => {
+    // The ring is up, and its one update has not been sent yet (#2963).
+    assert.equal(rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(0, 0) }), false)
+    // Still starting: the update is sent once it runs.
+    const starting = { state: 'starting', sessionId: 'ring-1' }
+    assert.equal(
+      rendererLaunchSyncSettled({ recording: starting, telemetry: telemetry(0, 0) }),
+      false
+    )
+    // Sent, not answered.
+    assert.equal(rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(1, 0) }), false)
+    // Answered for an earlier ring, not for this one.
+    assert.equal(
+      rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(1, 1, 'ring-0') }),
+      false
+    )
+    assert.equal(
+      rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(1, 1, 'ring-1') }),
+      true
+    )
+  })
+
+  it('is not settled without telemetry', () => {
+    assert.equal(rendererLaunchSyncSettled({ recording: ring }), false)
+    assert.equal(rendererLaunchSyncSettled(null), false)
   })
 })
 
