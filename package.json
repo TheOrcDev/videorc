@@ -77,6 +77,7 @@
     "release:upload:preflight:macos": "node scripts/preflight-macos-release-upload.mjs",
     "release:validate:macos": "node scripts/validate-macos-release-artifact.mjs",
     "release:manifest:macos": "node scripts/generate-macos-beta-manifest.mjs",
+    "release:record:gpui:macos": "node scripts/generate-gpui-macos-release-record.mjs",
     "release:verify:capture-decay-d3": "node scripts/verify-macos-capture-decay-d3.mjs",
     "release:validate:capture-decay-d3-evidence": "node scripts/verify-capture-decay-release-acceptance.mjs",
     "release:derive:capture-decay-d3-destination-binding": "node scripts/derive-macos-d3-destination-binding.mjs",

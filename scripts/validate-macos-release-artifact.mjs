@@ -33,7 +33,31 @@ import {
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const releaseDir = join(repoRoot, 'apps', 'desktop', 'release')
 
+// `--app gpui` is the GPUI release (plan 260 S5.5): its own script, dispatched to, never
+// imported (Electron's D3 gate lists this script's dependencies as sensitive). The GPUI-only
+// flags fail here instead of being ignored: a flag that does nothing reads as a check that ran.
+function dispatchToGpui(argv) {
+  const index = argv.indexOf('--app')
+  const app = index === -1 ? 'electron' : argv[index + 1]
+  if (app === 'gpui') {
+    const result = spawnSync(
+      process.execPath,
+      [join(repoRoot, 'scripts', 'validate-gpui-macos-release.mjs'), ...argv],
+      { stdio: 'inherit' }
+    )
+    process.exit(result.status ?? 1)
+  }
+  if (app !== 'electron') throw new Error('--app is electron or gpui')
+  for (const flag of ['--version', '--bridge-version', '--feed-dir']) {
+    if (argv.includes(flag)) throw new Error(`${flag} is only with --app gpui`)
+  }
+  return index === -1
+    ? argv
+    : argv.filter((_, position) => position !== index && position !== index + 1)
+}
+
 async function main() {
+  const argv = dispatchToGpui(process.argv.slice(2))
   if (process.platform !== 'darwin') {
     throw new Error('macOS release artifact validation must run on macOS.')
   }
@@ -43,8 +67,8 @@ async function main() {
   }
 
   const artifactPaths =
-    process.argv.slice(2).length > 0
-      ? process.argv.slice(2).map((path) => resolve(path))
+    argv.length > 0
+      ? argv.map((path) => resolve(path))
       : (await discoverLatestArtifacts()).map((artifact) => artifact.path)
 
   if (artifactPaths.length === 0) {
