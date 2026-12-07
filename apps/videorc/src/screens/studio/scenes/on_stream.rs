@@ -5,7 +5,7 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::BackendEvent;
-use videorc_app_core::desktop::accelerator::accelerator_display_keys;
+use videorc_app_core::desktop::accelerator::{accelerator_display_keys, accelerator_label};
 use videorc_app_core::desktop::permissions::SystemPermissionPane;
 use videorc_app_core::scenes::thumb::{
     ThumbPart, ThumbSize, row_frame, thumb_areas, thumb_is_vertical,
@@ -121,6 +121,13 @@ fn compact_thumb(preset: &str, fit: bool, place: ThumbPlace, t: &Theme) -> AnyEl
                 })),
         )
         .into_any_element()
+}
+
+/// The Hide screen key as a screen reader says it: the one way a shortcut
+/// reads ("Ctrl+Alt+H"; "⌃⌥H" on macOS), not its keycaps run together
+/// ("CtrlAltH").
+fn spoken_shortcut(accelerator: &str, platform: Option<&str>) -> String {
+    accelerator_label(Some(accelerator), platform)
 }
 
 /// A layout in the select's list (`LayoutChoice`, P325, P328): its
@@ -547,20 +554,23 @@ impl ScenesSection {
                 let entity = entity.clone();
                 move |_, _, cx| entity.update(cx, |section, cx| section.toggle_privacy(cx))
             });
+        let spoken_keys = privacy
+            .accelerator
+            .as_deref()
+            .map(|accelerator| spoken_shortcut(accelerator, platform));
         if let Some(reason) = privacy.disabled_reason.clone() {
             hide = hide.accessibility_description(reason);
-        } else if let Some(keys) = &display_keys {
-            hide = hide.accessibility_description(format!("Shortcut: {}", keys.join("")));
+        } else if let Some(spoken) = &spoken_keys {
+            hide = hide.accessibility_description(format!("Shortcut: {spoken}"));
         }
         if self.width >= KEY_IN_BUTTON_PX
             && let Some(keys) = display_keys
         {
-            let keys_text = keys.join("");
             hide = hide.child(
                 div()
                     .id("scene-hide-screen-shortcut")
                     .role(Role::Label)
-                    .aria_label(keys_text)
+                    .aria_label(spoken_keys.unwrap_or_default())
                     .ml(px(4.))
                     .child(kbd_group(keys.into_iter().map(Kbd::new))),
             );
@@ -880,5 +890,23 @@ impl ScenesSection {
                 .children(vertical)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spoken_shortcut;
+
+    #[test]
+    fn the_hide_screen_key_is_spoken_with_its_separators() {
+        assert_eq!(
+            spoken_shortcut("Control+Alt+H", Some("linux")),
+            "Ctrl+Alt+H"
+        );
+        assert_eq!(
+            spoken_shortcut("Control+Alt+H", Some("win32")),
+            "Ctrl+Alt+H"
+        );
+        assert_eq!(spoken_shortcut("Control+Alt+H", Some("darwin")), "⌃⌥H");
     }
 }
