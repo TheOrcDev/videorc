@@ -19,15 +19,22 @@
 // Credentials are the release Mac's own: a notarytool keychain profile
 // (`--keychain-profile`, or VIDEORC_NOTARY_KEYCHAIN_PROFILE), else APPLE_ID +
 // APPLE_APP_SPECIFIC_PASSWORD (+ APPLE_TEAM_ID) from the environment, else those
-// three keys from ~/.videorc-release.env. Nothing else in that file is read, and
-// no credential is ever printed: every line that leaves notarytool is scrubbed.
+// three keys from ~/.videorc-release.env. Nothing else in that file is read.
+//
+// The app-specific password never goes on a command line, where `ps` would show
+// it for the whole `submit --wait`: the fallback stores it, through notarytool's
+// own stdin prompt, in a throwaway keychain FILE in a private scratch folder
+// (never the login keychain, never the search list), passes notarytool
+// `--keychain-profile <name> --keychain <file>`, and deletes that keychain when
+// done, whatever happened. No credential is ever printed: every line that leaves
+// notarytool is scrubbed.
 //
 // Everything that runs a command takes a `run` function, so the order of the
 // steps and the refusals are tested without Apple or a keychain.
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { createHash, randomBytes } from 'node:crypto'
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 export const DEFAULT_TEAM_ID = 'C2PA37RB58'
@@ -48,9 +55,10 @@ export function parseNotaryEnvFile(text) {
 }
 
 /**
- * How notarytool authenticates: `{ kind: 'keychain-profile', profile, args, secrets }`
- * or `{ kind: 'apple-id', teamId, args, secrets }`. `secrets` are the strings
- * `scrub` removes from anything printed or written.
+ * How notarytool authenticates: `{ kind: 'keychain-profile', profile, args, secrets }`,
+ * ready to use, or `{ kind: 'apple-id', appleId, password, teamId, secrets }`,
+ * which `withNotaryProfile` turns into a throwaway keychain profile. `secrets`
+ * are the strings `scrub` removes from anything printed or written.
  */
 export function resolveNotaryCredentials({
   keychainProfile,
@@ -83,15 +91,66 @@ export function resolveNotaryCredentials({
     kind: 'apple-id',
     source,
     teamId,
-    args: [
-      '--apple-id',
-      values.APPLE_ID,
-      '--password',
-      values.APPLE_APP_SPECIFIC_PASSWORD,
-      '--team-id',
-      teamId
-    ],
+    appleId: values.APPLE_ID,
+    password: values.APPLE_APP_SPECIFIC_PASSWORD,
     secrets: [values.APPLE_APP_SPECIFIC_PASSWORD, values.APPLE_ID]
+  }
+}
+
+/**
+ * Runs `fn(profile)` with credentials notarytool reads from a keychain:
+ * `profile = { args, secrets }`. A keychain profile is used as it is. An Apple ID
+ * and app-specific password go into a throwaway keychain file: created in a
+ * private (0700) scratch folder with a random password, its idle lock removed so
+ * a two-hour wait never finds it locked, filled by `notarytool store-credentials
+ * --keychain` with the password on stdin (never in argv), and deleted afterwards
+ * however `fn` ends. Its own random password is the only thing on a command line.
+ */
+export async function withNotaryProfile(credentials, run, fn) {
+  if (credentials.kind === 'keychain-profile') {
+    return fn({ args: credentials.args, secrets: credentials.secrets })
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'videorc-notary-keychain-'))
+  const keychain = join(dir, 'notary.keychain-db')
+  const profile = `videorc-notary-${randomBytes(4).toString('hex')}`
+  const keychainPassword = randomBytes(24).toString('base64url')
+  const secrets = [...credentials.secrets, keychainPassword]
+  const must = (what, result) => {
+    if (result.status !== 0) {
+      throw new Error(`${what} failed: ${scrub(result.stderr || result.stdout, secrets).trim()}`)
+    }
+  }
+  let created = false
+  try {
+    must(
+      'creating the throwaway notarisation keychain',
+      run('/usr/bin/security', ['create-keychain', '-p', keychainPassword, keychain])
+    )
+    created = true
+    must('removing its idle lock', run('/usr/bin/security', ['set-keychain-settings', keychain]))
+    must(
+      'storing the notarisation credentials in it',
+      run(
+        '/usr/bin/xcrun',
+        [
+          'notarytool',
+          'store-credentials',
+          profile,
+          '--apple-id',
+          credentials.appleId,
+          '--team-id',
+          credentials.teamId,
+          '--no-validate',
+          '--keychain',
+          keychain
+        ],
+        { input: `${credentials.password}\n` }
+      )
+    )
+    return await fn({ args: ['--keychain-profile', profile, '--keychain', keychain], secrets })
+  } finally {
+    if (created) run('/usr/bin/security', ['delete-keychain', keychain])
+    rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -237,10 +296,11 @@ export function gatekeeper(path, run) {
   const result = run('/usr/sbin/spctl', gatekeeperArgs(path))
   const text = `${result.stdout}\n${result.stderr}`
   const source = /source=([^\n]+)/.exec(text)?.[1]?.trim() ?? null
+  const accepted = result.status === 0 && /: accepted/.test(text)
   return {
-    accepted: result.status === 0 && /: accepted/.test(text),
+    accepted,
     source,
-    notarized: source === 'Notarized Developer ID',
+    notarized: accepted && source === 'Notarized Developer ID',
     output: text.trim()
   }
 }
@@ -290,8 +350,54 @@ export async function notarizeGpuiMac({
     throw new Error(`codesign --verify --deep --strict ${app} failed: ${verify.stderr.trim()}`)
   }
   const record = { app: { path: app, identity: appIdentity, teamId }, dmg: null }
+  const alreadyStapled = !force && isStapled(app, run)
+  if (alreadyStapled && !dmg) {
+    log(`${app} already carries a valid ticket: not sent again (--force sends it anyway)`)
+    record.app.notarization = { reused: true }
+    record.app.gatekeeper = gatekeeper(app, run)
+    if (!record.app.gatekeeper.notarized) {
+      throw new Error(
+        `Gatekeeper does not accept ${app} as notarised: ${record.app.gatekeeper.output}`
+      )
+    }
+    return record
+  }
+  return withNotaryProfile(credentials, run, (profile) =>
+    notarizeWithProfile({
+      app,
+      appIdentity,
+      alreadyStapled,
+      dmg,
+      identity,
+      teamId,
+      profile,
+      run,
+      zipApp,
+      makeDmg,
+      scratchZip,
+      log,
+      record
+    })
+  )
+}
 
-  if (!force && isStapled(app, run)) {
+async function notarizeWithProfile({
+  app,
+  appIdentity,
+  alreadyStapled,
+  dmg,
+  identity,
+  teamId,
+  profile,
+  run,
+  zipApp,
+  makeDmg,
+  scratchZip,
+  log,
+  record
+}) {
+  const credentials = profile
+  if (alreadyStapled) {
     log(`${app} already carries a valid ticket: not sent again (--force sends it anyway)`)
     record.app.notarization = { reused: true }
   } else {

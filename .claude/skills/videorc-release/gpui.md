@@ -130,7 +130,9 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
    requires Gatekeeper's `Notarized Developer ID` on both. Credentials: a
    notarytool keychain profile (`--keychain-profile`), else `APPLE_ID`,
    `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` from the environment or
-   `~/.videorc-release.env`; none is ever printed. `--print-plan` sends nothing.
+   `~/.videorc-release.env`, stored through notarytool's stdin in a throwaway
+   keychain file deleted afterwards, so the password is never on a command line
+   and never printed. `--print-plan` sends nothing.
    An app that already carries a ticket is not sent again without `--force`.
 5. Staple before the zip in step 8, or the zip carries an unstapled app:
    `notarize:gpui:macos` comes first.

@@ -14,16 +14,20 @@
 // The base config is read and extended here, not through `extends`, because
 // electron-builder replaces an extending config's `mac.extraResources` array
 // instead of adding to it.
+//
+// The marker file itself is written to one fixed, ignored place
+// (node_modules/.cache), so loading this config twice leaves nothing behind.
 
-const { mkdtempSync, readFileSync, writeFileSync } = require('node:fs')
-const { tmpdir } = require('node:os')
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const yaml = require('js-yaml')
 
 const MARKER = 'bridge-to-gpui'
 
 const config = yaml.load(readFileSync(join(__dirname, 'electron-builder.yml'), 'utf8'))
-const marker = join(mkdtempSync(join(tmpdir(), 'videorc-bridge-marker-')), MARKER)
+const markerDir = join(__dirname, 'node_modules', '.cache', 'videorc-bridge-marker')
+const marker = join(markerDir, MARKER)
+mkdirSync(markerDir, { recursive: true })
 writeFileSync(marker, '')
 config.mac = {
   ...config.mac,

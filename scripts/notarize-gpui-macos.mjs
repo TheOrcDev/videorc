@@ -94,7 +94,7 @@ async function main() {
   const credentialSource =
     credentials.kind === 'keychain-profile'
       ? `notarytool keychain profile ${credentials.profile}`
-      : `APPLE_ID + app-specific password from ${credentials.source}, team ${credentials.teamId}`
+      : `APPLE_ID + app-specific password from ${credentials.source}, team ${credentials.teamId}, through a throwaway keychain (never on a command line)`
 
   if (options.printPlan) {
     const signature = spawnRun('/usr/bin/codesign', ['-dvv', app])

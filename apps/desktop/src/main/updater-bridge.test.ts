@@ -291,20 +291,35 @@ describe('a normal Electron release build', () => {
     }
     for (const entry of roots) walk(join(root, entry))
     expect(files.length).toBeGreaterThan(100)
-    const offenders = files.filter((file) => {
-      let text: string
+    // Forward slashes on every OS, so the comparisons below hold on Windows too.
+    const repoPath = (file: string): string => relative(root, file).split('\\').join('/')
+    const textOf = (file: string): string | null => {
       try {
-        text = readFileSync(file, 'utf8')
+        return readFileSync(file, 'utf8')
       } catch {
-        return false
+        return null
       }
+    }
+    const offenders = files.filter((file) => {
+      const text = textOf(file)
+      if (text === null) return false
       if (text.includes(BRIDGE_ENV_NAME)) return true
-      return text.includes(BRIDGE_MARKER_FILE) && relative(root, file) !== BRIDGE_BUILD_CONFIG
+      return text.includes(BRIDGE_MARKER_FILE) && repoPath(file) !== BRIDGE_BUILD_CONFIG
     })
-    expect(offenders.map((file) => relative(root, file).split('\\').join('/'))).toEqual([])
-    expect(files.map((file) => relative(root, file).split('\\').join('/'))).toContain(
-      BRIDGE_BUILD_CONFIG
-    )
+    expect(offenders.map(repoPath)).toEqual([])
+    expect(files.map(repoPath)).toContain(BRIDGE_BUILD_CONFIG)
+    // No script or workflow builds the bridge: only the owner runs
+    // dist:release:bridge, by hand, for the bridge release.
+    const bridgeBuilders = files
+      .filter((file) => /^(scripts|\.github)\//.test(repoPath(file)))
+      .filter((file) => {
+        const text = textOf(file)
+        return (
+          text !== null &&
+          (text.includes('electron-builder.bridge.cjs') || text.includes('dist:release:bridge'))
+        )
+      })
+    expect(bridgeBuilders.map(repoPath)).toEqual([])
   })
 
   it('the bridge build config is electron-builder.yml plus the marker in the macOS resources', () => {

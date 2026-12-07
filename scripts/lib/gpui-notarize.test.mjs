@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import {
+  gatekeeper,
   gatekeeperArgs,
   notarizeFile,
   notarizeGpuiMac,
@@ -14,7 +15,8 @@ import {
   requireDeveloperIdSignature,
   resolveNotaryCredentials,
   scrub,
-  summaryOf
+  summaryOf,
+  withNotaryProfile
 } from './gpui-notarize.mjs'
 
 const DEVELOPER_ID = 'Developer ID Application: Example Person (C2PA37RB58)'
@@ -36,6 +38,11 @@ const CREDS = resolveNotaryCredentials({
   env: { APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD: SECRET },
   envFile: null
 })
+// What notarizeFile gets once withNotaryProfile has made the throwaway profile.
+const PROFILE = {
+  args: ['--keychain-profile', 'videorc-notary-test', '--keychain', '/scratch/notary.keychain-db'],
+  secrets: CREDS.secrets
+}
 
 function fakeApp() {
   const dir = mkdtempSync(join(tmpdir(), 'videorc-notarize-test-'))
@@ -46,12 +53,21 @@ function fakeApp() {
 }
 
 /** A runner that answers from a table and records every call. */
-function fakeRunner({ stapled = new Set(), notary = () => 'Accepted', signature = SIGNED } = {}) {
+function fakeRunner({
+  stapled = new Set(),
+  notary = () => 'Accepted',
+  signature = SIGNED,
+  spctl = null
+} = {}) {
   const calls = []
+  const inputs = []
   let submissions = 0
-  const run = (command, args) => {
+  const run = (command, args, options = {}) => {
     calls.push([command, ...args])
+    if (options.input !== undefined) inputs.push([args[1], options.input])
     const ok = (stdout = '', stderr = '') => ({ status: 0, stdout, stderr })
+    if (command.endsWith('security')) return ok()
+    if (args[0] === 'notarytool' && args[1] === 'store-credentials') return ok('Credentials saved')
     if (command.endsWith('codesign') && args[0] === '-dvv') return ok('', signature)
     if (command.endsWith('codesign')) return ok()
     if (args[0] === 'stapler' && args[1] === 'validate') {
@@ -76,13 +92,14 @@ function fakeRunner({ stapled = new Set(), notary = () => 'Accepted', signature 
       return ok(`{"log":"${args[2]} by ${APPLE_ID}"}`)
     if (command.endsWith('spctl')) {
       const path = args.at(-1)
+      if (spctl) return spctl(path)
       return stapled.has(path)
         ? ok('', `${path}: accepted\nsource=Notarized Developer ID\norigin=${DEVELOPER_ID}`)
         : { status: 3, stdout: '', stderr: `${path}: rejected\nsource=Unnotarized Developer ID` }
     }
     throw new Error(`unexpected command ${command} ${args.join(' ')}`)
   }
-  return { run, calls }
+  return { run, calls, inputs }
 }
 
 test('the env file gives only the three APPLE_* keys, quoted or not', () => {
@@ -195,7 +212,7 @@ test('an Invalid answer throws with its id and still fetches the log; no secret 
   const { run, calls } = fakeRunner({ notary: () => 'Invalid' })
   let error
   try {
-    notarizeFile({ file: '/x/app.zip', credentials: CREDS, run })
+    notarizeFile({ file: '/x/app.zip', credentials: PROFILE, run })
   } catch (caught) {
     error = caught
   }
@@ -228,7 +245,7 @@ test('the whole run: app zipped, notarised, stapled; DMG from the stapled app, s
       scratchZip: join(dir, 'scratch.zip')
     })
     const index = (prefix) => order.findIndex((step) => step.startsWith(prefix))
-    assert.ok(index('zip ') < index('xcrun notarytool'))
+    assert.ok(index('zip ') < index('xcrun notarytool submit'))
     assert.ok(index('xcrun stapler staple') < index('dmg from'), 'the DMG holds the stapled app')
     const dmgSign = calls.find((call) => call[0].endsWith('codesign') && call[1] === '--force')
     assert.deepEqual(dmgSign.slice(1), ['--force', '--sign', DEVELOPER_ID, '--timestamp', dmg])
@@ -283,4 +300,82 @@ test('an ad hoc app is refused before anything goes to Apple', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('the app-specific password never reaches a command line: it goes to notarytool on stdin, into a throwaway keychain that is always deleted', async () => {
+  const { dir, app } = fakeApp()
+  try {
+    const dmg = join(dir, 'Videorc-1.2.3-mac-arm64.dmg')
+    writeFileSync(dmg, 'dmg bytes')
+    const { run, calls, inputs } = fakeRunner()
+    await notarizeGpuiMac({
+      app,
+      dmg: true,
+      credentials: CREDS,
+      run,
+      zipApp: () => {},
+      makeDmg: () => dmg,
+      scratchZip: join(dir, 'scratch.zip')
+    })
+    for (const call of calls)
+      assert.ok(!call.includes(SECRET), `argv of ${call.slice(0, 3).join(' ')}`)
+    assert.ok(!calls.some((call) => call.includes('--password')))
+    assert.deepEqual(inputs, [['store-credentials', `${SECRET}\n`]])
+    const keychain = calls.find((call) => call[1] === 'create-keychain').at(-1)
+    assert.ok(!keychain.includes('login.keychain'))
+    for (const submit of calls.filter((call) => call[2] === 'submit' || call[2] === 'log')) {
+      assert.deepEqual(submit.slice(-6, -2), [
+        '--keychain-profile',
+        submit.at(-5),
+        '--keychain',
+        keychain
+      ])
+    }
+    assert.deepEqual(calls.at(-1).slice(0, 3), ['/usr/bin/security', 'delete-keychain', keychain])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the throwaway keychain is deleted when Apple rejects the submission too', async () => {
+  const { run, calls } = fakeRunner({ notary: () => 'Invalid' })
+  await assert.rejects(
+    withNotaryProfile(CREDS, run, (profile) =>
+      notarizeFile({ file: '/x/app.zip', credentials: profile, run })
+    ),
+    /not accepted/
+  )
+  const keychain = calls.find((call) => call[1] === 'create-keychain').at(-1)
+  assert.ok(calls.some((call) => call[1] === 'delete-keychain' && call[2] === keychain))
+  for (const call of calls) assert.ok(!call.includes(SECRET))
+})
+
+test('a keychain profile is used as it is: no throwaway keychain', async () => {
+  const profile = resolveNotaryCredentials({ keychainProfile: 'videorc-notary', env: {} })
+  const { run, calls } = fakeRunner()
+  const seen = await withNotaryProfile(profile, run, (ready) => ready.args)
+  assert.deepEqual(seen, ['--keychain-profile', 'videorc-notary'])
+  assert.equal(calls.length, 0)
+})
+
+test('Gatekeeper passes only an accepted assessment whose source is Notarized Developer ID', () => {
+  const answer = (status, text) => () => ({ status, stdout: '', stderr: text })
+  assert.equal(
+    gatekeeper(
+      '/x/Videorc.app',
+      answer(0, '/x/Videorc.app: accepted\nsource=Notarized Developer ID')
+    ).notarized,
+    true
+  )
+  const rejected = gatekeeper(
+    '/x/Videorc.app',
+    answer(3, '/x/Videorc.app: rejected\nsource=Notarized Developer ID')
+  )
+  assert.equal(rejected.accepted, false)
+  assert.equal(rejected.notarized, false)
+  assert.equal(
+    gatekeeper('/x/Videorc.app', answer(0, '/x/Videorc.app: accepted\nsource=Developer ID'))
+      .notarized,
+    false
+  )
 })
