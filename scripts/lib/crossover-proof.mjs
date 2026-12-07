@@ -3,6 +3,43 @@
 // after are compared, and when a run counts as the proof (and when it is only a
 // dry run). The runner is `scripts/crossover-proof.mjs`.
 
+import { bridgeHandoffProblems } from './gpui-bridge-version.mjs'
+
+/** What the rehearsal feed serves a synthetic stand-in when the real versions cannot hand over. */
+export const SYNTHETIC_FEED_VERSION = '9.9.9'
+
+/**
+ * The version the GPUI feed serves: the GPUI app's own, when the Electron build
+ * would be offered it (review I7: plain x.y.z, strictly above). A synthetic
+ * Electron stand-in is only a harness, so it gets the rehearsal feed's version
+ * instead of a refusal; a real pair that cannot hand over stops the run.
+ */
+export function feedVersionFor({ electronVersion, gpuiVersion, synthetic }) {
+  const problems = bridgeHandoffProblems({ bridgeVersion: electronVersion, gpuiVersion })
+  if (problems.length === 0) return gpuiVersion
+  if (synthetic) return SYNTHETIC_FEED_VERSION
+  throw new Error(`The Electron build would never hand over: ${problems.join('; ')}`)
+}
+
+/**
+ * The environment the installed Electron build runs with for the update step:
+ * the backend's (profile already decided), with an inherited auto-update switch,
+ * feed override and bridge variable removed first, as the rehearsal does. Then
+ * the loopback feed, the bridge variable only for a build without the marker, and
+ * the synthetic stand-in's own settings. `constants` come from updater-bridge.ts
+ * (`bridgeConstants`), so no script spells the bridge's names.
+ */
+export function bridgeAppEnv({ env, constants, feedUrl, marked, synthetic, updateOut, home }) {
+  const out = { ...env }
+  for (const key of [constants.bridgeEnv, constants.feedEnv, 'VIDEORC_DISABLE_AUTO_UPDATE']) {
+    delete out[key]
+  }
+  out[constants.feedEnv] = feedUrl
+  if (!marked) out[constants.bridgeEnv] = '1'
+  if (synthetic) Object.assign(out, { REHEARSAL_OUT: updateOut, REHEARSAL_HOLD: '1', HOME: home })
+  return out
+}
+
 /**
  * The settings a run seeds: the shapes the UI store has to carry across (text
  * with non-ASCII, a number, a nested scene library, a large value, a boolean),

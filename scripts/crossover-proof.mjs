@@ -40,11 +40,13 @@ import { join, resolve } from 'node:path'
 
 import { repoRoot } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
-import { profileEnv, startBackend } from './lib/backend-process.mjs'
+import { backendEnv, startBackend } from './lib/backend-process.mjs'
 import { bridgeConstants } from './lib/bridge-rehearsal.mjs'
 import {
   accountView,
+  bridgeAppEnv,
   compareStates,
+  feedVersionFor,
   grantsView,
   ownerSteps,
   parseCodesign,
@@ -150,14 +152,6 @@ function describeBuild(bundle, extra = {}) {
 const constants = bridgeConstants(
   readFileSync(join(repoRoot, 'apps', 'desktop', 'src', 'main', 'updater-bridge.ts'), 'utf8')
 )
-const versionParts = (version) => version.split('.').map((part) => Number.parseInt(part, 10) || 0)
-const newer = (a, b) => {
-  const [left, right] = [versionParts(a), versionParts(b)]
-  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-    if ((left[i] ?? 0) !== (right[i] ?? 0)) return (left[i] ?? 0) > (right[i] ?? 0)
-  }
-  return false
-}
 
 // The GPUI app under test: a scratch copy, optionally with a newer app binary and
 // backend laid over it (the sentinel's published build of main).
@@ -237,15 +231,15 @@ step(
 
 const profileDir = join(run, 'profile')
 mkdirSync(profileDir, { recursive: true })
-const baseEnv = {
-  ...(profileMode === 'isolated' ? profileEnv(profileDir) : profileEnv('/nonexistent', {})),
-  ...(cloud ? { VIDEORC_API_BASE_URL: cloud.url } : {})
-}
-if (profileMode === 'account') {
-  for (const key of ['VIDEORC_APP_DATA_DIR', 'VIDEORC_DATABASE_PATH', 'VIDEORC_USER_DATA_DIR']) {
-    delete baseEnv[key]
-  }
-}
+// The whole environment every backend and the installed app run with: the
+// profile overrides removed from what this shell inherited, then the isolated
+// profile's (or none, in a clean account).
+const baseEnv = backendEnv({
+  base: process.env,
+  profileMode,
+  profileDir,
+  extra: cloud ? { VIDEORC_API_BASE_URL: cloud.url } : {}
+})
 
 async function capture(backend) {
   const settings = await backend.rpc('ui.settings.get', {})
@@ -261,17 +255,48 @@ async function capture(backend) {
 
 let runningApp = null
 let heldLock = null
+// A signal aborts the run: every wait below rejects, so each backend is stopped by
+// its own finally, the app by the outer one, and the report is still written.
+const abort = new AbortController()
+let interrupted = null
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.once(signal, () => {
+    interrupted = signal
+    abort.abort(new Error(`interrupted by ${signal}`))
+  })
+}
+const aborted = new Promise((_, reject) =>
+  abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true })
+)
+aborted.catch(() => {})
+/** `promise`, or a rejection as soon as the run is interrupted. */
+const guard = (promise) => Promise.race([promise, aborted])
+const sleep = (ms) => guard(new Promise((resolveWait) => setTimeout(resolveWait, ms)))
+const isRunning = (child) => child.exitCode === null && child.signalCode === null
+/**
+ * Stops the installed app this run spawned (its own pid, never its process
+ * group: Squirrel's ShipIt helper must outlive it to install the update).
+ */
+async function stopOwnApp(child, exited) {
+  if (!isRunning(child)) return
+  try {
+    process.kill(child.pid, 'SIGTERM')
+  } catch {
+    return
+  }
+  const done = await Promise.race([
+    exited.then(() => true),
+    new Promise((resolveWait) => setTimeout(() => resolveWait(false), 10_000).unref())
+  ])
+  if (!done && isRunning(child)) {
     try {
-      if (runningApp) process.kill(runningApp.pid, 'SIGTERM')
+      process.kill(child.pid, 'SIGKILL')
     } catch {
       // already gone
     }
-    heldLock?.release()
-    process.exit(130)
-  })
+  }
 }
+let runningExited = null
 
 const report = { run, mode: { profileMode, signIn, simulateSwap, synthetic }, electron, gpui }
 let failure = null
@@ -284,19 +309,27 @@ const ownState = [join(caches, `${gpui.bundleId}.ShipIt`), join(caches, gpui.bun
 )
 
 try {
-  heldLock = await requireAppRunLock({ lane: 'crossover-proof' })
+  // The guarded sleep ends a wait for the lock as soon as the run is interrupted.
+  heldLock = await requireAppRunLock({ lane: 'crossover-proof', sleep })
 
   // --- BEFORE
-  const backend = await startBackend({ binary: electronBackend, env: baseEnv, log })
+  const backend = await startBackend({
+    binary: electronBackend,
+    env: baseEnv,
+    log,
+    signal: abort.signal
+  })
   try {
     if (signIn === 'fake') {
-      const intent = await backend.rpcMain('account.auth.begin_intent', {})
-      await backend.rpcMain('account.complete_sign_in', {
-        code: 'crossover-code',
-        state: 'crossover-state',
-        verifier: 'crossover-verifier',
-        intentGeneration: intent.intentGeneration
-      })
+      const intent = await guard(backend.rpcMain('account.auth.begin_intent', {}))
+      await guard(
+        backend.rpcMain('account.complete_sign_in', {
+          code: 'crossover-code',
+          state: 'crossover-state',
+          verifier: 'crossover-verifier',
+          intentGeneration: intent.intentGeneration
+        })
+      )
       if (cloud.requestsFor('/api/desktop/session/verify').length === 0) {
         throw new Error(
           'The backend never asked the fake cloud to verify the sign-in: it ignores VIDEORC_API_BASE_URL ' +
@@ -304,9 +337,9 @@ try {
         )
       }
     }
-    await backend.rpc('ui.settings.set', { put: { ...PROBE_SETTINGS.put } })
-    await backend.rpc('ui.settings.set', { delete: [...PROBE_SETTINGS.delete] })
-    before = await capture(backend)
+    await guard(backend.rpc('ui.settings.set', { put: { ...PROBE_SETTINGS.put } }))
+    await guard(backend.rpc('ui.settings.set', { delete: [...PROBE_SETTINGS.delete] }))
+    before = await guard(capture(backend))
   } finally {
     await backend.stop()
   }
@@ -321,15 +354,11 @@ try {
   )
 
   // --- UPDATE
-  const feedVersion = newer(gpui.version, electron.version)
-    ? gpui.version
-    : synthetic
-      ? '9.9.9'
-      : (() => {
-          throw new Error(
-            `The GPUI app (${gpui.version}) must be newer than the Electron build (${electron.version}).`
-          )
-        })()
+  const feedVersion = feedVersionFor({
+    electronVersion: electron.version,
+    gpuiVersion: gpui.version,
+    synthetic
+  })
   const zipName = `Videorc-${feedVersion}-mac-arm64.zip`
   const zipPath = join(run, zipName)
   run$('ditto', ['-c', '-k', '--keepParent', gpuiApp, zipPath])
@@ -338,50 +367,81 @@ try {
 
   const updateOut = join(run, 'update')
   mkdirSync(updateOut, { recursive: true })
-  const env = {
-    ...process.env,
-    ...baseEnv,
-    [constants.feedEnv]: feed.url,
-    ...(marked ? {} : { [constants.bridgeEnv]: '1' }),
-    ...(synthetic ? { REHEARSAL_OUT: updateOut, REHEARSAL_HOLD: '1', HOME: join(run, 'home') } : {})
-  }
+  const env = bridgeAppEnv({
+    env: baseEnv,
+    constants,
+    feedUrl: feed.url,
+    marked,
+    synthetic,
+    updateOut,
+    home: join(run, 'home')
+  })
   if (synthetic) mkdirSync(join(run, 'home'), { recursive: true })
   const app = (runningApp = spawn(join(install, 'Contents', 'MacOS', electron.executable), [], {
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     env
   }))
-  const exited = new Promise((resolveExit) => app.once('exit', resolveExit))
+  const exited = (runningExited = new Promise((resolveExit) =>
+    app.once('exit', (code, exitSignal) => resolveExit({ code, signal: exitSignal }))
+  ))
+  // A binary that cannot start is an 'error' event, not an exit.
+  let spawnError = null
+  app.once('error', (error) => {
+    spawnError = error
+  })
   const appLog = []
   for (const stream of [app.stdout, app.stderr])
     stream.on('data', (chunk) => appLog.push(String(chunk)))
+  const appTail = () => appLog.join('').split('\n').slice(-12).join('\n')
   const deadline = Date.now() + 180_000
   while (
     Date.now() < deadline &&
     feed.requestsFor(zipName).filter((r) => r.status === 200).length === 0
   ) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 500))
+    if (spawnError)
+      throw new Error(`The installed Electron build did not start: ${spawnError.message}`)
+    if (!isRunning(app)) {
+      throw new Error(
+        `The installed Electron build exited (${app.exitCode ?? app.signalCode}) before it downloaded the GPUI app:\n${appTail()}`
+      )
+    }
+    await sleep(500)
   }
   if (feed.requestsFor(zipName).length === 0) {
-    process.kill(app.pid, 'SIGTERM')
+    // The outer finally stops it (its own pid only).
     throw new Error('The installed Electron build never downloaded the GPUI app from the feed.')
   }
   // The download, its checksum and the hand-off to the installer settle.
-  await new Promise((resolveWait) => setTimeout(resolveWait, settleMs))
+  await sleep(settleMs)
   step('download', 'ok', `${feed.requests.map((r) => `${r.path} ${r.status}`).join(', ')}`)
 
   // Quit it as a user would: a quit hands a downloaded update to the installer.
   // SIGTERM is Electron's graceful quit (it emits before-quit); `--quit-with
   // applescript` asks the installed app to quit by its path instead, which needs the
   // account to allow this terminal to control it.
+  if (!isRunning(app)) {
+    throw new Error(
+      `The installed Electron build exited (${app.exitCode ?? app.signalCode}) before it was quit:\n${appTail()}`
+    )
+  }
   if (quitWith === 'applescript') {
     run$('osascript', ['-e', `tell application ${JSON.stringify(install)} to quit`])
   } else {
     process.kill(app.pid, 'SIGTERM')
   }
-  await Promise.race([exited, new Promise((resolveWait) => setTimeout(resolveWait, 30_000))])
-  runningApp = null
+  await guard(
+    Promise.race([exited, new Promise((resolveWait) => setTimeout(resolveWait, 30_000).unref())])
+  )
   writeFileSync(join(run, 'app-process.log'), appLog.join(''))
+  if (isRunning(app)) {
+    // Still up 30 s after the quit: not a quit a user makes. The outer finally
+    // stops it (its own pid; ShipIt is never touched).
+    throw new Error(
+      'The installed Electron build was still running 30 s after it was asked to quit.'
+    )
+  }
+  runningApp = null
 
   const isGpui = () => {
     try {
@@ -421,7 +481,7 @@ try {
   // visible long before (or without) the swap; a real swap needs the quit's install.
   const swapDeadline = Date.now() + 90_000
   while (Date.now() < swapDeadline && !isGpui() && !refusalPattern.test(installerEvidence())) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 1000))
+    await sleep(1000)
   }
   const evidence = installerEvidence()
   writeFileSync(join(run, 'installer-evidence.log'), evidence.split('\n').slice(-60).join('\n'))
@@ -468,10 +528,11 @@ try {
   const afterBackend = await startBackend({
     binary: gpuiBackendOf(install),
     env: baseEnv,
-    log
+    log,
+    signal: abort.signal
   })
   try {
-    after = await capture(afterBackend)
+    after = await guard(capture(afterBackend))
   } finally {
     await afterBackend.stop()
   }
@@ -481,13 +542,7 @@ try {
   failure = error instanceof Error ? error.message : String(error)
   step('run', 'FAILED', failure)
 } finally {
-  if (runningApp) {
-    try {
-      process.kill(runningApp.pid, 'SIGTERM')
-    } catch {
-      // already gone
-    }
-  }
+  if (runningApp) await stopOwnApp(runningApp, runningExited)
   heldLock?.release()
   await feed.close()
   await cloud?.close()
@@ -542,4 +597,4 @@ log(
       : `PASS (dry run, not the proof): ${verdict.reasons.length} reason(s) in report.md`
     : `FAIL: ${failure ?? 'a compared item changed'}`
 )
-process.exit(passed ? 0 : 1)
+process.exit(interrupted ? 130 : passed ? 0 : 1)

@@ -6,14 +6,17 @@ import { bridgeConstants } from './bridge-rehearsal.mjs'
 
 import {
   accountView,
+  bridgeAppEnv,
   compareStates,
+  feedVersionFor,
   grantsView,
   ownerSteps,
   parseCodesign,
   PROBE_SETTINGS,
   qualification,
   seedFailures,
-  settingsView
+  settingsView,
+  SYNTHETIC_FEED_VERSION
 } from './crossover-proof.mjs'
 
 const goodState = () => ({
@@ -222,4 +225,75 @@ test('the owner’s steps never spell the bridge’s marker or variable (the pac
   )
   assert.equal(text.includes(markerFile), false)
   assert.equal(text.includes(bridgeEnv), false)
+})
+
+const constants = bridgeConstants(
+  readFileSync(new URL('../../apps/desktop/src/main/updater-bridge.ts', import.meta.url), 'utf8')
+)
+
+test('the update step strips an inherited auto-update switch, feed override and bridge variable', () => {
+  const inherited = {
+    PATH: '/bin',
+    VIDEORC_DISABLE_AUTO_UPDATE: '1',
+    [constants.feedEnv]: 'https://elsewhere.invalid/feed',
+    [constants.bridgeEnv]: '1'
+  }
+  const marked = bridgeAppEnv({
+    env: inherited,
+    constants,
+    feedUrl: 'http://127.0.0.1:4100/',
+    marked: true,
+    synthetic: false
+  })
+  assert.equal('VIDEORC_DISABLE_AUTO_UPDATE' in marked, false)
+  assert.equal(marked[constants.feedEnv], 'http://127.0.0.1:4100/')
+  // A build with the marker is the bridge by itself: the variable is not set.
+  assert.equal(constants.bridgeEnv in marked, false)
+  assert.equal(marked.PATH, '/bin')
+  assert.equal('REHEARSAL_HOLD' in marked, false)
+  // The caller's own object is untouched.
+  assert.equal(inherited.VIDEORC_DISABLE_AUTO_UPDATE, '1')
+})
+
+test('a build without the marker gets the rehearsal variable; a synthetic one holds and has its own HOME', () => {
+  const out = bridgeAppEnv({
+    env: { HOME: '/Users/someone' },
+    constants,
+    feedUrl: 'http://127.0.0.1:4100/',
+    marked: false,
+    synthetic: true,
+    updateOut: '/run/update',
+    home: '/run/home'
+  })
+  assert.equal(out[constants.bridgeEnv], '1')
+  assert.equal(out.REHEARSAL_HOLD, '1')
+  assert.equal(out.REHEARSAL_OUT, '/run/update')
+  assert.equal(out.HOME, '/run/home')
+})
+
+test('the feed serves the GPUI version only when the Electron build would be offered it (I7)', () => {
+  assert.equal(
+    feedVersionFor({ electronVersion: '0.38.0', gpuiVersion: '0.38.1', synthetic: false }),
+    '0.38.1'
+  )
+  // Numeric per part, as electron-updater compares.
+  assert.equal(
+    feedVersionFor({ electronVersion: '0.40.9', gpuiVersion: '0.40.10', synthetic: false }),
+    '0.40.10'
+  )
+  // The hand-rolled comparison this replaced accepted a prerelease above the bridge.
+  assert.throws(
+    () =>
+      feedVersionFor({ electronVersion: '0.40.0', gpuiVersion: '0.40.1-rc.1', synthetic: false }),
+    /never hand over: .*not a plain x\.y\.z/
+  )
+  assert.throws(
+    () => feedVersionFor({ electronVersion: '0.38.0', gpuiVersion: '0.38.0', synthetic: false }),
+    /never hand over: .*not above/
+  )
+  // A synthetic stand-in is a harness: it gets the rehearsal feed's version.
+  assert.equal(
+    feedVersionFor({ electronVersion: '0.1.0', gpuiVersion: '0.40.1-rc.1', synthetic: true }),
+    SYNTHETIC_FEED_VERSION
+  )
 })
