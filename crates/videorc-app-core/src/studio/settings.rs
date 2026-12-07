@@ -573,6 +573,27 @@ pub fn write_refusal(key: &str, value: Option<&Value>) -> Option<String> {
     None
 }
 
+/// Where Electron's renderer kept `localStorage` in `userData` (Chromium's
+/// LevelDB): every `videorc.*` UI setting a release before 0.38 had.
+pub fn electron_local_storage_dir(user_data_dir: &Path) -> PathBuf {
+    user_data_dir.join("Local Storage").join("leveldb")
+}
+
+/// Whether UI settings writes must stay in memory: the store was never
+/// filled from Electron's `localStorage` (`localStorageMigrated` is false)
+/// while that `localStorage` is still on disk. Only Electron's renderer can
+/// read it (`ui_settings.rs`), and its one-time migration copies a key only
+/// when the store has none (`ifAbsent`), so a default this app stored first
+/// (the scene library, the theme) would win over the user's own for good.
+/// Held, the app runs on its defaults and stores nothing until Electron
+/// 0.38 or newer has run once on this profile.
+pub fn holds_writes_for_electron_migration(
+    local_storage_migrated: bool,
+    electron_local_storage_present: bool,
+) -> bool {
+    !local_storage_migrated && electron_local_storage_present
+}
+
 /// The writes the engine has not confirmed (`pendingPut`, `pendingDelete`),
 /// kept in the Rust app's own journal file in its data directory so a write
 /// made while the engine is away survives the app closing: the next start
@@ -861,6 +882,21 @@ mod tests {
             json!(0.1)
         );
         assert_eq!(looks.camera_look(Some("cam-2")), None);
+    }
+
+    #[test]
+    fn writes_are_held_only_while_an_unmigrated_store_has_electron_local_storage_beside_it() {
+        // Electron 0.37 or older left its settings and never migrated them.
+        assert!(holds_writes_for_electron_migration(false, true));
+        // Electron 0.38 or newer already migrated them.
+        assert!(!holds_writes_for_electron_migration(true, true));
+        // A profile Electron never ran on.
+        assert!(!holds_writes_for_electron_migration(false, false));
+        assert!(!holds_writes_for_electron_migration(true, false));
+        assert_eq!(
+            electron_local_storage_dir(Path::new("/data/Videorc")),
+            Path::new("/data/Videorc/Local Storage/leveldb")
+        );
     }
 
     #[test]

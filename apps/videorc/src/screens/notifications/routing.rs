@@ -244,6 +244,15 @@ impl Hub {
         if typed_legacy(&notice) {
             return;
         }
+        // W131: held settings, behind the bell and counted there, with no
+        // Open Health (the generic background problem's door).
+        if id == n::ids::EARLIER_SETTINGS {
+            self.store.publish(
+                sources::app::earlier_settings_held(&notice.title, notice.description.as_deref()),
+                now(),
+            );
+            return;
+        }
         // Pre-bell APIs do not carry the initiating window or provenance.
         // Preserve unknown failures/news and buttons without inventing an
         // interruption. New sources should publish the typed core Input.

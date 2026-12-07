@@ -1,8 +1,8 @@
-// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple) are the crates.io crate with
-// Videorc's diff applied, and the diff lives beside each one (patches/<crate>.patch) so a newer
-// gpui-pre can be re-patched. This checks the two still agree: the registry crate, patched, gives
-// every file of the vendored tree exactly (`pnpm check:gpui-patches`). #2704 once changed the tree
-// without the patch.
+// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple, patches/gpui-pre-linux) are
+// the crates.io crate with Videorc's diff applied, and the diff lives beside each one
+// (patches/<crate>.patch) so a newer gpui-pre can be re-patched. This checks each pair still
+// agrees: the registry crate, patched, gives every file of the vendored tree exactly
+// (`pnpm check:gpui-patches`). #2704 once changed the tree without the patch.
 
 import { execFileSync } from 'node:child_process'
 import {
@@ -18,10 +18,26 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 
-/** The vendored crates this repo patches, each with its diff. */
+/**
+ * The vendored crates this repo patches, each with its diff. `copies` are files the vendored tree
+ * takes from a sibling crate at the same version: the patch is against that crate's file, placed
+ * at `to` (gpui-pre-linux draws text with a copy of gpui_wgpu's text system, plan 260 S0.5).
+ */
 export const VENDORED_CRATES = Object.freeze([
   { name: 'gpui-pre', tree: 'patches/gpui-pre', patch: 'patches/gpui-pre.patch' },
-  { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' }
+  { name: 'gpui-pre-apple', tree: 'patches/gpui-pre-apple', patch: 'patches/gpui-pre-apple.patch' },
+  {
+    name: 'gpui-pre-linux',
+    tree: 'patches/gpui-pre-linux',
+    patch: 'patches/gpui-pre-linux.patch',
+    copies: [
+      {
+        crate: 'gpui-pre-wgpu',
+        from: 'src/cosmic_text_system.rs',
+        to: 'src/linux/cosmic_text_system.rs'
+      }
+    ]
+  }
 ])
 
 /** How long the crates.io download may take. */
@@ -153,14 +169,18 @@ export async function registryCrate(
   return join(into, dirName)
 }
 
-/** Copies `from` to a scratch folder and applies `patchFile` there with `git apply`. */
-export function patchedCopy(from, patchFile, scratch) {
+/**
+ * Copies `from` to a scratch folder, adds each `copies` file (`{ source, to }`, `source` an
+ * absolute path), and applies `patchFile` there with `git apply`.
+ */
+export function patchedCopy(from, patchFile, scratch, copies = []) {
   const dir = join(scratch, 'patched')
   mkdirSync(dir, { recursive: true })
-  for (const path of listFiles(from)) {
-    const target = join(dir, path)
+  const files = listFiles(from).map((path) => ({ source: join(from, path), to: path }))
+  for (const { source, to } of [...files, ...copies]) {
+    const target = join(dir, to)
     mkdirSync(join(target, '..'), { recursive: true })
-    writeFileSync(target, readFileSync(join(from, path)))
+    writeFileSync(target, readFileSync(source))
   }
   // GIT_CEILING_DIRECTORIES keeps git from finding a repository above the scratch folder, where
   // `git apply` would resolve the paths against that repository's root instead.
@@ -186,9 +206,20 @@ export async function checkVendoredCrate(root, spec, options = {}) {
   const scratch = mkdtempSync(join(tmpdir(), `gpui-patch-drift-${spec.name}-`))
   try {
     const source = await registryCrate(spec.name, version, { ...options, scratch })
+    const copies = []
+    for (const copy of spec.copies ?? []) {
+      const into = join(scratch, 'copies', copy.crate)
+      mkdirSync(into, { recursive: true })
+      const sibling = await registryCrate(copy.crate, version, { ...options, scratch: into })
+      if (!existsSync(join(sibling, copy.from))) {
+        const problem = `${copy.to}: ${copy.crate} ${version} has no ${copy.from} to copy`
+        return { name: spec.name, version, problems: [problem] }
+      }
+      copies.push({ source: join(sibling, copy.from), to: copy.to })
+    }
     let patched
     try {
-      patched = patchedCopy(source, patchFile, scratch)
+      patched = patchedCopy(source, patchFile, scratch, copies)
     } catch (error) {
       const why = String(error?.stderr ?? error?.message ?? error).trim()
       return { name: spec.name, version, problems: [`${spec.patch} does not apply: ${why}`] }

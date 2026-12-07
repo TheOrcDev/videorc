@@ -132,6 +132,9 @@ struct Script {
     /// connected).
     cohost: Option<Value>,
     entitlements: Option<Value>,
+    /// The store was never filled from Electron's `localStorage`
+    /// (`localStorageMigrated: false`); every other test's store was.
+    local_storage_unmigrated: bool,
 }
 
 struct Scripted {
@@ -233,7 +236,7 @@ impl StudioBackend for Scripted {
         Ok(UiSettingsSnapshot {
             entries: script.settings.clone(),
             revision: script.revision,
-            local_storage_migrated: true,
+            local_storage_migrated: !script.local_storage_unmigrated,
         })
     }
 
@@ -906,6 +909,83 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     assert!(!closed.sources.devices_known);
     assert!(!closed.sources.working_sources_reconciled);
     assert_eq!(closed.health.tone(), HealthTone::Unknown);
+}
+
+/// W131: an Electron release before 0.38 kept the scenes and theme only in
+/// its `localStorage`, and its migration into the store copies a key only
+/// when the store has none. So while the store is unmigrated and that
+/// folder is there, nothing is stored (the default scene library, a theme
+/// change, a journal for the next run) and a notice says so once; with the
+/// store migrated, or no Electron folder, writes land as before.
+#[tokio::test]
+async fn settings_writes_stay_in_memory_while_electron_local_storage_waits_to_migrate() {
+    for (migrated, electron_folder, held) in [
+        (false, true, true),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let case = format!("migrated {migrated}, Electron folder {electron_folder}");
+        let profile = tempfile::tempdir().unwrap();
+        let local_storage = profile.path().join("Local Storage").join("leveldb");
+        if electron_folder {
+            std::fs::create_dir_all(&local_storage).unwrap();
+        }
+        let journal = profile.path().join("ui-settings-journal.json");
+        let backend = Scripted::new();
+        backend.with(|script| script.local_storage_unmigrated = !migrated);
+        let studio = Arc::new(Studio::new(
+            backend.clone(),
+            StudioConfig {
+                logger: Logger::silent(),
+                writer_id: WRITER.to_string(),
+                settings_journal: Some(journal.clone()),
+                electron_local_storage: Some(local_storage),
+                ..StudioConfig::default()
+            },
+        ));
+        let mut notices = studio.notices();
+
+        studio.handle_event(ready()).await;
+        let after = studio.snapshot();
+        assert!(after.bootstrapped, "{case}");
+        assert!(after.scenes.loaded, "{case}: the library is there to use");
+        studio
+            .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+                keys::THEME,
+                "light",
+            )])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {}", error.message));
+        assert_eq!(
+            studio.snapshot().settings.theme.as_deref(),
+            Some("light"),
+            "{case}: the change applies in this run"
+        );
+
+        let stored = backend.script.lock().unwrap().settings.clone();
+        let shown: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok())
+            .filter_map(|command| command.notice().cloned())
+            .filter(|notice| {
+                notice.id.as_deref() == Some(videorc_app_core::notices::ids::EARLIER_SETTINGS)
+            })
+            .collect();
+        if held {
+            assert_eq!(backend.count("ui.settings.set"), 0, "{case}");
+            assert!(stored.is_empty(), "{case}: the store keeps nothing");
+            assert!(!journal.exists(), "{case}: nothing waits for the next run");
+            assert_eq!(shown.len(), 1, "{case}: said once");
+        } else {
+            assert!(backend.count("ui.settings.set") > 0, "{case}");
+            assert!(stored.contains_key(keys::SCENES), "{case}");
+            assert_eq!(
+                stored.get(keys::THEME),
+                Some(&Value::String("light".to_string())),
+                "{case}"
+            );
+            assert!(shown.is_empty(), "{case}");
+        }
+    }
 }
 
 #[tokio::test]

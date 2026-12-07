@@ -15,7 +15,8 @@
 //!   ([`persistence_enabled`]).
 //! - [`PreviewWindowPrefs`] and [`close_prefs`]: the detached Preview's
 //!   remembered state, for its window (L1); [`electron_preview_crossover_patch`]:
-//!   Electron's mode-less state read as docked once, at the Linux crossover.
+//!   Electron's mode-less state read as docked once, at the crossover on every
+//!   platform (plan 260 Q251).
 //! - [`conform_content_to_aspect`] and [`preview_min_content_size`]: the
 //!   floating Preview follows the output's aspect (a vertical preset makes
 //!   it portrait), as Electron's `applyPreviewWindowAspect` does.
@@ -379,17 +380,18 @@ impl PreviewWindowPrefs {
     }
 }
 
-/// The GPUI app's mark in `preview-window.json` (plan 260 S5.0-X-LINUX):
+/// The GPUI app's mark in `preview-window.json` (plan 260 S5.0-X-LINUX, Q251):
 /// every write of this app carries it, so a file without it was written by
 /// Electron only, and [`electron_preview_crossover_patch`] runs once per
-/// profile. Electron merges the file the same way (`{ ...load(), ...patch }`),
-/// so a rollback to Electron keeps the mark.
+/// profile on every platform. Electron merges the file the same way
+/// (`{ ...load(), ...patch }`), so a rollback to Electron keeps the mark.
 pub const PREVIEW_GPUI_MARK_KEY: &str = "gpuiAdopted";
 
 /// What the GPUI app writes the first time it opens an Electron profile's
-/// `preview-window.json` on Linux, or `None` when the file is not
-/// Electron's: absent or empty (a new install), or already carrying
-/// [`PREVIEW_GPUI_MARK_KEY`] (a state this app wrote itself, never touched).
+/// `preview-window.json` (macOS, Windows, and Linux alike; plan 260 Q251), or
+/// `None` when the file is not Electron's: absent or empty (a new install), or
+/// already carrying [`PREVIEW_GPUI_MARK_KEY`] (a state this app wrote itself,
+/// never touched).
 ///
 /// Electron saves the mode only when the streamer presses Pop out or Show
 /// here (`setPreviewWindowMode`); a new install opens its Preview docked and
@@ -622,9 +624,61 @@ mod tests {
         assert_eq!(patch(json!({})), None);
         assert_eq!(patch(json!({"open": false, "gpuiAdopted": true})), None);
         assert_eq!(
+            patch(json!({"open": true, "mode": "docked", "gpuiAdopted": true})),
+            None
+        );
+        assert_eq!(
             patch(json!({"open": true, "mode": "floating", "gpuiAdopted": true})),
             None
         );
+    }
+
+    #[test]
+    fn crossover_adoption_runs_once_and_keeps_floating_chosen_afterward() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = WindowPrefsFile::new(dir.path(), PREVIEW_WINDOW_PREFS_FILE, true);
+        let object = |value: Value| match value {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+
+        // Electron profile where the streamer never popped Preview out, with a
+        // saved frame and Keep on top flag intact.
+        file.save(object(json!({
+            "open": true,
+            "alwaysOnTop": true,
+            "frame": {"x": 120, "y": 80, "width": 800, "height": 478}
+        })))
+        .expect("seed electron prefs");
+
+        // First launch: docks once and marks gpuiAdopted, keeping other keys.
+        let first_patch = electron_preview_crossover_patch(&file.load())
+            .expect("first launch adopts mode-less Electron prefs");
+        file.save(first_patch).expect("apply adoption patch");
+        let adopted = file.load();
+        assert_eq!(adopted.get("mode"), Some(&json!("docked")));
+        assert_eq!(adopted.get(PREVIEW_GPUI_MARK_KEY), Some(&json!(true)));
+        assert_eq!(adopted.get("alwaysOnTop"), Some(&json!(true)));
+        assert_eq!(
+            PreviewWindowPrefs::from_json(&adopted).frame,
+            Some(Rect::new(120.0, 80.0, 800.0, 478.0))
+        );
+
+        // Second launch: already adopted, never touched again.
+        assert_eq!(electron_preview_crossover_patch(&file.load()), None);
+
+        // Streamer pops Preview out after adoption; subsequent launch keeps floating.
+        file.save(object(json!({
+            "open": true,
+            "mode": "floating",
+            "gpuiAdopted": true
+        })))
+        .expect("save floating choice");
+        assert_eq!(electron_preview_crossover_patch(&file.load()), None);
+        let prefs = PreviewWindowPrefs::from_json(&file.load());
+        assert_eq!(prefs.mode.as_deref(), Some("floating"));
+        assert!(prefs.restore_on_launch());
+        assert_eq!(prefs.frame, Some(Rect::new(120.0, 80.0, 800.0, 478.0)));
     }
 
     #[test]

@@ -426,6 +426,13 @@ fn main() -> Result<()> {
         StudioConfig {
             logger: logger.clone(),
             settings_journal: Some(paths.ui_settings_journal_file()),
+            // An Electron release before 0.38 left its scenes and settings
+            // here; until its migration ran, settings writes stay in memory.
+            electron_local_storage: Some(
+                videorc_app_core::studio::settings::electron_local_storage_dir(
+                    &paths.user_data_dir,
+                ),
+            ),
             app_version: Some(app::update_feed::running_version()),
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.

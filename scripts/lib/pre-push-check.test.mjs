@@ -62,12 +62,14 @@ describe('pre-push-check', () => {
     })
   })
 
-  it('checks the vendored GPUI crates against their patches when either changes', () => {
+  it('checks the vendored GPUI crates against their patches when one changes', () => {
     for (const file of [
       'patches/gpui-pre.patch',
       'patches/gpui-pre/src/text_system.rs',
       'patches/gpui-pre-apple.patch',
-      'patches/gpui-pre-apple/src/text_system.rs'
+      'patches/gpui-pre-apple/src/text_system.rs',
+      'patches/gpui-pre-linux.patch',
+      'patches/gpui-pre-linux/src/linux/x11/client.rs'
     ]) {
       assert.equal(prePushPlan([file], [file], new Set()).gpuiPatches, true, file)
     }

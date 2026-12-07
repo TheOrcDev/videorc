@@ -44,13 +44,60 @@ Memory with 10,000 rows against none: +10.5 MB on Wayland (88.2 to 98.7 MB),
   window there is inactive and held at 27 fps (`frames_with_window_active`
   0). The runs above hold a `wtype` keyboard, as a desktop always has one.
 
+## Variable font weights (fixed after the first pass)
+
+The first pass found the app's Settings, Studio and Library pixel-identical
+before and after the fallback fix: Medium and Semibold still drew Regular.
+Adwaita Sans, the face `.SystemUIFont` falls back to here, is one variable
+file (`wght` 100 to 900, default 400; `opsz` 14 to 32), and Linux drew text
+with gpui_wgpu's `CosmicTextSystem`, which loads every face at its default
+instance, gives the shaper the face's stored weight and rasterizes with no
+variation coordinates.
+
+The fix (part 2 of `patches/gpui-pre-linux.patch`): Linux draws with our copy
+of that text system, where each weight the `wght` axis covers, other than its
+default, gets its own loaded instance, shaped (cosmic-text) and rasterized
+(swash) at that weight, its metrics read at the same coordinates. swash's
+scaler shares one coordinate buffer across fonts and never clears it, so the
+copy sets it on every draw: without that, a face drawn without coordinates
+after an instance took the instance's weight (a Regular row measured 169.0 in
+ink, the Semibold row's 169.75; set, 135.4).
+
+The spike's new weight rows (`Go live with Videorc Studio` at 17 px, 400 to
+700), Wayland and Sway's Xwayland, three runs each, identical across runs and
+modes:
+
+| Weight | Width before | Width after | Ink before | Ink after |
+| ------ | ------------ | ----------- | ---------- | --------- |
+| 400    | 191.48 px    | 191.48 px   | 135.4      | 135.4     |
+| 500    | 191.48 px    | 193.51 px   | 135.4      | 152.0     |
+| 600    | 191.48 px    | 195.52 px   | 136.2      | 169.8     |
+| 700    | 191.48 px    | 197.50 px   | 134.0      | 183.6     |
+
+Ink is the row's mean grey (x 1000) in the window shot. Scrolling (62.4 fps
+Wayland, 60.0 X11), first paint (70 to 90 ms) and tabular numbers (97.27 px)
+are unchanged. In the app, Studio, Settings and Library change in 3,850,
+6,206 and 2,314 pixels, the same on Wayland and X11: titles, section labels
+and selected tabs now draw at their weights; body text is unchanged.
+
+A weight outside the axis now draws at its nearest end, as cosmic-text shapes
+it: 950 measures 202.68 px (900's width) and 50 measures 181.16 px (100's),
+where both drew Regular (191.48 px) before. A glyph cosmic-text takes from a
+fallback face also draws at the weight it was shaped with. The lab could not
+reach that path: on Warchief the only variable face is Adwaita Sans, and the
+Bold rows set in Noto Sans Arabic (no Latin) with Adwaita Sans as their
+fallback reach the text system already as Adwaita Sans at 700 (traced), so
+they draw the same before and after.
+
+`.SystemUIFont` stays on the fallback stack's first installed family. Chromium
+draws `system-ui` on Linux in the desktop's interface font (GTK's
+`gtk-font-name`; here `Adwaita Sans 11`), not fontconfig's `sans-serif`
+(here Liberation Sans), so switching to fontconfig would move away from
+Electron on this desktop. Reading the desktop's interface font is the
+faithful fix, and is not in this change.
+
 ## Not closed here
 
-- **Weights on variable fonts.** Adwaita Sans, the face `.SystemUIFont` falls
-  back to here, is one variable file. GPUI's Linux text system loads every
-  face at its default instance, so Medium and Semibold still draw Regular in
-  the app (the app's Settings, Studio and Library screens are pixel-identical
-  before and after the fallback fix). A separate gap.
 - **The app asks for `tnum` nowhere.** Electron's renderer uses
   `tabular-nums` in 54 files; the GPUI app and kit have no tabular style, on
   any platform. GPUI now honours it on Linux when asked.
@@ -59,4 +106,7 @@ Memory with 10,000 rows against none: +10.5 MB on Wayland (88.2 to 98.7 MB),
 
 Evidence (Warchief): `~/videorc-lab/evidence/2026-12-05-s05-text-linux/`, a
 summary JSON, log and window shot for every run; `ime-*` runs carry fcitx5's
-log, the typed steps and a shot after each step.
+log, the typed steps and a shot after each step. The weights:
+`~/videorc-lab/evidence/2026-12-05-s05-weights-linux/` (`spike-*` runs, the
+app's `app-{before,after}-{wayland,x11}-*` shots, and `debug/` for the
+coordinate-buffer run).

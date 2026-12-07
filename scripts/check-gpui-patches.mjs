@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// `pnpm check:gpui-patches`: each vendored GPUI crate (patches/gpui-pre, patches/gpui-pre-apple) is the
-// crates.io crate with its patches/<crate>.patch applied, file for file. No build; the crate comes from
-// cargo's registry, or from crates.io when this machine has none.
+// `pnpm check:gpui-patches`: each vendored GPUI crate (patches/gpui-pre, patches/gpui-pre-apple,
+// patches/gpui-pre-linux) is the crates.io crate with its patches/<crate>.patch applied, file for
+// file. No build; the crate comes from cargo's registry, or from crates.io when this machine has
+// none.
 
 import { resolve } from 'node:path'
 

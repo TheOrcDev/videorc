@@ -71,6 +71,16 @@ qrcode = { version = "0.14", default-features = false }
 #    (IBM Plex Sans there, rarely installed, so always a fallback). And, for
 #    tests only (`test-support`), `Window::simulate_a11y_action`, which sends
 #    an accessibility action through GPUI's own handling.
+# 3. gpui-pre-linux 0.3.14: X11 IME through XIM (S0.5). No IC request before
+#    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
+#    dropped XIM for the session), and the IC is focused when it is made (on
+#    the window focused then) and unfocused on FocusOut, so an input method
+#    chosen before the first key applies. And variable font weights: Linux
+#    draws text with our copy of gpui_wgpu's CosmicTextSystem, which shapes
+#    and draws each weight a face's `wght` axis covers, so Medium, Semibold
+#    and Bold of Adwaita Sans (and other variable families) stop drawing
+#    Regular. The diff is `patches/gpui-pre-linux.patch`. Drop each part
+#    when a gpui-pre release has it.
 #
 # Not a GPUI patch (D1's count is GPUI's): webrtc-sys-build 0.3.21, the
 # crate that downloads the prebuilt libwebrtc the backend links on macOS,
@@ -82,6 +92,7 @@ qrcode = { version = "0.14", default-features = false }
 [patch.crates-io]
 gpui-pre-apple = { path = "patches/gpui-pre-apple" }
 gpui-pre = { path = "patches/gpui-pre" }
+gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 webrtc-sys-build = { path = "patches/webrtc-sys-build" }
 
 # Disable incremental codegen for dev builds. On macOS arm64, stale incremental
