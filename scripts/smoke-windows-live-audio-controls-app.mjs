@@ -1005,7 +1005,9 @@ async function requireMicrophonePathEvidence(
     { endAtMs: stopRequestedAt, ...busOptions }
   )
   if (failures.length > 0) {
-    throw new Error(`[${sessionId}] audio bus evidence failed: ${failures.join('; ')}`)
+    throw new Error(
+      `[${sessionId}] audio bus evidence failed: ${failures.join('; ')} (evidence: ${JSON.stringify(evidence)})`
+    )
   }
   return { diagnostics, audioBus: evidence }
 }

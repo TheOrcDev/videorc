@@ -395,6 +395,8 @@ describe('evaluateAudioBusEvidence', () => {
     const { failures, evidence } = evaluateAudioBusEvidence(reset)
     assert.equal(evidence.framesPerSecond, 48_000)
     assert.match(failures[0], /went backwards, to 105600/)
+    assert.equal(evidence.backwardsAtSeconds, 2)
+    assert.equal(evaluateAudioBusEvidence(samples(48_000, 20)).evidence.backwardsAtSeconds, null)
   })
 
   it('does not judge a rate between two readings in the same millisecond', () => {

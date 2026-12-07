@@ -168,6 +168,10 @@ export function evaluateAudioBusEvidence(
     capturedFrames: frames,
     framesPerSecond: spanSeconds > 0 ? frames / spanSeconds : null,
     staleSeconds: last ? (endMs - last.receivedAtMs) / 1_000 : null,
+    // When the count first went backwards, from the first report; null if never.
+    backwardsAtSeconds: backwards
+      ? (backwards.receivedAtMs - reported[0].receivedAtMs) / 1_000
+      : null,
     droppedFrames: reported.at(-1)?.micDroppedFrames ?? null,
     lowestCoverage: coverages.length > 0 ? Math.min(...coverages) : null
   }
