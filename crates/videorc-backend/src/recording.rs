@@ -37073,6 +37073,274 @@ mod tests {
         assert!(state.recording.lock().await.is_none());
     }
 
+    /// Every FFmpeg input that carried an input `-thread_queue_size`, built
+    /// with fixed inputs, one entry per case: the golden that keeps the
+    /// argument lists byte-identical where FFmpeg accepts the option (8.1.2,
+    /// the pinned build) and drops only that pair where it refuses it (9.1).
+    /// Platform-free builders only, so every OS builds the same lists.
+    fn ffmpeg_input_queue_snapshots() -> Vec<(String, Vec<String>)> {
+        use crate::capture_input::{
+            WindowsDshowInputFormat, WindowsScreenCaptureBackend, append_avfoundation_video_input,
+            append_live_avfoundation_video_input, append_microphone_input,
+            append_windows_dshow_video_input, append_windows_dshow_video_input_mode_opts,
+            append_windows_dshow_video_input_native_mode, append_windows_dshow_video_input_opts,
+            append_windows_screen_video_input,
+        };
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut case = |name: &str, build: &mut dyn FnMut(&mut Vec<String>)| {
+            let mut args = Vec::new();
+            build(&mut args);
+            out.push((name.to_string(), args));
+        };
+        let fifo = Path::new("/tmp/videorc-lab-bridge.fifo");
+        let pcm = PathBuf::from("/tmp/videorc-lab-mic.f32le");
+        let microphones = [
+            (
+                "session-pcm",
+                MicrophoneInput::SessionPcm {
+                    fifo_path: pcm.clone(),
+                },
+            ),
+            (
+                "coreaudio-fifo",
+                MicrophoneInput::CoreAudio {
+                    device_id: 7,
+                    fifo_path: Some(pcm.clone()),
+                },
+            ),
+            (
+                "coreaudio-none",
+                MicrophoneInput::CoreAudio {
+                    device_id: 7,
+                    fifo_path: None,
+                },
+            ),
+            (
+                "avfoundation-uid",
+                MicrophoneInput::AvFoundationUid {
+                    uid_hex: "4c6162".into(),
+                },
+            ),
+            ("avfoundation", MicrophoneInput::AvFoundation { index: 2 }),
+            (
+                "dshow",
+                MicrophoneInput::WindowsDshow {
+                    device_name: "Lab Mic".into(),
+                },
+            ),
+            (
+                "pulse",
+                MicrophoneInput::LinuxPulse {
+                    source_name: "lab.monitor".into(),
+                },
+            ),
+        ];
+        // capture_input.rs
+        case("avfoundation-video cursor", &mut |a| {
+            append_avfoundation_video_input(a, 3, 30, true)
+        });
+        case("avfoundation-video", &mut |a| {
+            append_avfoundation_video_input(a, 3, 60, false)
+        });
+        case("live-avfoundation-video", &mut |a| {
+            append_live_avfoundation_video_input(a, 2, 30)
+        });
+        case("windows-screen ddagrab", &mut |a| {
+            append_windows_screen_video_input(
+                a,
+                &WindowsScreenCaptureBackend::Ddagrab { output_index: 1 },
+                30,
+                true,
+            )
+        });
+        case("windows-screen gdigrab", &mut |a| {
+            append_windows_screen_video_input(
+                a,
+                &WindowsScreenCaptureBackend::GdiGrabDesktop,
+                30,
+                false,
+            )
+        });
+        case("dshow-video", &mut |a| {
+            append_windows_dshow_video_input(a, "Lab Cam", 30)
+        });
+        case("dshow-video opts", &mut |a| {
+            append_windows_dshow_video_input_opts(a, "Lab Cam", None)
+        });
+        case("dshow-video mode", &mut |a| {
+            append_windows_dshow_video_input_mode_opts(
+                a,
+                "Lab Cam",
+                Some(30),
+                Some((1280, 720)),
+                Some("mjpeg"),
+            )
+        });
+        case("dshow-video native", &mut |a| {
+            append_windows_dshow_video_input_native_mode(
+                a,
+                "Lab Cam",
+                Some("29.97"),
+                Some((1920, 1080)),
+                Some(WindowsDshowInputFormat::PixelFormat("yuyv422")),
+            )
+        });
+        for (name, microphone) in &microphones {
+            case(&format!("microphone {name}"), &mut |a| {
+                let mut next = 0;
+                append_microphone_input(a, Some(microphone), &mut next);
+            });
+        }
+        // linux_pulse_audio.rs
+        case("pulse-input", &mut |a| {
+            a.extend(crate::linux_pulse_audio::pulse_input_args("lab.monitor"))
+        });
+        case("pulse-meter", &mut |a| {
+            a.extend(crate::linux_pulse_audio::pulse_meter_args("lab.monitor"))
+        });
+        // audio_capture_adapter.rs
+        for (name, args) in crate::audio_capture_adapter::capture_command_snapshots() {
+            case(&format!("audio-capture {name}"), &mut |a| {
+                a.extend(args.clone())
+            });
+        }
+        // source_iso.rs
+        for output in [
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            for audio in [Some(pcm.as_path()), None] {
+                case(
+                    &format!("iso-muxer {output:?} audio={}", audio.is_some()),
+                    &mut |a| {
+                        a.extend(
+                            crate::source_iso::iso_muxer_ffmpeg_args(
+                                fifo,
+                                audio,
+                                output,
+                                30,
+                                crate::source_iso::RecordingRole::Screen,
+                                Path::new("/tmp/videorc-lab-iso.mkv"),
+                                0,
+                            )
+                            .unwrap(),
+                        )
+                    },
+                );
+            }
+        }
+        // recording.rs
+        for output in [
+            EncoderBridgeVideoOutput::RawYuv420p,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            for stream in [false, true] {
+                for (name, microphone) in &microphones {
+                    case(
+                        &format!("bridge {output:?} stream={stream} microphone {name}"),
+                        &mut |a| {
+                            let capture = CaptureInputs {
+                                video: VideoInput::TestPattern,
+                                camera_index: None,
+                                microphone: Some(microphone.clone()),
+                            };
+                            append_bridge_recording_input_args(
+                                a,
+                                &capture,
+                                &base_params(true, stream),
+                                fifo,
+                                output,
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        for output in [
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            case(&format!("bridge-encoded {output:?}"), &mut |a| {
+                let mut next = 1;
+                append_bridge_encoded_video_input_args(a, &mut next, fifo, output, 30, 0).unwrap();
+            });
+        }
+        let overlay = ScreenOverlayInput {
+            fifo_path: PathBuf::from("/tmp/videorc-lab-overlay.rgba"),
+            width: 640,
+            height: 360,
+            fps: 30,
+        };
+        case("screen-overlay", &mut |a| {
+            append_screen_overlay_input(a, &overlay)
+        });
+        let videos = [
+            ("mac-screen", VideoInput::MacScreen { index: 1 }),
+            ("mac-camera", VideoInput::MacCamera { index: 0 }),
+            (
+                "windows-screen",
+                VideoInput::WindowsScreen {
+                    backend: WindowsScreenCaptureBackend::Ddagrab { output_index: 0 },
+                },
+            ),
+            (
+                "windows-camera",
+                VideoInput::WindowsCamera {
+                    device_name: "Lab Cam".into(),
+                },
+            ),
+            ("test-pattern", VideoInput::TestPattern),
+        ];
+        let video = base_params(true, false).output.video;
+        for (video_name, video_input) in &videos {
+            for (mic_name, microphone) in &microphones {
+                for overlay_on in [false, true] {
+                    case(
+                        &format!("inputs {video_name} microphone {mic_name} overlay={overlay_on}"),
+                        &mut |a| {
+                            let capture = CaptureInputs {
+                                video: video_input.clone(),
+                                camera_index: Some(0),
+                                microphone: Some(microphone.clone()),
+                            };
+                            append_input_args(
+                                a,
+                                &capture,
+                                true,
+                                &video,
+                                overlay_on.then_some(&overlay),
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The golden of `ffmpeg_input_queue_snapshots`, recorded from main before
+    /// the input-queue probe (b13). VIDEORC_WRITE_FFMPEG_INPUT_QUEUE_GOLDEN=1
+    /// writes it instead.
+    const FFMPEG_INPUT_QUEUE_GOLDEN_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ffmpeg-input-queue-golden.json"
+    );
+
+    #[test]
+    fn ffmpeg_input_queue_snapshot_matches_the_golden() {
+        let snapshots = ffmpeg_input_queue_snapshots();
+        let json = serde_json::to_string_pretty(&snapshots).unwrap() + "\n";
+        if std::env::var_os("VIDEORC_WRITE_FFMPEG_INPUT_QUEUE_GOLDEN").is_some() {
+            std::fs::write(FFMPEG_INPUT_QUEUE_GOLDEN_PATH, &json).unwrap();
+        }
+        let golden = std::fs::read_to_string(FFMPEG_INPUT_QUEUE_GOLDEN_PATH).unwrap();
+        assert_eq!(json, golden, "the input argument lists moved");
+    }
+
     fn base_params(record_enabled: bool, stream_enabled: bool) -> StartSessionParams {
         StartSessionParams {
             requested_at_ms: None,

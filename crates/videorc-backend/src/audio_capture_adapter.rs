@@ -842,6 +842,27 @@ impl Drop for Worker {
     }
 }
 
+/// `capture_command`'s argument list for each protocol, for the input-queue
+/// golden (`recording::tests::ffmpeg_input_queue_snapshot_matches_the_golden`).
+#[cfg(test)]
+pub(crate) fn capture_command_snapshots() -> Vec<(String, Vec<String>)> {
+    [
+        ("avfoundation", CaptureProtocol::AvFoundation),
+        ("directshow", CaptureProtocol::DirectShow),
+        ("pulse", CaptureProtocol::Pulse),
+    ]
+    .into_iter()
+    .map(|(name, protocol)| {
+        let command = capture_command("ffmpeg", "lab-device", protocol);
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        (name.to_string(), args)
+    })
+    .collect()
+}
+
 fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Command {
     let mut command = Command::new(ffmpeg);
     #[cfg(windows)]
