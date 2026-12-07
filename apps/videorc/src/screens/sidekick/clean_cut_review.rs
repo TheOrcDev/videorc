@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, SharedString,
     StrikethroughStyle, Subscription, UnderlineStyle, WeakEntity, Window, div, list, prelude::*,
     px,
 };
@@ -38,6 +38,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::spinner::Spinner;
@@ -2064,7 +2065,7 @@ fn word(
         .px(px(1.))
         .rounded(px(radius::CHIP))
         .hover(move |style| style.bg(accent))
-        .child(text.to_string());
+        .child(word_text(index, text));
     let selected_word = context
         .selection
         .is_some_and(|(low, high)| (low..=high).contains(&index));
@@ -2119,13 +2120,28 @@ fn word(
         .on_mouse_down(MouseButton::Left, press)
         .on_mouse_move(drag);
     match state {
-        // Why it's a cut and what a click does, on hover.
-        Some((removal, cut, _)) => word
-            .id(("clean-cut-word", index))
-            .tooltip(tooltip(model::removal_title(removal, cut)))
-            .into_any_element(),
+        // Why it's a cut and what a click does, on hover. A cut word is a
+        // deletion to assistive technology, as Electron's `<del>` run.
+        Some((removal, cut, _)) => {
+            let word = word.id(("clean-cut-word", index));
+            let word = if cut {
+                word.role(Role::ContentDeletion)
+            } else {
+                word
+            };
+            word.tooltip(tooltip(model::removal_title(removal, cut)))
+                .into_any_element()
+        }
         None => word.into_any_element(),
     }
+}
+
+/// A transcript word's words, as a screen reader reads them: an accessible
+/// label (GPUI draws a bare string with no node). Its id is the word's index,
+/// unique in the transcript, never the words (`static_text`), since a
+/// transcript repeats words ("the", "so") and two nodes with one id panic.
+fn word_text(index: usize, text: &str) -> gpui::Text {
+    static_text_with_id(("clean-cut-word-text", index), text.to_string())
 }
 
 /// A cut with no words: a silence, a pause with sound, the start or the end.
@@ -2492,4 +2508,110 @@ fn leave_dialog(review: &ReviewState, cx: &mut Context<SidekickScreen>) -> AnyEl
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use gpui::{Context, IntoElement, Render, TestAppContext, WeakEntity, Window, div, prelude::*};
+    use videorc_app_core::buddy::clean_cut_review::{Paragraph, Token};
+    use videorc_app_core::smoke::{
+        gpui_tree::parse_gpui_tree,
+        ui_tree::{UiNode, UiSelector},
+    };
+    use videorc_kit::theme;
+    use videorc_protocol::{CleanCutRemoval, CleanCutRemovalKind};
+
+    use super::{RowContext, paragraph_row};
+
+    fn word(index: usize, text: &str, removal: Option<&str>) -> Token {
+        Token::Word {
+            index,
+            text: text.into(),
+            start_ms: index as u64 * 500,
+            end_ms: index as u64 * 500 + 400,
+            removal_ids: removal.map(|id| vec![id.to_string()]).unwrap_or_default(),
+        }
+    }
+
+    /// "so the um the take": "the" twice, "um" cut.
+    struct Row;
+
+    impl Render for Row {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = theme::resolve(None, window, cx);
+            let mut by_id = HashMap::new();
+            by_id.insert(
+                "um-1".to_string(),
+                CleanCutRemoval {
+                    id: "um-1".into(),
+                    start_ms: 1000,
+                    end_ms: 1400,
+                    start_frame: 30,
+                    end_frame: 42,
+                    kind: CleanCutRemovalKind::Filler,
+                    reason: "um".into(),
+                    confidence: None,
+                    enabled: true,
+                },
+            );
+            let paragraph = Paragraph {
+                key: "p0".into(),
+                start_ms: 0,
+                end_ms: 2400,
+                tokens: vec![
+                    word(0, "so", None),
+                    word(1, "the", None),
+                    word(2, "um", Some("um-1")),
+                    word(3, "the", None),
+                    word(4, "take", None),
+                ],
+                removal_ids: vec!["um-1".into()],
+            };
+            let weak = WeakEntity::new_invalid();
+            let context = RowContext {
+                by_id: &by_id,
+                selected: None,
+                active: None,
+                selection: None,
+                weak: &weak,
+            };
+            div().child(paragraph_row(&paragraph, &context, t))
+        }
+    }
+
+    #[gpui::test]
+    fn transcript_words_are_read_and_a_cut_word_is_a_deletion(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Row);
+        window.update(|window, _| window.activate_a11y_in_process());
+        // A repeated word gets its own node: no duplicate id (debug panics).
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        for words in ["so", "um", "take"] {
+            let node = UiSelector::label(words).find(&tree).unwrap();
+            assert_eq!(node.role, "label", "{words}");
+        }
+        let both_the = UiSelector::label("the").find_all(&tree);
+        assert_eq!(both_the.len(), 2);
+        // The cut word, and only it, sits in a deletion.
+        let mut deletions = Vec::new();
+        collect(&tree, "content-deletion", &mut deletions);
+        assert_eq!(deletions.len(), 1, "{dump}");
+        let mut inside = Vec::new();
+        collect(deletions[0], "label", &mut inside);
+        let words: Vec<&str> = inside.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(words, ["um"]);
+    }
+
+    fn collect<'a>(node: &'a UiNode, role: &str, out: &mut Vec<&'a UiNode>) {
+        if node.role == role {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect(child, role, out);
+        }
+    }
 }
