@@ -9,6 +9,7 @@
 //
 // Every check reads the window's accessibility tree.
 
+import { anchorInView, inView, rawNodes } from '../../lib/input-proof-view.mjs'
 import { collectNodes, focusedStop } from '../../lib/parity-proof.mjs'
 
 const check = (row, pass, detail) => ({ row, pass: Boolean(pass), detail })
@@ -40,51 +41,11 @@ const TARGETS = [
   target('kick', 'kick', 'Kick', { streamKeyPresent: false, serverUrl: '' })
 ]
 
-/** Every node of the raw tree, with its bounds and `visible` (collectNodes keeps neither). */
-function rawNodes(tree) {
-  const out = []
-  const walk = (node) => {
-    if (!node || typeof node !== 'object') return
-    out.push(node)
-    for (const child of node.children ?? []) walk(child)
-  }
-  walk(tree?.tree ?? tree)
-  return out
-}
+/** A labelled node of the left column inside the window's viewport, to scroll at. */
+const leftColumnAnchor = (tree) => anchorInView(tree, { minX: 240, maxX: 900 })
 
-/** The window's height: the lowest edge of anything shown (the root has no bounds). */
-function windowBottom(tree) {
-  return Math.max(
-    ...rawNodes(tree)
-      .filter((n) => n.visible !== false && n.bounds)
-      .map((n) => n.bounds.y + n.bounds.height)
-  )
-}
-
-/** A labelled node of the left column that is in view, to scroll at. */
-function leftColumnAnchor(tree) {
-  const bottom = windowBottom(tree)
-  return rawNodes(tree).find(
-    (n) =>
-      n.label &&
-      n.visible !== false &&
-      n.bounds &&
-      n.bounds.x > 240 &&
-      n.bounds.x < 900 &&
-      n.bounds.y > 200 &&
-      n.bounds.y + n.bounds.height < bottom - 100
-  )
-}
-
-/** The raw node labelled `label` (its bounds and `visible`). */
+/** The raw node labelled `label` (with its bounds). */
 const rawNode = (tree, label) => rawNodes(tree).find((n) => n.label === label)
-
-/** Whether a node is shown: not clipped away, and inside the window. */
-function inView(tree, node) {
-  const b = node?.bounds
-  if (!b || node.visible === false) return false
-  return b.y >= 0 && b.y + b.height <= windowBottom(tree)
-}
 
 export const scenarios = [
   {
