@@ -37,7 +37,10 @@ except for an urgent problem (#1909).
   platform today, so it is not a row there (the reason is in the
   description), or the row guards against a failure the GPUI app's design
   can't have (the description says `GPUI:` and what covers it instead),
-  `dev` development builds only, not a parity line.
+  `dev` development builds only, not a parity line, `deferred` follows the
+  switch by an owner decision the description names (R3: HTML-banner
+  installs stay on Electron, and HTML banners come after the switch), so it
+  is not a line for the switch.
 - **`Source`** points at where Electron builds the control today, relative
   to `apps/desktop/src/` (`renderer/` is `apps/desktop/src/renderer/src/`).
   Line numbers are from `0b32fb218` and drift; the file is the anchor.
@@ -138,7 +141,7 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,442 | 1,420 |
+| Controls (P lines) | 1,534 | 1,489 | 1,442 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -956,7 +959,7 @@ until the runtime, visual and accessibility checks above can run.
 | P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [x] | [ ] | [x] |
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [ ] | [x] |
 | P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [ ] | [x] |
-| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | [ ] |
+| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | deferred |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [x] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [ ] | [x] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [x] | [ ] | [x] |
@@ -2178,7 +2181,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1450 | YouTube consent "Connect YouTube to Videorc" ("Cancel" / "Continue to Google") | Policy acceptance before YouTube OAuth | `renderer/components/streaming/destination-card.tsx:858` | [x] | [ ] | [x] |
 | P1451 | Lock alert ("Sign in" / "View Premium") | Shared gate alert with an unlock action | `renderer/components/lock-alert.tsx:22` | [x] | [ ] | [x] |
 | P1452 | OBS import dialog | Import from OBS (opened from Settings → General) | `renderer/components/obs-import-dialog.tsx:46; renderer/components/settings/general-settings.tsx` | [x] | [ ] | [x] |
-| P1453 | Native main-process dialogs | Windows 11 required; window stopped working; HTML banner pick *(see section 3b)* *(a roll-up of P1522, P1523 and P1524, which carry the per-platform cells. On macOS none of the three applies today: Windows 11 is Windows only (#2701), the renderer-crash dialog has no GPUI form (P1523: no renderer process, S4.M2), and the HTML banner pick waits for the page host (plan 260 D16, R3): Import HTML… is off with the reason "HTML banners come in a later update.", so its picker never opens)* | `main/index.ts:10801; index.ts:2835; index.ts:17089` | [ ] | [ ] | [ ] |
+| P1453 | Native main-process dialogs | Windows 11 required; window stopped working; HTML banner pick *(see section 3b)* *(a roll-up of P1522, P1523 and P1524, which carry the per-platform cells. On macOS none of the three applies today: Windows 11 is Windows only (#2701), the renderer-crash dialog has no GPUI form (P1523: no renderer process, S4.M2), and the HTML banner pick waits for the page host (plan 260 D16, R3): Import HTML… is off with the reason "HTML banners come in a later update.", so its picker never opens. Linux: "The Videorc window stopped working" is n/a by design, GPUI: there is no renderer process to keep failing; its equivalents are crash survival, S4.M1: the backend outlives an app crash and the relaunch adopts it, and the crash notice, S4.M2, as P1523. The HTML banner pick is deferred by R3)* | `main/index.ts:10801; index.ts:2835; index.ts:17089` | [ ] | [ ] | deferred |
 
 
 ## First run
@@ -2303,7 +2306,7 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [ ] | [x] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
 | P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [x] |
-| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* | `main/index.ts:17089` | n/a | [ ] | [ ] |
+| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron)* | `main/index.ts:17089` | n/a | [ ] | deferred |
 | P1525 | Linux password store | Forces libsecret on desktops Chromium doesn't recognize *(Linux only)* | `main/linux-password-store.ts:1` | n/a | n/a | [x] |
 
 **P1523 on GPUI: no renderer process** (coordinator, 2026-11-28). Electron's
