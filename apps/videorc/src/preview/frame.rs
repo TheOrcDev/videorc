@@ -10,10 +10,10 @@
 //!   Window → Preview closes it (P131, P1506, `open: false`): the Studio
 //!   says so, and the next launch opens it closed, docked or floating.
 //! - **alwaysOnTop**: Keep on top of other apps, off unless turned on.
-//! - **gpuiAdopted**: this app's mark, on every write. On Linux the first
-//!   launch over an Electron profile (a file without it) reads Electron's
+//! - **gpuiAdopted**: this app's mark, on every write. On every platform the
+//!   first launch over an Electron profile (a file without it) reads Electron's
 //!   mode-less state as docked, as the streamer last saw it
-//!   (`electron_preview_crossover_patch`, plan 260 S5.0-X-LINUX).
+//!   (`electron_preview_crossover_patch`, plan 260 S5.0-X-LINUX, Q251).
 //!
 //! Smoke and probe runs neither restore nor save (`persistence_enabled`);
 //! Keep on top still holds for the session there, in memory, so a smoke
@@ -81,16 +81,18 @@ struct Inner {
 impl PreviewFrame {
     pub fn new(user_data_dir: &Path, logger: Logger) -> Self {
         let enabled = persistence_enabled(|name| std::env::var(name).ok());
+        Self::open(user_data_dir, enabled, logger)
+    }
+
+    fn open(user_data_dir: &Path, enabled: bool, logger: Logger) -> Self {
         let frame = Self::with_file(
             WindowPrefsFile::new(user_data_dir, PREVIEW_WINDOW_PREFS_FILE, enabled),
             logger,
         );
-        // Plan 260 S5.0-X-LINUX: Linux crosses over by hand onto Electron's
-        // profile, before anything reads the mode. (macOS and Windows reach
-        // the GPUI app through Electron's updater; not decided for them.)
-        if cfg!(target_os = "linux") {
-            frame.adopt_electron_state();
-        }
+        // Plan 260 S5.0-X-LINUX / Q251: every platform crosses over onto
+        // Electron's profile (updater on macOS/Windows, manual on Linux)
+        // before anything reads the mode.
+        frame.adopt_electron_state();
         frame
     }
 
@@ -411,5 +413,100 @@ mod tests {
         assert!(closed_at_launch(&docked));
         assert!(!starts_floating(&docked));
         assert!(!closed_at_launch(&prefs(json!({ "mode": "floating" }))));
+    }
+
+    #[test]
+    fn launch_adopts_electrons_mode_less_prefs_once_and_keeps_later_float() {
+        let dir =
+            std::env::temp_dir().join(format!("videorc-frame-open-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(PREVIEW_WINDOW_PREFS_FILE);
+
+        // Electron profile with no saved mode, plus a remembered floating frame
+        // and alwaysOnTop flag: launch adopts it to docked once and keeps the rest.
+        std::fs::write(
+            &file,
+            r#"{"open":true,"alwaysOnTop":true,"frame":{"x":120,"y":90,"width":800,"height":478}}"#,
+        )
+        .unwrap();
+        let launch_1 = PreviewFrame::open(&dir, true, Logger::silent());
+        assert!(!launch_1.floats_at_launch());
+        assert!(!launch_1.closed_at_launch());
+        assert!(!launch_1.reopens_floating());
+        assert!(launch_1.always_on_top());
+        assert_eq!(
+            saved(&dir),
+            json!({
+                "open": true,
+                "alwaysOnTop": true,
+                "frame": { "x": 120, "y": 90, "width": 800, "height": 478 },
+                "mode": "docked",
+                "gpuiAdopted": true
+            })
+        );
+
+        // Relaunching while already adopted leaves docked and untouched.
+        let launch_2 = PreviewFrame::open(&dir, true, Logger::silent());
+        assert!(!launch_2.floats_at_launch());
+        assert_eq!(
+            saved(&dir),
+            json!({
+                "open": true,
+                "alwaysOnTop": true,
+                "frame": { "x": 120, "y": 90, "width": 800, "height": 478 },
+                "mode": "docked",
+                "gpuiAdopted": true
+            })
+        );
+
+        // Streamer pops Preview out after adoption; the next launch floats it
+        // and never undocks it.
+        launch_2.opened_floating();
+        let launch_3 = PreviewFrame::open(&dir, true, Logger::silent());
+        assert!(launch_3.floats_at_launch());
+        assert!(launch_3.reopens_floating());
+        assert_eq!(
+            saved(&dir),
+            json!({
+                "open": true,
+                "alwaysOnTop": true,
+                "frame": { "x": 120, "y": 90, "width": 800, "height": 478 },
+                "mode": "floating",
+                "gpuiAdopted": true
+            })
+        );
+
+        // A closed, mode-less Electron profile stays closed and reopens docked.
+        std::fs::write(&file, r#"{"open":false}"#).unwrap();
+        let closed_launch = PreviewFrame::open(&dir, true, Logger::silent());
+        assert!(!closed_launch.floats_at_launch());
+        assert!(closed_launch.closed_at_launch());
+        assert!(!closed_launch.reopens_floating());
+        assert_eq!(
+            saved(&dir),
+            json!({ "open": false, "mode": "docked", "gpuiAdopted": true })
+        );
+
+        // An Electron profile where the streamer explicitly floated stays floating.
+        std::fs::write(&file, r#"{"open":true,"mode":"floating"}"#).unwrap();
+        let floating_launch = PreviewFrame::open(&dir, true, Logger::silent());
+        assert!(floating_launch.floats_at_launch());
+        assert_eq!(
+            saved(&dir),
+            json!({ "open": true, "mode": "floating", "gpuiAdopted": true })
+        );
+
+        // Already-adopted mode-less prefs written by GPUI are never touched.
+        std::fs::write(&file, r#"{"open":false,"gpuiAdopted":true}"#).unwrap();
+        let _ = PreviewFrame::open(&dir, true, Logger::silent());
+        assert_eq!(saved(&dir), json!({ "open": false, "gpuiAdopted": true }));
+
+        // Disabled persistence (smoke run) neither adopts nor writes.
+        std::fs::write(&file, r#"{"open":true}"#).unwrap();
+        let smoke_launch = PreviewFrame::open(&dir, false, Logger::silent());
+        assert!(!smoke_launch.floats_at_launch());
+        assert_eq!(saved(&dir), json!({ "open": true }));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
