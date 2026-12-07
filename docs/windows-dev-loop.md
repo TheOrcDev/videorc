@@ -210,12 +210,15 @@ its report records as `microphonePath`:
   The session must show an audio bus that kept capturing at 48 kHz until
   Stop (`diagnostics.stats`), no worker fallback, and a 48 kHz stereo track.
   The stop race sends its update right behind Stop: it must be applied or
-  refused as `session-ended`, and the recording must pass the analyzer.
-- `directshow`: FFmpeg opens the microphone itself (no worker beside it, or
-  the worker fell back). A command takes about two seconds, so the burst
-  must coalesce to at most two RPCs, the session must log its DirectShow
-  shape and command readiness, and the stop race must interrupt a dispatched
-  command.
+  refused as `session-ended` or `no-active-session`, and the recording must
+  pass the analyzer.
+- `directshow`: FFmpeg opens the microphone itself (no worker beside it). A
+  command takes about two seconds, so the burst must coalesce to at most two
+  RPCs, the session must log its DirectShow shape and command readiness, and
+  the stop race must interrupt a dispatched command.
+
+A worker that falls back to DirectShow, or fails, fails the session on either
+path: the fallback would otherwise pass as a healthy direct run.
 
 Use the legacy proof path only for the distinct machine where the production
 capability probe naturally rejects the unified D3D11 topology:

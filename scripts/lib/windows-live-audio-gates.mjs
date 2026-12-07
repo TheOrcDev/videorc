@@ -95,14 +95,18 @@ export function evaluateRapidBurst({ path, requestDelta, settledDelta, burstWrit
 
 /**
  * The audio bus's own evidence for one session: its captured-frame counter
- * must rise at the bus's sample rate for the whole span, and the backend's
- * coverage reading, when it gives one, must stay above its gap line.
+ * must rise at the bus's sample rate from the session's start to `endAtMs`
+ * (Stop), and the backend's coverage reading must stay above its gap line.
  *
  * The backend reads the counter once a second, and every `diagnostics.stats`
  * event in between repeats the last reading. So the rate is measured between
  * the first sightings of two readings (a repeat is up to a second stale, and
- * counting it would make a healthy bus look slow), and a reading that stops
- * changing for `maxStaleSeconds` before the end is a bus that stopped.
+ * counting it would make a healthy bus look slow). A bus whose first reading
+ * comes more than `maxStaleSeconds` after its first report, or whose last
+ * one comes more than that before the end, did not capture the whole session.
+ *
+ * Coverage has a three-second warm-up in the backend: a session shorter
+ * than that passes `requireCoverage: false`.
  */
 export function evaluateAudioBusEvidence(
   samples,
@@ -111,7 +115,9 @@ export function evaluateAudioBusEvidence(
     minSpanSeconds = 5,
     rateTolerance = 0.1,
     minCoverage = 0.9,
-    maxStaleSeconds = 2.5
+    maxStaleSeconds = 2.5,
+    endAtMs = null,
+    requireCoverage = true
   } = {}
 ) {
   const reported = (samples ?? []).filter(
@@ -129,7 +135,10 @@ export function evaluateAudioBusEvidence(
   const last = counted.at(-1)
   const spanSeconds = counted.length >= 2 ? (last.receivedAtMs - first.receivedAtMs) / 1_000 : 0
   const frames = counted.length >= 2 ? last.micCapturedFrames - first.micCapturedFrames : 0
-  const staleSeconds = last ? (reported.at(-1).receivedAtMs - last.receivedAtMs) / 1_000 : null
+  const endMs = endAtMs ?? reported.at(-1)?.receivedAtMs
+  const backwards = reported.find(
+    (sample, index) => index > 0 && sample.micCapturedFrames < reported[index - 1].micCapturedFrames
+  )
   const coverages = reported
     .map((sample) => sample.micCaptureCoverage)
     .filter((coverage) => Number.isFinite(coverage))
@@ -137,10 +146,11 @@ export function evaluateAudioBusEvidence(
     samples: reported.length,
     readings: counted.length,
     reportedSeconds,
+    startSeconds: first ? (first.receivedAtMs - reported[0].receivedAtMs) / 1_000 : null,
     spanSeconds,
     capturedFrames: frames,
     framesPerSecond: spanSeconds > 0 ? frames / spanSeconds : null,
-    staleSeconds,
+    staleSeconds: last ? (endMs - last.receivedAtMs) / 1_000 : null,
     droppedFrames: reported.at(-1)?.micDroppedFrames ?? null,
     lowestCoverage: coverages.length > 0 ? Math.min(...coverages) : null
   }
@@ -151,18 +161,43 @@ export function evaluateAudioBusEvidence(
     )
     return { failures, evidence }
   }
+  if (backwards) {
+    failures.push(
+      `the audio bus's frame count went backwards, to ${backwards.micCapturedFrames}: a counter only rises`
+    )
+  }
   if (frames <= 0) {
     failures.push('the audio bus stopped capturing: its frame count did not rise')
-  } else if (staleSeconds > maxStaleSeconds) {
+    return { failures, evidence }
+  }
+  if (spanSeconds <= 0 || spanSeconds < minSpanSeconds) {
     failures.push(
-      `the audio bus stopped capturing: its frame count did not rise for the last ${staleSeconds.toFixed(1)}s`
+      `the audio bus's frame count rose for only ${spanSeconds.toFixed(1)}s (need at least ${minSpanSeconds}s)`
     )
-  } else if (Math.abs(evidence.framesPerSecond - sampleRate) > sampleRate * rateTolerance) {
+  }
+  if (evidence.startSeconds > maxStaleSeconds) {
+    failures.push(
+      `the audio bus did not start capturing for the first ${evidence.startSeconds.toFixed(1)}s`
+    )
+  }
+  if (evidence.staleSeconds > maxStaleSeconds) {
+    failures.push(
+      `the audio bus stopped capturing: its frame count did not rise for the last ${evidence.staleSeconds.toFixed(1)}s`
+    )
+  }
+  if (
+    evidence.framesPerSecond != null &&
+    Math.abs(evidence.framesPerSecond - sampleRate) > sampleRate * rateTolerance
+  ) {
     failures.push(
       `the audio bus captured ${evidence.framesPerSecond.toFixed(0)} frames/s, expected ${sampleRate} ± ${(rateTolerance * 100).toFixed(0)}%`
     )
   }
-  if (evidence.lowestCoverage != null && evidence.lowestCoverage < minCoverage) {
+  if (evidence.lowestCoverage == null) {
+    if (requireCoverage) {
+      failures.push('the backend gave no microphone capture coverage reading for the session')
+    }
+  } else if (evidence.lowestCoverage < minCoverage) {
     failures.push(
       `microphone capture coverage fell to ${evidence.lowestCoverage.toFixed(2)} (need >= ${minCoverage})`
     )

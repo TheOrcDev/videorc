@@ -767,7 +767,8 @@ async function runStopRace(ws, sources) {
     ['live-audio-command-ready', 'live-audio-command-dispatched', 'live-audio-command-terminal'],
     // The race session runs about three seconds before Stop: two or three
     // one-a-second counts, so the span is short and the rate is held loosely.
-    { minSpanSeconds: 0.5, rateTolerance: 0.25 }
+    // Coverage has no reading yet: the backend warms it up for three seconds.
+    { minSpanSeconds: 0.5, rateTolerance: 0.25, requireCoverage: false }
   )
   console.log(
     `[stop-race] PASS microphone=${microphonePath} update=${update.applied ? 'applied' : update.reasonCode} elapsed=${elapsedMs}ms`
@@ -952,8 +953,8 @@ async function microphonePathForSession(sessionId) {
 /**
  * What a finished session must have said about its microphone. DirectShow:
  * the shape log, the media clock and the FFmpeg command logs in
- * `directShowCodes`. Capture worker: the media clock, an audio bus that kept
- * capturing until Stop, and no fallback or failure of the worker.
+ * `directShowCodes`. Capture worker: the media clock and an audio bus that
+ * kept capturing until Stop. Either way, no fallback or failure of the worker.
  */
 async function requireMicrophonePathEvidence(
   sessionId,
@@ -962,6 +963,17 @@ async function requireMicrophonePathEvidence(
   directShowCodes,
   busOptions = {}
 ) {
+  // Checked first: a worker that falls back hands the session to DirectShow,
+  // which then looks like a healthy direct run. A build with no worker never
+  // sends these events.
+  const workerFailure = healthEvents.find(
+    (event) => event.sessionId === sessionId && CAPTURE_WORKER_FAILURE_CODES.includes(event.code)
+  )
+  if (workerFailure) {
+    throw new Error(
+      `[${sessionId}] the capture-worker microphone did not carry the session: ${workerFailure.code}`
+    )
+  }
   if (microphonePath === DIRECTSHOW_MICROPHONE_PATH) {
     const diagnostics = await requireSessionDiagnostics(sessionId, [
       'windows-directshow-audio-shape',
@@ -971,19 +983,11 @@ async function requireMicrophonePathEvidence(
     return { diagnostics, audioBus: null }
   }
   const diagnostics = await requireSessionDiagnostics(sessionId, ['capture-media-clock-ready'])
-  const workerFailure = healthEvents.find(
-    (event) => event.sessionId === sessionId && CAPTURE_WORKER_FAILURE_CODES.includes(event.code)
-  )
-  if (workerFailure) {
-    throw new Error(
-      `[${sessionId}] the capture-worker microphone did not carry the session: ${workerFailure.code}`
-    )
-  }
   const { failures, evidence } = evaluateAudioBusEvidence(
     audioStatsSamples.filter(
       (sample) => sample.sessionId === sessionId && sample.receivedAtMs <= stopRequestedAt
     ),
-    busOptions
+    { endAtMs: stopRequestedAt, ...busOptions }
   )
   if (failures.length > 0) {
     throw new Error(`[${sessionId}] audio bus evidence failed: ${failures.join('; ')}`)

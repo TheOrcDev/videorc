@@ -265,12 +265,13 @@ describe('evaluateRapidBurst', () => {
 })
 
 describe('evaluateAudioBusEvidence', () => {
+  // One reading a second, each seen once, with a healthy coverage reading.
   const samples = (framesPerSecond, seconds, extra = {}) =>
     Array.from({ length: seconds + 1 }, (_, index) => ({
       receivedAtMs: 1_000_000 + index * 1_000,
       micCapturedFrames: 9_600 + index * framesPerSecond,
       micDroppedFrames: 0,
-      micCaptureCoverage: null,
+      micCaptureCoverage: 0.99,
       ...extra
     }))
 
@@ -280,7 +281,9 @@ describe('evaluateAudioBusEvidence', () => {
     assert.equal(evidence.samples, 21)
     assert.equal(evidence.spanSeconds, 20)
     assert.equal(evidence.framesPerSecond, 48_000)
-    assert.equal(evidence.lowestCoverage, null)
+    assert.equal(evidence.startSeconds, 0)
+    assert.equal(evidence.staleSeconds, 0)
+    assert.equal(evidence.lowestCoverage, 0.99)
   })
 
   it('fails too little evidence without judging the rate', () => {
@@ -296,14 +299,15 @@ describe('evaluateAudioBusEvidence', () => {
   })
 
   // One reading a second, repeated by the stats events in between (#2963).
-  const repeated = (seconds, { repeats = 6, stopAfter = seconds } = {}) =>
+  // The bus reads zero until `startAt` and stops rising after `stopAfter`.
+  const repeated = (seconds, { repeats = 6, startAt = 0, stopAfter = seconds } = {}) =>
     Array.from({ length: seconds * repeats + 1 }, (_, index) => {
       const second = Math.min(Math.floor(index / repeats), stopAfter)
       return {
         receivedAtMs: 1_000_000 + Math.round((index * 1_000) / repeats),
-        micCapturedFrames: second * 48_000,
+        micCapturedFrames: Math.max(0, second - startAt) * 48_000,
         micDroppedFrames: 0,
-        micCaptureCoverage: null
+        micCaptureCoverage: 0.99
       }
     })
 
@@ -324,13 +328,56 @@ describe('evaluateAudioBusEvidence', () => {
     assert.match(failures[0], /did not rise for the last 8\.0s/)
   })
 
+  it('holds the last reading against Stop, not against the last report', () => {
+    // Healthy readings for six seconds, then no report at all until Stop.
+    const early = samples(48_000, 6)
+    assert.deepEqual(evaluateAudioBusEvidence(early, { endAtMs: 1_006_500 }).failures, [])
+    const { failures, evidence } = evaluateAudioBusEvidence(early, { endAtMs: 1_020_000 })
+    assert.equal(evidence.staleSeconds, 14)
+    assert.match(failures[0], /did not rise for the last 14\.0s/)
+  })
+
+  it('fails a bus that reads zero for most of the session', () => {
+    const lastSecond = evaluateAudioBusEvidence(repeated(20, { startAt: 18 }))
+    assert.match(lastSecond.failures[0], /rose for only 1\.0s/)
+    assert.match(lastSecond.failures[1], /did not start capturing for the first 19\.0s/)
+    const lateStart = evaluateAudioBusEvidence(repeated(20, { startAt: 12 }))
+    assert.equal(lateStart.evidence.framesPerSecond, 48_000)
+    assert.deepEqual(lateStart.failures.length, 1)
+    assert.match(lateStart.failures[0], /did not start capturing for the first 13\.0s/)
+  })
+
+  it('fails a counter that goes backwards, whatever the overall rate', () => {
+    const reset = samples(48_000, 20)
+    reset[1].micCapturedFrames = reset[2].micCapturedFrames + 24_000
+    const { failures, evidence } = evaluateAudioBusEvidence(reset)
+    assert.equal(evidence.framesPerSecond, 48_000)
+    assert.match(failures[0], /went backwards, to 105600/)
+  })
+
+  it('does not judge a rate between two readings in the same millisecond', () => {
+    const together = [
+      { receivedAtMs: 1_000_000, micCapturedFrames: 48_000, micCaptureCoverage: 0.99 },
+      { receivedAtMs: 1_000_000, micCapturedFrames: 96_000, micCaptureCoverage: 0.99 }
+    ]
+    const { failures, evidence } = evaluateAudioBusEvidence(together, { minSpanSeconds: 0 })
+    assert.equal(evidence.framesPerSecond, null)
+    assert.equal(failures.length, 1)
+    assert.match(failures[0], /rose for only 0\.0s/)
+  })
+
   it('fails a coverage reading under the gap line', () => {
     const gapped = samples(48_000, 20)
-    gapped[12].micCaptureCoverage = 0.97
     gapped[15].micCaptureCoverage = 0.82
     const { failures, evidence } = evaluateAudioBusEvidence(gapped)
     assert.equal(evidence.lowestCoverage, 0.82)
     assert.match(failures[0], /coverage fell to 0\.82/)
+  })
+
+  it('needs a coverage reading unless the session is shorter than the warm-up', () => {
+    const unread = samples(48_000, 20, { micCaptureCoverage: null })
+    assert.match(evaluateAudioBusEvidence(unread).failures[0], /no microphone capture coverage/)
+    assert.deepEqual(evaluateAudioBusEvidence(unread, { requireCoverage: false }).failures, [])
   })
 })
 
