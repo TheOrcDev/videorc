@@ -18,6 +18,7 @@
     "dist:windows:signed": "pnpm dist:windows:prepackaged",
     "dist:signed": "pnpm build && electron-builder --mac dmg",
     "dist:release": "pnpm build && APPLE_TEAM_ID=C2PA37RB58 electron-builder --publish never && node scripts/staple-dmg.mjs",
+    "dist:release:bridge": "pnpm build && APPLE_TEAM_ID=C2PA37RB58 electron-builder --config electron-builder.bridge.cjs --publish never && node scripts/staple-dmg.mjs",
     "release:upload": "node scripts/release-upload.mjs",
     "typecheck": "node ./node_modules/typescript-native/bin/tsc --noEmit -p tsconfig.node.json && node ./node_modules/typescript-native/bin/tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",

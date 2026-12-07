@@ -23,20 +23,20 @@ plan 260 and are not covered here.
 
 ## What exists today, and what does not
 
-| Step                                                                             | State on main                                                                                                                 |
-| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Unsigned bundle: `pnpm package:gpui:macos`                                       | exists (S5.1a)                                                                                                                |
-| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...` | exists; ad hoc by default, a Developer ID with `--identity`                                                                   |
-| DMG: `pnpm dmg:gpui:macos`                                                       | exists; unsigned, not notarised                                                                                               |
-| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`            | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                           |
-| `--bridge-version <V>` on that check                                             | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                              |
-| Notarise and staple the GPUI app and DMG                                         | (missing) no script; Electron's `staple-dmg.mjs` reads `apps/desktop/release/*.dmg` only                                      |
-| The update zip and `latest-mac.yml` for the GPUI app                             | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)                 |
-| Upload to `updates/gpui/macos/` on every origin                                  | (missing) `release:upload:macos` writes Electron's `updates/macos/`                                                           |
-| The bridge's marker file in the Electron build's resources                       | (missing) S5.5's packaging step; nothing adds it today, and `updater-bridge.test.ts` fails the day something does by accident |
-| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                  | web PR #211 (draft), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                                                   |
-| The crossover proof on signed builds: `pnpm crossover:proof`                     | #2641 (draft); `--owner-steps` lists what the owner provides                                                                  |
-| Release workflows, `release:validate:macos`, the release record                  | know only Electron                                                                                                            |
+| Step                                                                              | State on main                                                                                                              |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Unsigned bundle: `pnpm package:gpui:macos`                                        | exists (S5.1a)                                                                                                             |
+| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`  | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
+| DMG: `pnpm dmg:gpui:macos`                                                        | exists; unsigned, not notarised                                                                                            |
+| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`             | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
+| `--bridge-version <V>` on that check                                              | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
+| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`              | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
+| The update zip and `latest-mac.yml` for the GPUI app                              | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
+| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos` | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
+| The bridge's marker file in the Electron build's resources                        | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
+| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                   | web PR #211 (draft), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                                                |
+| The crossover proof on signed builds: `pnpm crossover:proof`                      | #2641 (draft); `--owner-steps` lists what the owner provides                                                               |
+| Release workflows, `release:validate:macos`, the release record                   | know only Electron                                                                                                         |
 
 ## The two versions (review I7)
 
@@ -71,7 +71,8 @@ Electron build that reads a dark GPUI feed gets a 404, which it reads as "no upd
 for this build": it stays on Electron and shows no error.
 
 1. **Bridge release at `V`.** The existing sections of this skill, 1 to 6, with the
-   bridge's marker in the build's resources (S5.5; missing). Electron's feed
+   bridge's marker in the build's resources: `pnpm --filter @videorc/desktop
+dist:release:bridge` in place of `dist:release` (S5.5). Electron's feed
    moves to `V`; the GPUI feed is still dark, so installs get the bridge code and
    nothing else changes for them. Condition from plan 260 (D15, R3): an install
    that uses an HTML banner stays on Electron's feed until the banner page host
@@ -119,13 +120,22 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
    `pnpm sign:gpui:macos:local -- --app <dir>/Videorc.app --identity "Developer ID Application: Uros Miric (C2PA37RB58)"`.
    Inside out, never `--deep`, hardened runtime everywhere, the app's entitlements
    on the main executable only and the five-key inherit plist on every helper.
-4. **Notarise and staple (missing script):** Apple's `notarytool` with `APPLE_ID`,
-   `APPLE_APP_SPECIFIC_PASSWORD` and team `C2PA37RB58`, wait for `Accepted`, then
-   `stapler staple` the **app**. Staple before the zip below, or the zip carries an
-   unstapled app.
-5. DMG for the download page: `pnpm dmg:gpui:macos -- --app <dir>/Videorc.app`,
-   then sign, notarise and staple the DMG itself **(missing script;
-   `staple-dmg.mjs` is Electron's).**
+4. **Notarise and staple, app and DMG:**
+   `pnpm notarize:gpui:macos -- --app <dir>/Videorc.app --dmg --evidence <dir>/notary`.
+   It refuses an app that is not signed by the team's Developer ID before anything
+   goes to Apple, zips it, runs `notarytool submit --wait` (and `notarytool log`
+   whatever the answer), staples and validates the **app**, then makes the DMG
+   for the download page from the stapled app (`dmg:gpui:macos`), signs it with
+   the identity that signed the app, notarises, staples and validates it, and
+   requires Gatekeeper's `Notarized Developer ID` on both. Credentials: a
+   notarytool keychain profile (`--keychain-profile`), else `APPLE_ID`,
+   `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` from the environment or
+   `~/.videorc-release.env`, stored through notarytool's stdin in a throwaway
+   keychain file deleted afterwards, so the password is never on a command line
+   and never printed. `--print-plan` sends nothing.
+   An app that already carries a ticket is not sent again without `--force`.
+5. Staple before the zip in step 8, or the zip carries an unstapled app:
+   `notarize:gpui:macos` comes first.
 6. Read it back, on the app and on the DMG:
    `pnpm check:gpui-packaged-app -- --app <Videorc.app|.dmg> --version <V'> --release --notarized --bridge-version <V>`.
    It must pass with no problem: every code object signed by the Developer ID of
@@ -155,11 +165,21 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
   Never under `updates/macos/`: that is Electron's feed, and a GPUI file there
   would be offered to every installed Electron build. Immutable release bytes are
   never overwritten.
-- An upload script for this prefix does not exist (missing): `release:upload:macos`
-  is Electron's and must not be pointed at the GPUI files by hand. The owner
-  approved building one (Q210, 7 December 2026).
-- While the switch is off the route answers 404, so check the objects with the
-  uploader's own HEAD/GET checks on each origin, not through videorc.com.
+- `pnpm release:upload:gpui:macos -- --dir <feed dir>` is the uploader (owner
+  approval Q210, 7 December 2026). `<feed dir>` is what `feed:gpui` wrote. It
+  checks the feed against the zip (SHA-512, size, the zipped app's version) and
+  that the zipped app is stapled and notarised, then by default only prints the
+  plan and the configured origins: a dry run anyone may run. The owner publishes
+  with `--upload --confirm-version <V'>`: the zip once and immutable, then
+  `latest-mac.yml` as a conditional pointer, origin by origin, mirrors first and
+  the primary last, every object read back. It refuses any key outside
+  `updates/gpui/macos/`. `release:upload:macos` is Electron's and must not be
+  pointed at the GPUI files. `--fake-target <dir>` publishes into a local folder
+  through the same code (rehearsals, loopback feeds), and `--verify` reads every
+  object back without writing.
+- While the switch is off the route answers 404, so check the objects with
+  `pnpm release:upload:gpui:macos -- --dir <feed dir> --verify` on each origin,
+  not through videorc.com.
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
   second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").
