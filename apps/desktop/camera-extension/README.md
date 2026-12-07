@@ -12,7 +12,9 @@ program as "Videorc Camera" in Meet, Zoom, Teams, Discord and FaceTime.
   (`pnpm test:camera-extension`).
 - `Sources/VideorcCamera` is the extension: one device, a 1920×1080 32BGRA
   30 fps source stream and a sink stream the Videorc producer pushes into.
-  The source relays the newest sink buffer; after one second without a push
+  The source relays the newest sink buffer on its own 30 fps frame clock
+  (one frame per tick, restamped with the tick's time, so bunched sink
+  hand-offs never reach a reader bunched); after one second without a push
   it draws the D12 still ("Videorc isn't running", or "Videorc Camera is off"
   when the producer wrote `off` to the producer-word property). The
   `4cc_vccc_glob_0000` property exposes the viewer count (D13).
