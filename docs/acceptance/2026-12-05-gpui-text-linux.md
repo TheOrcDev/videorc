@@ -98,9 +98,8 @@ faithful fix, and is not in this change.
 
 ## Not closed here
 
-- **The app asks for `tnum` nowhere.** Electron's renderer uses
-  `tabular-nums` in 54 files; the GPUI app and kit have no tabular style, on
-  any platform. GPUI now honours it on Linux when asked.
+- **The app asks for `tnum` nowhere.** Closed by #2932: the app and
+  kit now ask for tabular numbers where Electron has `tabular-nums`.
 - The candidate window is a separate surface, so the window-only shots show
   composition inline but not the candidate list.
 
@@ -110,3 +109,46 @@ log, the typed steps and a shot after each step. The weights:
 `~/videorc-lab/evidence/2026-12-05-s05-weights-linux/` (`spike-*` runs, the
 app's `app-{before,after}-{wayland,x11}-*` shots, and `debug/` for the
 coordinate-buffer run).
+
+## Re-measured in the app, 2026-12-07
+
+Main at `dfec57b18`, the release builds of the GPUI app and backend, and
+Electron's production bundle (`electron-vite build`, unpackaged), each in the
+same fail-closed lab at 1180 x 780 (both apps' default window size), on
+Wayland and on Sway's Xwayland. Fresh profile, fake data, three launches per
+row.
+
+| Check                                    | Wayland                                                                                                                                      | X11 (Sway's Xwayland)                                                                          | Verdict                                       |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| Tabular numbers in the app's text        | `.SystemUIFont` is Adwaita Sans. Without `tnum`, `1111111111` is 56.94 px and `0000000000` 88.32 px. With it, every digit string is 90.78 px | Same                                                                                           | **PASS**                                      |
+| First paint, GPUI app                    | Start to first frame 89.6 to 96.5 ms (window open to frame 72.8 to 78.4 ms)                                                                  | Start to first frame 549.6 to 563.1 ms (window open to frame 74.3 to 91.3 ms)                  | **PASS on Wayland; X11 misses it from start** |
+| First paint, Electron                    | Spawn to first contentful paint 1,380 to 1,415 ms (navigation to paint 1,072 to 1,088 ms)                                                    | Not recorded: Chromium gave no paint entries on X11                                            | GPUI is about 15x faster on Wayland           |
+| Scroll, Destinations, 120 steps of 40 px | GPUI builds each frame in p95 4.75 to 6.12 ms (max 7.61), none over 16.7 ms. Electron 61.7 to 62.0 fps, p95 16.2 to 16.3 ms                  | GPUI p95 6.56 to 6.77 ms (max 7.84), none over 16.7 ms. Electron 61.9 to 62.2 fps, p95 16.8 ms | **PASS** (both hold 60 Hz)                    |
+
+What each number is:
+
+- GPUI's first paint is the app's own start-up line ("the main window's first
+  frame came ... ms after start"). Electron's is the spawn time to
+  `performance.timeOrigin` plus the `first-contentful-paint` entry, on the
+  same clock.
+- GPUI's scroll is the in-app driver's `ui-scroll` with `repeat`: each wheel
+  step's frame build time, with the content checked to move (a heading went
+  from y 609 to 569 after one 40 px step). Electron's is one `scrollBy(40)` per
+  animation frame, timed between frames, read through DevTools because the
+  production bundle's CSP refuses `eval-js`.
+- Tabular numbers come from GPUI's own window text system: a lab probe shapes
+  the strings at 14 px.
+
+**X11 start-up: the global shortcuts.** A bare GPUI window on the same Xwayland
+paints 77 to 86 ms after start. Timing the app's start-up steps put about
+450 ms in `Hotkeys::install`. On X11 it registers the default shortcuts with
+`global-hotkey` 0.7.0, one blocking `register` per key, and that crate's X11
+thread checks for messages only every 50 ms (`try_recv`, then `sleep(50 ms)`).
+About nine keys at about 50 ms each come to about 450 ms. On Wayland the
+portal path costs 0.1 ms. Any later change of shortcuts on X11 blocks the main
+thread the same way. Not fixed here; two ways out are a `recv_timeout` in a
+patched `global-hotkey`, or registration off the main thread.
+
+Evidence (Warchief): `~/videorc-lab/evidence/2026-12-07-s05-compare/`
+(`results.jsonl`, one folder per launch, `x11-start-probe/`,
+`x11-start-steps/`) and `~/videorc-lab/evidence/2026-12-07-s05-tnum-linux/`.
