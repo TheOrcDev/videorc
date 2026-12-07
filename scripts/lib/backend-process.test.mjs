@@ -37,6 +37,15 @@ async function waitDead(pid, ms = 5000) {
 const pidOf = (pidFile) => Number(readFileSync(pidFile, 'utf8').trim())
 const env = { PATH: process.env.PATH }
 
+// The stand-in backends are /bin/sh scripts (shebang, chmod) and the stop path is
+// POSIX signals; startBackend's only user, the crossover harness, runs on macOS
+// alone. On Windows these would spawn nothing runnable and leave the file hanging.
+const POSIX_STAND_INS = {
+  skip:
+    process.platform === 'win32' &&
+    'POSIX only: /bin/sh stand-in backends and POSIX signals (the crossover harness runs on macOS)'
+}
+
 test('profileEnv pins every profile override, the secrets file included, inside the profile', () => {
   const vars = profileEnv('/p')
   for (const key of PROFILE_OVERRIDE_KEYS) assert.ok(key in vars, key)
@@ -88,53 +97,69 @@ test('startBackend needs the whole environment', async () => {
   await assert.rejects(startBackend({ binary: '/bin/true' }), /whole environment/)
 })
 
-test('a backend that exits before READY rejects with its exit code', async () => {
+test('a backend that exits before READY rejects with its exit code', POSIX_STAND_INS, async () => {
   const fake = fakeBackend('exits', "echo 'boom' >&2\nexit 3")
   await assert.rejects(startBackend({ binary: fake.path, env }), /exited \(3\) before READY:\nboom/)
 })
 
-test('no READY line in time: the child is stopped before the promise rejects', async () => {
-  const fake = fakeBackend('silent', 'exec sleep 30')
-  await assert.rejects(
-    // Long enough for a busy Mac to start the shell (it writes its pid first).
-    startBackend({ binary: fake.path, env, timeoutMs: 3000 }),
-    /printed no READY line in 3000 ms/
-  )
-  assert.equal(await waitDead(pidOf(fake.pidFile)), true)
-})
+test(
+  'no READY line in time: the child is stopped before the promise rejects',
+  POSIX_STAND_INS,
+  async () => {
+    const fake = fakeBackend('silent', 'exec sleep 30')
+    await assert.rejects(
+      // Long enough for a busy Mac to start the shell (it writes its pid first).
+      startBackend({ binary: fake.path, env, timeoutMs: 3000 }),
+      /printed no READY line in 3000 ms/
+    )
+    assert.equal(await waitDead(pidOf(fake.pidFile)), true)
+  }
+)
 
-test('a READY line that is not JSON: rejected, and the child is stopped', async () => {
-  const fake = fakeBackend('bad-ready', "echo 'READY {not json'\nexec sleep 30")
-  await assert.rejects(startBackend({ binary: fake.path, env }), /READY line that is not JSON/)
-  assert.equal(await waitDead(pidOf(fake.pidFile)), true)
-})
+test(
+  'a READY line that is not JSON: rejected, and the child is stopped',
+  POSIX_STAND_INS,
+  async () => {
+    const fake = fakeBackend('bad-ready', "echo 'READY {not json'\nexec sleep 30")
+    await assert.rejects(startBackend({ binary: fake.path, env }), /READY line that is not JSON/)
+    assert.equal(await waitDead(pidOf(fake.pidFile)), true)
+  }
+)
 
-test('a socket that does not open: rejected, and the child is stopped', async () => {
-  // A port that was just free: nothing listens on it.
-  const port = await new Promise((resolve) => {
-    const server = createServer().listen(0, '127.0.0.1', () => {
-      const { port: free } = server.address()
-      server.close(() => resolve(free))
+test(
+  'a socket that does not open: rejected, and the child is stopped',
+  POSIX_STAND_INS,
+  async () => {
+    // A port that was just free: nothing listens on it.
+    const port = await new Promise((resolve) => {
+      const server = createServer().listen(0, '127.0.0.1', () => {
+        const { port: free } = server.address()
+        server.close(() => resolve(free))
+      })
     })
-  })
-  const ready = JSON.stringify({ host: '127.0.0.1', port, token: 't', adminToken: 'a' })
-  const fake = fakeBackend('no-socket', `echo 'READY ${ready}'\nexec sleep 30`)
-  await assert.rejects(
-    startBackend({ binary: fake.path, env, connectTimeoutMs: 3000 }),
-    /could not connect|did not open/
-  )
-  assert.equal(await waitDead(pidOf(fake.pidFile)), true)
-})
+    const ready = JSON.stringify({ host: '127.0.0.1', port, token: 't', adminToken: 'a' })
+    const fake = fakeBackend('no-socket', `echo 'READY ${ready}'\nexec sleep 30`)
+    await assert.rejects(
+      startBackend({ binary: fake.path, env, connectTimeoutMs: 3000 }),
+      /could not connect|did not open/
+    )
+    assert.equal(await waitDead(pidOf(fake.pidFile)), true)
+  }
+)
 
-test('an abort while waiting for READY rejects with its reason and stops the child', async () => {
-  const fake = fakeBackend('aborted', 'exec sleep 30')
-  const abort = new AbortController()
-  const started = startBackend({ binary: fake.path, env, signal: abort.signal })
-  while (!existsSync(fake.pidFile)) await new Promise((r) => setTimeout(r, 20))
-  abort.abort(new Error('interrupted by SIGINT'))
-  await assert.rejects(started, /interrupted by SIGINT/)
-  assert.equal(await waitDead(pidOf(fake.pidFile)), true)
-})
+test(
+  'an abort while waiting for READY rejects with its reason and stops the child',
+  POSIX_STAND_INS,
+  async () => {
+    const fake = fakeBackend('aborted', 'exec sleep 30')
+    const abort = new AbortController()
+    const started = startBackend({ binary: fake.path, env, signal: abort.signal })
+    while (!existsSync(fake.pidFile)) await new Promise((r) => setTimeout(r, 20))
+    abort.abort(new Error('interrupted by SIGINT'))
+    await assert.rejects(started, /interrupted by SIGINT/)
+    assert.equal(await waitDead(pidOf(fake.pidFile)), true)
+  }
+)
 
 test('an already aborted signal starts nothing', async () => {
   const fake = fakeBackend('never', 'exec sleep 30')
@@ -147,13 +172,17 @@ test('an already aborted signal starts nothing', async () => {
   assert.equal(existsSync(fake.pidFile), false)
 })
 
-test('a binary that does not exist or cannot run rejects cleanly (ENOENT, EACCES)', async () => {
-  await assert.rejects(
-    startBackend({ binary: join(scratch, 'missing-backend'), env }),
-    /could not start .*ENOENT/
-  )
-  const notExecutable = join(scratch, 'not-executable')
-  writeFileSync(notExecutable, '#!/bin/sh\nexit 0\n')
-  chmodSync(notExecutable, 0o644)
-  await assert.rejects(startBackend({ binary: notExecutable, env }), /could not start .*EACCES/)
-})
+test(
+  'a binary that does not exist or cannot run rejects cleanly (ENOENT, EACCES)',
+  POSIX_STAND_INS,
+  async () => {
+    await assert.rejects(
+      startBackend({ binary: join(scratch, 'missing-backend'), env }),
+      /could not start .*ENOENT/
+    )
+    const notExecutable = join(scratch, 'not-executable')
+    writeFileSync(notExecutable, '#!/bin/sh\nexit 0\n')
+    chmodSync(notExecutable, 0o644)
+    await assert.rejects(startBackend({ binary: notExecutable, env }), /could not start .*EACCES/)
+  }
+)

@@ -72,23 +72,35 @@ function start(main, out, extra = {}) {
 
 const verdictOf = (out) => JSON.parse(readFileSync(join(out, 'verdict.json'), 'utf8'))
 
-test('held: SIGTERM inside the post-settle window is a graceful quit that writes the verdict', async () => {
-  const { main, out } = layout()
-  const { child, exited } = start(main, out, { REHEARSAL_HOLD: '1' })
-  // Settled at ~100 ms; the main waits 4 s after that before it would go on.
-  await new Promise((r) => setTimeout(r, 600))
-  child.kill('SIGTERM')
-  const { code, signal } = await exited
-  assert.equal(signal, null, 'a signal is a quit, not a kill')
-  assert.equal(code, 0)
-  assert.equal(existsSync(join(out, 'before-quit')), true)
-  const verdict = verdictOf(out)
-  assert.equal(verdict.isPackaged, true)
-  assert.equal(verdict.status.phase, 'downloaded')
-  assert.deepEqual(verdict.events, [{ level: 'info', message: 'stand-in' }])
-})
+// Windows has no catchable SIGTERM: child.kill('SIGTERM') ends the process at
+// once, so the graceful quit these two prove (the macOS bridge's path) cannot run.
+const CATCHABLE_SIGTERM = {
+  skip:
+    process.platform === 'win32' &&
+    'POSIX only: Windows has no catchable SIGTERM (the bridge rehearsal is the macOS bridge)'
+}
 
-test('held: it stays up after the check settles until it is quit', async () => {
+test(
+  'held: SIGTERM inside the post-settle window is a graceful quit that writes the verdict',
+  CATCHABLE_SIGTERM,
+  async () => {
+    const { main, out } = layout()
+    const { child, exited } = start(main, out, { REHEARSAL_HOLD: '1' })
+    // Settled at ~100 ms; the main waits 4 s after that before it would go on.
+    await new Promise((r) => setTimeout(r, 600))
+    child.kill('SIGTERM')
+    const { code, signal } = await exited
+    assert.equal(signal, null, 'a signal is a quit, not a kill')
+    assert.equal(code, 0)
+    assert.equal(existsSync(join(out, 'before-quit')), true)
+    const verdict = verdictOf(out)
+    assert.equal(verdict.isPackaged, true)
+    assert.equal(verdict.status.phase, 'downloaded')
+    assert.deepEqual(verdict.events, [{ level: 'info', message: 'stand-in' }])
+  }
+)
+
+test('held: it stays up after the check settles until it is quit', CATCHABLE_SIGTERM, async () => {
   const { main, out } = layout()
   const { child, exited } = start(main, out, { REHEARSAL_HOLD: '1' })
   await new Promise((r) => setTimeout(r, 4800))
