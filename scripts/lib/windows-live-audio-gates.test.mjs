@@ -2,14 +2,21 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  CAPTURE_WORKER_MICROPHONE_PATH,
+  DIRECTSHOW_MICROPHONE_PATH,
   assertLiveAudioUpdate,
+  evaluateAudioBusEvidence,
+  evaluateAudioOutputShape,
   evaluateLiveAudioEvidence,
+  evaluateRapidBurst,
+  evaluateStopRaceUpdate,
   liveAudioEvidenceWindows,
   parseCaptureMediaClock,
   parseFfmpegMaxVolume,
   projectWallTimeToMediaSeconds,
   selectWindowsDshowCamera,
-  selectWindowsDshowMicrophone
+  selectWindowsDshowMicrophone,
+  windowsMicrophonePath
 } from './windows-live-audio-gates.mjs'
 
 describe('selectWindowsDshowMicrophone', () => {
@@ -194,6 +201,147 @@ describe('capture media clock', () => {
     assert.throws(
       () => projectWallTimeToMediaSeconds({ mediaSeconds: 0, receivedAtMs: 0 }, 10_000),
       /finite timestamps/
+    )
+  })
+})
+
+describe('windowsMicrophonePath', () => {
+  const shape = { code: 'windows-directshow-audio-shape' }
+
+  it('reads the DirectShow path from its shape log', () => {
+    assert.equal(
+      windowsMicrophonePath({ sessionLogs: [shape], statsSamples: [] }),
+      DIRECTSHOW_MICROPHONE_PATH
+    )
+  })
+
+  it('reads the capture-worker path from an audio-bus frame count', () => {
+    assert.equal(
+      windowsMicrophonePath({
+        sessionLogs: [{ code: 'capture-media-clock-ready' }],
+        statsSamples: [{ micCapturedFrames: 0 }, { micCapturedFrames: 4_800 }]
+      }),
+      CAPTURE_WORKER_MICROPHONE_PATH
+    )
+  })
+
+  it('answers null until either arrives, and refuses both at once', () => {
+    assert.equal(windowsMicrophonePath({ sessionLogs: [], statsSamples: [] }), null)
+    assert.equal(windowsMicrophonePath({ statsSamples: [{ micCapturedFrames: null }] }), null)
+    assert.throws(
+      () =>
+        windowsMicrophonePath({ sessionLogs: [shape], statsSamples: [{ micCapturedFrames: 1 }] }),
+      /one microphone path/
+    )
+  })
+})
+
+describe('evaluateRapidBurst', () => {
+  it('keeps the DirectShow bound: one in flight plus the newest', () => {
+    const path = DIRECTSHOW_MICROPHONE_PATH
+    assert.deepEqual(evaluateRapidBurst({ path, requestDelta: 1, settledDelta: 1 }), [])
+    assert.deepEqual(evaluateRapidBurst({ path, requestDelta: 2, settledDelta: 2 }), [])
+    assert.match(evaluateRapidBurst({ path, requestDelta: 4, settledDelta: 4 })[0], /sent 4/)
+    assert.match(evaluateRapidBurst({ path, requestDelta: 0, settledDelta: 0 })[0], /sent 0/)
+  })
+
+  it('lets the audio bus answer every write, and no more', () => {
+    const path = CAPTURE_WORKER_MICROPHONE_PATH
+    assert.deepEqual(evaluateRapidBurst({ path, requestDelta: 4, settledDelta: 4 }), [])
+    assert.deepEqual(evaluateRapidBurst({ path, requestDelta: 2, settledDelta: 2 }), [])
+    assert.match(evaluateRapidBurst({ path, requestDelta: 5, settledDelta: 5 })[0], /at most one/)
+    assert.match(evaluateRapidBurst({ path, requestDelta: 0, settledDelta: 0 })[0], /sent 0/)
+  })
+
+  it('fails an audio-bus burst with an unanswered RPC', () => {
+    const failures = evaluateRapidBurst({
+      path: CAPTURE_WORKER_MICROPHONE_PATH,
+      requestDelta: 4,
+      settledDelta: 3
+    })
+    assert.equal(failures.length, 1)
+    assert.match(failures[0], /heard back 3/)
+  })
+})
+
+describe('evaluateAudioBusEvidence', () => {
+  const samples = (framesPerSecond, seconds, extra = {}) =>
+    Array.from({ length: seconds + 1 }, (_, index) => ({
+      receivedAtMs: 1_000_000 + index * 1_000,
+      micCapturedFrames: 9_600 + index * framesPerSecond,
+      micDroppedFrames: 0,
+      micCaptureCoverage: null,
+      ...extra
+    }))
+
+  it('passes a counter that rises at 48 kHz', () => {
+    const { failures, evidence } = evaluateAudioBusEvidence(samples(48_000, 20))
+    assert.deepEqual(failures, [])
+    assert.equal(evidence.samples, 21)
+    assert.equal(evidence.spanSeconds, 20)
+    assert.equal(evidence.framesPerSecond, 48_000)
+    assert.equal(evidence.lowestCoverage, null)
+  })
+
+  it('fails too little evidence without judging the rate', () => {
+    assert.match(evaluateAudioBusEvidence([]).failures[0], /0 frame counts/)
+    assert.match(evaluateAudioBusEvidence(samples(48_000, 3)).failures[0], /need at least 5s/)
+    assert.equal(evaluateAudioBusEvidence(samples(48_000, 3)).failures.length, 1)
+  })
+
+  it('fails a stalled or slow bus', () => {
+    assert.match(evaluateAudioBusEvidence(samples(0, 20)).failures[0], /did not rise/)
+    assert.match(evaluateAudioBusEvidence(samples(40_000, 20)).failures[0], /40000 frames\/s/)
+    assert.deepEqual(evaluateAudioBusEvidence(samples(46_000, 20)).failures, [])
+  })
+
+  it('fails a coverage reading under the gap line', () => {
+    const gapped = samples(48_000, 20)
+    gapped[12].micCaptureCoverage = 0.97
+    gapped[15].micCaptureCoverage = 0.82
+    const { failures, evidence } = evaluateAudioBusEvidence(gapped)
+    assert.equal(evidence.lowestCoverage, 0.82)
+    assert.match(failures[0], /coverage fell to 0\.82/)
+  })
+})
+
+describe('evaluateAudioOutputShape', () => {
+  it('holds the output track to 48 kHz stereo', () => {
+    assert.deepEqual(evaluateAudioOutputShape([{ sampleRate: 48_000, channels: 2 }]), [])
+    assert.match(evaluateAudioOutputShape([{ sampleRate: 44_100, channels: 2 }])[0], /44100 Hz/)
+    assert.match(evaluateAudioOutputShape([{ sampleRate: 48_000, channels: 1 }])[0], /1 channels/)
+    assert.match(evaluateAudioOutputShape([])[0], /unknown Hz/)
+  })
+})
+
+describe('evaluateStopRaceUpdate', () => {
+  const requested = { sessionId: 'session-1', microphoneGainDb: -6, microphoneMuted: false }
+
+  it('accepts an update that landed before Stop took the session', () => {
+    assert.deepEqual(evaluateStopRaceUpdate({ ...requested, applied: true }, requested), [])
+  })
+
+  it('accepts a refusal because the session is ending or gone', () => {
+    for (const reasonCode of ['session-ended', 'no-active-session']) {
+      assert.deepEqual(
+        evaluateStopRaceUpdate({ ...requested, applied: false, reasonCode }, requested),
+        []
+      )
+    }
+  })
+
+  it('fails any other answer, and an applied update with the wrong values', () => {
+    assert.match(
+      evaluateStopRaceUpdate(
+        { ...requested, applied: false, reasonCode: 'live-audio-control-unavailable' },
+        requested
+      )[0],
+      /neither applied nor refused/
+    )
+    assert.match(evaluateStopRaceUpdate(null, requested)[0], /neither applied nor refused/)
+    assert.match(
+      evaluateStopRaceUpdate({ ...requested, microphoneGainDb: 0, applied: true }, requested)[0],
+      /was not applied as requested/
     )
   })
 })

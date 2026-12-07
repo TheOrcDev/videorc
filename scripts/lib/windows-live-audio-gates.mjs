@@ -32,6 +32,151 @@ export function selectWindowsDshowCamera(devices, preferredId) {
   return selected
 }
 
+/** FFmpeg opens the microphone itself and takes live changes as filter commands. */
+export const DIRECTSHOW_MICROPHONE_PATH = 'directshow'
+/**
+ * The capture worker (`ffmpeg-capture.exe`) feeds the session's audio bus
+ * (#389). The backend takes this path whenever the worker sits beside
+ * FFmpeg, as it does in a packaged app.
+ */
+export const CAPTURE_WORKER_MICROPHONE_PATH = 'capture-worker'
+
+/** Health events that say the worker's microphone did not carry the session. */
+export const CAPTURE_WORKER_FAILURE_CODES = [
+  'microphone-capture-worker-fallback',
+  'microphone-capture-worker-unavailable'
+]
+
+/**
+ * Which way a session's microphone reached the output, from what the backend
+ * said about that session: the DirectShow shape log, or a frame count from
+ * the audio bus in `diagnostics.stats`. `null` until one of them arrives.
+ */
+export function windowsMicrophonePath({ sessionLogs = [], statsSamples = [] }) {
+  const direct = sessionLogs.some((entry) => entry?.code === 'windows-directshow-audio-shape')
+  const bus = statsSamples.some((sample) => sample?.micCapturedFrames > 0)
+  if (direct && bus) {
+    throw new Error(
+      'The session reported both a direct DirectShow microphone and audio-bus frames; one session has one microphone path.'
+    )
+  }
+  if (direct) return DIRECTSHOW_MICROPHONE_PATH
+  return bus ? CAPTURE_WORKER_MICROPHONE_PATH : null
+}
+
+/**
+ * The rapid burst's RPC count. A DirectShow command takes about two seconds,
+ * so four writes 20 ms apart must coalesce to the one in flight plus the
+ * newest. The audio bus answers in a few milliseconds, so each write may
+ * settle before the next: up to one RPC a write, each one answered.
+ */
+export function evaluateRapidBurst({ path, requestDelta, settledDelta, burstWrites = 4 }) {
+  const failures = []
+  if (path === DIRECTSHOW_MICROPHONE_PATH) {
+    if (!(requestDelta >= 1 && requestDelta <= 2)) {
+      failures.push(
+        `sent ${requestDelta} live-audio RPCs; expected one in flight plus at most the newest pending state`
+      )
+    }
+    return failures
+  }
+  if (!(requestDelta >= 1 && requestDelta <= burstWrites)) {
+    failures.push(
+      `sent ${requestDelta} live-audio RPCs for ${burstWrites} writes; expected at most one a write`
+    )
+  }
+  if (settledDelta !== requestDelta) {
+    failures.push(
+      `sent ${requestDelta} live-audio RPCs but heard back ${settledDelta}; every RPC must be answered before the newest state counts as settled`
+    )
+  }
+  return failures
+}
+
+/**
+ * The audio bus's own evidence for one session: its captured-frame counter
+ * must rise at the bus's sample rate for the whole span, and the backend's
+ * coverage reading, when it gives one, must stay above its gap line.
+ */
+export function evaluateAudioBusEvidence(
+  samples,
+  { sampleRate = 48_000, minSpanSeconds = 5, rateTolerance = 0.1, minCoverage = 0.9 } = {}
+) {
+  const counted = (samples ?? []).filter(
+    (sample) => Number.isFinite(sample?.micCapturedFrames) && Number.isFinite(sample?.receivedAtMs)
+  )
+  const first = counted[0]
+  const last = counted.at(-1)
+  const spanSeconds = counted.length >= 2 ? (last.receivedAtMs - first.receivedAtMs) / 1_000 : 0
+  const frames = counted.length >= 2 ? last.micCapturedFrames - first.micCapturedFrames : 0
+  const coverages = counted
+    .map((sample) => sample.micCaptureCoverage)
+    .filter((coverage) => Number.isFinite(coverage))
+  const evidence = {
+    samples: counted.length,
+    spanSeconds,
+    capturedFrames: frames,
+    framesPerSecond: spanSeconds > 0 ? frames / spanSeconds : null,
+    droppedFrames: last?.micDroppedFrames ?? null,
+    lowestCoverage: coverages.length > 0 ? Math.min(...coverages) : null
+  }
+  const failures = []
+  if (counted.length < 2 || spanSeconds < minSpanSeconds) {
+    failures.push(
+      `the audio bus reported ${counted.length} frame counts over ${spanSeconds.toFixed(1)}s (need at least ${minSpanSeconds}s)`
+    )
+    return { failures, evidence }
+  }
+  if (frames <= 0) {
+    failures.push('the audio bus stopped capturing: its frame count did not rise')
+  } else if (Math.abs(evidence.framesPerSecond - sampleRate) > sampleRate * rateTolerance) {
+    failures.push(
+      `the audio bus captured ${evidence.framesPerSecond.toFixed(0)} frames/s, expected ${sampleRate} ± ${(rateTolerance * 100).toFixed(0)}%`
+    )
+  }
+  if (evidence.lowestCoverage != null && evidence.lowestCoverage < minCoverage) {
+    failures.push(
+      `microphone capture coverage fell to ${evidence.lowestCoverage.toFixed(2)} (need >= ${minCoverage})`
+    )
+  }
+  return { failures, evidence }
+}
+
+/** The output's microphone track, as the DirectShow shape log promised it: 48 kHz stereo. */
+export function evaluateAudioOutputShape(audioStreams) {
+  const track = audioStreams?.[0]
+  if (track?.sampleRate === 48_000 && track?.channels === 2) return []
+  return [
+    `audio track was ${track?.sampleRate ?? 'unknown'} Hz with ${track?.channels ?? 'unknown'} channels, expected 48000 Hz stereo`
+  ]
+}
+
+/**
+ * A microphone update sent while Stop is running, on the audio bus. The bus
+ * applies an update at once, so there is no command in flight to interrupt:
+ * the update either lands before Stop takes the session or is refused
+ * because the session is ending or gone. Any other answer is a failure.
+ */
+export function evaluateStopRaceUpdate(update, requested) {
+  if (update?.applied === true) {
+    try {
+      assertLiveAudioUpdate(update, requested)
+      return []
+    } catch (error) {
+      return [error.message]
+    }
+  }
+  if (
+    update?.applied === false &&
+    ['session-ended', 'no-active-session'].includes(update.reasonCode)
+  ) {
+    return []
+  }
+  return [
+    `an update sent during Stop was neither applied nor refused as session-ended: ${JSON.stringify(update)}`
+  ]
+}
+
 export function assertLiveAudioUpdate(result, expected) {
   const matches =
     result?.applied === true &&
