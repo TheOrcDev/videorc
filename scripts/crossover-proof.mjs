@@ -46,7 +46,8 @@ import {
   accountView,
   bridgeAppEnv,
   compareStates,
-  fakeCloudBackendProblems,
+  fakeCloudBackends,
+  fakeCloudRefusal,
   feedVersionFor,
   grantsView,
   ownerSteps,
@@ -215,21 +216,20 @@ if (!existsSync(electronBackend))
   throw new Error(`No backend at ${electronBackend}; pass --electron-backend.`)
 // A fake sign-in only ever talks to the fake cloud on 127.0.0.1. Checked on the
 // binaries before any backend starts: a release backend would reach videorc.com
-// at start and with the code exchange.
+// at start and with the code exchange. A real Electron build's own bundled
+// backend runs in the update step too, so it is checked as well.
 if (signIn === 'fake') {
-  const problems = fakeCloudBackendProblems(
-    [
-      { label: 'the Electron build’s backend', path: electronBackend },
-      { label: 'the GPUI app’s backend', path: gpuiBackendOf(gpuiApp) }
-    ],
+  const refusal = fakeCloudRefusal(
+    fakeCloudBackends({
+      synthetic,
+      electronBackend,
+      gpuiBackend: gpuiBackendOf(gpuiApp),
+      install,
+      exists: existsSync
+    }),
     (path) => readFileSync(path)
   )
-  if (problems.length > 0) {
-    throw new Error(
-      `--sign-in fake needs backends that talk to the fake cloud on 127.0.0.1, and ${problems.join('; ')}. ` +
-        'Pass debug backends (--electron-backend, --gpui-build), or use --sign-in existing in a clean macOS user account (see --owner-steps).'
-    )
-  }
+  if (refusal) throw new Error(refusal)
 }
 if (
   profileMode === 'isolated' &&

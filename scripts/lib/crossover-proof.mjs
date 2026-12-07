@@ -3,6 +3,8 @@
 // after are compared, and when a run counts as the proof (and when it is only a
 // dry run). The runner is `scripts/crossover-proof.mjs`.
 
+import { join } from 'node:path'
+
 import { bridgeHandoffProblems } from './gpui-bridge-version.mjs'
 
 /**
@@ -33,6 +35,50 @@ export function fakeCloudBackendProblems(backends, readFile) {
       ({ label, path }) =>
         `${label} (${path}) is a release build, pinned to videorc.com: it ignores VIDEORC_API_BASE_URL`
     )
+}
+
+/**
+ * Every backend a `--sign-in fake` run starts. BEFORE runs `electronBackend`,
+ * AFTER the GPUI app's. A real (not synthetic) Electron build is also launched in
+ * UPDATE, and its packaged main spawns its OWN bundled backend
+ * (`Contents/Resources/videorc-backend`), whatever `--electron-backend` says, so
+ * that one is checked too and marked `bundled`.
+ */
+export function fakeCloudBackends({ synthetic, electronBackend, gpuiBackend, install, exists }) {
+  const bundledPath = synthetic ? null : join(install, 'Contents', 'Resources', 'videorc-backend')
+  const backends = [
+    {
+      label: 'the Electron build’s backend (before the update)',
+      path: electronBackend,
+      bundled: electronBackend === bundledPath
+    },
+    { label: 'the GPUI app’s backend (after the update)', path: gpuiBackend, bundled: false }
+  ]
+  if (bundledPath && bundledPath !== electronBackend && exists(bundledPath)) {
+    backends.push({
+      label:
+        'the Electron build’s own bundled backend, which its app starts during the update whatever --electron-backend says',
+      path: bundledPath,
+      bundled: true
+    })
+  }
+  return backends
+}
+
+/**
+ * The refusal for a `--sign-in fake` run with a backend that would reach a real
+ * host, or null. A bundled release backend cannot be swapped out with
+ * `--electron-backend`, so the advice then names the synthetic stand-in instead.
+ */
+export function fakeCloudRefusal(backends, readFile) {
+  const release = backends.filter(({ path }) => !honoursApiOverride(readFile(path)))
+  if (release.length === 0) return null
+  const problems = fakeCloudBackendProblems(release, readFile)
+  const advice = release.some(({ bundled }) => bundled)
+    ? 'A real Electron build runs its own bundled backend during the update, and --electron-backend cannot replace it: ' +
+      'use --synthetic-electron with debug backends (--electron-backend, --gpui-build), or --sign-in existing in a clean macOS user account (see --owner-steps).'
+    : 'Pass debug backends (--electron-backend, --gpui-build), or use --sign-in existing in a clean macOS user account (see --owner-steps).'
+  return `--sign-in fake needs backends that talk to the fake cloud on 127.0.0.1, and ${problems.join('; ')}. ${advice}`
 }
 
 /** What the rehearsal feed serves a synthetic stand-in when the real versions cannot hand over. */

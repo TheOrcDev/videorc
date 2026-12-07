@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { bridgeConstants } from './bridge-rehearsal.mjs'
@@ -11,6 +13,8 @@ import {
   compareStates,
   DEV_API_BASE_MARKER,
   fakeCloudBackendProblems,
+  fakeCloudBackends,
+  fakeCloudRefusal,
   feedVersionFor,
   grantsView,
   ownerSteps,
@@ -372,4 +376,97 @@ test('a seed read back with sorted keys is not a seed failure', () => {
   const entries = { ...PROBE_SETTINGS.put, 'crossover.scenes': sortedScenes }
   delete entries['crossover.removed']
   assert.deepEqual(seedFailures({ settings: { entries }, account: { status: 'signed-in' } }), [])
+})
+
+/** A run folder with a debug GPUI backend, a debug --electron-backend and an installed Electron app. */
+function fakeRun({ bundledRelease }) {
+  const dir = mkdtempSync(join(tmpdir(), 'crossover-backends-'))
+  const debug = Buffer.from(`..${DEV_API_BASE_MARKER}..`)
+  const release = Buffer.from('..https://www.videorc.com..')
+  const install = join(dir, 'install', 'Videorc.app')
+  mkdirSync(join(install, 'Contents', 'Resources'), { recursive: true })
+  writeFileSync(
+    join(install, 'Contents', 'Resources', 'videorc-backend'),
+    bundledRelease ? release : debug
+  )
+  writeFileSync(join(dir, 'debug-backend'), debug)
+  writeFileSync(join(dir, 'gpui-backend'), debug)
+  return {
+    dir,
+    install,
+    electronBackend: join(dir, 'debug-backend'),
+    gpuiBackend: join(dir, 'gpui-backend')
+  }
+}
+
+test('a real Electron build with a bundled release backend is refused even with --electron-backend', () => {
+  const run = fakeRun({ bundledRelease: true })
+  try {
+    const backends = fakeCloudBackends({ ...run, synthetic: false, exists: existsSync })
+    assert.deepEqual(
+      backends.map(({ path, bundled }) => [path, bundled]),
+      [
+        [run.electronBackend, false],
+        [run.gpuiBackend, false],
+        [join(run.install, 'Contents', 'Resources', 'videorc-backend'), true]
+      ]
+    )
+    const refusal = fakeCloudRefusal(backends, (path) => readFileSync(path))
+    assert.match(refusal, /own bundled backend, which its app starts during the update/)
+    assert.match(refusal, /--electron-backend cannot replace it: use --synthetic-electron/)
+    assert.doesNotMatch(refusal, /^.*Pass debug backends/s)
+  } finally {
+    rmSync(run.dir, { recursive: true, force: true })
+  }
+})
+
+test('a real Electron build whose bundled backend is the one BEFORE runs is checked once, as bundled', () => {
+  const run = fakeRun({ bundledRelease: true })
+  try {
+    const bundled = join(run.install, 'Contents', 'Resources', 'videorc-backend')
+    const backends = fakeCloudBackends({
+      ...run,
+      electronBackend: bundled,
+      synthetic: false,
+      exists: existsSync
+    })
+    assert.equal(backends.filter(({ path }) => path === bundled).length, 1)
+    assert.match(
+      fakeCloudRefusal(backends, (path) => readFileSync(path)),
+      /--electron-backend cannot replace it/
+    )
+  } finally {
+    rmSync(run.dir, { recursive: true, force: true })
+  }
+})
+
+test('the synthetic stand-in never starts a bundled backend, so only the two given ones are checked', () => {
+  const run = fakeRun({ bundledRelease: true })
+  try {
+    const backends = fakeCloudBackends({ ...run, synthetic: true, exists: existsSync })
+    assert.equal(backends.length, 2)
+    assert.equal(
+      fakeCloudRefusal(backends, (path) => readFileSync(path)),
+      null
+    )
+  } finally {
+    rmSync(run.dir, { recursive: true, force: true })
+  }
+})
+
+test('a real Electron build whose bundled backend is a debug build passes; a release --electron-backend gets the plain advice', () => {
+  const run = fakeRun({ bundledRelease: false })
+  try {
+    const backends = fakeCloudBackends({ ...run, synthetic: false, exists: existsSync })
+    assert.equal(
+      fakeCloudRefusal(backends, (path) => readFileSync(path)),
+      null
+    )
+    writeFileSync(run.electronBackend, '..https://www.videorc.com..')
+    const refusal = fakeCloudRefusal(backends, (path) => readFileSync(path))
+    assert.match(refusal, /before the update\) \(.*\) is a release build/)
+    assert.match(refusal, /Pass debug backends \(--electron-backend, --gpui-build\)/)
+  } finally {
+    rmSync(run.dir, { recursive: true, force: true })
+  }
 })
