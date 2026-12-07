@@ -35,6 +35,8 @@ zed-version = "0.1.0"
 zed-rev = "f126950f9d3b62666f97437ae5d4ccac2272c4db"
 
 [features]
+# Videorc: gpui_wgpu's, for the text system copy in src/linux.
+font-kit = ["dep:font-kit"]
 default = [
     "wayland",
     "x11",
@@ -46,6 +48,13 @@ screen-capture = [
 test-support = ["gpui/test-support"]
 wayland = [
     "dep:accesskit_unix",
+    "dep:cosmic-text",
+    "font-kit",
+    "dep:itertools",
+    "dep:profiling",
+    "dep:swash",
+    "dep:unicode-bidi",
+    "dep:unicode-segmentation",
     "gpui_wgpu",
     "ashpd/wayland",
     "calloop-wayland-source",
@@ -63,6 +72,13 @@ wayland = [
 ]
 x11 = [
     "dep:accesskit_unix",
+    "dep:cosmic-text",
+    "font-kit",
+    "dep:itertools",
+    "dep:profiling",
+    "dep:swash",
+    "dep:unicode-bidi",
+    "dep:unicode-segmentation",
     "gpui_wgpu",
     "ashpd",
     "as-raw-xcb-connection",
@@ -119,6 +135,38 @@ optional = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.collections]
 version = "=0.3.14"
 package = "gpui-pre-collections"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.cosmic-text]
+version = "0.19.0"
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.font-kit]
+version = "0.14.1-zed"
+optional = true
+default-features = false
+package = "zed-font-kit"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.itertools]
+version = "0.14.0"
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.profiling]
+version = "1"
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-bidi]
+version = "0.3.18"
+features = ["hardcoded-data"]
+optional = true
+default-features = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.swash]
+version = "0.2.6"
+optional = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.unicode-segmentation]
+version = "1.10"
+optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.filedescriptor]
 version = "0.8.2"
