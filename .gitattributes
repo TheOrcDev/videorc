@@ -2,3 +2,6 @@
 # Without this, Windows checkouts with core.autocrlf=true materialize CRLF
 # and every format:check fails repo-wide. Git still auto-detects binaries.
 * text=auto eol=lf
+# A real Chromium LevelDB folder, byte for byte (CURRENT is text but must
+# never gain a CR).
+crates/videorc-app-core/tests/fixtures/electron-0371-local-storage/** binary

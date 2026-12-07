@@ -41,6 +41,14 @@ url = "2.5"
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
 # The backend ownership token and admin request ids.
 uuid = { version = "1.19", features = ["v4"] }
+# Electron's `localStorage` (Chromium LevelDB) read once for the settings
+# migration (`studio::local_storage_import`), in memory only: no fs feature,
+# the folder is copied in and never written or locked.
+rusty-leveldb = { version = "4.0.2", default-features = false }
+# Its own dependencies, used directly to check every table block's and log
+# record's checksum first: rusty-leveldb skips a block that fails one.
+crc32c = "0.6"
+snap = "1"
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

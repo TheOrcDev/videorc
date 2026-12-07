@@ -4,6 +4,7 @@
 //! paths) are checked on the snapshot and the effects.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -38,6 +39,8 @@ struct Script {
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
     settings_set_fails: bool,
+    /// Every `ui.settings.set` the Studio sent, in order.
+    settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
     start_gate: Option<Arc<Semaphore>>,
     /// `session.stop` waits for a permit here when set.
@@ -246,6 +249,7 @@ impl StudioBackend for Scripted {
     ) -> Result<UiSettingsChange, RpcError> {
         self.note("ui.settings.set");
         let mut script = self.script.lock().unwrap();
+        script.settings_sent.push(params.clone());
         if script.settings_set_fails {
             return Err(RpcError::new(
                 "ui.settings.set",
@@ -253,16 +257,26 @@ impl StudioBackend for Scripted {
                 "That setting is too large to store.",
             ));
         }
-        for (key, value) in &params.put {
+        // The engine's `ifAbsent` keeps what it holds and answers only what
+        // landed; `localStorageMigrated` marks the store filled.
+        let mut put = BTreeMap::new();
+        for (key, value) in params.put {
+            if params.if_absent && script.settings.contains_key(&key) {
+                continue;
+            }
             script.settings.insert(key.clone(), value.clone());
+            put.insert(key, value);
         }
         for key in &params.delete {
             script.settings.remove(key);
         }
+        if params.local_storage_migrated {
+            script.local_storage_unmigrated = false;
+        }
         script.revision += 1;
         Ok(UiSettingsChange {
             revision: script.revision,
-            put: params.put,
+            put,
             delete: params.delete,
             writer: params.writer,
         })
@@ -985,6 +999,295 @@ async fn settings_writes_stay_in_memory_while_electron_local_storage_waits_to_mi
             );
             assert!(shown.is_empty(), "{case}");
         }
+    }
+}
+
+/// The real Electron 0.37.1 `localStorage` folder (fixture data only) in a
+/// profile's `Local Storage/leveldb`, with `damage` done to the copy.
+fn electron_0371_profile(damage: impl Fn(&Path)) -> (tempfile::TempDir, PathBuf) {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/electron-0371-local-storage");
+    let profile = tempfile::tempdir().unwrap();
+    let folder = profile.path().join("Local Storage").join("leveldb");
+    std::fs::create_dir_all(&folder).unwrap();
+    for entry in std::fs::read_dir(&fixture).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+    }
+    damage(&folder);
+    (profile, folder)
+}
+
+fn folder_bytes(folder: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+fn earlier_settings_notices(
+    notices: &mut broadcast::Receiver<videorc_app_core::notices::NoticeCommand>,
+) -> usize {
+    std::iter::from_fn(|| notices.try_recv().ok())
+        .filter_map(|command| command.notice().cloned())
+        .filter(|notice| {
+            notice.id.as_deref() == Some(videorc_app_core::notices::ids::EARLIER_SETTINGS)
+        })
+        .count()
+}
+
+fn electron_studio(
+    backend: &Arc<Scripted>,
+    profile: &Path,
+    folder: PathBuf,
+    logger: &Logger,
+) -> Arc<Studio<Scripted>> {
+    Arc::new(Studio::new(
+        backend.clone(),
+        StudioConfig {
+            logger: logger.clone(),
+            writer_id: WRITER.to_string(),
+            settings_journal: Some(profile.join("ui-settings-journal.json")),
+            electron_local_storage: Some(folder),
+            ..StudioConfig::default()
+        },
+    ))
+}
+
+/// W133: a profile only Electron 0.37.1 used. Before the Studio reads its
+/// scenes it runs Electron's one-time migration itself: the folder is only
+/// read, the keys the store lacks are copied (`ifAbsent`, so a key the
+/// store holds stays), the store is marked migrated, and the Studio opens on
+/// the user's 5 scenes (one named with an emoji, stored as UTF-16) and light
+/// theme, with no notice and writes landing as usual.
+#[tokio::test]
+async fn electron_local_storage_is_carried_over_before_the_scenes_are_read() {
+    let (profile, folder) = electron_0371_profile(|_| {});
+    let before = folder_bytes(&folder);
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.local_storage_unmigrated = true;
+        script.settings.insert(
+            "videorc.whatsNewLastSeenVersion".to_string(),
+            json!("0.38.0"),
+        );
+    });
+    let logger = Logger::silent();
+    let studio = electron_studio(&backend, profile.path(), folder.clone(), &logger);
+    let mut notices = studio.notices();
+
+    studio.handle_event(ready()).await;
+    let after = studio.snapshot();
+    assert!(after.bootstrapped && after.scenes.loaded);
+    assert_eq!(
+        after
+            .scenes
+            .scenes
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Screen + camera",
+            "Screen only",
+            "Camera only",
+            "Side by side",
+            "Crossover scene 🎬"
+        ]
+    );
+    assert_eq!(after.settings.theme.as_deref(), Some("light"));
+    {
+        let script = backend.script.lock().unwrap();
+        assert!(!script.local_storage_unmigrated, "marked migrated");
+        assert_eq!(
+            script.settings.get("videorc.whatsNewLastSeenVersion"),
+            Some(&json!("0.38.0")),
+            "the store's own value stays"
+        );
+        assert_eq!(script.settings.len(), 9);
+        let import = &script.settings_sent[0];
+        assert!(import.if_absent && import.local_storage_migrated);
+        assert_eq!(
+            import.put.len(),
+            8,
+            "every key the store lacked, in one batch"
+        );
+        assert_eq!(import.writer.as_deref(), Some(WRITER));
+        let scenes = script.settings[keys::SCENES].as_str().unwrap();
+        assert!(scenes.contains("Crossover scene 🎬"), "{scenes}");
+        assert_eq!(script.settings[keys::THEME], json!("light"));
+        assert!(
+            script.settings_sent[1..]
+                .iter()
+                .all(|sent| !sent.put.contains_key(keys::SCENES)
+                    && !sent.put.contains_key(keys::THEME)),
+            "the Studio's own writes after it (the capture config) leave them"
+        );
+    }
+    assert_eq!(earlier_settings_notices(&mut notices), 0);
+    assert!(
+        logger.recent().iter().any(|line| line
+            .message
+            .contains("carried over Electron's settings: 8 of 9")),
+        "{:?}",
+        logger.recent()
+    );
+
+    studio
+        .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+            keys::THEME,
+            "dark",
+        )])
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(
+        backend.script.lock().unwrap().settings.get(keys::THEME),
+        Some(&json!("dark")),
+        "the hold is lifted"
+    );
+    assert_eq!(
+        before,
+        folder_bytes(&folder),
+        "Electron's folder is only read"
+    );
+}
+
+/// W133: a migration that cannot finish (the store refuses a batch, a key
+/// past the store's limits, a damaged table) leaves the store unmarked, so
+/// the hold stays: writes stay in memory, the notice shows once, and the
+/// log says why. What did copy is shown this run.
+#[tokio::test]
+async fn a_migration_that_cannot_finish_stays_held_and_says_why() {
+    let flip_table = |folder: &Path| {
+        let path = folder.join("000005.ldb");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[200] ^= 0x20;
+        std::fs::write(&path, bytes).unwrap();
+    };
+    let huge_key = |folder: &Path| {
+        // The fixture's database with one more key, a value past the
+        // store's 8 MiB limit (rewritten by rusty-leveldb).
+        use rusty_leveldb::env::Env;
+        let env: std::rc::Rc<Box<dyn Env>> =
+            std::rc::Rc::new(Box::new(rusty_leveldb::MemEnv::new()));
+        let root = Path::new("/db");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let mut file = env
+                .open_writable_file(&root.join(entry.file_name()))
+                .unwrap();
+            std::io::Write::write_all(&mut file, &std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+        {
+            let options = rusty_leveldb::Options {
+                env: std::rc::Rc::clone(&env),
+                create_if_missing: false,
+                ..rusty_leveldb::Options::default()
+            };
+            let mut db = rusty_leveldb::DB::open(root, options).unwrap();
+            let latin1 =
+                |text: &str| -> Vec<u8> { std::iter::once(1).chain(text.bytes()).collect() };
+            db.put(
+                b"_file://\x00\x01videorc.huge",
+                &latin1(&"x".repeat(8 * 1024 * 1024 + 1)),
+            )
+            .unwrap();
+            db.close().unwrap();
+        }
+        for entry in std::fs::read_dir(folder).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        for name in env.children(root).unwrap() {
+            let name = name.file_name().unwrap().to_owned();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut env.open_sequential_file(&root.join(&name)).unwrap(),
+                &mut bytes,
+            )
+            .unwrap();
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+    };
+    type Damage<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Damage, bool, &str); 3] = [
+        (
+            "the store refuses",
+            &|_| {},
+            true,
+            "the store refused a batch after 0 keys",
+        ),
+        (
+            "a key past the limits",
+            &huge_key,
+            false,
+            "videorc.huge: the value is",
+        ),
+        (
+            "a damaged table",
+            &flip_table,
+            false,
+            "\"000005.ldb\" is damaged",
+        ),
+    ];
+    for (case, damage, refuse, why) in cases {
+        let (profile, folder) = electron_0371_profile(damage);
+        let before = folder_bytes(&folder);
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.local_storage_unmigrated = true;
+            script.settings_set_fails = refuse;
+        });
+        let logger = Logger::silent();
+        let studio = electron_studio(&backend, profile.path(), folder.clone(), &logger);
+        let mut notices = studio.notices();
+
+        studio.handle_event(ready()).await;
+        let after = studio.snapshot();
+        assert!(after.bootstrapped && after.scenes.loaded, "{case}");
+        assert!(
+            backend.script.lock().unwrap().local_storage_unmigrated,
+            "{case}: never marked"
+        );
+        assert_eq!(earlier_settings_notices(&mut notices), 1, "{case}");
+        assert!(
+            logger.recent().iter().any(|line| {
+                line.message.contains("were not carried over") && line.message.contains(why)
+            }),
+            "{case}: {:?}",
+            logger.recent()
+        );
+        let copied = backend.script.lock().unwrap().settings.clone();
+        if case == "a key past the limits" {
+            assert_eq!(copied.len(), 9, "{case}: every other key copied");
+            assert_eq!(
+                after.settings.theme.as_deref(),
+                Some("light"),
+                "{case}: what copied shows"
+            );
+            assert!(
+                after
+                    .scenes
+                    .scenes
+                    .iter()
+                    .any(|scene| scene.name == "Crossover scene 🎬"),
+                "{case}"
+            );
+        } else {
+            assert!(copied.is_empty(), "{case}");
+        }
+
+        let sends = backend.count("ui.settings.set");
+        studio
+            .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+                keys::THEME,
+                "dark",
+            )])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {}", error.message));
+        assert_eq!(backend.count("ui.settings.set"), sends, "{case}: held");
+        assert_eq!(before, folder_bytes(&folder), "{case}: only read");
     }
 }
 
