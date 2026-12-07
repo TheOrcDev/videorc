@@ -388,6 +388,7 @@ fn card_element(
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Xs)
                     .label(words::LIBRARY_USE)
+                    .accessibility_label(words::library_use_label(&card.name))
                     .disabled(working)
                     .on_click(move |_, _, cx| {
                         let id = id.clone();
