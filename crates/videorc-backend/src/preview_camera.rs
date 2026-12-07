@@ -4996,10 +4996,16 @@ impl WindowsCameraPipeFormat {
 struct WindowsCameraYuyvFit {
     /// The requested mode has the pipe's aspect, so scaling alone fills it.
     same_aspect: bool,
-    /// The requested mode is untagged raw 4:2:x, which FFmpeg reads as video
-    /// range already: no range conversion is needed.
-    video_range_input: bool,
 }
+
+/// The YUYV pipe's scale options: every frame reaches the pipe as BT.601
+/// video range, the one matrix and range the backend's conversion reads
+/// (`camera_yuyv.rs`). The raw pipe drops FFmpeg's color tags, so a frame
+/// tagged otherwise (MJPEG's full range, or a mode DirectShow reports as
+/// BT.709 or full range) must be converted here. An untagged or BT.601
+/// video-range frame comes out byte for byte as it went in (FFmpeg 8.1).
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_CAMERA_YUYV_COLOR: &str = ":out_color_matrix=bt601:out_range=tv";
 
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_yuyv_fit(
@@ -5007,18 +5013,12 @@ fn windows_camera_yuyv_fit(
     (width, height): (u32, u32),
 ) -> WindowsCameraYuyvFit {
     let WindowsCameraCaptureAttempt::Mode { mode, .. } = attempt else {
-        // The driver picks the format: it may be full-range MJPEG at any
-        // shape, so keep the range conversion and the pad.
+        // The driver picks the format and its shape, so keep the pad.
         return WindowsCameraYuyvFit::default();
     };
     WindowsCameraYuyvFit {
         same_aspect: u64::from(mode.width) * u64::from(height)
             == u64::from(mode.height) * u64::from(width),
-        video_range_input: matches!(
-            &mode.format,
-            DshowModeFormat::Raw(pixel_format)
-                if matches!(pixel_format.as_str(), "yuyv422" | "uyvy422" | "nv12" | "yuv420p")
-        ),
     }
 }
 
@@ -5026,9 +5026,9 @@ fn windows_camera_yuyv_fit(
 /// output is the mode's own size: the raw pipe has no frame header, so a
 /// camera that changes size mid-stream must not misalign the frames (a
 /// plain `scale=W:H` pins the size too: a later aspect change would stretch,
-/// never misalign). On a YUYV pipe the scale also brings full-range (MJPEG)
-/// frames to video range, the one range the backend's conversion reads; a
-/// YUYV mode at the pipe's size passes through it untouched.
+/// never misalign). On a YUYV pipe the scale also brings every frame to
+/// BT.601 video range, the one the backend's conversion reads
+/// ([`WINDOWS_CAMERA_YUYV_COLOR`]).
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_preview_ffmpeg_args_for(
     config: &NativeCameraPreviewConfig,
@@ -5082,18 +5082,17 @@ fn windows_camera_preview_ffmpeg_args_for(
         WindowsCameraPipeFormat::Yuyv422 => windows_camera_yuyv_fit(attempt, (width, height)),
         WindowsCameraPipeFormat::Bgra => WindowsCameraYuyvFit::default(),
     };
-    let out_range = if pipe == WindowsCameraPipeFormat::Yuyv422 && !fit.video_range_input {
-        ":out_range=tv"
-    } else {
-        ""
+    let color = match pipe {
+        WindowsCameraPipeFormat::Yuyv422 => WINDOWS_CAMERA_YUYV_COLOR,
+        WindowsCameraPipeFormat::Bgra => "",
     };
     if fit.same_aspect {
         // A plain scale pins every frame to the pipe's size on its own, and
         // skips `pad`'s copy (8 points of a core at 1080p30).
-        filters.push(format!("scale={width}:{height}{out_range}"));
+        filters.push(format!("scale={width}:{height}{color}"));
     } else {
         filters.push(format!(
-            "scale={width}:{height}:force_original_aspect_ratio=decrease{out_range},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            "scale={width}:{height}:force_original_aspect_ratio=decrease{color},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         ));
     }
     filters.push(format!("format={}", pipe.pix_fmt()));
@@ -11351,7 +11350,9 @@ mod tests {
             .windows(2)
             .find_map(|pair| (pair[0] == "-vf").then_some(pair[1].as_str()))
             .expect("video filter");
-        assert!(filter.contains("force_original_aspect_ratio=decrease:out_range=tv,pad="));
+        assert!(filter.contains(
+            "force_original_aspect_ratio=decrease:out_color_matrix=bt601:out_range=tv,pad="
+        ));
         assert!(filter.ends_with(",format=yuyv422"));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuyv422"]));
         assert!(args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
@@ -11395,13 +11396,16 @@ mod tests {
             .windows(2)
             .find_map(|pair| (pair[0] == "-vf").then_some(pair[1].as_str()))
             .expect("video filter");
+        // FFmpeg converts to BGRA with the frame's own tags.
         assert!(!filter.contains("out_range"));
+        assert!(!filter.contains("out_color_matrix"));
         assert!(filter.ends_with(",format=bgra"));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "bgra"]));
     }
 
     #[test]
-    fn windows_camera_yuyv_pipe_skips_pad_and_range_only_when_the_mode_allows() {
+    fn windows_camera_yuyv_pipe_skips_pad_only_when_the_mode_allows_and_always_lands_in_bt601_video_range()
+     {
         let config = NativeCameraPreviewConfig {
             camera_id: "camera:windows-dshow:5553422043616d657261".to_string(),
             unique_id: "USB Camera".to_string(),
@@ -11422,33 +11426,35 @@ mod tests {
                 .expect("video filter")
         };
 
-        // A raw YUYV mode at the pipe's aspect: scale only, no range step.
+        // A raw YUYV mode at the pipe's aspect: scale only, no pad. The
+        // color options are there for a mode DirectShow tags BT.709 or full
+        // range (CodeRabbit on #2951); an untagged frame passes unchanged.
         assert_eq!(
             filter_for(yuy2(), (1920, 1080), (1920, 1080)),
-            "scale=1920:1080,format=yuyv422"
+            "scale=1920:1080:out_color_matrix=bt601:out_range=tv,format=yuyv422"
         );
         assert_eq!(
             filter_for(yuy2(), (1920, 1080), (1280, 720)),
-            "scale=1280:720,format=yuyv422"
+            "scale=1280:720:out_color_matrix=bt601:out_range=tv,format=yuyv422"
         );
         // MJPEG decodes to full range: the scale brings it to video range.
         assert_eq!(
             filter_for(DshowModeFormat::Mjpeg, (1280, 720), (1280, 720)),
-            "scale=1280:720:out_range=tv,format=yuyv422"
+            "scale=1280:720:out_color_matrix=bt601:out_range=tv,format=yuyv422"
         );
         // A 4:3 mode in a 16:9 pipe keeps the pad.
         assert_eq!(
             filter_for(yuy2(), (640, 480), (1280, 720)),
-            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuyv422"
+            "scale=1280:720:force_original_aspect_ratio=decrease:out_color_matrix=bt601:out_range=tv,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuyv422"
         );
-        // A raw format outside the untagged 4:2:x set is converted to video range.
+        // An H.264 mode tagged BT.709 is converted to BT.601 too.
         assert_eq!(
             filter_for(
-                DshowModeFormat::Raw("bgr24".to_string()),
+                DshowModeFormat::OtherCodec("h264".to_string()),
                 (1280, 720),
                 (1280, 720)
             ),
-            "scale=1280:720:out_range=tv,format=yuyv422"
+            "scale=1280:720:out_color_matrix=bt601:out_range=tv,format=yuyv422"
         );
     }
 

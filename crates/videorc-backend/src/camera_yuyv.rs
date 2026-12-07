@@ -8,8 +8,10 @@
 //! about 0.55 ms on one thread.
 //!
 //! The math is what FFmpeg applied before: an untagged DirectShow frame is
-//! BT.601 video range, and an MJPEG (full range) frame is brought to video
-//! range by the scale filter's `out_range=tv` before it reaches the pipe.
+//! BT.601 video range, and the scale filter's
+//! `out_color_matrix=bt601:out_range=tv` brings any other frame there before
+//! it reaches the pipe (MJPEG's full range, or a mode DirectShow tags BT.709
+//! or full range), so this one matrix is right for every frame.
 //! Against FFmpeg's BGRA the bytes differ by at most 3 (FFmpeg's fast path
 //! rounds; this is 16.16 fixed point).
 
