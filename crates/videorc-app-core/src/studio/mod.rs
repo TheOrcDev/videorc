@@ -1634,7 +1634,7 @@ impl<B: StudioBackend> Studio<B> {
                 };
                 // The new backend holds no remote surface: the bootstrap's
                 // publish sends it again.
-                self.remote_lock().forget_connection();
+                self.forget_remote_connection();
                 self.agent_lock().forget_connection();
                 self.forget_chat_overlay_connection();
                 // A new backend's first `replay.state` publishes, even when
@@ -1764,7 +1764,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.health.clear_backend();
                     inner.sources.forget_devices();
                 }
-                self.remote_lock().forget_connection();
+                self.forget_remote_connection();
                 self.agent_lock().forget_connection();
                 self.forget_chat_overlay_connection();
                 self.publish();

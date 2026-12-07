@@ -1027,7 +1027,7 @@ mod first_publish {
         studio.publish_remote_surface_once_listed().await;
         assert_eq!(deck.published().len(), 1);
         // A reconnect: the backend holds nothing, and its lists are unread.
-        studio.remote_lock().forget_connection();
+        studio.forget_remote_connection();
         studio.note_remote_surface(&studio.snapshot());
         let publishing = tokio::spawn({
             let studio = studio.clone();
@@ -1042,5 +1042,111 @@ mod first_publish {
         studio.read_remote_lists().await;
         publishing.await.expect("the publish");
         assert_eq!(deck.published().len(), 2);
+    }
+
+    fn connection() -> BackendConnection {
+        BackendConnection {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            token: "t".to_string(),
+            pid: 2,
+            parent_pid: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_connection_ends_the_wait_with_nothing_published() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        studio
+            .handle_event(BackendEvent::ConnectionClosed {
+                reason: "gone".to_string(),
+            })
+            .await;
+        let_tasks_run().await;
+        assert!(
+            publishing.is_finished(),
+            "the wait on a closed connection ends when it closes, not at its deadline"
+        );
+        assert!(deck.published().is_empty(), "no surface of a dead backend");
+        assert!(
+            !studio.remote_lock().lists_settled,
+            "a dead connection's wait settles nothing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_mid_wait_gives_the_new_connection_its_own_full_wait() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        // Connection 1's deadline is two seconds after it began; a second in,
+        // the backend restarts.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        let_tasks_run().await;
+        // Past connection 1's original deadline, short of connection 2's own.
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let_tasks_run().await;
+        assert!(
+            deck.published().is_empty(),
+            "connection 1's timer did not publish connection 2's unread surface"
+        );
+        assert!(!studio.remote_lock().lists_settled);
+        // Connection 2's own bound runs out: it publishes as it is.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(sounds_of(&published[0]), json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_mid_wait_still_publishes_the_new_connections_board_when_it_reads() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        let_tasks_run().await;
+        assert!(deck.published().is_empty());
+        studio.read_remote_lists().await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            sounds_of(&published[0]),
+            json!([{"id": "airhorn", "name": "Airhorn", "playing": false}])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_an_old_connection_settles_nothing_for_the_new_one() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let old = studio.remote_lock().generation();
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        assert_ne!(studio.remote_lock().generation(), old);
+        studio.settle_remote_lists(old);
+        assert!(
+            !studio.remote_lock().lists_settled,
+            "a stale settle is not the new connection's"
+        );
+        let current = studio.remote_lock().generation();
+        studio.settle_remote_lists(current);
+        assert!(studio.remote_lock().lists_settled);
     }
 }
