@@ -63,6 +63,7 @@ import {
   firstRunSkippedEntries,
   labDisplayProblem,
   LIGHT_THEME_MIN_LUMA,
+  librarySavingScene,
   mimeappsDefault,
   ppmMeanLuma,
   remoteSnapshot,
@@ -492,7 +493,8 @@ async function runElectron(label, { firstRun }) {
       note: `${library?.scenes?.length ?? 0} saved scenes`
     })
     savedSceneId = `scene-${randomUUID()}`
-    library.scenes.push({ ...library.scenes[0], id: savedSceneId, name: SAVED_SCENE })
+    const savedScene = { ...library.scenes[0], id: savedSceneId, name: SAVED_SCENE }
+    library.scenes.push(savedScene)
     await request(backend, timeoutMs, 'ui.settings.set', {
       put: {
         ...firstRunSkippedEntries(new Date().toISOString()),
@@ -501,6 +503,34 @@ async function runElectron(label, { firstRun }) {
     })
     await cdp.call('Page.reload')
     await delay(2000)
+    // The reloaded renderer can still send the library its journal held
+    // (without the saved scene) after the put: read the store until the
+    // saved scene is there on two reads in a row, a second apart, putting
+    // it back on top of what the store holds whenever it is not.
+    let keptReads = 0
+    let putsBack = 0
+    const kept = await waitFor(
+      'the saved scene to stay in the store',
+      async () => {
+        const stored = await request(backend, timeoutMs, 'ui.settings.get', {})
+        const check = librarySavingScene(
+          stored?.entries?.['videorc.scenes.v2'],
+          savedScene,
+          library
+        )
+        if (check.kept) return ++keptReads >= 2
+        keptReads = 0
+        putsBack += 1
+        await request(backend, timeoutMs, 'ui.settings.set', {
+          put: { 'videorc.scenes.v2': check.text }
+        })
+        return false
+      },
+      { within: 30_000, every: 1000 }
+    ).catch(() => false)
+    step('electron-saved-scene-stored', kept === true, {
+      note: `"${SAVED_SCENE}" in the store; put back ${putsBack} time(s) after the reload`
+    })
     await request(backend, timeoutMs, 'ui.settings.set', { put: { 'videorc.theme': 'light' } })
     const sounds = await request(backend, timeoutMs, 'sounds.list')
     const list = Array.isArray(sounds) ? sounds : (sounds?.sounds ?? [])

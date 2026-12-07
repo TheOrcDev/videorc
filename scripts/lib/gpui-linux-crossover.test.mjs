@@ -7,6 +7,7 @@ import {
   desktopEntryExecProgram,
   firstRunSkippedEntries,
   labDisplayProblem,
+  librarySavingScene,
   mimeappsDefault,
   ppmMeanLuma,
   remoteSnapshot,
@@ -119,6 +120,28 @@ test('first-run setup skipped, as completeFirstRun writes it', () => {
     updatedAt: '2026-12-05T00:00:00.000Z'
   })
   assert.equal(entries['videorc.onboardingComplete'], 'permissions-v1')
+})
+
+test('the saved scene is kept, or put back on top of what the store holds now', () => {
+  const saved = { id: 'scene-9f', name: 'Crossover scene' }
+  const fallback = { version: 2, scenes: [{ id: 'a', name: 'Screen + camera' }, saved] }
+  assert.deepEqual(librarySavingScene(JSON.stringify(fallback), saved, fallback), { kept: true })
+
+  // The renderer's journal sent its library (one more scene, no saved one).
+  const journaled = { version: 2, scenes: [{ id: 'a' }, { id: 'b', name: 'Side by side' }] }
+  const back = librarySavingScene(JSON.stringify(journaled), saved, fallback)
+  assert.equal(back.kept, false)
+  assert.deepEqual(JSON.parse(back.text), {
+    version: 2,
+    scenes: [{ id: 'a' }, { id: 'b', name: 'Side by side' }, saved]
+  })
+
+  // Nothing stored, or text that is not a library: the library the rehearsal read.
+  for (const stored of [undefined, 'not json', '{"scenes":7}']) {
+    const fromFallback = librarySavingScene(stored, saved, fallback)
+    assert.equal(fromFallback.kept, false, String(stored))
+    assert.deepEqual(JSON.parse(fromFallback.text), fallback, String(stored))
+  }
 })
 
 test('PPM brightness tells a light window from a dark one', () => {
