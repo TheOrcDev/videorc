@@ -168,6 +168,14 @@ mod tests {
     }
 
     #[test]
+    fn the_drop_refusal_names_every_format_a_drop_takes() {
+        let sentence = copy::DROP_NOT_SOUNDS.to_ascii_lowercase();
+        for ext in SOUND_IMPORT_EXTENSIONS {
+            assert!(sentence.contains(ext), "{ext} missing from {sentence}");
+        }
+    }
+
+    #[test]
     fn import_and_description() {
         assert_eq!(import_label(ImportPhase::Idle), "Import sounds…");
         assert_eq!(import_label(ImportPhase::Choosing), "Choosing sounds…");

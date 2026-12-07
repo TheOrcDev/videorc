@@ -102,8 +102,12 @@ pub const TAKEOVER_SILENCES: &str =
     "Takeover silences program speech; deliberately enabled music and sounds continue.";
 pub const PROGRAM_ROUTING_FOOTNOTE: &str = "Conversation audio is independent. Older program pages use all-program takeover silence. Program gain changes require a current routing-capable page.";
 
-/// A drop onto Sounds that holds a file the board can't play.
-pub const DROP_NOT_SOUNDS: &str = "Only WAV, MP3, M4A, OGG or FLAC files can become sounds.";
+/// A drop onto Sounds that holds a file the board can't play. Names every
+/// format `view::SOUND_IMPORT_EXTENSIONS` takes.
+pub const DROP_NOT_SOUNDS: &str =
+    "Only WAV, MP3, M4A, AAC, OGG, OGA, Opus, FLAC or WebM files can become sounds.";
+/// One toast for a refused Sounds drop, replaced by the next.
+pub const DROP_REFUSED_ID: &str = "sound-drop-refused";
 
 #[cfg(test)]
 mod tests {

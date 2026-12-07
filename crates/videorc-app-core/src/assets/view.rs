@@ -331,13 +331,15 @@ pub fn dropped_takeover_refusal(
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| TAKEOVER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
     };
-    if paths
+    // Too many answers first, whatever the files are (Electron's
+    // `SCREEN_IMAGE_REFUSALS` order).
+    if paths.len() > TAKEOVER_BATCH_MAX {
+        return Some(copy::TAKEOVER_TOO_MANY);
+    }
+    paths
         .iter()
         .any(|path| !path.is_absolute() || !image(path) || !is_file(path))
-    {
-        return Some(copy::TAKEOVER_NOT_IMAGES);
-    }
-    (paths.len() > TAKEOVER_BATCH_MAX).then_some(copy::TAKEOVER_TOO_MANY)
+        .then_some(copy::TAKEOVER_NOT_IMAGES)
 }
 
 #[cfg(test)]
@@ -379,6 +381,13 @@ mod tests {
             Some(copy::TAKEOVER_TOO_MANY)
         );
         assert_eq!(dropped_takeover_refusal(&many[..32], files), None);
+        // 32 images and one text file is still too many, not "not images".
+        let mut mixed = many[..32].to_vec();
+        mixed.push(at("notes.txt"));
+        assert_eq!(
+            dropped_takeover_refusal(&mixed, files),
+            Some(copy::TAKEOVER_TOO_MANY)
+        );
     }
 
     #[test]

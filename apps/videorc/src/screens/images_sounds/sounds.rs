@@ -44,9 +44,6 @@ use videorc_kit::tokens::{size, text};
 
 pub type AppStudio = Studio<BackendClient>;
 
-/// One toast for a refused Sounds drop, replaced by the next.
-const SOUND_DROP_TOAST_ID: &str = "sound-drop-refused";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoardState {
     Loading,
@@ -536,7 +533,11 @@ impl SoundsPanel {
                 text: refusal,
                 warning: true,
             };
-            if let Some(notice) = toast_user_error(failure, context, SOUND_DROP_TOAST_ID) {
+            if let Some(notice) = toast_user_error(
+                failure,
+                context,
+                videorc_app_core::soundboard::copy::DROP_REFUSED_ID,
+            ) {
                 self.studio.post_notices(vec![notice]);
             }
             return;

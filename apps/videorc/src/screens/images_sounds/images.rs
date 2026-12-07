@@ -67,9 +67,6 @@ pub type AppStudio = Studio<BackendClient>;
 /// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
 const BANNER_NAME_MAX_CHARS: usize = 40;
 
-/// One toast for a refused Takeovers drop, replaced by the next.
-const TAKEOVER_DROP_TOAST_ID: &str = "takeover-drop-refused";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropEdge {
     Before,
@@ -920,7 +917,11 @@ impl ImagesPanel {
                 text: refusal,
                 warning: true,
             };
-            if let Some(notice) = toast_user_error(failure, context, TAKEOVER_DROP_TOAST_ID) {
+            if let Some(notice) = toast_user_error(
+                failure,
+                context,
+                videorc_app_core::assets::copy::TAKEOVER_DROP_REFUSED_ID,
+            ) {
                 self.studio.post_notices(vec![notice]);
             }
             return;
