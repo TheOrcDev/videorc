@@ -321,6 +321,10 @@ impl<B: StudioBackend> Studio<B> {
             }
             Err(error) => warn("the soundboard", &error),
         }
+        // The first publish of this connection was waiting for the board: it
+        // goes now, with the sounds when they read, without them when the read
+        // failed (the warning above says so).
+        self.settle_remote_lists(generation);
         match self
             .backend
             .scene_request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
