@@ -69,12 +69,13 @@ function fixture({ vendoredLib = PATCHED, patch = PATCH, crateIn = 'src' } = {})
 
 const SPEC = { name: 'fake-gpui', tree: 'patches/fake-gpui', patch: 'patches/fake-gpui.patch' }
 
-test('the repo checks both vendored GPUI crates, each beside its patch', () => {
+test('the repo checks every vendored GPUI crate, each beside its patch', () => {
   assert.deepEqual(
     VENDORED_CRATES.map((spec) => [spec.name, spec.tree, spec.patch]),
     [
       ['gpui-pre', 'patches/gpui-pre', 'patches/gpui-pre.patch'],
-      ['gpui-pre-apple', 'patches/gpui-pre-apple', 'patches/gpui-pre-apple.patch']
+      ['gpui-pre-apple', 'patches/gpui-pre-apple', 'patches/gpui-pre-apple.patch'],
+      ['gpui-pre-linux', 'patches/gpui-pre-linux', 'patches/gpui-pre-linux.patch']
     ]
   )
 })
