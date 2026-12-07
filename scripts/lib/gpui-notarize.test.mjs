@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 
 import {
@@ -402,7 +402,7 @@ test('a signal during the wait deletes the throwaway keychain and its folder bef
     CREDS,
     run,
     async (profile) => {
-      folder = profile.args.at(-1).replace(/\/notary\.keychain-db$/, '')
+      folder = dirname(profile.args.at(-1))
       assert.ok(existsSync(folder))
       proc.emit('SIGTERM')
       await waiting
@@ -437,7 +437,7 @@ test('an interrupt stops our own running notarytool child (spawnRunAsync) and ru
   const cleaned = []
   const unregister = cleanupOnInterrupt(() => cleaned.push('scratch'), proc)
   const started = Date.now()
-  const child = spawnRunAsync('/bin/sleep', ['30'])
+  const child = spawnRunAsync(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'])
   await new Promise((resolve) => setTimeout(resolve, 100))
   proc.emit('SIGHUP')
   const result = await child
@@ -449,8 +449,38 @@ test('an interrupt stops our own running notarytool child (spawnRunAsync) and ru
 })
 
 test('spawnRunAsync passes stdin and reports a missing program cleanly', async () => {
-  const echoed = await spawnRunAsync('/bin/cat', [], { input: 'on stdin\n' })
+  const echoed = await spawnRunAsync(
+    process.execPath,
+    ['-e', 'process.stdin.pipe(process.stdout)'],
+    {
+      input: 'on stdin\n'
+    }
+  )
   assert.deepEqual([echoed.status, echoed.stdout], [0, 'on stdin\n'])
   const missing = await spawnRunAsync('/nonexistent/notarytool', [])
   assert.equal(missing.status, 127)
+})
+
+test('the keychain folder is removed even when deleting the keychain throws', async () => {
+  const proc = fakeProcess()
+  const { run } = fakeRunner()
+  const throwingRun = (command, args, options) => {
+    if (args[0] === 'delete-keychain') throw new Error('security went away')
+    return run(command, args, options)
+  }
+  let folder
+  await assert.rejects(
+    withNotaryProfile(
+      CREDS,
+      throwingRun,
+      async (profile) => {
+        folder = dirname(profile.args.at(-1))
+        assert.ok(existsSync(folder))
+      },
+      { proc }
+    ),
+    /security went away/
+  )
+  assert.equal(existsSync(folder), false)
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) assert.equal(proc.listenerCount(signal), 0)
 })

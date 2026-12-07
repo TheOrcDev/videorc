@@ -182,8 +182,11 @@ export async function withNotaryProfile(credentials, run, fn, { proc = process }
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
-    if (created) run('/usr/bin/security', ['delete-keychain', keychain])
-    rmSync(dir, { recursive: true, force: true })
+    try {
+      if (created) run('/usr/bin/security', ['delete-keychain', keychain])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   }
   const unregister = cleanupOnInterrupt(cleanup, proc)
   try {
