@@ -40,26 +40,50 @@ const TARGETS = [
   target('kick', 'kick', 'Kick', { streamKeyPresent: false, serverUrl: '' })
 ]
 
-/** A labelled node of the left column that is in view, to scroll at. */
-function leftColumnAnchor(tree) {
-  const win = tree?.bounds ?? tree?.root?.bounds ?? { y: 0, height: 1600 }
-  return collectNodes(tree).find(
-    (n) =>
-      n.label &&
-      n.bounds &&
-      n.bounds.x > 240 &&
-      n.bounds.x < 900 &&
-      n.bounds.y > win.y + 200 &&
-      n.bounds.y + n.bounds.height < win.y + win.height - 100
+/** Every node of the raw tree, with its bounds and `visible` (collectNodes keeps neither). */
+function rawNodes(tree) {
+  const out = []
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return
+    out.push(node)
+    for (const child of node.children ?? []) walk(child)
+  }
+  walk(tree?.tree ?? tree)
+  return out
+}
+
+/** The window's height: the lowest edge of anything shown (the root has no bounds). */
+function windowBottom(tree) {
+  return Math.max(
+    ...rawNodes(tree)
+      .filter((n) => n.visible !== false && n.bounds)
+      .map((n) => n.bounds.y + n.bounds.height)
   )
 }
 
-/** Whether a node lies inside the window's top-level bounds. */
+/** A labelled node of the left column that is in view, to scroll at. */
+function leftColumnAnchor(tree) {
+  const bottom = windowBottom(tree)
+  return rawNodes(tree).find(
+    (n) =>
+      n.label &&
+      n.visible !== false &&
+      n.bounds &&
+      n.bounds.x > 240 &&
+      n.bounds.x < 900 &&
+      n.bounds.y > 200 &&
+      n.bounds.y + n.bounds.height < bottom - 100
+  )
+}
+
+/** The raw node labelled `label` (its bounds and `visible`). */
+const rawNode = (tree, label) => rawNodes(tree).find((n) => n.label === label)
+
+/** Whether a node is shown: not clipped away, and inside the window. */
 function inView(tree, node) {
-  const win = tree?.bounds ?? tree?.root?.bounds
   const b = node?.bounds
-  if (!win || !b) return Boolean(node)
-  return b.y >= win.y && b.y + b.height <= win.y + win.height
+  if (!b || node.visible === false) return false
+  return b.y >= 0 && b.y + b.height <= windowBottom(tree)
 }
 
 export const scenarios = [
@@ -126,7 +150,7 @@ export const scenarios = [
       await sleep(1200)
       const tree = await ui.tree()
       const focused = focusedStop(tree)
-      const card = collectNodes(tree).find((n) => n.label === 'Kick destination')
+      const card = rawNode(tree, 'Kick destination')
       return {
         checks: [
           check(
@@ -171,9 +195,7 @@ export const scenarios = [
       await sleep(1500)
       const tree = await ui.tree()
       const focused = focusedStop(tree)
-      const section = collectNodes(tree).find(
-        (n) => n.role === 'group' && n.label === 'Chat commands'
-      )
+      const section = rawNodes(tree).find((n) => n.role === 'group' && n.label === 'Chat commands')
       return {
         checks: [
           check(
