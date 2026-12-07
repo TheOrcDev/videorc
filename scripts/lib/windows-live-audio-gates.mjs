@@ -97,38 +97,66 @@ export function evaluateRapidBurst({ path, requestDelta, settledDelta, burstWrit
  * The audio bus's own evidence for one session: its captured-frame counter
  * must rise at the bus's sample rate for the whole span, and the backend's
  * coverage reading, when it gives one, must stay above its gap line.
+ *
+ * The backend reads the counter once a second, and every `diagnostics.stats`
+ * event in between repeats the last reading. So the rate is measured between
+ * the first sightings of two readings (a repeat is up to a second stale, and
+ * counting it would make a healthy bus look slow), and a reading that stops
+ * changing for `maxStaleSeconds` before the end is a bus that stopped.
  */
 export function evaluateAudioBusEvidence(
   samples,
-  { sampleRate = 48_000, minSpanSeconds = 5, rateTolerance = 0.1, minCoverage = 0.9 } = {}
+  {
+    sampleRate = 48_000,
+    minSpanSeconds = 5,
+    rateTolerance = 0.1,
+    minCoverage = 0.9,
+    maxStaleSeconds = 2.5
+  } = {}
 ) {
-  const counted = (samples ?? []).filter(
+  const reported = (samples ?? []).filter(
     (sample) => Number.isFinite(sample?.micCapturedFrames) && Number.isFinite(sample?.receivedAtMs)
+  )
+  const reportedSeconds =
+    reported.length >= 2 ? (reported.at(-1).receivedAtMs - reported[0].receivedAtMs) / 1_000 : 0
+  // The first sighting of each reading; a zero is a bus that has not started.
+  const counted = reported.filter(
+    (sample, index) =>
+      sample.micCapturedFrames > 0 &&
+      (index === 0 || sample.micCapturedFrames !== reported[index - 1].micCapturedFrames)
   )
   const first = counted[0]
   const last = counted.at(-1)
   const spanSeconds = counted.length >= 2 ? (last.receivedAtMs - first.receivedAtMs) / 1_000 : 0
   const frames = counted.length >= 2 ? last.micCapturedFrames - first.micCapturedFrames : 0
-  const coverages = counted
+  const staleSeconds = last ? (reported.at(-1).receivedAtMs - last.receivedAtMs) / 1_000 : null
+  const coverages = reported
     .map((sample) => sample.micCaptureCoverage)
     .filter((coverage) => Number.isFinite(coverage))
   const evidence = {
-    samples: counted.length,
+    samples: reported.length,
+    readings: counted.length,
+    reportedSeconds,
     spanSeconds,
     capturedFrames: frames,
     framesPerSecond: spanSeconds > 0 ? frames / spanSeconds : null,
-    droppedFrames: last?.micDroppedFrames ?? null,
+    staleSeconds,
+    droppedFrames: reported.at(-1)?.micDroppedFrames ?? null,
     lowestCoverage: coverages.length > 0 ? Math.min(...coverages) : null
   }
   const failures = []
-  if (counted.length < 2 || spanSeconds < minSpanSeconds) {
+  if (reported.length < 2 || reportedSeconds < minSpanSeconds) {
     failures.push(
-      `the audio bus reported ${counted.length} frame counts over ${spanSeconds.toFixed(1)}s (need at least ${minSpanSeconds}s)`
+      `the audio bus reported ${reported.length} frame counts over ${reportedSeconds.toFixed(1)}s (need at least ${minSpanSeconds}s)`
     )
     return { failures, evidence }
   }
   if (frames <= 0) {
     failures.push('the audio bus stopped capturing: its frame count did not rise')
+  } else if (staleSeconds > maxStaleSeconds) {
+    failures.push(
+      `the audio bus stopped capturing: its frame count did not rise for the last ${staleSeconds.toFixed(1)}s`
+    )
   } else if (Math.abs(evidence.framesPerSecond - sampleRate) > sampleRate * rateTolerance) {
     failures.push(
       `the audio bus captured ${evidence.framesPerSecond.toFixed(0)} frames/s, expected ${sampleRate} ± ${(rateTolerance * 100).toFixed(0)}%`

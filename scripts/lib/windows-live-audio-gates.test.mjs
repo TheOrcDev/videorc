@@ -295,6 +295,35 @@ describe('evaluateAudioBusEvidence', () => {
     assert.deepEqual(evaluateAudioBusEvidence(samples(46_000, 20)).failures, [])
   })
 
+  // One reading a second, repeated by the stats events in between (#2963).
+  const repeated = (seconds, { repeats = 6, stopAfter = seconds } = {}) =>
+    Array.from({ length: seconds * repeats + 1 }, (_, index) => {
+      const second = Math.min(Math.floor(index / repeats), stopAfter)
+      return {
+        receivedAtMs: 1_000_000 + Math.round((index * 1_000) / repeats),
+        micCapturedFrames: second * 48_000,
+        micDroppedFrames: 0,
+        micCaptureCoverage: null
+      }
+    })
+
+  it('measures the rate between readings, not their repeats', () => {
+    // The last reading is five repeats old at the end: counted to the end, a
+    // three-second session would read 2 s of frames over 2.8 s.
+    const short = repeated(3).slice(0, -1)
+    const { failures, evidence } = evaluateAudioBusEvidence(short, { minSpanSeconds: 0.5 })
+    assert.deepEqual(failures, [])
+    assert.equal(evidence.readings, 2)
+    assert.equal(evidence.framesPerSecond, 48_000)
+    assert.ok(evidence.staleSeconds > 0.8)
+  })
+
+  it('fails a bus that stops part way, however good its rate was', () => {
+    const { failures, evidence } = evaluateAudioBusEvidence(repeated(20, { stopAfter: 12 }))
+    assert.equal(evidence.framesPerSecond, 48_000)
+    assert.match(failures[0], /did not rise for the last 8\.0s/)
+  })
+
   it('fails a coverage reading under the gap line', () => {
     const gapped = samples(48_000, 20)
     gapped[12].micCaptureCoverage = 0.97
