@@ -31,7 +31,7 @@
 //
 // Everything that runs a command takes a `run` function, so the order of the
 // steps and the refusals are tested without Apple or a keychain.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -39,6 +39,62 @@ import { join } from 'node:path'
 
 export const DEFAULT_TEAM_ID = 'C2PA37RB58'
 export const NOTARY_TIMEOUT = '2h'
+export const INTERRUPT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP']
+
+// Children started by spawnRunAsync that are still running (only ours).
+const liveChildren = new Set()
+// Synchronous clean-ups an interrupt runs before the signal takes the process.
+const interruptCleanups = new Set()
+let interruptHooks = null
+
+function detachInterruptHooks() {
+  if (!interruptHooks) return
+  for (const [signal, handler] of interruptHooks.handlers) interruptHooks.proc.off(signal, handler)
+  interruptHooks = null
+}
+
+function interrupted(signal) {
+  const { proc } = interruptHooks
+  // Our own children only (their pids), never a process group.
+  for (const child of liveChildren) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // already gone
+    }
+  }
+  for (const cleanup of [...interruptCleanups].reverse()) {
+    try {
+      cleanup()
+    } catch {
+      // keep cleaning the rest
+    }
+  }
+  interruptCleanups.clear()
+  detachInterruptHooks()
+  // The signal's own default action, now that nothing secret is left behind.
+  proc.kill(proc.pid, signal)
+}
+
+/**
+ * Runs `cleanup` (synchronous) if SIGINT, SIGTERM or SIGHUP arrives before the
+ * returned function is called: a `finally` never runs when a signal ends Node.
+ * Running children of spawnRunAsync are stopped first, then the signal is
+ * raised again. `proc` is injectable for tests.
+ * @returns {() => void} unregisters the clean-up
+ */
+export function cleanupOnInterrupt(cleanup, proc = process) {
+  interruptCleanups.add(cleanup)
+  if (!interruptHooks) {
+    const handlers = INTERRUPT_SIGNALS.map((signal) => [signal, () => interrupted(signal)])
+    for (const [signal, handler] of handlers) proc.on(signal, handler)
+    interruptHooks = { proc, handlers }
+  }
+  return () => {
+    interruptCleanups.delete(cleanup)
+    if (interruptCleanups.size === 0) detachInterruptHooks()
+  }
+}
 const CREDENTIAL_KEYS = ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID']
 
 /** The three APPLE_* keys from an env file's text (`KEY=value`, `export KEY="value"`). */
@@ -106,7 +162,7 @@ export function resolveNotaryCredentials({
  * --keychain` with the password on stdin (never in argv), and deleted afterwards
  * however `fn` ends. Its own random password is the only thing on a command line.
  */
-export async function withNotaryProfile(credentials, run, fn) {
+export async function withNotaryProfile(credentials, run, fn, { proc = process } = {}) {
   if (credentials.kind === 'keychain-profile') {
     return fn({ args: credentials.args, secrets: credentials.secrets })
   }
@@ -121,6 +177,15 @@ export async function withNotaryProfile(credentials, run, fn) {
     }
   }
   let created = false
+  let cleaned = false
+  // Synchronous on purpose: it also runs from a signal handler.
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    if (created) run('/usr/bin/security', ['delete-keychain', keychain])
+    rmSync(dir, { recursive: true, force: true })
+  }
+  const unregister = cleanupOnInterrupt(cleanup, proc)
   try {
     must(
       'creating the throwaway notarisation keychain',
@@ -149,8 +214,8 @@ export async function withNotaryProfile(credentials, run, fn) {
     )
     return await fn({ args: ['--keychain-profile', profile, '--keychain', keychain], secrets })
   } finally {
-    if (created) run('/usr/bin/security', ['delete-keychain', keychain])
-    rmSync(dir, { recursive: true, force: true })
+    unregister()
+    cleanup()
   }
 }
 
@@ -227,13 +292,43 @@ export function spawnRun(command, args, { input } = {}) {
 }
 
 /**
+ * The same, without blocking: Node stays free to handle a signal during a
+ * two-hour `notarytool submit --wait`, and the child is tracked so an interrupt
+ * stops it (cleanupOnInterrupt).
+ */
+export function spawnRunAsync(command, args, { input } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    liveChildren.add(child)
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk))
+    child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk))
+    child.on('error', (error) => {
+      liveChildren.delete(child)
+      resolve({ status: 127, stdout, stderr: stderr || error.message })
+    })
+    child.on('close', (code, signal) => {
+      liveChildren.delete(child)
+      resolve({
+        status: code ?? 1,
+        stdout,
+        stderr: signal ? `${stderr}\nstopped by ${signal}` : stderr
+      })
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(input ?? '')
+  })
+}
+
+/**
  * Sends one file to Apple and waits. Always asks for the log when Apple gave an
  * id, so a rejection says why. Throws unless the answer is `Accepted`.
  * @returns {{ id: string, status: string, log: string }}
  */
-export function notarizeFile({ file, credentials, run, log = () => {} }) {
-  const notarytool = (args) => {
-    const result = run('/usr/bin/xcrun', [
+export async function notarizeFile({ file, credentials, run, runLong = run, log = () => {} }) {
+  const notarytool = async (args) => {
+    const result = await runLong('/usr/bin/xcrun', [
       'notarytool',
       ...args,
       ...credentials.args,
@@ -247,11 +342,11 @@ export function notarizeFile({ file, credentials, run, log = () => {} }) {
     }
   }
   log(`submitting ${file} to Apple (waits for the answer, up to ${NOTARY_TIMEOUT})`)
-  const submit = notarytool(['submit', file, '--wait', '--timeout', NOTARY_TIMEOUT])
+  const submit = await notarytool(['submit', file, '--wait', '--timeout', NOTARY_TIMEOUT])
   const parsed = parseNotaryResult(submit.stdout)
   let logText = ''
   if (parsed?.id) {
-    const fetched = notarytool(['log', parsed.id])
+    const fetched = await notarytool(['log', parsed.id])
     logText = fetched.stdout || fetched.stderr
   }
   log(`answer: id ${parsed?.id ?? '?'}, status ${parsed?.status ?? '?'} (exit ${submit.status})`)
@@ -329,9 +424,11 @@ export async function notarizeGpuiMac({
   force = false,
   credentials,
   run,
+  runLong = run,
   zipApp,
   makeDmg,
   scratchZip,
+  proc = process,
   log = () => {}
 }) {
   if (!existsSync(join(app, 'Contents', 'Info.plist'))) {
@@ -362,22 +459,27 @@ export async function notarizeGpuiMac({
     }
     return record
   }
-  return withNotaryProfile(credentials, run, (profile) =>
-    notarizeWithProfile({
-      app,
-      appIdentity,
-      alreadyStapled,
-      dmg,
-      identity,
-      teamId,
-      profile,
-      run,
-      zipApp,
-      makeDmg,
-      scratchZip,
-      log,
-      record
-    })
+  return withNotaryProfile(
+    credentials,
+    run,
+    (profile) =>
+      notarizeWithProfile({
+        app,
+        appIdentity,
+        alreadyStapled,
+        dmg,
+        identity,
+        teamId,
+        profile,
+        run,
+        runLong,
+        zipApp,
+        makeDmg,
+        scratchZip,
+        log,
+        record
+      }),
+    { proc }
   )
 }
 
@@ -390,6 +492,7 @@ async function notarizeWithProfile({
   teamId,
   profile,
   run,
+  runLong,
   zipApp,
   makeDmg,
   scratchZip,
@@ -402,7 +505,13 @@ async function notarizeWithProfile({
     record.app.notarization = { reused: true }
   } else {
     zipApp(app, scratchZip)
-    record.app.notarization = notarizeFile({ file: scratchZip, credentials, run, log })
+    record.app.notarization = await notarizeFile({
+      file: scratchZip,
+      credentials,
+      run,
+      runLong,
+      log
+    })
     staple(app, run, log)
   }
   record.app.gatekeeper = gatekeeper(app, run)
@@ -426,7 +535,7 @@ async function notarizeWithProfile({
       })()
     )
     requireDeveloperIdSignature(dmgDetails, { teamId, what: dmgPath })
-    const notarization = notarizeFile({ file: dmgPath, credentials, run, log })
+    const notarization = await notarizeFile({ file: dmgPath, credentials, run, runLong, log })
     staple(dmgPath, run, log)
     const verdict = gatekeeper(dmgPath, run)
     if (!verdict.notarized) {

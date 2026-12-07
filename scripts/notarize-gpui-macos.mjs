@@ -24,11 +24,13 @@ import { fileURLToPath } from 'node:url'
 
 import {
   DEFAULT_TEAM_ID,
+  cleanupOnInterrupt,
   notarizeGpuiMac,
   parseCodesignDetails,
   requireDeveloperIdSignature,
   resolveNotaryCredentials,
   spawnRun,
+  spawnRunAsync,
   summaryOf
 } from './lib/gpui-notarize.mjs'
 
@@ -124,6 +126,8 @@ async function main() {
 
   log(`credentials: ${credentialSource}`)
   const scratch = mkdtempSync(path.join(tmpdir(), 'videorc-gpui-notary-'))
+  // The scratch zip goes too if a signal ends the run (a finally would not run).
+  const unregister = cleanupOnInterrupt(() => rmSync(scratch, { recursive: true, force: true }))
   let record
   try {
     record = await notarizeGpuiMac({
@@ -134,6 +138,7 @@ async function main() {
       force: Boolean(options.force),
       credentials,
       run: spawnRun,
+      runLong: spawnRunAsync,
       zipApp,
       makeDmg: (stapledApp) =>
         makeDmg(stapledApp, path.resolve(options.out ?? path.dirname(stapledApp))),
@@ -148,6 +153,7 @@ async function main() {
     }
     throw error
   } finally {
+    unregister()
     rmSync(scratch, { recursive: true, force: true })
   }
 

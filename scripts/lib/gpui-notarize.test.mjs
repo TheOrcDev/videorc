@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
 import {
+  cleanupOnInterrupt,
   gatekeeper,
   gatekeeperArgs,
   notarizeFile,
@@ -15,6 +17,7 @@ import {
   requireDeveloperIdSignature,
   resolveNotaryCredentials,
   scrub,
+  spawnRunAsync,
   summaryOf,
   withNotaryProfile
 } from './gpui-notarize.mjs'
@@ -208,11 +211,11 @@ test('Gatekeeper asks about an app as code and a DMG as a signed disk image', ()
   ])
 })
 
-test('an Invalid answer throws with its id and still fetches the log; no secret in either', () => {
+test('an Invalid answer throws with its id and still fetches the log; no secret in either', async () => {
   const { run, calls } = fakeRunner({ notary: () => 'Invalid' })
   let error
   try {
-    notarizeFile({ file: '/x/app.zip', credentials: PROFILE, run })
+    await notarizeFile({ file: '/x/app.zip', credentials: PROFILE, run })
   } catch (caught) {
     error = caught
   }
@@ -378,4 +381,76 @@ test('Gatekeeper passes only an accepted assessment whose source is Notarized De
       .notarized,
     false
   )
+})
+
+/** A stand-in for `process`: signals are emitted by hand, `kill` is recorded. */
+function fakeProcess() {
+  const proc = new EventEmitter()
+  proc.pid = 4242
+  proc.kills = []
+  proc.kill = (pid, signal) => proc.kills.push([pid, signal])
+  return proc
+}
+
+test('a signal during the wait deletes the throwaway keychain and its folder before the signal is raised again', async () => {
+  const proc = fakeProcess()
+  const { run, calls } = fakeRunner()
+  let folder
+  let release
+  const waiting = new Promise((resolve) => (release = resolve))
+  const run2 = withNotaryProfile(
+    CREDS,
+    run,
+    async (profile) => {
+      folder = profile.args.at(-1).replace(/\/notary\.keychain-db$/, '')
+      assert.ok(existsSync(folder))
+      proc.emit('SIGTERM')
+      await waiting
+    },
+    { proc }
+  )
+  await new Promise((resolve) => setImmediate(resolve))
+  const keychain = calls.find((call) => call[1] === 'create-keychain').at(-1)
+  assert.equal(
+    calls.filter((call) => call[1] === 'delete-keychain' && call[2] === keychain).length,
+    1
+  )
+  assert.equal(existsSync(folder), false)
+  assert.deepEqual(proc.kills, [[4242, 'SIGTERM']])
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) assert.equal(proc.listenerCount(signal), 0)
+  release()
+  await run2
+  // The finally after it does not delete the keychain a second time.
+  assert.equal(calls.filter((call) => call[1] === 'delete-keychain').length, 1)
+})
+
+test('after a normal end no signal handler is left behind', async () => {
+  const proc = fakeProcess()
+  const { run } = fakeRunner()
+  await withNotaryProfile(CREDS, run, async () => 'done', { proc })
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) assert.equal(proc.listenerCount(signal), 0)
+  assert.deepEqual(proc.kills, [])
+})
+
+test('an interrupt stops our own running notarytool child (spawnRunAsync) and runs every clean-up', async () => {
+  const proc = fakeProcess()
+  const cleaned = []
+  const unregister = cleanupOnInterrupt(() => cleaned.push('scratch'), proc)
+  const started = Date.now()
+  const child = spawnRunAsync('/bin/sleep', ['30'])
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  proc.emit('SIGHUP')
+  const result = await child
+  assert.ok(Date.now() - started < 10_000, 'the child was stopped, not waited for')
+  assert.match(result.stderr, /stopped by SIGTERM/)
+  assert.deepEqual(cleaned, ['scratch'])
+  assert.deepEqual(proc.kills, [[4242, 'SIGHUP']])
+  unregister()
+})
+
+test('spawnRunAsync passes stdin and reports a missing program cleanly', async () => {
+  const echoed = await spawnRunAsync('/bin/cat', [], { input: 'on stdin\n' })
+  assert.deepEqual([echoed.status, echoed.stdout], [0, 'on stdin\n'])
+  const missing = await spawnRunAsync('/nonexistent/notarytool', [])
+  assert.equal(missing.status, 127)
 })
