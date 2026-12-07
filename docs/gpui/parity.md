@@ -635,7 +635,7 @@ until the runtime, visual and accessibility checks above can run.
 | P362 | "Joining the room…"/"Reconnecting…" | Connection status pill | `renderer/components/studio/show-stage.tsx:259` | [x] | [ ] | [x] |
 | P363 | Tile states | "Waiting for the screen", "No picture yet", "Back in a moment" | `renderer/components/studio/show-stage.tsx:371` | [x] | [ ] | [x] |
 | P364 | Name plates (Muted / Talking) | Voice state on picture | `renderer/components/studio/show-stage.tsx:383` | [x] | [ ] | [x] |
-| P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [x] | [ ] | [ ] |
+| P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [x] | [ ] | [x] |
 | P366 | Local problem alert | Host media problem warning | `renderer/components/studio/show-stage.tsx:196` | [x] | [ ] | [x] |
 | P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [ ] | [x] |
 | P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [ ] | [x] |
@@ -1471,7 +1471,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P940 | Window header "Stream Manager" | Title-only row | `renderer/components/stream-manager/stream-manager.tsx:1317` | [x] | [ ] | [x] |
-| P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [ ] |
+| P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [x] |
 | P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [ ] | [x] |
 | P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [ ] | [x] |
 | P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [ ] | [x] |
@@ -1553,7 +1553,7 @@ until the runtime, visual and accessibility checks above can run.
 | P990 | Header "Sidekick" + "Alpha" + listening indicator + status | Sidekick identity and state | `renderer/components/stream-manager/stream-manager.tsx:1057` | [x] | [ ] | [x] |
 | P991 | "Sidekick Live" switch | Turns Sidekick on/off (consent first) | `renderer/components/cohost-status.tsx:101` | [x] | [ ] | [x] |
 | P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [ ] | [x] |
-| P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [ ] |
+| P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [x] |
 | P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [ ] | [x] |
 | P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [x] |
 | P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [ ] | [x] |
@@ -1716,7 +1716,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1105 | Preview error tooltip | Shows why the preview failed | `renderer/components/buddy-pet-preview.tsx:484` | [x] | [ ] | [x] |
 | P1106 | "Play/Pause {name}" button | Pauses the moving preview | `renderer/components/buddy-avatar-section.tsx:289` | [x] | [ ] | [x] |
 | P1107 | "Test" button (key T) | Opens the Test dialog | `renderer/components/buddy-avatar-section.tsx:301` | [x] | [ ] | [x] |
-| P1108 | Key "I" in the Alive view | Imports moves | `renderer/components/buddy-avatar-section.tsx:212` | [x] | [ ] | [ ] |
+| P1108 | Key "I" in the Alive view | Imports moves | `renderer/components/buddy-avatar-section.tsx:212` | [x] | [ ] | [x] |
 | P1109 | Test dialog "Test {name}" | Previews each state without going live | `renderer/components/buddy-test-dialog.tsx:144` | [x] | [ ] | [x] |
 | P1110 | Test "State" segmented control (Idle 1 / Talking 2 / Laughing 3 / Thinking 4) | Switches the preview state, by click or digit key | `renderer/components/buddy-test-dialog.tsx:218` | [x] | [ ] | [x] |
 | P1111 | Test reaction buttons | Plays each of the pack's reactions | `renderer/components/buddy-test-dialog.tsx:252` | [x] | [ ] | [x] |
@@ -1816,7 +1816,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1180 | "Add a rule…" input (Enter) | Adds a chat rule | `renderer/components/cohost-settings-section.tsx:400` | [x] | [ ] | [x] |
 | P1181 | "Flag sensitivity" (Relaxed / Balanced / Strict) | Sets the threshold for flags | `renderer/components/cohost-settings-section.tsx:426` | [x] | [ ] | [x] |
 | P1182 | "Put comments on stream automatically" segmented | Auto-shows chat cards on stream | `renderer/components/cohost-settings-section.tsx:447` | [x] | [ ] | [x] |
-| P1183 | Save error | Shows a failed save | `renderer/components/cohost-settings-section.tsx:239` | [x] | [ ] | [ ] |
+| P1183 | Save error | Shows a failed save | `renderer/components/cohost-settings-section.tsx:239` | [x] | [ ] | [x] |
 
 ### Sidekick → Community (community/*.tsx)
 
@@ -1897,7 +1897,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [ ] | [x] |
 | P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [ ] | [x] |
 | P1243 | "What plays" (Preview the cut / Original) | Chooses the playback source | `renderer/components/clean-cut/clean-cut-review.tsx:766` | [x] | [ ] | [x] |
-| P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [ ] | [ ] |
+| P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [ ] | [x] |
 | P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [ ] | [x] |
 | P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [ ] | [x] |
 | P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [x] |
