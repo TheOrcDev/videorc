@@ -8,6 +8,8 @@ import {
   accountView,
   bridgeAppEnv,
   compareStates,
+  DEV_API_BASE_MARKER,
+  fakeCloudBackendProblems,
   feedVersionFor,
   grantsView,
   ownerSteps,
@@ -15,6 +17,7 @@ import {
   PROBE_SETTINGS,
   qualification,
   seedFailures,
+  honoursApiOverride,
   settingsView,
   SYNTHETIC_FEED_VERSION
 } from './crossover-proof.mjs'
@@ -295,5 +298,51 @@ test('the feed serves the GPUI version only when the Electron build would be off
   assert.equal(
     feedVersionFor({ electronVersion: '0.1.0', gpuiVersion: '0.40.1-rc.1', synthetic: true }),
     SYNTHETIC_FEED_VERSION
+  )
+})
+
+test("the dev-default marker is the backend's own DEV_API_BASE_URL", () => {
+  const source = readFileSync(
+    new URL('../../crates/videorc-backend/src/videorc_api.rs', import.meta.url),
+    'utf8'
+  )
+  const constant = /const DEV_API_BASE_URL: &str = "([^"]+)";/.exec(source)?.[1]
+  assert.equal(constant, DEV_API_BASE_MARKER)
+  // ...and the release path still ignores the override: the reason the marker works.
+  assert.match(source, /if !dev_build \{[^}]*return PRODUCTION_API_BASE_URL/s)
+})
+
+test('a backend honours VIDEORC_API_BASE_URL only when its binary carries the dev default', () => {
+  assert.equal(honoursApiOverride(Buffer.from(`\0bin\0${DEV_API_BASE_MARKER}\0`)), true)
+  assert.equal(honoursApiOverride(Buffer.from('\0bin\0https://www.videorc.com\0')), false)
+})
+
+test('--sign-in fake is refused before any backend starts when one would reach a real host', () => {
+  const files = {
+    '/debug/videorc-backend': Buffer.from(`..${DEV_API_BASE_MARKER}..`),
+    '/release/videorc-backend': Buffer.from('..https://www.videorc.com..')
+  }
+  const read = (path) => files[path]
+  assert.deepEqual(
+    fakeCloudBackendProblems(
+      [
+        { label: 'electron', path: '/debug/videorc-backend' },
+        { label: 'gpui', path: '/debug/videorc-backend' }
+      ],
+      read
+    ),
+    []
+  )
+  const problems = fakeCloudBackendProblems(
+    [
+      { label: 'electron', path: '/debug/videorc-backend' },
+      { label: 'gpui', path: '/release/videorc-backend' }
+    ],
+    read
+  )
+  assert.equal(problems.length, 1)
+  assert.match(
+    problems[0],
+    /^gpui \(\/release\/videorc-backend\) is a release build, pinned to videorc\.com/
   )
 })

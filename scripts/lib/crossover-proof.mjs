@@ -5,6 +5,36 @@
 
 import { bridgeHandoffProblems } from './gpui-bridge-version.mjs'
 
+/**
+ * The web API base a debug backend falls back to (`videorc_api.rs`,
+ * `DEV_API_BASE_URL`). Only a build that honours `VIDEORC_API_BASE_URL` compiles
+ * that branch in: a release build is pinned to videorc.com, the optimiser drops
+ * the dev default, and the literal is not in its binary.
+ */
+export const DEV_API_BASE_MARKER = 'http://localhost:3000'
+
+/** Whether a backend binary's bytes honour `VIDEORC_API_BASE_URL` (see above). */
+export function honoursApiOverride(bytes) {
+  return Buffer.from(bytes).includes(DEV_API_BASE_MARKER)
+}
+
+/**
+ * Before any backend starts: every backend a `--sign-in fake` run spawns must
+ * talk to the fake cloud on 127.0.0.1. A release backend reaches videorc.com at
+ * start (service flags) and with the fake sign-in's code exchange, so the run is
+ * refused before either happens. `backends` are `{ label, path }`; `readFile`
+ * is injectable for tests.
+ * @returns {string[]} one problem per backend that would reach a real host
+ */
+export function fakeCloudBackendProblems(backends, readFile) {
+  return backends
+    .filter(({ path }) => !honoursApiOverride(readFile(path)))
+    .map(
+      ({ label, path }) =>
+        `${label} (${path}) is a release build, pinned to videorc.com: it ignores VIDEORC_API_BASE_URL`
+    )
+}
+
 /** What the rehearsal feed serves a synthetic stand-in when the real versions cannot hand over. */
 export const SYNTHETIC_FEED_VERSION = '9.9.9'
 
