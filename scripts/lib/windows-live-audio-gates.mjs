@@ -76,9 +76,13 @@ export function rendererLaunchSyncSettled(state) {
   const telemetry = state?.telemetry
   if (!telemetry || telemetry.requestedCount !== telemetry.settledCount) return false
   const recording = state.recording
-  // A session that is still starting counts: its update comes once it runs.
-  const session = recording?.state !== 'idle' && recording?.sessionId
-  return !session || telemetry.lastSettled?.requested?.sessionId === session
+  // A session that is still starting counts, even before it has an id: its
+  // update comes once it runs. One that is stopping or failed is owed none.
+  if (!['starting', 'recording', 'streaming'].includes(recording?.state)) return true
+  return (
+    Boolean(recording.sessionId) &&
+    telemetry.lastSettled?.requested?.sessionId === recording.sessionId
+  )
 }
 
 /**

@@ -259,6 +259,11 @@ describe('rendererLaunchSyncSettled', () => {
       rendererLaunchSyncSettled({ recording: starting, telemetry: telemetry(0, 0) }),
       false
     )
+    // Starting, and the backend has not given it an id yet.
+    assert.equal(
+      rendererLaunchSyncSettled({ recording: { state: 'starting' }, telemetry: telemetry(0, 0) }),
+      false
+    )
     // Sent, not answered.
     assert.equal(rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(1, 0) }), false)
     // Answered for an earlier ring, not for this one.
@@ -270,6 +275,13 @@ describe('rendererLaunchSyncSettled', () => {
       rendererLaunchSyncSettled({ recording: ring, telemetry: telemetry(1, 1, 'ring-1') }),
       true
     )
+  })
+
+  it('owes nothing to a session that is stopping or failed', () => {
+    for (const state of ['stopping', 'failed', 'idle']) {
+      const recording = { state, sessionId: 'ring-1' }
+      assert.equal(rendererLaunchSyncSettled({ recording, telemetry: telemetry(0, 0) }), true)
+    }
   })
 
   it('is not settled without telemetry', () => {

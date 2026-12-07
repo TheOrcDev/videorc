@@ -106,6 +106,8 @@ const recordingStatusEvents = []
 const healthEvents = []
 // The audio bus's frame counts, one a `diagnostics.stats` event (#389).
 const audioStatsSamples = []
+// Events the backend dropped because this socket fell behind (`events.lagged`).
+let laggedEvents = 0
 const report = {
   schemaVersion: 1,
   kind: 'windows-live-audio-controls',
@@ -886,6 +888,9 @@ function captureBackendEvent(event) {
     if (message?.event === 'health.event') {
       healthEvents.push({ ...message.payload, receivedAt })
     }
+    if (message?.event === 'events.lagged') {
+      laggedEvents += Number(message.payload?.skipped ?? 1) || 1
+    }
     if (
       message?.event === 'diagnostics.stats' &&
       message.payload?.sessionId &&
@@ -978,9 +983,27 @@ async function requireMicrophonePathEvidence(
   directShowCodes,
   busOptions = {}
 ) {
-  // Checked first: a worker that falls back hands the session to DirectShow,
-  // which then looks like a healthy direct run. A build with no worker never
-  // sends these events.
+  // A dropped event may be the worker's fallback, the DirectShow shape log
+  // or a frame count: without it the session's path can't be told.
+  if (laggedEvents > 0) {
+    throw new Error(
+      `[${sessionId}] the backend dropped ${laggedEvents} events for this socket (events.lagged): the microphone evidence is incomplete.`
+    )
+  }
+  // The path was read from the session's first signal. A second signal for
+  // the other path may have come later: the whole session must name one path.
+  const settledPath = windowsMicrophonePath({
+    sessionLogs: report.sessionLogs.filter((entry) => entry.sessionId === sessionId),
+    statsSamples: audioStatsSamples.filter((sample) => sample.sessionId === sessionId)
+  })
+  if (settledPath !== microphonePath) {
+    throw new Error(
+      `[${sessionId}] the session's microphone path changed from ${microphonePath} to ${settledPath}.`
+    )
+  }
+  // Checked before the paths split: a worker that falls back hands the session
+  // to DirectShow, which then looks like a healthy direct run. A build with no
+  // worker never sends these events.
   const workerFailure = healthEvents.find(
     (event) => event.sessionId === sessionId && CAPTURE_WORKER_FAILURE_CODES.includes(event.code)
   )
