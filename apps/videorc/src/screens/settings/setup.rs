@@ -146,8 +146,7 @@ impl SettingsScreen {
             .children(
                 snapshot
                     .session
-                    .phase
-                    .is_active()
+                    .is_session_active()
                     .then_some(f::REPLAY_LOCKED_REASON),
             )
             .children(self.error.clone())

@@ -16,6 +16,13 @@ const ALLOWED: &[(&str, usize)] = &[
     ("screens/images_sounds/images.rs", 1),
 ];
 
+/// How often `text` reads `session.phase.is_active()`. rustfmt wraps a long
+/// chain one call a line, so the count ignores whitespace.
+fn ring_reads(text: &str) -> usize {
+    let flat: String = text.split_whitespace().collect();
+    flat.matches("session.phase.is_active()").count()
+}
+
 fn visit(dir: &Path, root: &Path, found: &mut Vec<(String, usize)>) {
     for entry in std::fs::read_dir(dir).expect("read the source directory") {
         let path = entry.expect("read a source entry").path();
@@ -23,7 +30,7 @@ fn visit(dir: &Path, root: &Path, found: &mut Vec<(String, usize)>) {
             visit(&path, root, found);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let text = std::fs::read_to_string(&path).expect("read a source file");
-            let count = text.matches("session.phase.is_active()").count();
+            let count = ring_reads(&text);
             if count > 0 {
                 let relative = path.strip_prefix(root).expect("under src");
                 let name = relative.to_string_lossy().replace('\\', "/");
@@ -51,4 +58,13 @@ fn only_the_captions_feed_counts_the_clips_ring_as_a_session() {
         "a page reads `session.phase.is_active()`, which counts the Clips ring: \
          use `session.is_session_active()` or `session.owns_transport()`"
     );
+}
+
+#[test]
+fn a_chain_wrapped_over_lines_is_counted_too() {
+    let wrapped = "snapshot\n    .session\n    .phase\n    .is_active()\n    .then_some(1)";
+    assert_eq!(ring_reads(wrapped), 1);
+    let twice = "a.session.phase.is_active() || b.session . phase.is_active()";
+    assert_eq!(ring_reads(twice), 2);
+    assert_eq!(ring_reads("snapshot.session.is_session_active()"), 0);
 }
