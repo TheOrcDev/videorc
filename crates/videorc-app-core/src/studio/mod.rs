@@ -110,6 +110,7 @@ pub mod linux_desktop;
 pub mod live_audio;
 pub mod live_chat;
 pub mod live_sources;
+pub mod local_storage_import;
 pub mod moderation;
 pub mod output_quality;
 pub mod performance_check;
@@ -368,9 +369,11 @@ pub struct StudioConfig {
     pub settings_journal: Option<PathBuf>,
     /// Electron's `localStorage` folder in this profile
     /// ([`settings::electron_local_storage_dir`]). While it is there and the
-    /// store was never filled from it, settings writes stay in memory
+    /// store was never filled from it, the Studio fills the store from it
+    /// before reading the scenes ([`local_storage_import`]); until that
+    /// finishes, settings writes stay in memory
     /// ([`settings::holds_writes_for_electron_migration`]). `None`: never
-    /// held.
+    /// read, never held.
     pub electron_local_storage: Option<PathBuf>,
     /// S3.0d: `new Date().toISOString()`, for the timestamps the capture
     /// config's loader gives the default stream cards (tests pin it).
@@ -2402,8 +2405,94 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `ui.settings.get`, bounded by the renderer's hydrate deadline: past
     /// it the Studio carries on with the defaults (and takes no write) while
-    /// the snapshot is retried.
+    /// the snapshot is retried. When the store was never filled from the
+    /// Electron `localStorage` on disk (the hold), this app runs Electron's
+    /// one-time migration first and answers the store as it is after it; a
+    /// migration that does not finish leaves the hold (and its notice), and
+    /// the log says why.
     async fn settings_snapshot(&self) -> Result<UiSettingsSnapshot, RpcError> {
+        let snapshot = self.settings_snapshot_once().await?;
+        let folder = match &self.config.electron_local_storage {
+            Some(folder)
+                if self.lock().electron_local_storage
+                    && settings::holds_writes_for_electron_migration(
+                        snapshot.local_storage_migrated,
+                        true,
+                    ) =>
+            {
+                folder.clone()
+            }
+            _ => return Ok(snapshot),
+        };
+        if let Err(reason) = self.import_local_storage(folder, &snapshot).await {
+            self.config.logger.warn(format!(
+                "Studio: Electron's settings were not carried over ({reason}); settings stay held this run"
+            ));
+        }
+        // The store as the migration left it: marked migrated (the hold
+        // lifts before the scenes are read), or still unmarked with the keys
+        // that did copy.
+        match self.settings_snapshot_once().await {
+            Ok(after) => Ok(after),
+            Err(error) => {
+                self.config.logger.warn(format!(
+                    "Studio: the settings store could not be read again after the migration ({}); settings stay held this run",
+                    error.message
+                ));
+                Ok(snapshot)
+            }
+        }
+    }
+
+    /// The one-time `localStorage` migration Electron's renderer would run
+    /// (`local_storage_import`): Electron's folder read without changing it,
+    /// the keys the store lacks sent in its batches, the last marking the
+    /// migration done. `Err` names why the store was not marked.
+    async fn import_local_storage(
+        &self,
+        folder: PathBuf,
+        snapshot: &UiSettingsSnapshot,
+    ) -> Result<(), String> {
+        let shown = folder.display().to_string();
+        let storage =
+            tokio::task::spawn_blocking(move || local_storage_import::read_local_storage(&folder))
+                .await
+                .map_err(|error| format!("the read of {shown} stopped: {error}"))?
+                .map_err(|error| format!("{shown}: {error}"))?;
+        let pending = self.lock().journal.keys();
+        let plan = local_storage_import::plan_migration(&storage, |key| {
+            snapshot.entries.contains_key(key) || pending.contains(key)
+        });
+        let mut copied = 0;
+        for params in plan.sends(&self.config.writer_id) {
+            let change = self.backend.settings_set(params).await.map_err(|error| {
+                format!(
+                    "the store refused a batch after {copied} keys: {}",
+                    error.message
+                )
+            })?;
+            copied += change.put.len();
+        }
+        let found = storage.entries.len() + storage.unreadable.len();
+        if !plan.complete() {
+            let left = plan
+                .skipped
+                .iter()
+                .map(|(key, why)| format!("{key}: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "{copied} of {found} keys copied; left in Electron's storage: {left}"
+            ));
+        }
+        self.config.logger.info(format!(
+            "Studio: carried over Electron's settings: {copied} of {found} keys copied, the rest already stored"
+        ));
+        Ok(())
+    }
+
+    /// One `ui.settings.get`, bounded by the hydrate deadline.
+    async fn settings_snapshot_once(&self) -> Result<UiSettingsSnapshot, RpcError> {
         match tokio::time::timeout(
             settings::HYDRATE_TIMEOUT,
             self.backend.settings_get(UiSettingsGetParams::default()),

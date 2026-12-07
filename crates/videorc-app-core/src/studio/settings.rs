@@ -581,12 +581,13 @@ pub fn electron_local_storage_dir(user_data_dir: &Path) -> PathBuf {
 
 /// Whether UI settings writes must stay in memory: the store was never
 /// filled from Electron's `localStorage` (`localStorageMigrated` is false)
-/// while that `localStorage` is still on disk. Only Electron's renderer can
-/// read it (`ui_settings.rs`), and its one-time migration copies a key only
-/// when the store has none (`ifAbsent`), so a default this app stored first
-/// (the scene library, the theme) would win over the user's own for good.
-/// Held, the app runs on its defaults and stores nothing until Electron
-/// 0.38 or newer has run once on this profile.
+/// while that `localStorage` is still on disk. The one-time migration copies
+/// a key only when the store has none (`ifAbsent`), so a default this app
+/// stored first (the scene library, the theme) would win over the user's
+/// own for good. The Studio runs that migration itself before it reads the
+/// store (`local_storage_import`); only when it cannot finish does the app
+/// run on its defaults and store nothing, until a later start (or Electron
+/// 0.38 or newer) carries the settings over.
 pub fn holds_writes_for_electron_migration(
     local_storage_migrated: bool,
     electron_local_storage_present: bool,
