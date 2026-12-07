@@ -97,8 +97,9 @@ pub fn append_avfoundation_video_input(
         "32".to_string(),
         "-analyzeduration".to_string(),
         "0".to_string(),
-        "-thread_queue_size".to_string(),
-        "16".to_string(),
+    ]);
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("16"));
+    args.extend([
         "-f".to_string(),
         "avfoundation".to_string(),
         "-pixel_format".to_string(),
@@ -127,9 +128,8 @@ pub fn append_windows_screen_video_input(
         "32".to_string(),
         "-analyzeduration".to_string(),
         "0".to_string(),
-        "-thread_queue_size".to_string(),
-        "16".to_string(),
     ]);
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("16"));
     match backend {
         WindowsScreenCaptureBackend::Ddagrab { output_index } => {
             args.extend([
@@ -225,11 +225,9 @@ pub fn append_windows_dshow_video_input_native_mode(
         "32".to_string(),
         "-analyzeduration".to_string(),
         "0".to_string(),
-        "-thread_queue_size".to_string(),
-        "16".to_string(),
-        "-f".to_string(),
-        "dshow".to_string(),
     ]);
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("16"));
+    args.extend(["-f".to_string(), "dshow".to_string()]);
     if let Some(framerate) = framerate {
         args.extend(["-framerate".to_string(), framerate.to_string()]);
     }
@@ -274,11 +272,11 @@ pub fn append_microphone_input(
                 NATIVE_AUDIO_SAMPLE_RATE.to_string(),
                 "-ac".to_string(),
                 NATIVE_AUDIO_CHANNELS.to_string(),
-                "-thread_queue_size".to_string(),
-                NATIVE_AUDIO_FFMPEG_QUEUE_SIZE.to_string(),
-                "-i".to_string(),
-                fifo_path.display().to_string(),
             ]);
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                NATIVE_AUDIO_FFMPEG_QUEUE_SIZE,
+            ));
+            args.extend(["-i".to_string(), fifo_path.display().to_string()]);
             *next_input_index += 1;
             true
         }
@@ -298,14 +296,9 @@ pub fn append_microphone_input(
             true
         }
         MicrophoneInput::AvFoundation { index } => {
-            args.extend([
-                "-f".to_string(),
-                "avfoundation".to_string(),
-                "-thread_queue_size".to_string(),
-                "512".to_string(),
-                "-i".to_string(),
-                format!(":{index}"),
-            ]);
+            args.extend(["-f".to_string(), "avfoundation".to_string()]);
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("512"));
+            args.extend(["-i".to_string(), format!(":{index}")]);
             *next_input_index += 1;
             true
         }
@@ -315,11 +308,9 @@ pub fn append_microphone_input(
                 "dshow".to_string(),
                 "-audio_buffer_size".to_string(),
                 WINDOWS_DSHOW_AUDIO_BUFFER_MS.to_string(),
-                "-thread_queue_size".to_string(),
-                "512".to_string(),
-                "-i".to_string(),
-                format!("audio={device_name}"),
             ]);
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("512"));
+            args.extend(["-i".to_string(), format!("audio={device_name}")]);
             *next_input_index += 1;
             true
         }

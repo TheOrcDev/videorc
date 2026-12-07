@@ -877,13 +877,9 @@ fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Com
         "-loglevel",
         "repeat+datetime+verbose",
         "-copyts",
-        "-thread_queue_size",
-        "4",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
     ]);
+    command.args(crate::ffmpeg_input_queue::input_thread_queue_size("4"));
+    command.args(["-probesize", "32", "-analyzeduration", "0"]);
     if protocol == CaptureProtocol::Pulse {
         command.envs(crate::linux_pulse_audio::pulse_pinned_source_env());
         // 10 ms fragments (480 stereo s16 frames): one bounded PCM record per

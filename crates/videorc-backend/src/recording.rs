@@ -23656,9 +23656,10 @@ fn append_bridge_recording_input_args(
             // fewer than `fps` frames reach FFmpeg. Stamp frames when FFmpeg
             // receives them; the output filter normalizes that epoch and fills
             // the CFR timeline without manufacturing a catch-up burst upstream.
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODER_BRIDGE_RAW_VIDEO_INPUT_QUEUE_FRAMES,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODER_BRIDGE_RAW_VIDEO_INPUT_QUEUE_FRAMES.to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23674,9 +23675,10 @@ fn append_bridge_recording_input_args(
             ]);
         }
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS.to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23716,9 +23718,10 @@ fn append_bridge_recording_input_args(
                 "-analyzeduration".to_string(),
                 "0".to_string(),
             ]);
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -23757,9 +23760,10 @@ pub(crate) fn append_bridge_encoded_video_input_args(
     let input_index = *next_input_index;
     match video_output {
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                thread_queue_packets.max(1),
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                thread_queue_packets.max(1).to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23772,9 +23776,10 @@ pub(crate) fn append_bridge_encoded_video_input_args(
         }
         EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
         | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                thread_queue_packets.max(1),
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                thread_queue_packets.max(1).to_string(),
                 // Same probe discipline as append_bridge_recording_input_args:
                 // the writer is our own bridge; default mpegts probing starves
                 // a multi-FIFO graph (LVF2 "no bytes", plan 023 L1). `nobuffer`
@@ -24456,9 +24461,8 @@ fn append_input_args(
 }
 
 fn append_screen_overlay_input(args: &mut Vec<String>, overlay: &ScreenOverlayInput) {
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("4"));
     args.extend([
-        "-thread_queue_size".to_string(),
-        "4".to_string(),
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
@@ -37339,6 +37343,38 @@ mod tests {
         }
         let golden = std::fs::read_to_string(FFMPEG_INPUT_QUEUE_GOLDEN_PATH).unwrap();
         assert_eq!(json, golden, "the input argument lists moved");
+    }
+
+    /// FFmpeg 8.1.2 (the pinned build) takes the input option: every list is
+    /// the golden, byte for byte. FFmpeg 9.1 refuses it: every list is the
+    /// golden less exactly its `-thread_queue_size N` pairs, nothing else.
+    #[test]
+    fn ffmpeg_input_queue_lists_are_the_golden_or_the_golden_less_its_pairs() {
+        use crate::ffmpeg_input_queue::{InputQueueOption, with_mode};
+        let golden: Vec<(String, Vec<String>)> =
+            serde_json::from_str(&std::fs::read_to_string(FFMPEG_INPUT_QUEUE_GOLDEN_PATH).unwrap())
+                .unwrap();
+        let accepted = with_mode(InputQueueOption::Accepted, ffmpeg_input_queue_snapshots);
+        assert_eq!(accepted, golden, "FFmpeg 8.1.2's lists are today's");
+        let refused = with_mode(InputQueueOption::Refused, ffmpeg_input_queue_snapshots);
+        assert_eq!(refused.len(), golden.len());
+        let mut pairs = 0;
+        for ((name, args), (golden_name, golden_args)) in refused.iter().zip(&golden) {
+            assert_eq!(name, golden_name);
+            let mut expected = Vec::new();
+            let mut at = 0;
+            while at < golden_args.len() {
+                if golden_args[at] == "-thread_queue_size" {
+                    pairs += 1;
+                    at += 2;
+                } else {
+                    expected.push(golden_args[at].clone());
+                    at += 1;
+                }
+            }
+            assert_eq!(args, &expected, "{name}");
+        }
+        assert_eq!(pairs, 338, "every pair the golden holds was dropped");
     }
 
     fn base_params(record_enabled: bool, stream_enabled: bool) -> StartSessionParams {

@@ -165,7 +165,7 @@ pub fn pulse_microphone_devices(sources: &[PulseSource]) -> Vec<Device> {
 
 /// FFmpeg input options that open one Pulse source for a session.
 pub fn pulse_input_args(source_name: &str) -> Vec<String> {
-    [
+    let mut args: Vec<String> = [
         "-f",
         "pulse",
         "-sample_rate",
@@ -174,14 +174,13 @@ pub fn pulse_input_args(source_name: &str) -> Vec<String> {
         PULSE_CHANNELS,
         "-fragment_size",
         PULSE_FRAGMENT_BYTES,
-        "-thread_queue_size",
-        "512",
-        "-i",
-        source_name,
     ]
     .into_iter()
     .map(str::to_string)
-    .collect()
+    .collect();
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("512"));
+    args.extend(["-i".to_string(), source_name.to_string()]);
+    args
 }
 
 /// A one-second `volumedetect` check of one Pulse source (the audio meter).
