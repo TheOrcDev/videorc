@@ -7794,6 +7794,14 @@ async fn run_synthetic_compositor_loop(
                             compositor_status_progress_times_ms.clear();
                             continue;
                         };
+                        // #2974: a run told to stop stays current until it is
+                        // joined, so this window could still land on the
+                        // diagnostics a new session installed meanwhile (its
+                        // CPU frame count on a D3D11 recording). A stopped
+                        // run ends here, as the stop arm above would.
+                        if *stop_rx.borrow() {
+                            break;
+                        }
                         let next = apply_compositor_stats(
                             diagnostics.clone(),
                             target_fps,
