@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -223,7 +224,43 @@ async fn unlock(
     Ok(())
 }
 
-async fn open_session(connection: &zbus::Connection) -> Result<OwnedObjectPath, SecretError> {
+struct SessionGuard {
+    path: OwnedObjectPath,
+    runtime: tokio::runtime::Handle,
+    cleanup: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl SessionGuard {
+    fn new(path: OwnedObjectPath, cleanup: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            path,
+            runtime: tokio::runtime::Handle::current(),
+            cleanup: Some(Box::pin(cleanup)),
+        }
+    }
+
+    fn spawn_close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let cleanup = self.cleanup.take()?;
+        Some(self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(CALL_DEADLINE, cleanup).await;
+        }))
+    }
+
+    async fn close(mut self) {
+        // The task keeps running if the caller's deadline expires during Close.
+        if let Some(task) = self.spawn_close() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        drop(self.spawn_close());
+    }
+}
+
+async fn open_session(connection: &zbus::Connection) -> Result<SessionGuard, SecretError> {
     let reply = connection
         .call_method(
             Some(SERVICE),
@@ -236,7 +273,11 @@ async fn open_session(connection: &zbus::Connection) -> Result<OwnedObjectPath, 
         .map_err(secret_error)?;
     let (_, session): (OwnedValue, OwnedObjectPath) =
         reply.body().deserialize().map_err(secret_error)?;
-    Ok(session)
+    let connection = connection.clone();
+    let path = session.clone();
+    Ok(SessionGuard::new(session, async move {
+        close_session(&connection, &path).await;
+    }))
 }
 
 async fn close_session(connection: &zbus::Connection, session: &OwnedObjectPath) {
@@ -311,8 +352,8 @@ async fn store(
 
     let session = open_session(&connection).await?;
     // CreateItem can defer the write to a prompt that still needs the session.
-    let result = create_item(&proxy, &session, &account, secret, interactive).await;
-    close_session(&connection, &session).await;
+    let result = create_item(&proxy, &session.path, &account, secret, interactive).await;
+    session.close().await;
     result
 }
 
@@ -403,11 +444,11 @@ async fn read(
             item.as_str(),
             Some(ITEM_INTERFACE),
             "GetSecret",
-            &(session.clone(),),
+            &(session.path.clone(),),
         )
         .await
         .map_err(secret_error);
-    close_session(&connection, &session).await;
+    session.close().await;
     let (_, _, value, _): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
         reply?.body().deserialize().map_err(secret_error)?;
     Ok(Some(value))
@@ -462,6 +503,26 @@ impl SecretBackend for SecretService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_timed_out_operation_closes_its_session() {
+        let (closed, closed_rx) = tokio::sync::oneshot::channel();
+        let path = OwnedObjectPath::try_from("/test/session").unwrap();
+        let session = SessionGuard::new(path, async move {
+            closed.send(()).unwrap();
+        });
+        let result = tokio::time::timeout(Duration::ZERO, async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        assert!(result.is_err());
+        tokio::time::timeout(CALL_DEADLINE, closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn a_locked_or_missing_keyring_is_no_access_and_the_rest_is_a_failure() {
