@@ -174,6 +174,8 @@ export const scenarios = [
       }
     ],
     act: async (_h, { ui, sleep, command }) => {
+      const problem = labOnlyProblem(process.env)
+      if (problem) throw new Error(`refused: ${problem}`)
       const CHOICE = "Which comment? Say 'the first one' or press 1 or 2."
       const before = find(await windowTree(ui, 'stream-manager'), (n) => n.label === CHOICE)
       const focusedBefore = collectNodes(await windowTree(ui, 'stream-manager')).find(
