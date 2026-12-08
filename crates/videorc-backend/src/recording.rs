@@ -83,7 +83,7 @@ use crate::preview_camera::{
     preview_camera_latest_frame_info, reset_preview_camera_capture_timings,
 };
 use crate::preview_screen::preview_screen_latest_frame_info;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use crate::preview_surface::{PreviewCompositorSuspension, suspend_preview_compositor_for_d3d11};
 use crate::process_job::{
     process_is_running as process_is_running_by_pid, spawn_owned_tokio, status_owned_tokio,
@@ -4392,6 +4392,35 @@ pub async fn start_cloud_resume_session(
     start_session(state, params).await
 }
 
+/// A session's diagnostics start from `initial`, and its per-stage frame
+/// accounting from zero (the stop path reads that back as one snapshot).
+async fn reset_session_diagnostics(state: &AppState, initial: &DiagnosticStats) {
+    crate::diagnostics::RECORDING_FRAME_ACCOUNTING.reset();
+    let mut diagnostics = state.diagnostics.lock().await;
+    *diagnostics = initial.clone();
+}
+
+/// A D3D11 media session composes on the GPU, so the Preview's CPU compositor
+/// stops for it, and it stops before the session's diagnostics start from
+/// zero. That compositor writes its run's totals (its CPU frame count, its
+/// backend) into the diagnostics every `COMPOSITOR_DIAGNOSTIC_WINDOW`. A
+/// write that lands after the reset stays until the session ends, and a
+/// direct-D3D11 take then reads as having CPU compositor frames (issue
+/// #2974: the reset used to come first).
+#[cfg(any(target_os = "windows", test))]
+async fn suspend_preview_compositor_then_reset_session_diagnostics(
+    state: &AppState,
+    d3d11_media_generation: Option<u64>,
+    initial: &DiagnosticStats,
+) -> Option<PreviewCompositorSuspension> {
+    let suspension = match d3d11_media_generation {
+        Some(generation) => suspend_preview_compositor_for_d3d11(state, generation).await,
+        None => None,
+    };
+    reset_session_diagnostics(state, initial).await;
+    suspension
+}
+
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
     if !params.purpose.is_performance_check() {
         // The user's Record always wins over a background benchmark.
@@ -6036,13 +6065,22 @@ async fn start_session_with_timeline(
                 windows_d3d11_initial_diagnostics.fallback_reason.clone();
         }
     }
-    // Per-stage frame accounting counts from zero for this session (read
-    // back as one snapshot by the stop path).
-    crate::diagnostics::RECORDING_FRAME_ACCOUNTING.reset();
-    {
-        let mut diagnostics = state.diagnostics.lock().await;
-        *diagnostics = initial_diagnostics.clone();
-    }
+    #[cfg(target_os = "windows")]
+    let use_windows_d3d11_media = windows_d3d11_media.is_some();
+    #[cfg(not(target_os = "windows"))]
+    let use_windows_d3d11_media = false;
+    #[cfg(target_os = "windows")]
+    let windows_d3d11_preview_compositor_suspension =
+        suspend_preview_compositor_then_reset_session_diagnostics(
+            &state,
+            windows_d3d11_media
+                .as_ref()
+                .map(|pump| pump.snapshot().generation),
+            &initial_diagnostics,
+        )
+        .await;
+    #[cfg(not(target_os = "windows"))]
+    reset_session_diagnostics(&state, &initial_diagnostics).await;
     state.emit_event(
         "diagnostics.stats",
         apply_runtime_diagnostics_snapshot(initial_diagnostics, state.ffmpeg_work.snapshot()),
@@ -6055,23 +6093,6 @@ async fn start_session_with_timeline(
             height: params.output.video.height,
             fps: SCREEN_OVERLAY_FPS,
         });
-    #[cfg(target_os = "windows")]
-    let use_windows_d3d11_media = windows_d3d11_media.is_some();
-    #[cfg(not(target_os = "windows"))]
-    let use_windows_d3d11_media = false;
-    #[cfg(target_os = "windows")]
-    let windows_d3d11_preview_compositor_suspension = if use_windows_d3d11_media {
-        suspend_preview_compositor_for_d3d11(
-            &state,
-            windows_d3d11_media
-                .as_ref()
-                .map(|pump| pump.snapshot().generation)
-                .unwrap_or_default(),
-        )
-        .await
-    } else {
-        None
-    };
     let overlay_session_shape = crate::overlay_layout::OverlaySessionShape {
         record_enabled: params.output.record_enabled,
         stream_enabled: params.output.stream_enabled,
@@ -38160,6 +38181,89 @@ mod tests {
             events,
             Database::open_in_memory_for_tests(),
         )
+    }
+
+    /// Issue #2974: the Preview's compositor stops before a D3D11 session's
+    /// diagnostics start from zero, or one of its two-second writes can leave
+    /// the Preview's CPU frame count in the session's stats. The test holds
+    /// the diagnostics lock, so the reset cannot run, and the compositor
+    /// stops all the same; with the reset first it would still be running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_d3d11_session_stops_the_preview_compositor_before_its_diagnostics_start() {
+        let state = test_state();
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    screen_x: 100.0,
+                    screen_y: 120.0,
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 2.0,
+                    screen_height: Some(1080.0),
+                    ..Default::default()
+                },
+                target_fps: 60,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        assert!(
+            crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .is_some(),
+            "the live Preview runs a compositor"
+        );
+
+        let held_diagnostics = state.diagnostics.lock().await;
+        let initial = starting_diagnostics("session-2974", 30, "record");
+        let start = tokio::spawn({
+            let state = state.clone();
+            let initial = initial.clone();
+            async move {
+                suspend_preview_compositor_then_reset_session_diagnostics(
+                    &state,
+                    Some(51),
+                    &initial,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Preview's compositor stops while the diagnostics reset still waits");
+        assert!(
+            !start.is_finished(),
+            "the reset waits for the diagnostics lock"
+        );
+        assert_eq!(held_diagnostics.session_id, None);
+        drop(held_diagnostics);
+
+        let suspension = tokio::time::timeout(Duration::from_secs(10), start)
+            .await
+            .expect("the reset runs once the lock is free")
+            .expect("start task joined")
+            .expect("a live Preview owns a suspendable compositor");
+        {
+            let diagnostics = state.diagnostics.lock().await;
+            assert_eq!(diagnostics.session_id.as_deref(), Some("session-2974"));
+            assert_eq!(diagnostics.compositor_cpu_frames, 0);
+            assert_eq!(diagnostics.compositor_cpu_fallback_frames, 0);
+        }
+        suspension.restore().await;
+        crate::preview_surface::destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
     }
 
     /// Plan 221 Q7 ("warn while only recording: not in v1"): a record-only
