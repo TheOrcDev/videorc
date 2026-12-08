@@ -94,6 +94,7 @@ mod editor_chrome;
 mod encoder_bridge;
 mod entitlements;
 mod ffmpeg;
+mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
 mod frame_store;
@@ -658,6 +659,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     supervisor_watch::spawn_watchdog_thread(hard_abort_after_delay);
     secrets::init_secret_store();
     diagnostics::start_runtime_resource_sampler();
+    // FFmpeg 9.1 refuses `-thread_queue_size` on inputs: ask the FFmpeg this
+    // backend runs, once, before the first input is built (it waits for it).
+    ffmpeg_input_queue::probe_in_background(default_ffmpeg_path());
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
