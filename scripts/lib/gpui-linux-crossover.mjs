@@ -224,6 +224,28 @@ export function firstRunSkippedEntries(updatedAt) {
   }
 }
 
+/**
+ * The scene library text the store holds (`videorc.scenes.v2`), checked for
+ * the saved scene: `{ kept: true }` when it is there, else the text to put
+ * back, the saved scene added to whatever library the store holds now
+ * (`fallback`, the library the rehearsal read, when the store holds none
+ * or text that is not a library). A reloaded renderer can still send the
+ * library its journal held, the one without the saved scene, after the
+ * rehearsal's put (W131).
+ */
+export function librarySavingScene(storedText, savedScene, fallback) {
+  let stored = null
+  try {
+    stored = JSON.parse(storedText ?? 'null')
+  } catch {
+    stored = null
+  }
+  const library = Array.isArray(stored?.scenes) ? stored : fallback
+  const scenes = (library?.scenes ?? []).filter((scene) => scene?.id !== savedScene.id)
+  if (stored === library && scenes.length < library.scenes.length) return { kept: true }
+  return { kept: false, text: JSON.stringify({ ...library, scenes: [...scenes, savedScene] }) }
+}
+
 /** Refuses the caller's own home: the rehearsal only ever runs in a throwaway one. */
 export function throwawayHomeProblem(home, realHome) {
   if (!home || !posix.isAbsolute(home)) return '--home must be an absolute path'
