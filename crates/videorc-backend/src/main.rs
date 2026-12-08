@@ -89,6 +89,8 @@ mod devices;
 mod diagnostics;
 mod discord_announce;
 mod disk_space;
+#[cfg(target_os = "macos")]
+mod dock_presence;
 mod echo_guard;
 mod editor_chrome;
 mod encoder_bridge;
@@ -500,6 +502,14 @@ const BACKEND_PROCESS_OWNERSHIP_ENV: &str = "VIDEORC_BACKEND_OWNERSHIP_TOKEN";
 const BACKEND_PROCESS_OWNERSHIP_PREFIX: &str = "OWNERSHIP ";
 
 fn main() -> Result<()> {
+    // Before anything touches AppKit: the backend never shows in the Dock.
+    #[cfg(target_os = "macos")]
+    {
+        let presence = dock_presence::keep_out_of_dock();
+        if std::env::args().nth(1).as_deref() == Some(dock_presence::PROBE_FLAG) {
+            return dock_presence::run_probe(presence);
+        }
+    }
     // Before any room audio/video generation epoch can be captured.
     room_clock::init();
     if windows_mf_probe::run_cli(&std::env::args().skip(1).collect::<Vec<_>>())? {
