@@ -90,10 +90,11 @@ fn layout_for(format: VideoFormat) -> Option<PortalPixelLayout> {
 }
 
 /// Runs the stream until `stop_rx` fires (or its sender drops), calling
-/// `on_frame` for every complete frame. `on_revoked` is polled from the loop
-/// so a portal `Closed` signal ends the read within one tick. Any message is
-/// a stop: the portal stream never swaps its target in place (plan 210 S3 is
-/// macOS only), so the preview's screen commands all end it.
+/// `on_frame` for each complete frame. Damage-driven producers may send
+/// nothing until the screen changes again, so every update must reach the caller.
+/// `on_revoked` is polled so a portal `Closed` signal ends the read within
+/// one tick. The portal stream cannot swap its target in place, so every
+/// preview screen command ends the stream.
 pub fn run_pipewire_capture<T: 'static>(
     fd: OwnedFd,
     node_id: u32,

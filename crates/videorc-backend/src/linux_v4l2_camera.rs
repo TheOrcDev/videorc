@@ -313,15 +313,14 @@ pub enum V4l2CaptureRequest {
 }
 
 /// FFmpeg args for one preview attempt: V4L2 in, BGRA out on stdout at
-/// `output`. A listed mode whose size is the output is only converted (the
-/// scale to its own size is a no-op that keeps every frame that size: the
-/// raw pipe has no frame header, so a camera that changed size mid-stream
-/// must not misalign it); anything else is fitted and padded to the box.
+/// the requested size. The scale filter locks the headerless pipe's frame
+/// size even if the camera changes dimensions mid-stream.
+/// Other modes are fitted and padded to the output box.
 ///
-/// Every input goes through planar 4:2:0 first: swscale has a SIMD
-/// YUV-to-RGB path for `yuv420p` but converts NV12 and YUYV to BGRA in its
-/// generic scaler. On ogre's FaceTime HD camera (720p30) that is 23 % CPU
-/// against 70 % (`~/linux-beta/s2`, plan 257 S2).
+/// MJPEG converts directly to BGRA. Raw inputs go through planar 4:2:0 first:
+/// swscale has a SIMD YUV-to-RGB path for `yuv420p` but converts NV12 and
+/// YUYV to BGRA in its generic scaler. On ogre's FaceTime HD camera (720p30)
+/// that is 23 % CPU against 70 % (`~/linux-beta/s2`, plan 257 S2).
 pub fn v4l2_preview_ffmpeg_args(
     device_path: &str,
     (width, height): (u32, u32),
@@ -336,8 +335,7 @@ pub fn v4l2_preview_ffmpeg_args(
         "-f".to_string(),
         "v4l2".to_string(),
     ];
-    let mut native_size = false;
-    match request {
+    let (native_size, is_mjpeg) = match request {
         V4l2CaptureRequest::Mode(mode) => {
             let input_format = ffmpeg_input_format(mode.fourcc).unwrap_or("nv12");
             // Ask no faster than the mode lists; the driver rounds to its
@@ -355,7 +353,10 @@ pub fn v4l2_preview_ffmpeg_args(
                 "-video_size".to_string(),
                 format!("{}x{}", mode.width, mode.height),
             ]);
-            native_size = (mode.width, mode.height) == (width, height);
+            (
+                (mode.width, mode.height) == (width, height),
+                input_format == "mjpeg",
+            )
         }
         V4l2CaptureRequest::Size {
             width: capture_width,
@@ -368,15 +369,17 @@ pub fn v4l2_preview_ffmpeg_args(
                 "-video_size".to_string(),
                 format!("{capture_width}x{capture_height}"),
             ]);
+            (false, false)
         }
-        V4l2CaptureRequest::DeviceDefault => {}
-    }
+        V4l2CaptureRequest::DeviceDefault => (false, false),
+    };
+    let input_conversion = if is_mjpeg { "" } else { "format=yuv420p," };
     let filter = if native_size {
-        format!("format=yuv420p,scale={width}:{height},format=bgra")
+        format!("{input_conversion}scale={width}:{height},format=bgra")
     } else {
         // Pad after the BGRA conversion: 4:2:0 cannot pad to an odd size.
         format!(
-            "format=yuv420p,scale={width}:{height}:force_original_aspect_ratio=decrease,format=bgra,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            "{input_conversion}scale={width}:{height}:force_original_aspect_ratio=decrease,format=bgra,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         )
     };
     args.extend([
@@ -1007,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn a_native_mode_is_converted_never_scaled() {
+    fn a_native_mode_still_locks_the_pipe_size_while_converting() {
         let args = v4l2_preview_ffmpeg_args(
             "/dev/video0",
             (1280, 720),
@@ -1043,8 +1046,24 @@ mod tests {
                 "-"
             ]
         );
-        // A mode bigger than the canvas is scaled down to the fitted box,
-        // and never asked faster than it lists.
+    }
+
+    #[test]
+    fn a_native_mjpeg_mode_converts_directly_to_bgra() {
+        let args = v4l2_preview_ffmpeg_args(
+            "/dev/video2",
+            (1920, 1080),
+            60,
+            &V4l2CaptureRequest::Mode(mode(b"MJPG", 1920, 1080, 60.0)),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-input_format mjpeg -framerate 60 -video_size 1920x1080"));
+        assert!(joined.contains("-vf scale=1920:1080,format=bgra -fps_mode passthrough"));
+        assert!(!joined.contains("format=yuv420p"));
+    }
+
+    #[test]
+    fn a_larger_mjpeg_mode_is_fitted_at_its_supported_rate() {
         let args = v4l2_preview_ffmpeg_args(
             "/dev/video2",
             (1920, 1080),
@@ -1054,8 +1073,9 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("-input_format mjpeg -framerate 30 -video_size 3840x2160"));
         assert!(joined.contains(
-            "format=yuv420p,scale=1920:1080:force_original_aspect_ratio=decrease,format=bgra,pad=1920:1080:"
+            "-vf scale=1920:1080:force_original_aspect_ratio=decrease,format=bgra,pad=1920:1080:"
         ));
+        assert!(!joined.contains("format=yuv420p"));
     }
 
     #[test]
