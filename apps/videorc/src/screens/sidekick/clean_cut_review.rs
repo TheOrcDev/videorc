@@ -1572,13 +1572,11 @@ fn header(
         );
     if let Some(derived) = review.derived.as_ref() {
         let stats = derived.stats;
-        let tail = match &derived.blocks {
-            Some(blocks) => format!(
-                " · {} parts",
-                blocks.iter().filter(|block| !block.removed).count()
-            ),
-            None => format!(" · {} cuts", stats.cuts),
-        };
+        let kept_parts = derived
+            .blocks
+            .as_ref()
+            .map(|blocks| blocks.iter().filter(|block| !block.removed).count());
+        let tail = view::review_count_label(stats.cuts, kept_parts);
         row = row.child(
             div()
                 .flex()

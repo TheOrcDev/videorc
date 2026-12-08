@@ -193,6 +193,13 @@ pub const LIBRARY_DISMISS: &str = "Dismiss";
 /// `BUDDY_LIBRARY_UNAVAILABLE` (`lib/buddy-library-view.ts`).
 pub const LIBRARY_UNAVAILABLE: &str = "The avatar library is not available right now.";
 
+/// "Use Grum": what a screen reader reads for a card's "Use" (the word on
+/// the button, then whose card it is), so four cards' buttons are not four
+/// bare "Use" buttons.
+pub fn library_use_label(name: &str) -> String {
+    format!("{LIBRARY_USE} {name}")
+}
+
 /// "More for Grum" (`buddy-library-section.tsx`).
 pub fn library_more_label(name: &str) -> String {
     format!("More for {name}")
@@ -717,5 +724,11 @@ mod tests {
             "Its files are deleted from this computer and from your Videorc library, so no other computer gets them. Making it again uses one of your creations. Grum goes back to Still."
         );
         assert_eq!(counter(12, 600), "12/600");
+    }
+
+    #[test]
+    fn a_library_cards_use_button_says_whose_card_it_is() {
+        assert_eq!(library_use_label("Grum"), "Use Grum");
+        assert!(library_use_label("Grum").starts_with(LIBRARY_USE));
     }
 }
