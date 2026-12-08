@@ -7,6 +7,7 @@
 //! (`src/smoke/`, L6) join as their slices land. Phase 3 screens live
 //! under [`crate::screens`].
 
+pub(crate) mod a11y_disabled;
 pub mod account_menu;
 pub mod accounts;
 pub mod agent_library;

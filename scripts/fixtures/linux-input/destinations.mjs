@@ -9,6 +9,7 @@
 //
 // Every check reads the window's accessibility tree.
 
+import { anchorInView, inView, rawNodes } from '../../lib/input-proof-view.mjs'
 import { collectNodes, focusedStop } from '../../lib/parity-proof.mjs'
 
 const check = (row, pass, detail) => ({ row, pass: Boolean(pass), detail })
@@ -40,27 +41,11 @@ const TARGETS = [
   target('kick', 'kick', 'Kick', { streamKeyPresent: false, serverUrl: '' })
 ]
 
-/** A labelled node of the left column that is in view, to scroll at. */
-function leftColumnAnchor(tree) {
-  const win = tree?.bounds ?? tree?.root?.bounds ?? { y: 0, height: 1600 }
-  return collectNodes(tree).find(
-    (n) =>
-      n.label &&
-      n.bounds &&
-      n.bounds.x > 240 &&
-      n.bounds.x < 900 &&
-      n.bounds.y > win.y + 200 &&
-      n.bounds.y + n.bounds.height < win.y + win.height - 100
-  )
-}
+/** A labelled node of the left column inside the window's viewport, to scroll at. */
+const leftColumnAnchor = (tree) => anchorInView(tree, { minX: 240, maxX: 900 })
 
-/** Whether a node lies inside the window's top-level bounds. */
-function inView(tree, node) {
-  const win = tree?.bounds ?? tree?.root?.bounds
-  const b = node?.bounds
-  if (!win || !b) return Boolean(node)
-  return b.y >= win.y && b.y + b.height <= win.y + win.height
-}
+/** The raw node labelled `label` (with its bounds). */
+const rawNode = (tree, label) => rawNodes(tree).find((n) => n.label === label)
 
 export const scenarios = [
   {
@@ -126,7 +111,7 @@ export const scenarios = [
       await sleep(1200)
       const tree = await ui.tree()
       const focused = focusedStop(tree)
-      const card = collectNodes(tree).find((n) => n.label === 'Kick destination')
+      const card = rawNode(tree, 'Kick destination')
       return {
         checks: [
           check(
@@ -171,9 +156,7 @@ export const scenarios = [
       await sleep(1500)
       const tree = await ui.tree()
       const focused = focusedStop(tree)
-      const section = collectNodes(tree).find(
-        (n) => n.role === 'group' && n.label === 'Chat commands'
-      )
+      const section = rawNodes(tree).find((n) => n.role === 'group' && n.label === 'Chat commands')
       return {
         checks: [
           check(

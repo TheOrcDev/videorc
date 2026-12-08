@@ -229,6 +229,7 @@ impl Render for PaletteResults {
                         index,
                         label.into(),
                         index == self.selected,
+                        None,
                         &focus,
                         Button::new(("row", index)).label(label),
                     )
@@ -284,6 +285,89 @@ fn the_palettes_selected_row_is_the_search_fields_active_descendant(cx: &mut Tes
                 .is_focused(window)
         );
     });
+}
+
+/// A result that is off: Linux can't hide a window from capture (P100).
+struct OffResult {
+    search: Entity<InputState>,
+}
+
+const OFF_ROW: &str = "Hide Stream Manager from stream";
+const OFF_REASON: &str = "This system cannot hide a window from screen capture.";
+
+impl Render for OffResult {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.search.read(cx).focus_handle(cx);
+        div()
+            .child(CommandInput::new(&self.search))
+            .child(crate::screens::command_palette::result_option(
+                0,
+                "Start recording".into(),
+                false,
+                None,
+                &focus,
+                Button::new(("row", 0usize)).label("Start recording"),
+            ))
+            .child(crate::screens::command_palette::result_option(
+                1,
+                OFF_ROW.into(),
+                true,
+                Some(Some(OFF_REASON)),
+                &focus,
+                Button::new(("row", 1usize)).label(OFF_ROW).disabled(true),
+            ))
+            // Off with no reason to give (a row that needs a connection, say).
+            .child(crate::screens::command_palette::result_option(
+                2,
+                OFF_NO_REASON_ROW.into(),
+                false,
+                Some(None),
+                &focus,
+                Button::new(("row", 2usize))
+                    .label(OFF_NO_REASON_ROW)
+                    .disabled(true),
+            ))
+    }
+}
+
+const OFF_NO_REASON_ROW: &str = "Go live…";
+
+/// The option a screen reader reads for a row that is off says so, and why
+/// (cmdk's `aria-disabled` item with its context): before, the option node
+/// around the row read as a working option with no reason (P100, after #2934).
+#[gpui::test]
+fn a_palette_result_that_is_off_is_an_option_that_is_off_with_its_reason(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|window, cx| OffResult {
+        search: cx.new(|cx| InputState::new(window, cx)),
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let tree = parse_gpui_tree(&dump).unwrap();
+    let options: Vec<_> = UiSelector::label(OFF_ROW)
+        .find_all(&tree)
+        .into_iter()
+        .filter(|node| node.role == "list-box-option")
+        .collect();
+    assert_eq!(options.len(), 1, "{dump}");
+    assert!(!options[0].enabled, "the option is off");
+    assert_eq!(options[0].description.as_deref(), Some(OFF_REASON));
+    let on = UiSelector::label("Start recording")
+        .find_all(&tree)
+        .into_iter()
+        .find(|node| node.role == "list-box-option")
+        .unwrap();
+    assert!(on.enabled);
+    assert_eq!(on.description, None);
+    // Off with no reason: disabled, and nothing made up to say why.
+    let off_no_reason = UiSelector::label(OFF_NO_REASON_ROW)
+        .find_all(&tree)
+        .into_iter()
+        .find(|node| node.role == "list-box-option")
+        .unwrap();
+    assert!(!off_no_reason.enabled);
+    assert_eq!(off_no_reason.description, None);
 }
 
 /// Every page's title is a level-1 heading named by the page (Electron's
