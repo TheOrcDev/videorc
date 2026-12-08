@@ -180,7 +180,7 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
   recording and 0x1 again after Stop, and the app logs `display sleep guard on (1)` and `off (1)`. A livestream holds
   the guard through the same capture state; only the recording was run.
 
-**W04 fails on its contrast part.** Dark and light follow Windows live (item 3), but a contrast theme does not: with
+**W04 fails on its contrast part ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light follow Windows live (item 3), but a contrast theme does not: with
 `SPI_SETHIGHCONTRAST` switched on for 4 s (same build as W03), `window-theme-tokens` read the same dark tokens with
 `increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
 (only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
