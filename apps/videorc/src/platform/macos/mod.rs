@@ -3,6 +3,7 @@
 //! proved them under GPUI 0.3.14.
 
 pub mod camera_extension;
+pub mod contrast;
 pub mod front_app;
 pub mod menu_inspect;
 pub mod speech;

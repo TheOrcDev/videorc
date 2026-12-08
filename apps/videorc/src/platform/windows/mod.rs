@@ -186,6 +186,31 @@ pub fn date_style() -> Option<videorc_app_core::format::DateStyle> {
     ))
 }
 
+/// Whether a Windows contrast theme is on now (`SPI_GETHIGHCONTRAST`'s
+/// `HCF_HIGHCONTRASTON`), what Chromium's `prefers-contrast: more` follows.
+/// Read at start only: gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` setting
+/// changes to itself, so following a change live needs a GPUI patch (#2990).
+pub fn high_contrast_on() -> bool {
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+    let mut high_contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `high_contrast` is ours, its `cbSize` set as the call asks;
+    // nothing is written back to the user's settings (`fWinIni` 0).
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            high_contrast.cbSize,
+            (&raw mut high_contrast).cast(),
+            0,
+        )
+    };
+    read != 0 && high_contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
 /// The window's `HWND`, from the handle GPUI hands out.
 fn hwnd(window: &Window) -> OsResult<HWND> {
     let handle = HasWindowHandle::window_handle(window)

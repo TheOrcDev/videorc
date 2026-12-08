@@ -17,6 +17,7 @@ pub mod bridge;
 pub mod bundled_backgrounds;
 pub mod camera;
 pub mod capture;
+pub mod contrast;
 pub mod exit;
 pub mod frames;
 pub mod hide;
