@@ -275,8 +275,10 @@ mod stream_report_email;
 mod streaming;
 mod support_bundle;
 mod synthetic_diagnostic;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod system_audio_capture;
+#[cfg(target_os = "linux")]
+mod system_audio_capture_linux;
 // Windows-only at runtime; its pure helpers are also unit-tested on macOS.
 #[cfg(any(windows, all(test, target_os = "macos")))]
 mod system_audio_capture_windows;

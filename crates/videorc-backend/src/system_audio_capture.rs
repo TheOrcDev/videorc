@@ -35,12 +35,12 @@
 //! [`SystemAudioCaptureStats`], [`HostClockAnchor`] and
 //! [`system_audio_frame`]) also compiles on Windows, where
 //! `system_audio_capture_windows.rs` implements the same
-//! [`SystemAudioCapture`] API over WASAPI process loopback and is re-exported
-//! from here, so consumers import one path on both platforms. The
+//! [`SystemAudioCapture`] API over WASAPI process loopback. Linux implements
+//! it over a PipeWire sink monitor. Both are re-exported here. The
 //! ScreenCaptureKit half is `cfg(target_os = "macos")`.
 
 // The ScreenCaptureKit conversion helpers stay compiled (and unit-tested) on
-// Windows, where only the shared half is used.
+// Windows and Linux, where only the shared half is used.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::sync::{Arc, Mutex};
@@ -722,6 +722,9 @@ pub(crate) fn parent_pid() -> i32 {
 
 #[cfg(target_os = "macos")]
 pub(crate) use capture::{SystemAudioCapture, SystemAudioCaptureOptions};
+
+#[cfg(target_os = "linux")]
+pub(crate) use crate::system_audio_capture_linux::{SystemAudioCapture, SystemAudioCaptureOptions};
 
 #[cfg(windows)]
 pub(crate) use crate::system_audio_capture_windows::{
