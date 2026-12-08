@@ -727,6 +727,9 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
             params["title"] = json!(title);
         }
+        // The Clips ring steps aside first, held off until the open is
+        // answered (`talkShowClipsStepAside`).
+        let _ring_held = self.clips_step_aside_for_room().await;
         self.cloud_action("cloud.room.open", params, "open", "the room")
             .await;
     }
@@ -1116,5 +1119,126 @@ mod tests {
 
         assert!(!studio.end_talk_show_livestream().await);
         assert!(backend.calls().is_empty());
+    }
+
+    /// Answers the ring's Stop with an idle status, refuses every cloud
+    /// request, and records the order they were asked in.
+    struct RoomOpenBackend {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl StudioBackend for RoomOpenBackend {
+        async fn health(&self) -> Result<videorc_protocol::BackendHealth, RpcError> {
+            Silent.health().await
+        }
+        async fn devices(&self) -> Result<videorc_protocol::DeviceList, RpcError> {
+            Silent.devices().await
+        }
+        async fn recording_status(&self) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+        async fn scene(&self) -> Result<videorc_protocol::Scene, RpcError> {
+            Silent.scene().await
+        }
+        async fn settings_get(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsGetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsSnapshot, RpcError> {
+            Silent.settings_get(params).await
+        }
+        async fn settings_set(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsSetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsChange, RpcError> {
+            Silent.settings_set(params).await
+        }
+        async fn session_start(
+            &self,
+            params: videorc_protocol::StartSessionParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+        async fn session_stop(
+            &self,
+            _params: videorc_protocol::SessionStopParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            self.calls.lock().unwrap().push("session.stop".to_string());
+            Ok(crate::studio::session::initial_status())
+        }
+        async fn audio_processing_update(
+            &self,
+            params: videorc_protocol::AudioProcessingUpdateParams,
+        ) -> Result<videorc_protocol::AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+        async fn remote_intent_ack(
+            &self,
+            params: crate::client::methods::RemoteIntentAckParams,
+        ) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            Silent.remote_surface_publish(snapshot).await
+        }
+        async fn preview_screen_start(
+            &self,
+            params: videorc_protocol::PreviewScreenStartParams,
+        ) -> Result<videorc_protocol::PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+        async fn livestream_request(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, RpcError> {
+            self.calls.lock().unwrap().push(method.to_string());
+            Err(RpcError::not_connected(method))
+        }
+    }
+
+    #[tokio::test]
+    async fn open_the_room_stops_the_clips_ring_first_and_holds_it_until_answered() {
+        let backend = Arc::new(RoomOpenBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        connect_test_studio(&studio);
+        let run_the_ring = |studio: &Studio<RoomOpenBackend>| {
+            let ring = videorc_protocol::RecordingStatus {
+                state: videorc_protocol::RecordingState::Recording,
+                session_id: Some("ring".to_string()),
+                replay_only: true,
+                ..crate::studio::session::initial_status()
+            };
+            let _ = studio
+                .lock()
+                .session
+                .apply_reported_status(ring, std::time::Instant::now());
+        };
+        let calls = || backend.calls.lock().unwrap().clone();
+
+        // Only the Clips ring runs: it stops before the room is asked for.
+        run_the_ring(&studio);
+        studio.open_talk_room(None, Vec::new()).await;
+        assert_eq!(calls(), ["session.stop", "cloud.room.open"]);
+        assert!(
+            !studio.lock().clips_facts(false, false).room_holds_camera,
+            "a room that didn't open lets the ring come back"
+        );
+
+        // While the open is on its way, the ring stays off.
+        backend.calls.lock().unwrap().clear();
+        run_the_ring(&studio);
+        let held = studio.clips_step_aside_for_room().await;
+        assert_eq!(calls(), ["session.stop"]);
+        assert!(!studio.lock().session.is_active(), "the ring stepped aside");
+        assert!(studio.lock().clips_facts(false, false).room_holds_camera);
+        drop(held);
+        assert!(!studio.lock().clips_facts(false, false).room_holds_camera);
+
+        // Nothing runs: the open goes straight to the backend.
+        backend.calls.lock().unwrap().clear();
+        studio.open_talk_room(None, Vec::new()).await;
+        assert_eq!(calls(), ["cloud.room.open"]);
     }
 }

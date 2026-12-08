@@ -116,7 +116,7 @@ impl ShortcutActions for StudioActions {
                 // Electron `executeGlobalShortcut('stream-toggle')`: end any
                 // active session, otherwise open Go Live (plan 174 S3.1).
                 "stream-toggle" => {
-                    if snapshot.session.phase.is_active() && !replay_only {
+                    if snapshot.session.owns_transport() {
                         studio.request_stop(StopOrigin::GlobalHotkey).await;
                     } else {
                         studio.open_go_live().await;

@@ -471,6 +471,14 @@ impl ClipsRing {
         self.stop(facts).into_iter().collect()
     }
 
+    /// Open the room while only the ring runs (`talkShowClipsStepAside`):
+    /// the ring stops first, since the backend refuses a room beside any
+    /// capture. The room-opening hold keeps it off ([`StudioFacts`]'s
+    /// `room_holds_camera`).
+    pub fn step_aside_for_room(&mut self, facts: &StudioFacts) -> Vec<ClipsCommand> {
+        self.stop(facts).into_iter().collect()
+    }
+
     pub fn release_hold(&mut self) -> Vec<ClipsCommand> {
         if !self.hold {
             return Vec::new();

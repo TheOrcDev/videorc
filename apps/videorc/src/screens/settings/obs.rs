@@ -238,7 +238,7 @@ impl SettingsScreen {
         if self.disabled()
             || !self.obs.dialog.is_open()
             || self.obs.state.applying
-            || self.studio.snapshot().session.phase.is_active()
+            || self.studio.snapshot().session.is_session_active()
         {
             return;
         }
@@ -268,7 +268,7 @@ impl SettingsScreen {
                 None
             };
             let state = studio.snapshot();
-            if state.session.phase.is_active()
+            if state.session.is_session_active()
                 || state.connection_generation != generation
                 || !studio.is_connected()
             {
@@ -285,7 +285,7 @@ impl SettingsScreen {
                 }
             }
             let state = studio.snapshot();
-            if state.session.phase.is_active() || state.connection_generation != generation {
+            if state.session.is_session_active() || state.connection_generation != generation {
                 return Err(());
             }
             let now = chrono::Utc::now().to_rfc3339();
@@ -518,7 +518,7 @@ impl SettingsScreen {
                     .disabled(
                         !model.can_import
                             || self.disabled()
-                            || self.studio.snapshot().session.phase.is_active(),
+                            || self.studio.snapshot().session.is_session_active(),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.apply_obs(window, cx))),
             )

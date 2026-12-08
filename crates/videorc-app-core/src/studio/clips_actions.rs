@@ -111,6 +111,9 @@ pub(super) struct ClipsCore {
     /// `cloudStatus.room.phase === 'open'`: a clip can be saved while a talk
     /// show's room is open even without a local recording or buffer-only ring.
     room_open: bool,
+    /// `roomOpenHoldRef`: Open the room is on its way, so the ring stays off
+    /// as if the room already held the camera.
+    room_opening: bool,
 }
 
 impl ClipsCore {
@@ -147,6 +150,7 @@ impl Default for ClipsCore {
             smoke_seconds: None,
             room_holds_camera: false,
             room_open: false,
+            room_opening: false,
         }
     }
 }
@@ -251,7 +255,7 @@ impl Inner {
             stop_pending: stop_in_flight || self.session.stop_pending(),
             layout_awaiting_proof: self.scenes.switch.awaits_proof(),
             performance_check_hold: self.performance.hold,
-            room_holds_camera: self.clips.room_holds_camera,
+            room_holds_camera: self.clips.room_holds_camera || self.clips.room_opening,
             record_blocked: self.clips.record_blocked.is_some(),
             wait: self.clips.wait,
         }
@@ -360,6 +364,17 @@ impl<B: StudioBackend> Drop for ClipsOrientationHold<'_, B> {
         if woke {
             self.0.settings_retry.notify_one();
         }
+    }
+}
+
+/// Open the room holds the ring off (`roomOpenHoldRef`) until the open is
+/// answered, however it ends; then the ring follows the room
+/// (`scheduleReplayReconcile`).
+pub(super) struct ClipsRoomOpenHold<'a, B: StudioBackend>(&'a Studio<B>);
+
+impl<B: StudioBackend> Drop for ClipsRoomOpenHold<'_, B> {
+    fn drop(&mut self) {
+        self.0.set_clips_room_opening(false);
     }
 }
 
@@ -858,6 +873,39 @@ impl<B: StudioBackend> Studio<B> {
         if hold_changed || open_changed {
             self.publish();
         }
+    }
+
+    fn set_clips_room_opening(&self, opening: bool) {
+        let changed = {
+            let mut inner = self.lock();
+            let changed = inner.clips.room_opening != opening;
+            inner.clips.room_opening = opening;
+            changed
+        };
+        if changed {
+            self.schedule_clips(vec![ClipsCommand::Schedule(Duration::ZERO)]);
+            self.publish();
+        }
+    }
+
+    /// `talkShowClipsStepAside` (plan 224 D6): the room borrows the camera,
+    /// and the backend refuses Open the room beside the Clips ring's
+    /// buffer-only session. The ring stops first and the hold keeps it off
+    /// while the room opens; once the room holds the camera, `cloud.state`
+    /// keeps it off until the room closes.
+    pub(super) async fn clips_step_aside_for_room(&self) -> ClipsRoomOpenHold<'_, B> {
+        self.set_clips_room_opening(true);
+        let hold = ClipsRoomOpenHold(self);
+        let commands = {
+            let mut inner = self.lock();
+            let facts = inner.clips_facts(false, false);
+            inner.clips.ring.step_aside_for_room(&facts)
+        };
+        if !commands.is_empty() {
+            self.run_clips(commands).await;
+            self.wait_for_recording_idle(RING_STEP_ASIDE_WAIT).await;
+        }
+        hold
     }
 
     pub(super) fn clips_room_open(&self) -> bool {

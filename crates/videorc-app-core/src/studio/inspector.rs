@@ -274,10 +274,7 @@ pub fn start_blocked_reason_for(
     let session = &snapshot.session;
     // `transportSessionActive`: `sessionOwnsTransport`, a start or a stop
     // in flight.
-    if (session.phase.is_active() && !session.status.replay_only)
-        || session.start_pending
-        || session.stop_pending
-    {
+    if session.is_session_active() {
         return Some(start_blocked_copy::SESSION_RUNNING.to_string());
     }
     if !intent.record && !intent.stream {

@@ -28,6 +28,7 @@ use videorc_app_core::stream_manager::buddy::{
 use videorc_app_core::studio::families::{
     self, clean_cut_auto, write_ai_consent, write_clean_cut_auto,
 };
+use videorc_app_core::studio::session::SessionPhase;
 use videorc_app_core::studio::ui_local::UiLocal;
 use videorc_app_core::user_error::{
     Failure, UserErrorContext, UserErrorKind, toast_user_error, user_error_message,
@@ -506,7 +507,8 @@ impl SidekickScreen {
                     changed = studio_rx.changed() => {
                         if changed.is_err() { break; }
                         let _ = this.update(cx, |screen, cx| {
-                            screen.live = studio_rx.borrow().session.phase.is_active();
+                            // `sessionIsLive`: Sidekick Live answers on air only.
+                            screen.live = studio_rx.borrow().session.phase == SessionPhase::Live;
                             screen.consented = studio.read_ui_settings(families::ai_consent);
                             cx.notify();
                         });
@@ -644,7 +646,7 @@ impl SidekickScreen {
                 screen.settings = settings;
                 screen.signed_in = signed_in;
                 screen.entitled = entitled;
-                screen.live = screen.studio.snapshot().session.phase.is_active();
+                screen.live = screen.studio.snapshot().session.phase == SessionPhase::Live;
                 screen.consented = screen.studio.read_ui_settings(families::ai_consent);
                 cx.notify();
             });

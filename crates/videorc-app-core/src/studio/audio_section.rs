@@ -208,8 +208,7 @@ impl AudioSectionView {
             group_by_kind: false,
         });
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let bus_active = snapshot.system_audio.audio_bus_active;
         let live = levels.live_at(now);
         let selected = capture.sources.microphone_id.is_some();
@@ -400,8 +399,7 @@ impl AudioMeters {
             .then_some(levels.system_audio_peak_db)
             .flatten();
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let sounds = (session_active && live)
             .then_some(levels.sounds_peak_db)
             .flatten();

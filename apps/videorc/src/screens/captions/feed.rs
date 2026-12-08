@@ -238,6 +238,7 @@ impl CaptionsFeed {
             capture["layout"]["layoutPreset"],
             snapshot.captions_status,
             snapshot.session.phase.is_active(),
+            snapshot.session.is_session_active(),
             connected,
             room_open,
         ]);
@@ -319,7 +320,9 @@ impl CaptionsFeed {
             RuntimeIntent::None => {}
         }
         // The backend draws the captioned copy's cues after capture stops,
-        // so every look the session had is mirrored there.
+        // so every look the session had is mirrored there. The Clips ring
+        // counts: captions follow the capture (`captionsCaptureActive`), not
+        // the page locks' `is_session_active`.
         let session_active = snapshot.session.phase.is_active();
         if session_active && enabled && !suppressed {
             let style = c::style_params(captions);

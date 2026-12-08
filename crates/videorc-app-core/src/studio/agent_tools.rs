@@ -364,7 +364,7 @@ impl<B: StudioBackend> Studio<B> {
             let shown = audio_mixer::system_audio_switch_view(&audio_mixer::SwitchInput {
                 status: status.clone(),
                 requested: snapshot.settings.capture.audio.system_audio_enabled,
-                session_active: snapshot.session.phase.is_active(),
+                session_active: snapshot.session.is_session_active(),
                 confirmed: snapshot.system_audio.confirmed,
                 joining: snapshot.system_audio.joining,
                 issue: snapshot.system_audio.issue,
