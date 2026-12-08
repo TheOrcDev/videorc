@@ -287,6 +287,8 @@ pub fn install_command(manager: PackageManager) -> Option<&'static str> {
         PackageManager::Apt => Some("sudo apt install v4l2loopback-dkms"),
         // The package lives in RPM Fusion free; the message says so.
         PackageManager::Dnf => Some("sudo dnf install v4l2loopback"),
+        // On Artix Linux, v4l2loopback-dkms comes from Arch's [extra]
+        // repository (via artix-archlinux-support).
         PackageManager::Pacman => Some("sudo pacman -S v4l2loopback-dkms"),
         PackageManager::Unknown => None,
     }
