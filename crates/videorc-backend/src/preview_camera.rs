@@ -5007,6 +5007,11 @@ struct WindowsCameraYuyvFit {
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_CAMERA_YUYV_COLOR: &str = ":out_color_matrix=bt601:out_range=tv";
 
+/// The camera FFmpeg's filter threads; see the argument's note in
+/// [`windows_camera_preview_ffmpeg_args_for`].
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_CAMERA_FILTER_THREADS: &str = "1";
+
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_yuyv_fit(
     attempt: &WindowsCameraCaptureAttempt,
@@ -5098,6 +5103,14 @@ fn windows_camera_preview_ffmpeg_args_for(
     filters.push(format!("format={}", pipe.pix_fmt()));
     args.extend([
         "-an".to_string(),
+        // One filter thread (issue #2970). FFmpeg's default is a slice thread
+        // per core, and at a camera's rate waking them costs more than the
+        // work they share: a full-range 1080p30 frame (an MJPEG mode) took
+        // 42% of a core on a 24-thread host and 19% on one thread. One
+        // thread has the room: the slowest case measured, 4K down to 1080p,
+        // ran at 159 fps.
+        "-filter_threads".to_string(),
+        WINDOWS_CAMERA_FILTER_THREADS.to_string(),
         "-vf".to_string(),
         filters.join(","),
         "-fps_mode".to_string(),
@@ -11356,6 +11369,15 @@ mod tests {
         assert!(filter.ends_with(",format=yuyv422"));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuyv422"]));
         assert!(args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
+        // Issue #2970: one filter thread, as an output option before `-vf`.
+        let filter_threads = args
+            .iter()
+            .position(|arg| arg == "-filter_threads")
+            .expect("filter threads");
+        assert_eq!(args[filter_threads + 1], "1");
+        let input = args.iter().position(|arg| arg == "-i").unwrap();
+        let vf = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert!(input < filter_threads && filter_threads < vf);
         assert_eq!(args.last().map(String::as_str), Some("-"));
     }
 
@@ -11401,6 +11423,8 @@ mod tests {
         assert!(!filter.contains("out_color_matrix"));
         assert!(filter.ends_with(",format=bgra"));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "bgra"]));
+        // Issue #2970: the BGRA pipe converts on one filter thread too.
+        assert!(args.windows(2).any(|pair| pair == ["-filter_threads", "1"]));
     }
 
     #[test]

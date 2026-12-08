@@ -480,14 +480,12 @@ impl WindowsD3d11CpuReadback {
         texture: &ID3D11Texture2D,
         error: &windows::core::Error,
     ) -> windows::core::Result<()> {
-        tracing::warn!(
-            "CPU preview read-back: halving on the GPU failed to draw ({error}); reading back {}x{} and halving on the CPU",
-            self.program.0,
-            self.program.1
-        );
         let mut descriptor = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a valid texture and out pointer.
         unsafe { texture.GetDesc(&mut descriptor) };
+        // Made before the warning, as in `create`: when the device is gone
+        // this fails too, and the caller reports that once. A warning first
+        // would say full frames are being read back when none are.
         self.staging = staging_pair(device, descriptor).map_err(|staging| {
             windows::core::Error::new(
                 staging.code(),
@@ -497,6 +495,11 @@ impl WindowsD3d11CpuReadback {
                 ),
             )
         })?;
+        tracing::warn!(
+            "CPU preview read-back: halving on the GPU failed to draw ({error}); reading back {}x{} and halving on the CPU",
+            self.program.0,
+            self.program.1
+        );
         self.half = None;
         self.pending = [None, None];
         self.next = 0;
@@ -901,6 +904,88 @@ mod tests {
         // And the next frames keep coming.
         let next = step_until_frame(&mut readback, &context, &texture, (1300, 4));
         assert_eq!((next.width, next.height), (1300, 4));
+    }
+
+    /// What `run` logs on this thread at WARN and above, a line each.
+    fn warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        (value, text.lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_make_its_staging_warns_of_no_fallback() {
+        // Issue #2970: the warning came before the staging textures were
+        // made. With the device removed mid-session the log then said full
+        // frames were being read back, right before the error that none were.
+        let (device, context) = device();
+        let readable = holding(&device, (1300, 4), &[0; 1300 * 4 * 4]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &readable, 1300, 4).unwrap();
+        assert!(readback.half.is_some(), "the GPU pass is made");
+        let draw_error = windows::core::Error::from(E_POINTER);
+
+        // Staging textures cannot be multisampled, so this fallback fails
+        // where it would with the device gone: at `staging_pair`.
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: 1300,
+            Height: 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 4,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut multisampled = None;
+        unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut multisampled)) }.unwrap();
+        let multisampled = multisampled.unwrap();
+        let (result, lines) =
+            warnings(|| readback.read_back_full_frames(&device, &multisampled, &draw_error));
+        let error = result.expect_err("multisampled staging is refused");
+        assert!(
+            error
+                .message()
+                .contains("then making full-size staging failed"),
+            "{error}"
+        );
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(readback.half.is_some(), "nothing changed");
+
+        // A fallback that works says so, once.
+        let texture = filled(&device, &context, (1300, 4), [0.0, 0.0, 1.0, 1.0]);
+        let (result, lines) =
+            warnings(|| readback.read_back_full_frames(&device, &texture, &draw_error));
+        result.unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("halving on the GPU failed to draw")
+                && lines[0].contains("reading back 1300x4"),
+            "{lines:?}"
+        );
+        assert!(readback.half.is_none(), "the failed pass is dropped");
     }
 
     #[test]
