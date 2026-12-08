@@ -314,6 +314,8 @@ pub struct Shell {
     scene: Entity<ScenePage>,
     /// S1.6f (L4): the Videorc account, for the sidebar's account row.
     account: Option<Entity<Mirror<videorc_app_core::accounts::AccountsState>>>,
+    /// P024 / P026: the account's picture through the avatar cache.
+    account_face: super::account_menu::AccountFace,
     /// P025: a chat destination waits on the Videorc sign-in.
     chat_waits: Option<Entity<Mirror<bool>>>,
     /// P017: sidebar shortcut chips while ⌘ / Ctrl is held.
@@ -382,7 +384,11 @@ impl Shell {
             )
         });
         if let Some(account) = &account {
-            cx.observe(account, |_, _, cx| cx.notify()).detach();
+            cx.observe(account, |this, _, cx| {
+                this.load_account_face(cx);
+                cx.notify();
+            })
+            .detach();
         }
         let chat_store = cx
             .try_global::<super::accounts::Shared>()
@@ -735,6 +741,7 @@ impl Shell {
             notice_hub,
             scene,
             account,
+            account_face: Default::default(),
             chat_waits,
             command_held,
             session,
@@ -745,7 +752,66 @@ impl Shell {
         };
         shell.sync_docked_preview(cx);
         shell.arm_clock(cx);
+        shell.load_account_face(cx);
         shell
+    }
+
+    /// P024 / P026 (`AvatarCircle`'s `useCachedAvatar`): follows the
+    /// account's `avatarUrl`, releasing a picture it no longer has.
+    fn load_account_face(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.as_ref() else {
+            return;
+        };
+        let (old, fetch) = self.account_face.follow(&account.read(cx).value().account);
+        if let Some(old) = old {
+            old.release(cx);
+        }
+        if let Some(url) = fetch {
+            self.fetch_account_face(url, cx);
+        }
+    }
+
+    /// One fetch of the account's picture through the backend's avatar
+    /// cache (`chatImages.cache`, the allowlist that also admits the web's
+    /// account avatar route), never hot-linked. A refusal is asked again
+    /// after 5, 20 and 60 s, then left as the initials.
+    fn fetch_account_face(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(shared) = cx.try_global::<super::accounts::Shared>() else {
+            return;
+        };
+        let backend = shared.studio.backend().clone();
+        let remote = url.clone();
+        let job = shared.runtime.spawn(async move {
+            let local = videorc_app_core::chat::highlight_driver::cache_image_as(
+                &*backend, &remote, "avatar",
+            )
+            .await?;
+            let bytes = videorc_app_core::chat::images::read_route(&local)
+                .await
+                .ok()?;
+            Some(crate::screens::chat_media::picture_from_bytes(bytes))
+        });
+        cx.spawn(async move |this, cx| {
+            let picture = job.await.ok().flatten();
+            let retry = this
+                .update(cx, |shell, cx| {
+                    let retry = shell.account_face.settle(&url, picture);
+                    cx.notify();
+                    retry
+                })
+                .ok()
+                .flatten();
+            let Some(delay) = retry else {
+                return;
+            };
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.account_face.retries(&url) {
+                    shell.fetch_account_face(url, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Starts the clocks' second tick while the session state pulses and
@@ -2609,6 +2675,7 @@ impl Shell {
                         };
                         super::account_menu::row(
                             state,
+                            self.account_face.image(),
                             needs_sign_in,
                             tone,
                             label,

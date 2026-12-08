@@ -5,12 +5,17 @@
 //! Settings, and Sign out, locked while recording or live, with its reason
 //! under it. Only the Videorc account is here, never a platform account.
 //!
-//! The picture is the initials (the kit's 20 px avatar): the account's
-//! picture loads through an
-//! avatar cache in Electron, never hot-linked, and the app has none yet.
+//! The picture is Electron's `AvatarCircle`: the account's `avatarUrl`
+//! through the backend's allowlisted avatar cache (`chatImages.cache`,
+//! never hot-linked), and its initials while that loads, when there is
+//! none, or when the cache refuses it ([`AccountFace`]).
 
-use gpui::{App, FontWeight, WeakEntity, Window, div, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{App, FontWeight, ImageSource, WeakEntity, Window, div, prelude::*, px};
 use videorc_app_core::accounts::{Account, AccountsState, MenuItem as Row, copy, menu_items};
+use videorc_app_core::buddy::community::avatar_retry_delay;
+use videorc_app_core::chat::overlay::monogram_initials;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::scenes_section::session_active;
 use videorc_kit::{
@@ -26,14 +31,77 @@ use videorc_kit::{
 
 use super::accounts::{self, Shared};
 use super::shell::Shell;
+use crate::screens::chat_media::Picture;
 
-/// The account's initials, for its avatar.
-fn initials(name: &str) -> String {
-    name.split_whitespace()
-        .filter_map(|word| word.chars().next())
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect()
+/// The account's picture as the cache has it (`useCachedAvatar` for
+/// `account.avatarUrl`): which URL it follows, its picture, and how many
+/// times the cache has refused it.
+#[derive(Default)]
+pub struct AccountFace {
+    url: Option<String>,
+    picture: Option<Picture>,
+    failures: usize,
+}
+
+impl AccountFace {
+    /// Follows the account's `avatarUrl`. When it changed: the old picture
+    /// (to release) and the URL to fetch, if there is one.
+    pub fn follow(&mut self, account: &Account) -> (Option<Picture>, Option<String>) {
+        let next = account.avatar_url();
+        if self.url.as_deref() == next {
+            return (None, None);
+        }
+        self.url = next.map(str::to_owned);
+        self.failures = 0;
+        let old = self.picture.take();
+        if self.url.is_some() {
+            self.picture = Some(Picture::Loading);
+        }
+        (old, self.url.clone())
+    }
+
+    /// A fetch for `url` ended. A refusal is asked again after 5, 20 and
+    /// 60 s (`CHAT_IMAGE_NULL_RETRY_DELAYS_MS`), then left as the initials;
+    /// the delay is the answer. An answer for a URL the account no longer
+    /// has is dropped.
+    pub fn settle(&mut self, url: &str, picture: Option<Picture>) -> Option<Duration> {
+        if self.url.as_deref() != Some(url) {
+            return None;
+        }
+        match picture {
+            Some(picture) => {
+                self.picture = Some(picture);
+                self.failures = 0;
+                None
+            }
+            None => {
+                self.picture = Some(Picture::Failed);
+                let delay = avatar_retry_delay(self.failures);
+                self.failures += 1;
+                delay
+            }
+        }
+    }
+
+    /// Still on `url` and still refused: ask again.
+    pub fn retries(&self, url: &str) -> bool {
+        self.url.as_deref() == Some(url) && matches!(self.picture, Some(Picture::Failed))
+    }
+
+    /// The picture to draw, once the cache has it.
+    pub fn image(&self) -> Option<ImageSource> {
+        self.picture.as_ref().and_then(Picture::ready)
+    }
+}
+
+/// `AvatarCircle`: the picture once it has loaded, the name's initials
+/// (`monogramInitials`) until then and without one.
+pub fn face(name: &str, image: Option<ImageSource>) -> Avatar {
+    let avatar = Avatar::new(monogram_initials(name));
+    match image {
+        Some(image) => avatar.image(image),
+        None => avatar,
+    }
 }
 
 /// A recording or livestream runs (or starts, or stops): Sign out waits.
@@ -43,8 +111,10 @@ fn live(cx: &App) -> bool {
 }
 
 /// The menu, built while it shows.
+#[allow(clippy::too_many_arguments)]
 fn build_menu(
     account: &Account,
+    picture: Option<ImageSource>,
     tier: &'static str,
     health: StatusTone,
     health_label: &str,
@@ -61,12 +131,13 @@ fn build_menu(
     let locked = videorc_app_core::accounts::sign_out_disabled(account, live(cx));
     // `account-menu-body.tsx`: a 224 px menu (`w-56`) whose first row is
     // the name (or "Not signed in") with the plan's outline badge at the
-    // right; signed in, the 20 px face leads it.
-    let face = signed_in.then(|| initials(&header));
+    // right; signed in, the account's face leads it (`AvatarCircle`'s
+    // default `size-6`, 24 px).
+    let name = signed_in.then(|| header.clone());
     let mut head =
         MenuHeader::new(header).end(move || Badge::new(tier).variant(BadgeVariant::Outline));
-    if let Some(face) = face {
-        head = head.leading(move || Avatar::new(face.clone()).xs());
+    if let Some(name) = name {
+        head = head.leading(move || face(&name, picture.clone()).sm());
     }
     let mut menu = Menu::new().width(224.).header(head);
     for row in menu_items(account) {
@@ -140,8 +211,11 @@ fn build_menu(
 }
 
 /// The sidebar's account row: its trigger, and the menu it opens.
+/// `picture` is the account's face once the cache has it ([`AccountFace`]).
+#[allow(clippy::too_many_arguments)]
 pub fn row(
     state: &AccountsState,
+    picture: Option<ImageSource>,
     needs_sign_in: bool,
     health: StatusTone,
     health_label: impl Into<String>,
@@ -153,9 +227,9 @@ pub fn row(
     let tier = state.tier_label();
     let name = account.display_name();
     let health_label = health_label.into();
-    let picture = if account.is_signed_in() {
+    let trigger_face = if account.is_signed_in() {
         // `size-5`: a 20 px face, so the initials keep the 11 px floor.
-        Avatar::new(initials(&name)).xs().into_any_element()
+        face(&name, picture.clone()).xs().into_any_element()
     } else {
         icon(IconName::UserCircle, 16., hsla(t.muted_foreground)).into_any_element()
     };
@@ -170,7 +244,7 @@ pub fn row(
                 .items_center()
                 .gap(px(6.))
                 .min_w(px(0.))
-                .child(picture)
+                .child(trigger_face)
                 // Electron's trigger (`account-menu-trigger.tsx`): a 28 px
                 // row with the name at `text-xs font-medium`, 12/16 px.
                 .child(
@@ -191,6 +265,7 @@ pub fn row(
         .menu(move |_: &mut Window, cx: &mut App| {
             build_menu(
                 &account,
+                picture.clone(),
                 tier,
                 health,
                 &health_label,
@@ -199,4 +274,145 @@ pub fn row(
                 cx,
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{
+        Context, Image, ImageFormat, Render, TestAppContext, VisualTestContext, WindowAppearance,
+    };
+    use videorc_kit::theme::AppearanceOverride;
+    use videorc_protocol::{AccountStatus, VideorcAccountSnapshot};
+
+    use super::*;
+
+    const URL: &str = "https://videorc.com/api/account/avatar/u1/face.png";
+
+    /// A 1×1 PNG: the fake account's picture.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn account(avatar_url: Option<&str>) -> Account {
+        Account::from_snapshot(Some(&VideorcAccountSnapshot {
+            status: AccountStatus::SignedIn,
+            username: Some("fixture".into()),
+            display_name: Some("Test Person".into()),
+            email: None,
+            avatar_url: avatar_url.map(str::to_string),
+        }))
+    }
+
+    fn png() -> Picture {
+        Picture::Ready {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, TINY_PNG.to_vec())),
+            route: None,
+        }
+    }
+
+    #[test]
+    fn an_account_with_a_picture_fetches_it_once_and_shows_it() {
+        let mut state = AccountFace::default();
+        let (old, fetch) = state.follow(&account(Some(URL)));
+        assert!(old.is_none());
+        assert_eq!(fetch.as_deref(), Some(URL));
+        // Loading: the initials.
+        assert!(state.image().is_none());
+        // The same account again fetches nothing.
+        assert_eq!(state.follow(&account(Some(URL))).1, None);
+        assert_eq!(state.settle(URL, Some(png())), None);
+        assert!(state.image().is_some());
+    }
+
+    #[test]
+    fn no_picture_signed_out_or_a_refusal_shows_the_initials() {
+        let mut state = AccountFace::default();
+        assert_eq!(state.follow(&account(None)).1, None);
+        assert!(state.image().is_none());
+        assert_eq!(state.follow(&Account::SignedOut).1, None);
+        assert!(state.image().is_none());
+
+        // The cache refuses: asked again after 5, 20 and 60 s, then left.
+        state.follow(&account(Some(URL)));
+        let delays: Vec<_> = (0..4).map(|_| state.settle(URL, None)).collect();
+        assert_eq!(
+            delays,
+            [
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(20)),
+                Some(Duration::from_secs(60)),
+                None
+            ]
+        );
+        assert!(state.retries(URL));
+        assert!(state.image().is_none());
+    }
+
+    #[test]
+    fn a_changed_picture_drops_the_old_one_and_a_late_answer() {
+        let mut state = AccountFace::default();
+        state.follow(&account(Some(URL)));
+        state.settle(URL, Some(png()));
+        let next = "https://lh3.googleusercontent.com/a/face";
+        let (old, fetch) = state.follow(&account(Some(next)));
+        assert!(old.is_some_and(|old| old.ready().is_some()));
+        assert_eq!(fetch.as_deref(), Some(next));
+        // The old URL's answer arrives late: ignored.
+        assert_eq!(state.settle(URL, Some(png())), None);
+        assert!(state.image().is_none());
+        assert!(!state.retries(URL));
+        // Signing out forgets the picture.
+        let (old, fetch) = state.follow(&Account::SignedOut);
+        assert!(old.is_some());
+        assert_eq!(fetch, None);
+        assert!(state.image().is_none());
+    }
+
+    struct Faces {
+        picture: Option<ImageSource>,
+    }
+
+    impl Render for Faces {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size(px(200.))
+                .child(face("Test Person", self.picture.clone()).xs())
+        }
+    }
+
+    /// Whether the window draws the initials "TP" (a `Label` node).
+    fn draws_initials(picture: Option<ImageSource>, cx: &mut TestAppContext) -> bool {
+        let (_, window) = cx.add_window_view(|_, _| Faces { picture });
+        let window: &mut VisualTestContext = window;
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+        dump["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|node| node["aria"]["value"] == "TP" || node["aria"]["label"] == "TP")
+    }
+
+    #[gpui::test]
+    fn the_face_draws_the_picture_instead_of_the_initials(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.update(|cx| cx.set_global(AppearanceOverride(Some(appearance))));
+            assert!(draws_initials(None, cx), "{appearance:?}: no initials");
+            let picture = png().ready();
+            assert!(picture.is_some());
+            assert!(
+                !draws_initials(picture, cx),
+                "{appearance:?}: initials over the picture"
+            );
+        }
+    }
 }
