@@ -207,6 +207,18 @@ impl Account {
                 .to_string(),
         }
     }
+
+    /// The picture `AvatarCircle` asks the avatar cache for: a signed-in
+    /// account's non-blank `avatarUrl` (`useCachedAvatar` skips an empty
+    /// one); none signed out or without one, so the initials show.
+    pub fn avatar_url(&self) -> Option<&str> {
+        match self {
+            Self::SignedOut => None,
+            Self::SignedIn { avatar_url, .. } => {
+                avatar_url.as_deref().filter(|url| !url.trim().is_empty())
+            }
+        }
+    }
 }
 
 /// `entitlementTierLabel`: the plan badge. Max is Premium with the Max plan.
@@ -860,6 +872,29 @@ mod tests {
         assert_eq!(account.display_name(), "orc");
         assert_eq!(Account::SignedOut.display_name(), "Sign in");
         assert_eq!(Account::from_value(&json!({"nope": 1})), Account::SignedOut);
+    }
+
+    #[test]
+    fn the_avatar_url_is_a_signed_in_accounts_non_blank_picture() {
+        let with = |url: Option<&str>| {
+            Account::from_snapshot(Some(&VideorcAccountSnapshot {
+                avatar_url: url.map(str::to_string),
+                ..snapshot(AccountStatus::SignedIn, Some("orc"))
+            }))
+        };
+        let url = "https://videorc.com/api/account/avatar/u1/face.png";
+        assert_eq!(with(Some(url)).avatar_url(), Some(url));
+        // None, or a blank one: the initials.
+        assert_eq!(with(None).avatar_url(), None);
+        assert_eq!(with(Some("  ")).avatar_url(), None);
+        assert_eq!(Account::SignedOut.avatar_url(), None);
+        // `account.get` carries it as `avatarUrl`.
+        let account = Account::from_value(&json!({
+            "status": "signed-in",
+            "username": "orc",
+            "avatarUrl": url,
+        }));
+        assert_eq!(account.avatar_url(), Some(url));
     }
 
     #[test]
