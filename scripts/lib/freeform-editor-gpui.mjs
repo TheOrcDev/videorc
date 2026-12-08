@@ -322,7 +322,7 @@ async function ensureFreeform(command, ui, timeoutMs = 5000) {
       // Still on a moment later: no preset landed behind the click.
       await sleep(300)
       if ((await command('scene-stage-state'))?.freeform === true) return clicks
-      continue
+      // A late preset turned it off again: fall through to the deadline and click.
     }
     if (Date.now() > deadline) {
       throw new Error(`Freeform never stayed on after ${clicks} click(s) on scene-layout-freeform`)
