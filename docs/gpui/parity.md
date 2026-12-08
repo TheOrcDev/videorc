@@ -167,12 +167,17 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
   recording and 0x1 again after Stop, and the app logs `display sleep guard on (1)` and `off (1)`. A livestream holds
   the guard through the same capture state; only the recording was run.
 
-Left unticked, with what is missing: W04 (a contrast theme; dark and light follow Windows live), W05 (a real IME: the run pasted CJK text),
-W07 and W08 (Narrator gaps and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
+**W04 fails on its contrast part.** Dark and light follow Windows live (item 3), but a contrast theme does not: with
+`SPI_SETHIGHCONTRAST` switched on for 4 s (same build as W03), `window-theme-tokens` read the same dark tokens with
+`increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
+(only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
+
+Left unticked, with what is missing: W04 (above), W05 (a real IME: the run pasted CJK text), W07 and W08 (Narrator gaps
+and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
 [item 6](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7496969489), and a second start focuses the
 first; a link that starts the app needs the installer), W11 (the watchdog toast and its click pass; "update ready" is
-unchecked), W13 (the installer) and P1522 (the dialog only shows below build
-22000, and its button reads "OK" rather than "Quit").
+unchecked), W13 (the installer) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
+than "Quit").
 
 ## Counts
 
