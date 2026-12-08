@@ -29,6 +29,7 @@ import {
   waitUntil
 } from './lib/gpui-preview-probe.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
+import { endedTakeStatus, takeEnded, takeStarted } from './lib/take-status.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import {
   analyzeStartupResolution,
@@ -348,7 +349,7 @@ async function runVisibleTake({
     started = await waitUntil(
       `[${label}] the take never started`,
       () => rpc('recording.status'),
-      (status) => status?.state === 'recording',
+      takeStarted,
       { budgetMs: 15000, everyMs: 200 }
     )
     takeStartedAt = Date.now()
@@ -465,9 +466,10 @@ async function runVisibleTake({
     stopped = await waitUntil(
       `[${label}] the take never stopped`,
       () => rpc('recording.status'),
-      (status) => status?.state !== 'recording' && status?.state !== 'stopping',
+      (status) => takeEnded(started.value.sessionId, status),
       { budgetMs: 60000, everyMs: 250 }
     )
+    stopped = { ...stopped, value: endedTakeStatus(started.value, stopped.value) }
   } finally {
     sampling = false
     await Promise.all(samplers)
@@ -559,7 +561,7 @@ async function runHiddenTake({
     started = await waitUntil(
       `[${label}] the take never started`,
       () => rpc('recording.status'),
-      (status) => status?.state === 'recording',
+      takeStarted,
       { budgetMs: 15000, everyMs: 200 }
     )
     startedAt = Date.now()
@@ -569,9 +571,10 @@ async function runHiddenTake({
     stopped = await waitUntil(
       `[${label}] the take never stopped`,
       () => rpc('recording.status'),
-      (status) => status?.state !== 'recording' && status?.state !== 'stopping',
+      (status) => takeEnded(started.value.sessionId, status),
       { budgetMs: 60000, everyMs: 250 }
     )
+    stopped = { ...stopped, value: endedTakeStatus(started.value, stopped.value) }
   } finally {
     sampling = false
     await sampler
