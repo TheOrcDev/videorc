@@ -1,7 +1,7 @@
-// The vendored GPUI crates (patches/gpui-pre, patches/gpui-pre-apple, patches/gpui-pre-linux) are
-// the crates.io crate with Videorc's diff applied, and the diff lives beside each one
-// (patches/<crate>.patch) so a newer gpui-pre can be re-patched. This checks each pair still
-// agrees: the registry crate, patched, gives every file of the vendored tree exactly
+// The vendored crates (patches/gpui-pre, patches/gpui-pre-apple, patches/gpui-pre-linux,
+// patches/global-hotkey) are the crates.io crate with Videorc's diff applied, and the diff lives
+// beside each one (patches/<crate>.patch) so a newer release can be re-patched. This checks each
+// pair still agrees: the registry crate, patched, gives every file of the vendored tree exactly
 // (`pnpm check:gpui-patches`). #2704 once changed the tree without the patch.
 
 import { execFileSync } from 'node:child_process'
@@ -37,7 +37,9 @@ export const VENDORED_CRATES = Object.freeze([
         to: 'src/linux/cosmic_text_system.rs'
       }
     ]
-  }
+  },
+  // Not GPUI, carried the same way: the X11 shortcut thread waits on its channel.
+  { name: 'global-hotkey', tree: 'patches/global-hotkey', patch: 'patches/global-hotkey.patch' }
 ])
 
 /** How long the crates.io download may take. */
