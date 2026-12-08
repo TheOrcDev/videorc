@@ -116,8 +116,7 @@ export async function runGpuiFreeformEditor({
   await ui.openTab('layout', { waitFor: { id: 'scene-stage' } })
 
   await command('select-layout-preset', { preset: 'screen-only', settleMs: 200 })
-  await ui.click({ id: 'scene-layout-freeform' })
-  await sleep(400)
+  await ensureFreeform(command, ui)
 
   const stage = await ui.waitFor({ id: 'scene-stage' })
   const stageBounds = stage.bounds
@@ -178,7 +177,7 @@ export async function runGpuiFreeformEditor({
 
   const seedTransform = { x: 0.3, y: 0.3, width: 0.3, height: 0.3 }
   await patchSourceTransform(backend, timeoutMs, BASE_SOURCE_ID, seedTransform, setScene)
-  await sleep(300)
+  await waitStageRect(command, BASE_SOURCE_ID, seedTransform)
 
   // Select the test-pattern source by clicking its centre.
   {
@@ -196,11 +195,12 @@ export async function runGpuiFreeformEditor({
       preset: orientation === 'landscape' ? 'screen-only' : 'vertical-screen-only',
       settleMs: 200
     })
-    await ui.click({ id: 'scene-layout-freeform' }).catch(() => undefined)
-    await sleep(300)
+    await ensureFreeform(command, ui)
     await patchSourceTransform(backend, timeoutMs, BASE_SOURCE_ID, seedTransform, setScene)
-    await sleep(200)
+    await waitStageRect(command, BASE_SOURCE_ID, seedTransform)
     canvas = await measureCanvas(orientation)
+    const dragReadyMs = await waitDragReady(command, BASE_SOURCE_ID)
+    console.log(`Freeform (GPUI): ${orientation} stage took drags after ${dragReadyMs} ms`)
     report.gpui[orientation] = {
       canvas,
       working: (await command('studio-scenes-state')).working
@@ -302,6 +302,92 @@ async function patchSourceTransform(backend, timeoutMs, sourceId, transform, set
       : source
   )
   await setScene({ ...scene, sources })
+}
+
+/**
+ * Freeform on, and still on, before any gesture. `select-layout-preset`
+ * lands its preset asynchronously, and a preset that lands after the Freeform
+ * click turns freeform off again: the first drag then meets a fixed layout and
+ * moves nothing ("backend scene revision did not advance"). So the click is
+ * checked against the stage's own state, and made again when a late preset
+ * undid it (the per-orientation click used to fail unseen: the toggle was
+ * scrolled out of the window and its error was swallowed). Returns how many
+ * clicks it took.
+ */
+async function ensureFreeform(command, ui, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  let clicks = 0
+  for (;;) {
+    if ((await command('scene-stage-state'))?.freeform === true) {
+      // Still on a moment later: no preset landed behind the click.
+      await sleep(300)
+      if ((await command('scene-stage-state'))?.freeform === true) return clicks
+      // A late preset turned it off again: fall through to the deadline and click.
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Freeform never stayed on after ${clicks} click(s) on scene-layout-freeform`)
+    }
+    // The canvas measurement scrolls the page down to the canvas, past the
+    // Freeform toggle: back to the top for the click (measureCanvas scrolls
+    // down again).
+    await ui.scroll(undefined, { dy: -4000 }).catch(() => undefined)
+    await sleep(150)
+    await ui.click({ id: 'scene-layout-freeform' })
+    clicks += 1
+    await sleep(400)
+  }
+}
+
+/**
+ * After a transform written straight to the backend (`patchSourceTransform`):
+ * wait until the app's own stage shows it. A gesture aimed at the patched
+ * rect before the stage takes it in presses beside the source on the stale
+ * stage and moves nothing.
+ */
+async function waitStageRect(command, sourceId, transform, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  const near = (a, b) => Math.abs(a - b) < 0.001
+  let rect = null
+  while (Date.now() < deadline) {
+    const stage = await command('scene-stage-state')
+    rect = stage?.entries?.find((entry) => entry.id === sourceId)?.rect ?? null
+    if (
+      stage?.phase === 'idle' &&
+      rect &&
+      ['x', 'y', 'width', 'height'].every((key) => near(rect[key], transform[key]))
+    ) {
+      return
+    }
+    await sleep(50)
+  }
+  throw new Error(
+    `The stage never showed ${sourceId} at ${JSON.stringify(transform)} (last ${JSON.stringify(rect)})`
+  )
+}
+
+/**
+ * The stage takes a drag: the selected source shows its handles. The stage
+ * refuses drags while a layout or scene switch is still pending (and the
+ * selected source then has no handles), and a layout preset's switch can
+ * still be pending a second after `select-layout-preset` answers; a gesture
+ * made then moves nothing. Returns how long it took.
+ */
+async function waitDragReady(command, sourceId, { budgetMs = 5000 } = {}) {
+  const started = Date.now()
+  let stage = null
+  while (Date.now() - started < budgetMs) {
+    stage = await command('scene-stage-state')
+    if (stage?.selected === sourceId && stage?.handles?.length > 0) {
+      // And still a moment later: the pending switch can flip back once.
+      await sleep(300)
+      stage = await command('scene-stage-state')
+      if (stage?.selected === sourceId && stage?.handles?.length > 0) return Date.now() - started
+    }
+    await sleep(50)
+  }
+  throw new Error(
+    `The stage never took a drag on ${sourceId} (selected ${stage?.selected}, handles ${JSON.stringify(stage?.handles)})`
+  )
 }
 
 async function waitStageReady(command, timeoutMs = 3000) {
