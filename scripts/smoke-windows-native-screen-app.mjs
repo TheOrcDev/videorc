@@ -294,7 +294,11 @@ try {
     )
   }
   const recordingStartedAt = Date.now()
-  const activeRecording = await waitForActiveNativeScreenRecording(ws, screen.id)
+  const activeRecording = await waitForActiveNativeScreenRecording(
+    ws,
+    screen.id,
+    started?.sessionId
+  )
   if (requireEncodedBridge) {
     assertEncodedBridgeDiagnostics(activeRecording.diagnostics, {
       requireOutput: false,
@@ -783,7 +787,7 @@ async function waitForNonblankBmpFrame(connection) {
   })
 }
 
-async function waitForActiveNativeScreenRecording(ws, sourceId) {
+async function waitForActiveNativeScreenRecording(ws, sourceId, sessionId = null) {
   const deadline = Date.now() + timeoutMs
   let last
   while (Date.now() < deadline) {
@@ -793,7 +797,12 @@ async function waitForActiveNativeScreenRecording(ws, sourceId) {
       request(ws, timeoutMs, 'recording.status')
     ])
     last = { diagnostics, compositor, recording }
-    if (nativeWindowsScreenRecordingActive(last, sourceId, { outputMode: outputPlan.outputMode })) {
+    if (
+      nativeWindowsScreenRecordingActive(last, sourceId, {
+        outputMode: outputPlan.outputMode,
+        sessionId
+      })
+    ) {
       return last
     }
     await sleep(100)

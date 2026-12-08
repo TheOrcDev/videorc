@@ -7794,6 +7794,14 @@ async fn run_synthetic_compositor_loop(
                             compositor_status_progress_times_ms.clear();
                             continue;
                         };
+                        // #2974: a run told to stop stays current until it is
+                        // joined, so this window could still land on the
+                        // diagnostics a new session installed meanwhile (its
+                        // CPU frame count on a D3D11 recording). A stopped
+                        // run ends here, as the stop arm above would.
+                        if *stop_rx.borrow() {
+                            break;
+                        }
                         let next = apply_compositor_stats(
                             diagnostics.clone(),
                             target_fps,
@@ -20076,6 +20084,96 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    /// #2974: a run told to stop while it is inside its diagnostic window
+    /// stays current until it is joined. On Windows the D3D11 start suspends
+    /// the idle CPU Preview's run and installs the new session's diagnostics;
+    /// the stopped run must not write its window (its CPU frame count) onto
+    /// them.
+    #[tokio::test]
+    async fn stopped_run_never_writes_its_diagnostic_window_onto_a_new_session() {
+        let state = test_state();
+        let _run_guard = StopSyntheticRunOnDrop::new(state.clone());
+        start_synthetic_compositor(
+            state.clone(),
+            CompositorStartParams {
+                benchmark: false,
+                target_fps: 30,
+                width: 64,
+                height: 36,
+                frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
+                stream_output: None,
+                source_iso_output: None,
+                caption_overlay_on_primary: false,
+                caption_overlay_on_aux: false,
+                highlight_overlay_on_primary: false,
+                highlight_overlay_on_aux: false,
+                buddy_overlay_on_primary: false,
+                buddy_overlay_on_aux: false,
+                chat_overlay_on_primary: false,
+                chat_overlay_on_aux: false,
+                replay_only: false,
+                highlight_overlay_on_program: false,
+                buddy_overlay_on_program: false,
+                chat_overlay_on_program: false,
+            },
+        )
+        .await;
+        assert!(compositor_status(&state).await.run_id.is_some());
+
+        // The run's first window write: it is past its start-up and ticking.
+        let first_window_deadline = Instant::now() + COMPOSITOR_DIAGNOSTIC_WINDOW * 4;
+        while state.diagnostics.lock().await.render_fps.is_none() {
+            assert!(
+                Instant::now() < first_window_deadline,
+                "the run never wrote a diagnostic window"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Its next window ends while the runtime lock is held here, which
+        // parks the run inside that window: the capture-health latch awaits
+        // this lock before the window's diagnostics write.
+        tokio::time::sleep(COMPOSITOR_DIAGNOSTIC_WINDOW - Duration::from_millis(300)).await;
+        let mut compositor = state.compositor.lock().await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _ = compositor
+            .stop_tx
+            .take()
+            .expect("the live run has a stop channel")
+            .send(true);
+        let worker = compositor
+            .render_task
+            .take()
+            .expect("the live run has a worker");
+        // The new session installs its own diagnostics before the stopped
+        // run is joined. `try_lock`: the health supervisor takes the
+        // diagnostics lock before the runtime lock, which is held here.
+        let mut fresh = crate::diagnostics::idle_diagnostics();
+        fresh.session_id = Some("d3d11-session".to_string());
+        let install_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(mut diagnostics) = state.diagnostics.try_lock() {
+                *diagnostics = fresh.clone();
+                break;
+            }
+            assert!(
+                Instant::now() < install_deadline,
+                "the diagnostics lock never came free"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(compositor);
+        tokio::time::timeout(COMPOSITOR_WORKER_STOP_TIMEOUT, worker)
+            .await
+            .expect("the stopped run ends")
+            .expect("the stopped run joins");
+
+        let diagnostics = state.diagnostics.lock().await.clone();
+        assert_eq!(diagnostics.session_id.as_deref(), Some("d3d11-session"));
+        assert_eq!(diagnostics.render_fps, None, "{diagnostics:?}");
+        assert_eq!(diagnostics.compositor_backend, fresh.compositor_backend);
+        assert_eq!(diagnostics.compositor_cpu_frames, 0);
     }
 
     fn tiny_video() -> VideoSettings {

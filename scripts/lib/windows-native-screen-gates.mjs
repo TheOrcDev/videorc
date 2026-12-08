@@ -334,7 +334,7 @@ export function windowsNativeScreenPerformanceBudgetContext({
 export function nativeWindowsScreenRecordingActive(
   evidence,
   sourceId,
-  { outputMode = 'record' } = {}
+  { outputMode = 'record', sessionId = null } = {}
 ) {
   const { diagnostics, compositor, recording } = evidence ?? {}
   const sourceEntry = diagnostics?.sourceRegistry?.entries?.find(
@@ -343,7 +343,11 @@ export function nativeWindowsScreenRecordingActive(
   // A session that streams reports either live state; one that only
   // records is `recording`.
   const liveStates = outputMode === 'record' ? ['recording'] : ['recording', 'streaming']
+  // #2974: when the started session is known, only its own samples count.
+  const ownSession =
+    !sessionId || (diagnostics?.sessionId === sessionId && recording?.sessionId === sessionId)
   return (
+    ownSession &&
     diagnostics?.activeOutputMode === outputMode &&
     liveStates.includes(recording?.state) &&
     (nativeWindowsCompositorUsesScreen(compositor, sourceId) ||

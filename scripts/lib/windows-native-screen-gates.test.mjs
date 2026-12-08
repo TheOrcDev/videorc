@@ -412,6 +412,36 @@ test('native ScreenOnly recording proof joins recording, compositor, and source 
   }
 
   assert.equal(nativeWindowsScreenRecordingActive(evidence, sourceId), true)
+  // #2974: given the started session, only that session's samples count.
+  const ownSession = {
+    ...evidence,
+    diagnostics: { ...evidence.diagnostics, sessionId: 'session-b' },
+    recording: { ...evidence.recording, sessionId: 'session-b' }
+  }
+  assert.equal(
+    nativeWindowsScreenRecordingActive(ownSession, sourceId, { sessionId: 'session-b' }),
+    true
+  )
+  assert.equal(
+    nativeWindowsScreenRecordingActive(
+      { ...ownSession, diagnostics: { ...ownSession.diagnostics, sessionId: 'session-a' } },
+      sourceId,
+      { sessionId: 'session-b' }
+    ),
+    false
+  )
+  assert.equal(
+    nativeWindowsScreenRecordingActive(
+      { ...ownSession, recording: { ...ownSession.recording, sessionId: 'session-a' } },
+      sourceId,
+      { sessionId: 'session-b' }
+    ),
+    false
+  )
+  assert.equal(
+    nativeWindowsScreenRecordingActive(evidence, sourceId, { sessionId: 'session-b' }),
+    false
+  )
   // #173: a session that streams is judged on its own output mode, in either
   // live state; a record-only run never accepts a streaming session.
   const streaming = {
