@@ -42,6 +42,149 @@ pub async fn list_devices(ffmpeg_path: &str) -> DeviceList {
     list
 }
 
+/// [`list_devices`] shared between callers that ask at the same time: the
+/// `devices.list` command and the device watch go through here.
+///
+/// One macOS enumeration spawns `ffmpeg -list_devices` (about 1.4 s) and
+/// costs `coreaudiod` about half a CPU-second, beside the native camera,
+/// microphone and screen lists. The GPUI app asks once per caller (bootstrap,
+/// every lag resync, the Settings page's re-reads), and a burst of lags sent
+/// eight at once on the owner's Mac (2026-12-08). Callers now share: each one
+/// gets a list from an enumeration that started after it asked, so N callers
+/// at once cost at most two runs (the one in flight, then one fresh run).
+pub async fn list_devices_shared(ffmpeg_path: &str) -> DeviceList {
+    static SHARED: FreshSingleFlight<DeviceList> = FreshSingleFlight::new();
+    static TALLY: Mutex<EnumerationTally> = Mutex::new(EnumerationTally::new());
+    let note = |ran: bool| {
+        let summary = TALLY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(Instant::now(), ran);
+        if let Some(summary) = summary {
+            tracing::info!(
+                runs = summary.runs,
+                callers = summary.callers,
+                seconds = summary.seconds,
+                "[devices] {} device enumerations for {} callers in the last {} s",
+                summary.runs,
+                summary.callers,
+                summary.seconds
+            );
+        }
+    };
+    note(false);
+    SHARED
+        .run(ffmpeg_path, || {
+            note(true);
+            list_devices(ffmpeg_path)
+        })
+        .await
+}
+
+/// Enumerations per minute, for the log: a minute with
+/// [`EnumerationTally::NOTABLE_RUNS`] or more says so once it ends, so a
+/// coreaudiod report can be read against the backend log (each run costs
+/// coreaudiod about half a CPU-second).
+#[derive(Debug)]
+pub(crate) struct EnumerationTally {
+    started: Option<Instant>,
+    runs: u32,
+    callers: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnumerationSummary {
+    pub runs: u32,
+    pub callers: u32,
+    pub seconds: u64,
+}
+
+impl EnumerationTally {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const NOTABLE_RUNS: u32 = 3;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            started: None,
+            runs: 0,
+            callers: 0,
+        }
+    }
+
+    /// One caller (`ran == false`) or one enumeration (`ran == true`). The
+    /// first note after a window ends closes it and returns its summary when
+    /// it was notable.
+    pub(crate) fn note(&mut self, now: Instant, ran: bool) -> Option<EnumerationSummary> {
+        let mut closed = None;
+        match self.started {
+            Some(started) if now.saturating_duration_since(started) >= Self::WINDOW => {
+                if self.runs >= Self::NOTABLE_RUNS {
+                    closed = Some(EnumerationSummary {
+                        runs: self.runs,
+                        callers: self.callers,
+                        seconds: now.saturating_duration_since(started).as_secs(),
+                    });
+                }
+                *self = Self {
+                    started: Some(now),
+                    runs: 0,
+                    callers: 0,
+                };
+            }
+            Some(_) => {}
+            None => self.started = Some(now),
+        }
+        if ran {
+            self.runs += 1;
+        } else {
+            self.callers += 1;
+        }
+        closed
+    }
+}
+
+/// A single flight that never hands out a stale answer: a caller joins a
+/// run that started after it asked, or waits for the run in flight and then
+/// starts (or joins) one fresh run behind it. Electron's renderer kept the
+/// same rule for Refresh (`single-flight-generation.ts`).
+pub(crate) struct FreshSingleFlight<T> {
+    /// Runs started so far; a run's generation is its number in this count.
+    started: std::sync::atomic::AtomicU64,
+    /// Held for the whole run, so runs never overlap; keeps the last answer
+    /// with its generation and key.
+    last: tokio::sync::Mutex<Option<(u64, String, T)>>,
+}
+
+impl<T: Clone> FreshSingleFlight<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            started: std::sync::atomic::AtomicU64::new(0),
+            last: tokio::sync::Mutex::const_new(None),
+        }
+    }
+
+    pub(crate) async fn run<F, Fut>(&self, key: &str, run: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use std::sync::atomic::Ordering;
+        // Any run numbered past the count now began after this call did.
+        let wanted = self.started.load(Ordering::SeqCst) + 1;
+        let mut last = self.last.lock().await;
+        if let Some((generation, last_key, answer)) = last.as_ref()
+            && *generation >= wanted
+            && last_key == key
+        {
+            return answer.clone();
+        }
+        let generation = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+        let answer = run().await;
+        *last = Some((generation, key.to_string(), answer.clone()));
+        answer
+    }
+}
+
 async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
     // Exactly one arm survives cfg-stripping and becomes the tail expression;
     // `return` here would trip clippy::needless_return on that platform.
@@ -916,10 +1059,20 @@ pub async fn probe_avfoundation_devices(
     Ok(devices)
 }
 
+/// How long one `ffmpeg -list_devices` may run before it is stopped.
+const AVFOUNDATION_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Always spawns FFmpeg. The device picker uses this so a freshly plugged device
 /// appears immediately; its result refreshes the cache for the start path.
 pub async fn probe_avfoundation_devices_uncached(
     ffmpeg_path: &str,
+) -> Result<Vec<AvFoundationDevice>, String> {
+    probe_avfoundation_devices_within(ffmpeg_path, AVFOUNDATION_PROBE_TIMEOUT).await
+}
+
+async fn probe_avfoundation_devices_within(
+    ffmpeg_path: &str,
+    limit: Duration,
 ) -> Result<Vec<AvFoundationDevice>, String> {
     let mut command = Command::new(ffmpeg_path);
     command
@@ -933,11 +1086,21 @@ pub async fn probe_avfoundation_devices_uncached(
             "",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // A probe past its timeout is dropped with its future: without this
+        // the FFmpeg child lived on, still talking to coreaudiod, and every
+        // later list added another (2026-12-08: probes seen alive 26-57 s).
+        .kill_on_drop(true);
 
-    let output = timeout(Duration::from_secs(6), output_owned_tokio(&mut command))
+    let output = timeout(limit, output_owned_tokio(&mut command))
         .await
-        .map_err(|_| "FFmpeg device probe timed out".to_string())?
+        .map_err(|_| {
+            tracing::warn!(
+                timeout_ms = limit.as_millis() as u64,
+                "[devices] the FFmpeg device probe timed out; its process was stopped"
+            );
+            "FFmpeg device probe timed out".to_string()
+        })?
         .map_err(|error| format!("Could not run {ffmpeg_path}: {error}"))?;
 
     let text = format!(
@@ -1145,6 +1308,138 @@ fn parse_indexed_device_line(line: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eight callers during one enumeration (the owner's lag burst, 12-08)
+    /// cost two runs, not eight, and none gets the run that began first.
+    #[tokio::test]
+    async fn callers_during_a_run_share_one_fresh_run_behind_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let flight = Arc::new(FreshSingleFlight::<u64>::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let first = {
+            let (flight, runs) = (flight.clone(), runs.clone());
+            tokio::spawn(async move {
+                flight
+                    .run("ffmpeg", || async move {
+                        let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                        held.await.ok();
+                        n
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let late: Vec<_> = (0..7)
+            .map(|_| {
+                let (flight, runs) = (flight.clone(), runs.clone());
+                tokio::spawn(async move {
+                    flight
+                        .run("ffmpeg", || async move {
+                            runs.fetch_add(1, Ordering::SeqCst) + 1
+                        })
+                        .await
+                })
+            })
+            .collect();
+        // Let every late caller ask (and park on the run in flight) first.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), 1);
+        for caller in late {
+            // Every later caller asked after run 1 began: it gets run 2.
+            assert_eq!(caller.await.unwrap(), 2);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_tally_reports_a_minute_with_three_or_more_enumerations_once() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut tally = EnumerationTally::new();
+        for secs in [0, 10, 20] {
+            assert_eq!(tally.note(at(secs), false), None);
+            assert_eq!(tally.note(at(secs), true), None);
+        }
+        assert_eq!(tally.note(at(25), false), None);
+        assert_eq!(
+            tally.note(at(61), false),
+            Some(EnumerationSummary {
+                runs: 3,
+                callers: 4,
+                seconds: 61
+            })
+        );
+        // A quiet minute (two runs) says nothing.
+        assert_eq!(tally.note(at(70), true), None);
+        assert_eq!(tally.note(at(121), true), None);
+        assert_eq!(tally.note(at(200), false), None);
+    }
+
+    /// A probe past its time limit is stopped, not left running: the owner's
+    /// Mac showed `-list_devices` children alive 26-57 s (2026-12-08).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_device_probe_stops_its_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("videorc-probe-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("hanging-ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error =
+            probe_avfoundation_devices_within(script.to_str().unwrap(), Duration::from_millis(800))
+                .await
+                .unwrap_err();
+        assert_eq!(error, "FFmpeg device probe timed out");
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        // Running = listed and not a zombie (a killed child not yet reaped).
+        let alive = || {
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .is_ok_and(|out| {
+                    let stat = String::from_utf8_lossy(&out.stdout);
+                    let stat = stat.trim();
+                    !stat.is_empty() && !stat.starts_with('Z')
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let still_alive = alive();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!still_alive, "the timed-out probe {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn a_caller_after_a_finished_run_or_with_another_ffmpeg_runs_again() {
+        let flight = FreshSingleFlight::<u32>::new();
+        assert_eq!(flight.run("a", || async { 1 }).await, 1);
+        // Finished before this call: never reused.
+        assert_eq!(flight.run("a", || async { 2 }).await, 2);
+        assert_eq!(flight.run("b", || async { 3 }).await, 3);
+    }
 
     fn probe_fixture() -> Vec<AvFoundationDevice> {
         vec![AvFoundationDevice {

@@ -13464,7 +13464,7 @@ async fn handle_text_message_with_role(
                 role,
                 state.smoke_rpc_enabled,
             );
-            let devices = devices::list_devices(&ffmpeg_path).await;
+            let devices = devices::list_devices_shared(&ffmpeg_path).await;
             state
                 .live_source_switch
                 .lock()
