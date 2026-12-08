@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui::{AnyWindowHandle, App, Entity, WindowAppearance, WindowHandle};
 use serde_json::{Value, json};
 use videorc_app_core::smoke::security::{UiAppearanceRequest, UiToastRequest, UiWindow};
-use videorc_kit::theme::{self, IncreaseContrast, ReduceMotion};
+use videorc_kit::theme::{self, ReduceMotion};
 use videorc_kit::{ToastData, ToastKind};
 
 use super::ShellSmoke;
@@ -103,8 +103,9 @@ impl ShellSmoke for ShellWindows {
         {
             // Dark/light goes through the same window appearance the Settings
             // theme picker uses; theme::current then follows window.appearance().
-            // The app does not read Increase Contrast or Reduce Motion from the
-            // system yet (S2.6), so giving one back means off.
+            // Increase Contrast given back returns to the OS's value
+            // (`app::contrast`, #2990). The app does not read Reduce Motion
+            // from the system yet (S2.6), so giving it back means off.
             let appearance = match forced.dark {
                 Some(true) => Some(WindowAppearance::Dark),
                 Some(false) => Some(WindowAppearance::Light),
@@ -113,7 +114,7 @@ impl ShellSmoke for ShellWindows {
             // The window's appearance on macOS; the kit's own override everywhere,
             // which is the only switch on Linux (`AppearanceOverride`), plus
             // Windows' DWM title bar attribute.
-            cx.set_global(IncreaseContrast(forced.increase_contrast.unwrap_or(false)));
+            crate::app::contrast::set_forced(forced.increase_contrast, cx);
             cx.set_global(ReduceMotion(forced.reduce_motion.unwrap_or(false)));
             if request.dark.is_some() {
                 crate::platform::apply_window_appearance(appearance, cx);

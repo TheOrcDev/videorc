@@ -386,6 +386,44 @@ pub fn apply_window_appearance(appearance: Option<gpui::WindowAppearance>, cx: &
     cx.refresh_windows();
 }
 
+/// Whether the OS asks for more contrast now, where the OS answers at once:
+/// macOS's Increase Contrast, a Windows contrast theme. `None` on Linux,
+/// whose portal answers through [`watch_increase_contrast`].
+pub fn increase_contrast_now() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::contrast::now()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(windows::high_contrast_on())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Starts sending the OS's contrast on `sender` each time it changes (and
+/// first its value now on Linux). False where the app can't follow it live:
+/// Windows (gpui-pre-windows keeps the setting change, #2990), Linux without
+/// a session bus.
+pub fn watch_increase_contrast(sender: tokio::sync::mpsc::UnboundedSender<bool>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::contrast::watch(sender)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::contrast::watch(sender)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = sender;
+        false
+    }
+}
+
 /// How this computer writes a day and a time (`format::day_label`), as
 /// `Intl.DateTimeFormat` with the system locale writes it in Electron: on
 /// macOS the system's own pattern for the user's region and 12/24-hour

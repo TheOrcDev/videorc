@@ -11,7 +11,8 @@ use gpui::{
 use crate::tokens::{Color, Theme, text::TextStyle};
 
 /// Whether the system asks for more contrast. The app keeps it current
-/// from the platform layer (plan 260 S2.6); without it, contrast is normal.
+/// from the OS, a forced look winning (`app::contrast`, #2990); without it,
+/// contrast is normal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IncreaseContrast(pub bool);
 
