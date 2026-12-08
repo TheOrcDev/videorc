@@ -33,7 +33,7 @@ pub enum InhibitError {
 
 /// The D-Bus calls the inhibitor needs.
 pub trait InhibitBus {
-    /// `Inhibit("", flags, {reason})`: the request handle's object path.
+    /// The request handle's object path after the portal grants the inhibit.
     fn portal_inhibit(&mut self, flags: u32, reason: &str) -> Result<String, InhibitError>;
     /// `org.freedesktop.portal.Request.Close` on that handle.
     fn portal_release(&mut self, handle: &str) -> Result<(), InhibitError>;
@@ -62,8 +62,6 @@ pub enum InhibitRoute {
 
 pub struct LinuxSleepInhibitor<B: InhibitBus> {
     bus: B,
-    /// False once the portal said it has no Inhibit; ScreenSaver from then on.
-    portal_available: bool,
     route: InhibitRoute,
     holds: BTreeMap<u32, InhibitHold>,
     next_id: u32,
@@ -74,7 +72,6 @@ impl<B: InhibitBus> LinuxSleepInhibitor<B> {
     pub fn new(bus: B) -> Self {
         Self {
             bus,
-            portal_available: true,
             route: InhibitRoute::Unknown,
             holds: BTreeMap::new(),
             next_id: 1,
@@ -110,22 +107,18 @@ impl<B: InhibitBus> LinuxSleepInhibitor<B> {
     }
 
     fn inhibit(&mut self) -> Option<InhibitHold> {
-        if self.portal_available {
-            match self
-                .bus
-                .portal_inhibit(PORTAL_INHIBIT_FLAGS, INHIBIT_REASON)
-            {
-                Ok(handle) => {
-                    self.route = InhibitRoute::Portal;
-                    self.last_error = None;
-                    return Some(InhibitHold::Portal(handle));
-                }
-                Err(InhibitError::NotAvailable) => self.portal_available = false,
-                Err(InhibitError::Failed(error)) => {
-                    self.last_error = Some(format!("Inhibit portal: {error}"));
-                }
+        let portal_error = match self
+            .bus
+            .portal_inhibit(PORTAL_INHIBIT_FLAGS, INHIBIT_REASON)
+        {
+            Ok(handle) => {
+                self.route = InhibitRoute::Portal;
+                self.last_error = None;
+                return Some(InhibitHold::Portal(handle));
             }
-        }
+            Err(InhibitError::NotAvailable) => None,
+            Err(InhibitError::Failed(error)) => Some(format!("Inhibit portal: {error}")),
+        };
         match self
             .bus
             .screensaver_inhibit(INHIBIT_APP_NAME, INHIBIT_REASON)
@@ -143,7 +136,7 @@ impl<B: InhibitBus> LinuxSleepInhibitor<B> {
                     }
                     InhibitError::Failed(error) => format!("ScreenSaver: {error}"),
                 };
-                self.last_error = Some(match self.last_error.take() {
+                self.last_error = Some(match portal_error {
                     Some(portal) => format!("{portal}; {error}"),
                     None => error,
                 });
@@ -255,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_screensaver_and_stops_asking_a_portal_without_inhibit() {
+    fn falls_back_to_screensaver_and_uses_the_portal_when_it_becomes_available() {
         let mut inhibitor = LinuxSleepInhibitor::new(FakeBus {
             no_portal: true,
             ..FakeBus::default()
@@ -263,14 +256,18 @@ mod tests {
         let id = inhibitor.start().unwrap();
         assert_eq!(inhibitor.route(), InhibitRoute::ScreenSaver);
         inhibitor.stop(id);
-        inhibitor.start().unwrap();
+        inhibitor.bus.no_portal = false;
+        let id = inhibitor.start().unwrap();
+        assert_eq!(inhibitor.route(), InhibitRoute::Portal);
+        inhibitor.stop(id);
         assert_eq!(
             inhibitor.bus().calls,
             [
                 "portal 12 Videorc is recording or streaming",
                 "screensaver Videorc",
                 "uninhibit 101",
-                "screensaver Videorc"
+                "portal 12 Videorc is recording or streaming",
+                "close /request/2"
             ]
         );
     }

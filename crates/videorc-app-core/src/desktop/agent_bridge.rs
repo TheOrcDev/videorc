@@ -179,7 +179,7 @@ pub fn install_copy(
     if platform == BridgePlatform::Windows {
         let _ = std::fs::remove_file(&aside);
     }
-    if same_bytes(bundled, copy) {
+    if is_runnable(copy, platform) && same_bytes(bundled, copy) {
         return Ok(CopyOutcome::Current);
     }
     if let Some(dir) = copy.parent() {
@@ -242,25 +242,29 @@ fn point_at_this_app(location: &BridgeLocation, copy: &Path) {
 
 /// `resolveAgentBridge`: the path a config line names, and whether this
 /// install has the bridge. `install` (Connect, "Add to …") also puts the
-/// Linux or Windows copy in place; a copy that couldn't be written keeps
-/// the old one, which still runs.
+/// Linux or Windows copy in place and checks that the returned path runs.
+/// The read-only Settings preflight also accepts a runnable bundled source
+/// because Connect installs the copy when first used.
 pub fn resolve(location: &BridgeLocation, install: bool) -> BridgeInfo {
     let bundled = bundled_path(location);
-    let exists = is_runnable(&bundled, location.platform);
+    let bundled_exists = is_runnable(&bundled, location.platform);
     if !uses_copy(location) {
         return BridgeInfo {
             path: bundled.display().to_string(),
-            exists,
+            exists: bundled_exists,
         };
     }
     let copy = copy_path(location);
-    if exists && install {
+    if install && bundled_exists {
         let _ = install_copy(&bundled, &copy, location.platform);
+    }
+    let copy_exists = is_runnable(&copy, location.platform);
+    if install && copy_exists {
         point_at_this_app(location, &copy);
     }
     BridgeInfo {
         path: copy.display().to_string(),
-        exists,
+        exists: copy_exists || (!install && bundled_exists),
     }
 }
 
@@ -348,6 +352,7 @@ mod tests {
         // Settings reads the path without writing.
         let read = resolve(&at, false);
         assert_eq!(read.path, copy.display().to_string());
+        assert!(read.exists);
         assert!(!copy.exists());
         // Connect puts the copy in place, runnable.
         assert!(resolve(&at, true).exists);
@@ -364,5 +369,33 @@ mod tests {
         std::fs::remove_file(&copy).unwrap();
         assert_eq!(refresh_copy(&at), None);
         assert!(!copy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_installed_is_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = location(dir.path(), true, BridgePlatform::Linux);
+        bridge(&bundled_path(&at), b"v1");
+        // A file in place of the home directory blocks creation of the copy.
+        std::fs::write(&at.home_dir, b"blocked").unwrap();
+        let resolved = resolve(&at, true);
+        assert_eq!(resolved.path, copy_path(&at).display().to_string());
+        assert!(!resolved.exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_repairs_an_identical_copy_without_execute_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = location(dir.path(), true, BridgePlatform::Linux);
+        bridge(&bundled_path(&at), b"v1");
+        let copy = copy_path(&at);
+        bridge(&copy, b"v1");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_runnable(&copy, at.platform));
+        assert!(resolve(&at, true).exists);
+        assert!(is_runnable(&copy, at.platform));
     }
 }
