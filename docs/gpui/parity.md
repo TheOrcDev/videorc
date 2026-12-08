@@ -157,8 +157,7 @@ The first ticks in the Windows column, from the Windows developer runs on #2786:
 W02 and W06 were checked by hand at the PC, the rest driven by script
 ([item 3](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7444698810)).
 
-- **W01, W02, W06**: scaling at 100 to 200 % and across two displays, the title bar and snap layouts, and Win+., Ctrl+C,
-  Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste in Notes, Library search and the Go Live title.
+- **W01, W02**: scaling at 100 to 200 % and across two displays, the title bar and snap layouts.
 - **W09 and P1547**: Notes is always `WDA_EXCLUDEFROMCAPTURE` (0x11); the Stream Manager goes from 0 to 0x11 with
   "Hide from stream"; the floating Preview stays 0 (P1548). A screen grab agrees.
 - **W14**: reported, as the line asks
@@ -185,12 +184,22 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
 `increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
 (only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
 
-Left unticked, with what is missing: W04 (above), W05 (a real IME: the run pasted CJK text), W07 and W08 (Narrator gaps
+Left unticked, with what is missing: W04 (above), W05 (a real IME: the run pasted CJK text), W06 (Win+., Ctrl+C,
+Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste pass by hand in Notes, Library search and the Go Live title,
+in dark and light; it needs the same run in the contrast look), W07 and W08 (Narrator gaps
 and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
 [item 6](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7496969489), and a second start focuses the
 first; a link that starts the app needs the installer), W11 (the watchdog toast and its click pass; "update ready" is
 unchecked), W13 (the installer) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
 than "Quit").
+
+**No contrast run for these ticks.** A line passes "by eye in dark, light and the platform's high-contrast mode" (How to
+read it). None of the lines above was run in a contrast look, and while #2990 is open no Windows contrast theme reaches
+the app anyway. They stay ticked because each checks behaviour, not how the controls look: scaling, the title bar and
+snap (W01, W02), window frames (W03), capture exclusion (W09, P1547), one instance and quitting (P1509, P1514, P1553),
+files and display sleep (W12) and CPU (W14). The look of their controls is proven where each control's own line is
+ticked, from window shots in dark, light and the forced Increase Contrast look. W06 is different: it is the text you
+type and select, so its look is part of the line.
 
 ## Counts
 
@@ -2466,7 +2475,7 @@ a change there is made in both places in one PR.
 | W03 | The window frame and saved window positions after restart | [x] |
 | W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
 | W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [ ] |
-| W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [x] |
+| W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
 | W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
