@@ -213,6 +213,7 @@ impl Hub {
             || id == "account-callback-retry"
             || id == "global-shortcut-system-audio"
             || id == "permission-relaunch-refused"
+            || refused_drop_answer(id)
             || refused_layout_answer(id)
             || account_connect_answer(id)
         {
@@ -299,6 +300,14 @@ impl Hub {
     }
 }
 
+/// A refused file drop on Takeovers or Sounds: the answer to the drop the
+/// person just made, a toast like the Import button's own refusals. Behind
+/// the bell only, the refused drop said nothing where it happened.
+fn refused_drop_answer(id: &str) -> bool {
+    id == videorc_app_core::assets::copy::TAKEOVER_DROP_REFUSED_ID
+        || id == videorc_app_core::soundboard::copy::DROP_REFUSED_ID
+}
+
 /// A layout change refused before it was asked of the backend: the answer
 /// to the layout the user chose, a warning toast in Electron
 /// (`requestCameraPresetTransaction`, `use-studio.tsx`: `toast.warning(…,
@@ -362,7 +371,15 @@ fn typed_legacy(notice: &Notice) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_connect_answer, refused_layout_answer};
+    use super::{account_connect_answer, refused_drop_answer, refused_layout_answer};
+
+    #[test]
+    fn a_refused_drop_is_the_press_answer_the_dropped_on_section_toasts() {
+        assert!(refused_drop_answer("takeover-drop-refused"));
+        assert!(refused_drop_answer("sound-drop-refused"));
+        assert!(!refused_drop_answer("takeover-import-failed"));
+        assert!(!refused_drop_answer(""));
+    }
 
     #[test]
     fn a_refused_layout_is_the_press_answer_electron_toasts() {

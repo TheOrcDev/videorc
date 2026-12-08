@@ -93,6 +93,12 @@ pub const TAKEOVER_NAME: &str = "Takeover name";
 pub const CANCEL: &str = "Cancel";
 pub const OFFLINE_LOCK: &str = "Videorc is reconnecting. These controls come back in a moment.";
 
+/// Electron's `SCREEN_IMAGE_REFUSALS` (`shared/screen-image-files.ts`).
+pub const TAKEOVER_TOO_MANY: &str = "Choose at most 32 images at a time.";
+pub const TAKEOVER_NOT_IMAGES: &str = "Only PNG, JPEG or WebP image files can become takeovers.";
+/// One toast for a refused Takeovers drop, replaced by the next.
+pub const TAKEOVER_DROP_REFUSED_ID: &str = "takeover-drop-refused";
+
 #[cfg(test)]
 mod tests {
     use super::*;

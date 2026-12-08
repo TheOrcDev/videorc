@@ -314,9 +314,81 @@ pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
     .flatten()
 }
 
+/// Electron's `SCREEN_IMAGE_EXTENSIONS` (`shared/screen-image-files.ts`).
+pub const TAKEOVER_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+/// Electron's `SCREEN_IMAGE_BATCH_MAX`.
+pub const TAKEOVER_BATCH_MAX: usize = 32;
+
+/// Files dropped on Takeovers (Electron's `assertDroppedScreenImagePaths` and
+/// the batch limit): every one an absolute path to a PNG, JPEG or WebP file,
+/// at most 32. Answers the refusal to show, or `None` to import them all.
+pub fn dropped_takeover_refusal(
+    paths: &[std::path::PathBuf],
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<&'static str> {
+    let image = |path: &std::path::Path| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| TAKEOVER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    };
+    // Too many answers first, whatever the files are (Electron's
+    // `SCREEN_IMAGE_REFUSALS` order).
+    if paths.len() > TAKEOVER_BATCH_MAX {
+        return Some(copy::TAKEOVER_TOO_MANY);
+    }
+    paths
+        .iter()
+        .any(|path| !path.is_absolute() || !image(path) || !is_file(path))
+        .then_some(copy::TAKEOVER_NOT_IMAGES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_takeover_drop_takes_only_png_jpeg_or_webp_files_up_to_32() {
+        let root = if cfg!(windows) { r"C:\drop" } else { "/drop" };
+        let at = |name: &str| std::path::Path::new(root).join(name);
+        let files = |_: &std::path::Path| true;
+        assert_eq!(
+            dropped_takeover_refusal(
+                &[at("a.png"), at("b.JPG"), at("c.jpeg"), at("d.webp")],
+                files
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_takeover_refusal(&[at("a.png"), at("clip.mp4")], files),
+            Some(copy::TAKEOVER_NOT_IMAGES)
+        );
+        assert_eq!(
+            dropped_takeover_refusal(&[at("no-extension")], files),
+            Some(copy::TAKEOVER_NOT_IMAGES)
+        );
+        assert_eq!(
+            dropped_takeover_refusal(&["relative.png".into()], files),
+            Some(copy::TAKEOVER_NOT_IMAGES)
+        );
+        // A folder named like an image is still not a file.
+        assert_eq!(
+            dropped_takeover_refusal(&[at("folder.png")], |_| false),
+            Some(copy::TAKEOVER_NOT_IMAGES)
+        );
+        let many: Vec<_> = (0..33).map(|i| at(&format!("{i}.png"))).collect();
+        assert_eq!(
+            dropped_takeover_refusal(&many, files),
+            Some(copy::TAKEOVER_TOO_MANY)
+        );
+        assert_eq!(dropped_takeover_refusal(&many[..32], files), None);
+        // 32 images and one text file is still too many, not "not images".
+        let mut mixed = many[..32].to_vec();
+        mixed.push(at("notes.txt"));
+        assert_eq!(
+            dropped_takeover_refusal(&mixed, files),
+            Some(copy::TAKEOVER_TOO_MANY)
+        );
+    }
 
     #[test]
     fn every_live_background_has_three_looks_in_catalogue_order() {
