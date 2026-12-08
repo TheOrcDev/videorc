@@ -926,7 +926,15 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let value = tracing::subscriber::with_default(subscriber, run);
+        let value = tracing::subscriber::with_default(subscriber, || {
+            // Another test on another thread can register the same `warn!`
+            // callsite while no subscriber wants it, and tracing caches that
+            // "never" interest: this thread's subscriber then sees nothing
+            // (Windows CI 48130192580, 0 lines where 1 was due). Rebuild the
+            // cache now that this thread's subscriber is in place.
+            tracing::callsite::rebuild_interest_cache();
+            run()
+        });
         let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         (value, text.lines().map(str::to_string).collect())
     }
