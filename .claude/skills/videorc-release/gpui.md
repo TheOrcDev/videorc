@@ -23,20 +23,22 @@ plan 260 and are not covered here.
 
 ## What exists today, and what does not
 
-| Step                                                                              | State on main                                                                                                              |
-| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Unsigned bundle: `pnpm package:gpui:macos`                                        | exists (S5.1a)                                                                                                             |
-| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`  | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
-| DMG: `pnpm dmg:gpui:macos`                                                        | exists; unsigned, not notarised                                                                                            |
-| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`             | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
-| `--bridge-version <V>` on that check                                              | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
-| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`              | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
-| The update zip and `latest-mac.yml` for the GPUI app                              | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
-| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos` | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
-| The bridge's marker file in the Electron build's resources                        | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
-| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                   | web PR #211 (draft), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                                                |
-| The crossover proof on signed builds: `pnpm crossover:proof`                      | #2641 (draft); `--owner-steps` lists what the owner provides                                                               |
-| Release workflows, `release:validate:macos`, the release record                   | know only Electron                                                                                                         |
+| Step                                                                                | State on main                                                                                                              |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Unsigned bundle: `pnpm package:gpui:macos`                                          | exists (S5.1a)                                                                                                             |
+| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`    | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
+| DMG: `pnpm dmg:gpui:macos`                                                          | exists; unsigned, not notarised                                                                                            |
+| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`               | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
+| `--bridge-version <V>` on that check                                                | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
+| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`                | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
+| The update zip and `latest-mac.yml` for the GPUI app                                | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
+| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos`   | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
+| The bridge's marker file in the Electron build's resources                          | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
+| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                     | web PR #211 (still open: the owner merges it), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                      |
+| The crossover proof on signed builds: `pnpm crossover:proof`                        | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                      |
+| Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...` | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)     |
+| The GPUI release record: `pnpm release:record:gpui:macos`                           | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                  |
+| Release workflows                                                                   | know only Electron (owner only; there is no GPUI workflow)                                                                 |
 
 ## The two versions (review I7)
 
