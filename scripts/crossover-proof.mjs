@@ -371,7 +371,7 @@ try {
     run$('ffmpeg', [
       ...['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30'],
       ...['-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '2'],
-      ...['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clip]
+      ...['-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clip]
     ])
     const source = await guard(
       backend.rpcMain('resource.capability.issue', { kind: 'input-file', path: clip })
