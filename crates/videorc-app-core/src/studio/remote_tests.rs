@@ -1149,4 +1149,43 @@ mod first_publish {
         studio.settle_remote_lists(current);
         assert!(studio.remote_lock().lists_settled);
     }
+
+    /// The deadline arm alone: a reconnect that never wakes the publisher
+    /// (the other reconnect tests wake the wait through `note_remote_surface`
+    /// before the deadline, so they pass without this arm's generation check).
+    #[tokio::test(start_paused = true)]
+    async fn a_timer_firing_after_a_silent_reconnect_gives_the_new_connection_its_own_wait() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Connection 2 begins one second in, with a surface due, and nothing
+        // calls `notified()`: only connection 1's timer can wake the wait.
+        let surface = studio.remote_surface();
+        {
+            let mut remote = studio.remote_lock();
+            remote.forget_connection();
+            assert!(remote.note(&surface));
+        }
+        // Connection 1's deadline (two seconds in) fires.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let_tasks_run().await;
+        // Past connection 1's deadline, short of connection 2's own full wait, which began when
+        // the timer noticed (2 s in) and ends at 4 s.
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let_tasks_run().await;
+        assert!(
+            deck.published().is_empty(),
+            "connection 1's timer is not connection 2's timeout"
+        );
+        assert!(!studio.remote_lock().lists_settled);
+        // Connection 2's own bound runs out: published as it is.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        publishing.await.expect("the publish");
+        assert_eq!(deck.published().len(), 1);
+    }
 }
