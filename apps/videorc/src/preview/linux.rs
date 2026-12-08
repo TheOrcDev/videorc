@@ -761,8 +761,6 @@ impl Preview {
         };
         match request {
             UiRequest::Status(status) => {
-                self.logger
-                    .log(Level::Info, &format!("[preview] {}", status.describe()));
                 if self.phase != status.phase {
                     self.phase = status.phase;
                     cx.notify();
