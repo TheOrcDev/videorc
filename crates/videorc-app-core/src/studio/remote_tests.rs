@@ -775,3 +775,378 @@ fn app_display_facts_publish_one_screen_without_leaking_geometry_and_follow_disc
         json!([])
     );
 }
+
+// The first publish of a connection and the soundboard read (parity defect 2:
+// a deck that asked `describe` right after GPUI started saw `sounds: []`).
+mod first_publish {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use videorc_protocol::{
+        AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendHealth, DeviceList,
+        PreviewScreenStartParams, PreviewScreenStatus, RecordingStatus, Scene, SessionStopParams,
+        SoundboardState, StartSessionParams,
+    };
+
+    use super::*;
+    use crate::client::methods::RemoteIntentAckParams;
+    use crate::client::{BackendConnection, BackendEvent, RpcError};
+    use crate::studio::remote::FIRST_LISTS_WAIT;
+    use videorc_protocol::ui_settings::{
+        UiSettingsChange, UiSettingsGetParams, UiSettingsSetParams, UiSettingsSnapshot,
+    };
+
+    /// Records every `remote.surface.publish`; `sounds.list` answers what the
+    /// test says (or fails). Everything else answers nothing, as `Silent`.
+    struct Deck {
+        published: Mutex<Vec<Value>>,
+        board: Mutex<Option<SoundboardState>>,
+    }
+
+    impl Deck {
+        fn new(board: Option<SoundboardState>) -> Arc<Self> {
+            Arc::new(Deck {
+                published: Mutex::new(Vec::new()),
+                board: Mutex::new(board),
+            })
+        }
+
+        fn published(&self) -> Vec<Value> {
+            self.published.lock().expect("published").clone()
+        }
+    }
+
+    impl StudioBackend for Deck {
+        async fn health(&self) -> Result<BackendHealth, RpcError> {
+            Silent.health().await
+        }
+        async fn devices(&self) -> Result<DeviceList, RpcError> {
+            Silent.devices().await
+        }
+        async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+        async fn scene(&self) -> Result<Scene, RpcError> {
+            Silent.scene().await
+        }
+        async fn settings_get(
+            &self,
+            params: UiSettingsGetParams,
+        ) -> Result<UiSettingsSnapshot, RpcError> {
+            Silent.settings_get(params).await
+        }
+        async fn settings_set(
+            &self,
+            params: UiSettingsSetParams,
+        ) -> Result<UiSettingsChange, RpcError> {
+            Silent.settings_set(params).await
+        }
+        async fn session_start(
+            &self,
+            params: StartSessionParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+        async fn session_stop(
+            &self,
+            params: SessionStopParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_stop(params).await
+        }
+        async fn audio_processing_update(
+            &self,
+            params: AudioProcessingUpdateParams,
+        ) -> Result<AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+        async fn remote_intent_ack(&self, params: RemoteIntentAckParams) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            self.published.lock().expect("published").push(snapshot);
+            Ok(())
+        }
+        async fn preview_screen_start(
+            &self,
+            params: PreviewScreenStartParams,
+        ) -> Result<PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+        async fn livestream_request(
+            &self,
+            method: &'static str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            Silent.livestream_request(method, params).await
+        }
+        async fn sounds_list(&self) -> Result<SoundboardState, RpcError> {
+            self.board
+                .lock()
+                .expect("board")
+                .clone()
+                .ok_or_else(|| RpcError::not_connected("sounds.list"))
+        }
+    }
+
+    fn board() -> SoundboardState {
+        serde_json::from_value(json!({
+            "sounds": [{
+                "id": "airhorn", "name": "Airhorn", "file": "airhorn.wav", "durationMs": 900,
+                "loudnessLufs": -18.0, "levelDb": 0.0, "volumeDb": 0, "mode": "oneShot",
+                "sortOrder": 0, "createdAt": "2026-12-07T00:00:00Z",
+                "updatedAt": "2026-12-07T00:00:00Z"
+            }],
+            "volumeDb": 0, "monitor": true, "startersSeeded": true
+        }))
+        .expect("a soundboard")
+    }
+
+    fn sounds_of(surface: &Value) -> Value {
+        surface["describe"]["sounds"].clone()
+    }
+
+    /// A Studio over `deck`, connected and bootstrapped the way the driver does
+    /// it: the backend's `ready` event. Its lists are unread.
+    async fn studio_over(deck: &Arc<Deck>) -> Arc<Studio<Deck>> {
+        let studio = Arc::new(Studio::new(deck.clone(), StudioConfig::default()));
+        studio
+            .handle_event(BackendEvent::Ready(BackendConnection {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                token: "t".to_string(),
+                pid: 1,
+                parent_pid: None,
+            }))
+            .await;
+        assert!(studio.snapshot().bootstrapped, "the bootstrap ran");
+        studio
+    }
+
+    async fn let_tasks_run() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_published_before_the_soundboard_read() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        tokio::time::advance(FIRST_LISTS_WAIT - Duration::from_millis(1)).await;
+        let_tasks_run().await;
+        assert!(
+            deck.published().is_empty(),
+            "the first publish waits for the board, not for its debounce"
+        );
+        studio.read_remote_lists().await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1, "one publish, with the board in it");
+        assert_eq!(
+            sounds_of(&published[0]),
+            json!([{"id": "airhorn", "name": "Airhorn", "playing": false}])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_soundboard_read_publishes_without_sounds_right_after_the_error() {
+        let deck = Deck::new(None);
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        assert!(deck.published().is_empty());
+        let before = tokio::time::Instant::now();
+        studio.read_remote_lists().await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(sounds_of(&published[0]), json!([]));
+        assert!(
+            before.elapsed() < FIRST_LISTS_WAIT,
+            "an error settles the wait at once, it does not run the bound out"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_never_answers_delays_the_surface_only_by_the_bound() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        assert!(deck.published().is_empty());
+        tokio::time::advance(FIRST_LISTS_WAIT).await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1, "published after the bound, as it is");
+        assert_eq!(sounds_of(&published[0]), json!([]));
+        // The read landing later still reaches the remotes: the board is news.
+        studio.read_remote_lists().await;
+        studio.publish_remote_surface_once_listed().await;
+        let published = deck.published();
+        assert_eq!(published.len(), 2);
+        assert_eq!(
+            sounds_of(&published[1]),
+            json!([{"id": "airhorn", "name": "Airhorn", "playing": false}])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_publish_of_a_connection_waits() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        studio.read_remote_lists().await;
+        studio.publish_remote_surface_once_listed().await;
+        assert_eq!(deck.published().len(), 1);
+        // A later change goes out at once: the lists are settled.
+        let mut snapshot = ready_snapshot();
+        snapshot.settings.capture.record_enabled = !snapshot.settings.capture.record_enabled;
+        studio.note_remote_surface(&snapshot);
+        let before = tokio::time::Instant::now();
+        studio.publish_remote_surface_once_listed().await;
+        assert_eq!(deck.published().len(), 2);
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_connection_waits_for_its_own_board_again() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        studio.read_remote_lists().await;
+        studio.publish_remote_surface_once_listed().await;
+        assert_eq!(deck.published().len(), 1);
+        // A reconnect: the backend holds nothing, and its lists are unread.
+        studio.forget_remote_connection();
+        studio.note_remote_surface(&studio.snapshot());
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        assert_eq!(
+            deck.published().len(),
+            1,
+            "held for the new connection's read"
+        );
+        studio.read_remote_lists().await;
+        publishing.await.expect("the publish");
+        assert_eq!(deck.published().len(), 2);
+    }
+
+    fn connection() -> BackendConnection {
+        BackendConnection {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            token: "t".to_string(),
+            pid: 2,
+            parent_pid: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_connection_ends_the_wait_with_nothing_published() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        studio
+            .handle_event(BackendEvent::ConnectionClosed {
+                reason: "gone".to_string(),
+            })
+            .await;
+        let_tasks_run().await;
+        assert!(
+            publishing.is_finished(),
+            "the wait on a closed connection ends when it closes, not at its deadline"
+        );
+        assert!(deck.published().is_empty(), "no surface of a dead backend");
+        assert!(
+            !studio.remote_lock().lists_settled,
+            "a dead connection's wait settles nothing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_mid_wait_gives_the_new_connection_its_own_full_wait() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        // Connection 1's deadline is two seconds after it began; a second in,
+        // the backend restarts.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        let_tasks_run().await;
+        // Past connection 1's original deadline, short of connection 2's own.
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        let_tasks_run().await;
+        assert!(
+            deck.published().is_empty(),
+            "connection 1's timer did not publish connection 2's unread surface"
+        );
+        assert!(!studio.remote_lock().lists_settled);
+        // Connection 2's own bound runs out: it publishes as it is.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(sounds_of(&published[0]), json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_mid_wait_still_publishes_the_new_connections_board_when_it_reads() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let publishing = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.publish_remote_surface_once_listed().await }
+        });
+        let_tasks_run().await;
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        let_tasks_run().await;
+        assert!(deck.published().is_empty());
+        studio.read_remote_lists().await;
+        publishing.await.expect("the publish");
+        let published = deck.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            sounds_of(&published[0]),
+            json!([{"id": "airhorn", "name": "Airhorn", "playing": false}])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_an_old_connection_settles_nothing_for_the_new_one() {
+        let deck = Deck::new(Some(board()));
+        let studio = studio_over(&deck).await;
+        let old = studio.remote_lock().generation();
+        studio.handle_event(BackendEvent::Ready(connection())).await;
+        assert_ne!(studio.remote_lock().generation(), old);
+        studio.settle_remote_lists(old);
+        assert!(
+            !studio.remote_lock().lists_settled,
+            "a stale settle is not the new connection's"
+        );
+        let current = studio.remote_lock().generation();
+        studio.settle_remote_lists(current);
+        assert!(studio.remote_lock().lists_settled);
+    }
+}

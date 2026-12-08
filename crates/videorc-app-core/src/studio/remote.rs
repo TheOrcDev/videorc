@@ -51,6 +51,11 @@ use super::capture_config::{HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS};
 
 /// Same-change bursts go out as one publish (`PUBLISH_DEBOUNCE_MS`).
 pub const PUBLISH_DEBOUNCE: Duration = Duration::from_millis(25);
+/// How long a connection's first publish waits for the lists' first read
+/// (the soundboard in particular) before it goes out without them. The reads
+/// are local and answer in milliseconds; this only bounds a backend that
+/// accepts the connection and then never answers `sounds.list`.
+pub const FIRST_LISTS_WAIT: Duration = Duration::from_secs(2);
 /// The retries after a failed publish (`PUBLISH_RETRY_DELAYS_MS`): without
 /// them a failed first publish leaves `remote.describe` empty until
 /// something else changes.
@@ -437,6 +442,10 @@ pub(super) struct RemotePublisher {
     /// `describe.sounds`.
     pub(super) board: Vec<RemoteNamed>,
     pub(super) playing: Vec<String>,
+    /// This connection's first read of the lists has reached the soundboard
+    /// (answered or failed), or its wait ran out: the driver's first publish
+    /// may go. A new connection starts unsettled.
+    pub(super) lists_settled: bool,
 }
 
 impl RemotePublisher {
@@ -446,6 +455,7 @@ impl RemotePublisher {
         self.latest = None;
         self.published = None;
         self.generation += 1;
+        self.lists_settled = false;
         self.heard = super::remote_lists::ListsHeard::default();
         // No sound plays on a backend that is gone (`disconnect`).
         self.playing.clear();
@@ -549,8 +559,96 @@ impl<B: StudioBackend> Studio<B> {
         loop {
             self.remote_publish_kick.notified().await;
             tokio::time::sleep(PUBLISH_DEBOUNCE).await;
-            self.flush_remote_surface().await;
+            self.publish_remote_surface_once_listed().await;
         }
+    }
+
+    /// One publish of the newest surface, after the connection's first read
+    /// of the lists. The surface is built from the bootstrap alone, so a
+    /// publish that went out first listed no sounds (nor takeovers or
+    /// banners) until the read landed and published again; a remote that
+    /// asked `describe` in between saw an empty board. A test without a
+    /// driver calls it.
+    #[doc(hidden)]
+    pub async fn publish_remote_surface_once_listed(&self) {
+        self.hold_for_first_lists().await;
+        self.flush_remote_surface().await;
+    }
+
+    /// Waits until this connection's first read of the lists has settled, at
+    /// most [`FIRST_LISTS_WAIT`]. Settled is the soundboard read answered OR
+    /// failed: when `sounds.list` errors, the surface publishes without
+    /// sounds after the error (and the next change that brings them
+    /// publishes again), never later than the bound. Every change during
+    /// the wait is folded into the one publish that follows.
+    async fn hold_for_first_lists(&self) {
+        let mut waiting_for = None;
+        loop {
+            let generation = {
+                let remote = self.remote_lock();
+                // Nothing due is nothing to hold: a connection that closed
+                // (its surface is forgotten) leaves the wait at once.
+                if remote.lists_settled || remote.due().is_none() {
+                    return;
+                }
+                remote.generation
+            };
+            // A reconnect during the wait starts its own wait.
+            let deadline = match waiting_for {
+                Some((seen, deadline)) if seen == generation => deadline,
+                _ => tokio::time::Instant::now() + FIRST_LISTS_WAIT,
+            };
+            waiting_for = Some((generation, deadline));
+            tokio::select! {
+                // Settling kicks the publisher; so does any other change and a
+                // connection closing or opening, which only re-check.
+                () = self.remote_publish_kick.notified() => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    // Decided under the lock, on the state as it is now: a
+                    // settle that landed at the deadline, or a connection
+                    // that closed or came back, is not this wait's timeout.
+                    {
+                        let mut remote = self.remote_lock();
+                        if remote.generation != generation {
+                            // Another connection: the top of the loop gives
+                            // it its own full wait, or ends this one.
+                            continue;
+                        }
+                        if remote.lists_settled || remote.due().is_none() {
+                            return;
+                        }
+                        remote.lists_settled = true;
+                    }
+                    self.config.logger.warn(
+                        "Studio: the remote surface's first lists read did not finish \
+                         in time; publishing it as it is",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A connection ended or a new one began: the publisher forgets what the
+    /// last one held and wakes, so a wait on the old connection's lists
+    /// re-checks at once instead of running its timer into the next one.
+    pub(super) fn forget_remote_connection(&self) {
+        self.remote_lock().forget_connection();
+        self.remote_publish_kick.notify_one();
+    }
+
+    /// This connection's first read of the lists is done (or gave up): lets
+    /// the first publish go. A read that answers after a reconnect settles
+    /// nothing for the new connection.
+    pub(super) fn settle_remote_lists(&self, generation: u64) {
+        {
+            let mut remote = self.remote_lock();
+            if remote.generation != generation || remote.lists_settled {
+                return;
+            }
+            remote.lists_settled = true;
+        }
+        self.remote_publish_kick.notify_one();
     }
 
     /// Sends the newest surface until the backend holds it. Never holds a
