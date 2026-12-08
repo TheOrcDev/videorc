@@ -18,7 +18,9 @@
 //      reported as it is, and (--simulate-swap, the default for an isolated profile)
 //      the swap is then made by `ditto` and labelled SIMULATED.
 //   4. AFTER: starts the GPUI app's backend on the same profile, reads the same
-//      three things and compares each item.
+//      things and compares each item. BEFORE also imports a short clip into the
+//      Electron build's Library, so the Library (every row, and its file) is one
+//      of them.
 //
 // A run is THE PROOF only when report.md says QUALIFYING RUN (signed pair, same id
 // and team, a swap the installer made, a real test account, a clean macOS user
@@ -30,7 +32,7 @@
 //          [--profile-mode isolated|account] [--ack-clean-account]
 //          [--sign-in fake|existing] [--simulate-swap | --no-simulate-swap]
 //          [--download-settle-ms <n>] [--ignore-load] [--owner-steps]
-//          [--fault sign-out|lose-setting]   (self-test: damage the isolated profile
+//          [--fault sign-out|lose-setting|lose-recording]   (self-test: damage the isolated profile
 //          between the update and the after-read, to show the comparison fails)
 // Evidence: $VIDEORC_SMOKE_OUTPUT_DIR (default <repo>/output/crossover-proof).
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -50,9 +52,11 @@ import {
   fakeCloudRefusal,
   feedVersionFor,
   grantsView,
+  libraryView,
   ownerSteps,
   parseCodesign,
   PROBE_ACCOUNT,
+  PROBE_RECORDING,
   PROBE_SETTINGS,
   qualification,
   seedFailures,
@@ -100,8 +104,8 @@ const quitWith = flag('--quit-with', 'sigterm')
 if (!['sigterm', 'applescript'].includes(quitWith))
   throw new Error('--quit-with is sigterm or applescript.')
 const fault = flag('--fault')
-if (fault && !['sign-out', 'lose-setting'].includes(fault)) {
-  throw new Error('--fault is sign-out or lose-setting.')
+if (fault && !['sign-out', 'lose-setting', 'lose-recording'].includes(fault)) {
+  throw new Error('--fault is sign-out, lose-setting or lose-recording.')
 }
 if (fault && profileMode !== 'isolated')
   throw new Error('--fault only damages an isolated profile.')
@@ -264,10 +268,12 @@ async function capture(backend) {
   const settings = await backend.rpc('ui.settings.get', {})
   const account = await backend.rpc('account.get', {})
   const devices = await backend.rpc('devices.list', {})
+  const library = await backend.rpc('sessions.list', { limit: 200 })
   return {
     settings: settingsView(settings),
     account: accountView(account),
     grants: grantsView(devices),
+    library: libraryView(library, existsSync),
     raw: { account, warnings: devices.warnings, deviceCount: devices.devices.length }
   }
 }
@@ -358,6 +364,19 @@ try {
     }
     await guard(backend.rpc('ui.settings.set', { put: { ...PROBE_SETTINGS.put } }))
     await guard(backend.rpc('ui.settings.set', { delete: [...PROBE_SETTINGS.delete] }))
+    // A recording in the Electron build's Library, made by its own backend the way
+    // Library → Import makes one: the file goes to the profile's recordings folder.
+    const clip = join(run, 'fixtures', `${PROBE_RECORDING.title}.mp4`)
+    mkdirSync(join(run, 'fixtures'), { recursive: true })
+    run$('ffmpeg', [
+      ...['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30'],
+      ...['-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '2'],
+      ...['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clip]
+    ])
+    const source = await guard(
+      backend.rpcMain('resource.capability.issue', { kind: 'input-file', path: clip })
+    )
+    await guard(backend.rpc('sessions.import', { sourceCapability: source.capabilityId }, 120_000))
     before = await guard(capture(backend))
   } finally {
     await backend.stop()
@@ -369,7 +388,7 @@ try {
   step(
     'before',
     'ok',
-    `${Object.keys(before.settings.entries).length} settings, ${before.account.status}, grants ${Object.keys(before.grants.kinds).join('/')}`
+    `${Object.keys(before.settings.entries).length} settings, ${before.account.status}, grants ${Object.keys(before.grants.kinds).join('/')}, ${before.library.rows.length} Library row(s)`
   )
 
   // --- UPDATE
@@ -541,6 +560,12 @@ try {
       "delete from app_settings where key = 'ui:crossover.theme'"
     ])
     step('fault', 'injected', 'the setting crossover.theme was deleted from the store')
+  } else if (fault === 'lose-recording') {
+    run$('sqlite3', [
+      join(profileDir, 'app-data', 'videorc.sqlite3'),
+      `update sessions set library_hidden = 1 where title = '${PROBE_RECORDING.title}'`
+    ])
+    step('fault', 'injected', `the recording ${PROBE_RECORDING.title} was hidden from the Library`)
   }
 
   // --- AFTER

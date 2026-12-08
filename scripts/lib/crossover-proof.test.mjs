@@ -17,8 +17,10 @@ import {
   fakeCloudRefusal,
   feedVersionFor,
   grantsView,
+  libraryView,
   ownerSteps,
   parseCodesign,
+  PROBE_RECORDING,
   PROBE_SETTINGS,
   qualification,
   same,
@@ -49,6 +51,25 @@ const goodState = () => ({
       { kind: 'camera', status: 'available' }
     ],
     warnings: ['b', 'a']
+  }),
+  library: libraryView({
+    items: [
+      {
+        id: 'b-electron',
+        title: PROBE_RECORDING.title,
+        mode: 'imported',
+        status: 'completed',
+        mp4Path: '/p/recordings/crossover-electron-recording.mp4',
+        healthEventCount: 0
+      },
+      {
+        id: 'a-older',
+        title: 'Monday stream',
+        mode: 'record+stream',
+        status: 'completed',
+        outputPath: '/p/recordings/monday.mkv'
+      }
+    ]
   })
 })
 
@@ -107,6 +128,71 @@ test('each kind of loss is its own failed item', () => {
     failed.map((item) => `${item.area}:${item.name}`),
     ['grants:camera', 'grants:warnings']
   )
+})
+
+test('the Library view keeps every row, sorted by id, with its file and whether it is on disk', () => {
+  const view = libraryView(
+    {
+      items: [
+        { id: 'z', title: 'Z', mode: 'record', status: 'completed', mp4Path: '/r/z.mp4' },
+        { id: 'a', title: 'A', mode: 'stream', status: 'failed' }
+      ],
+      nextCursor: 'c'
+    },
+    (file) => file === '/r/z.mp4'
+  )
+  assert.deepEqual(view, {
+    rows: [
+      { id: 'a', title: 'A', mode: 'stream', status: 'failed', file: null, fileExists: false },
+      {
+        id: 'z',
+        title: 'Z',
+        mode: 'record',
+        status: 'completed',
+        file: '/r/z.mp4',
+        fileExists: true
+      }
+    ],
+    more: true
+  })
+})
+
+test('a Library row the update lost, or whose file went, is its own failed item', () => {
+  const lostRow = goodState()
+  lostRow.library.rows = lostRow.library.rows.filter((row) => row.id !== 'a-older')
+  const lost = compareStates(goodState(), lostRow).items.filter((item) => !item.same)
+  assert.deepEqual(
+    lost.map((item) => `${item.area}:${item.name}`),
+    ['library:a-older']
+  )
+  assert.equal(lost[0].after, null)
+
+  const lostFile = goodState()
+  lostFile.library.rows[1].fileExists = false
+  assert.deepEqual(
+    compareStates(goodState(), lostFile)
+      .items.filter((item) => !item.same)
+      .map((item) => item.name),
+    ['b-electron']
+  )
+
+  // A Library the update emptied (a fresh database) fails on every row.
+  const emptied = goodState()
+  emptied.library = libraryView({ items: [] })
+  assert.equal(compareStates(goodState(), emptied).ok, false)
+})
+
+test('a seeded recording missing from the Library, or without its file, is a seed failure', () => {
+  const missing = goodState()
+  missing.library = libraryView({ items: [] })
+  assert.deepEqual(seedFailures(missing), [
+    `the Library does not list the recording ${PROBE_RECORDING.title}`
+  ])
+  const noFile = goodState()
+  noFile.library.rows.find((row) => row.title === PROBE_RECORDING.title).fileExists = false
+  assert.deepEqual(seedFailures(noFile), [
+    `the recording ${PROBE_RECORDING.title} is completed with no file on disk`
+  ])
 })
 
 test('a deleted setting that comes back is a failure', () => {
@@ -375,7 +461,14 @@ test('a seed read back with sorted keys is not a seed failure', () => {
   const sortedScenes = JSON.parse(canonicalJson(PROBE_SETTINGS.put['crossover.scenes']))
   const entries = { ...PROBE_SETTINGS.put, 'crossover.scenes': sortedScenes }
   delete entries['crossover.removed']
-  assert.deepEqual(seedFailures({ settings: { entries }, account: { status: 'signed-in' } }), [])
+  assert.deepEqual(
+    seedFailures({
+      settings: { entries },
+      account: { status: 'signed-in' },
+      library: goodState().library
+    }),
+    []
+  )
 })
 
 /** A run folder with a debug GPUI backend, a debug --electron-backend and an installed Electron app. */
