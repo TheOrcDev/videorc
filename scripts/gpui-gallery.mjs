@@ -73,6 +73,7 @@ import {
   baselineScenes,
   baselineUiSettings,
   baselineWorkingScene,
+  holdSeededScenes,
   seedBaselineBackend
 } from './lib/rust-ui-baseline-profile.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
@@ -324,11 +325,13 @@ async function seedProfile({ app, stateDir }) {
     merged.layout = { ...merged.layout, layoutPreset: 'screen-only' }
     merged.lastHorizontalPreset = 'screen-only'
     const visual = { layout: merged.layout, sources: merged.sources, background: null }
+    const scenes = baselineScenes(visual)
+    const workingScene = baselineWorkingScene(visual)
     const put = {
       ...baselineUiSettings({ whatsNewVersion: '9999.0.0' }),
       'videorc.captureConfig': JSON.stringify(merged),
-      'videorc.scene-presets.v1': JSON.stringify(baselineScenes(visual)),
-      'videorc.working-scene.v1': JSON.stringify(baselineWorkingScene(visual)),
+      'videorc.scene-presets.v1': JSON.stringify(scenes),
+      'videorc.working-scene.v1': JSON.stringify(workingScene),
       'videorc.firstRun': JSON.stringify({
         version: 2,
         status: 'done',
@@ -338,7 +341,14 @@ async function seedProfile({ app, stateDir }) {
       })
     }
     await rpc('ui.settings.set', { put, delete: ['videorc.scenes.v2'] })
-    return backend.failed.map(({ name, reason }) => ({ id: `seed:${name}`, reason }))
+    const hold = await holdSeededScenes({ rpc, scenes, workingScene })
+    const notHeld = hold.held
+      ? []
+      : [{ id: 'seed:scenes', reason: "the Studio kept writing its own scenes over the seed's" }]
+    return [
+      ...backend.failed.map(({ name, reason }) => ({ id: `seed:${name}`, reason })),
+      ...notHeld
+    ]
   } finally {
     ws.close()
   }

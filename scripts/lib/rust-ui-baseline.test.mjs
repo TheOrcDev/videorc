@@ -25,7 +25,9 @@ import {
   baselineUiSettings,
   baselineWorkingScene,
   encodePng,
-  encodeToneWav
+  encodeToneWav,
+  holdSeededScenes,
+  seededScenesHeld
 } from './rust-ui-baseline-profile.mjs'
 import { windowRoleOfUrl } from './rust-ui-baseline-cdp.mjs'
 
@@ -253,4 +255,68 @@ test('the signed-in Buddy part gets its own launch; the rest are shot signed out
   ])
   assert.deepEqual(splitSignedInParts(['buddy']), [['buddy']])
   assert.deepEqual(splitSignedInParts(['idle', 'windows']), [['idle', 'windows']])
+})
+
+test('seeded scenes hold only with no v2 library and the seed v1 scenes and working scene', () => {
+  const visual = { layout: { layoutPreset: 'screen-only' }, sources: {}, background: null }
+  const scenes = baselineScenes(visual)
+  const workingScene = baselineWorkingScene(visual)
+  const answer = (values) => ({ values })
+  const seeded = {
+    'videorc.scene-presets.v1': JSON.stringify(scenes),
+    'videorc.working-scene.v1': JSON.stringify(workingScene)
+  }
+  assert.equal(seededScenesHeld(answer(seeded), { scenes, workingScene }), true)
+  assert.equal(
+    seededScenesHeld(answer({ ...seeded, 'videorc.scenes.v2': '{"version":2,"scenes":[]}' }), {
+      scenes,
+      workingScene
+    }),
+    false
+  )
+  const theirs = { ...workingScene, sceneId: 'default-screen-camera' }
+  assert.equal(
+    seededScenesHeld(answer({ ...seeded, 'videorc.working-scene.v1': JSON.stringify(theirs) }), {
+      scenes,
+      workingScene
+    }),
+    false
+  )
+})
+
+test('holdSeededScenes writes the scene keys again until the Studio stops writing over them', async () => {
+  const visual = { layout: { layoutPreset: 'screen-only' }, sources: {}, background: null }
+  const scenes = baselineScenes(visual)
+  const workingScene = baselineWorkingScene(visual)
+  // The Studio's own save lands once, after the seed: its four defaults and its working scene.
+  const store = {
+    'videorc.scenes.v2': '{"version":2,"scenes":[{"id":"default-screen-camera"}]}',
+    'videorc.scene-presets.v1': JSON.stringify(scenes),
+    'videorc.working-scene.v1': JSON.stringify({
+      ...workingScene,
+      sceneId: 'default-screen-camera'
+    })
+  }
+  const calls = []
+  const rpc = async (method, params) => {
+    calls.push(method)
+    if (method === 'ui.settings.get') return { values: { ...store } }
+    Object.assign(store, params.put)
+    for (const key of params.delete) delete store[key]
+    return {}
+  }
+  const hold = await holdSeededScenes({ rpc, scenes, workingScene, wait: async () => {} })
+  assert.deepEqual(hold, { held: true, rewrites: 1 })
+  assert.deepEqual(calls, ['ui.settings.get', 'ui.settings.set', 'ui.settings.get'])
+  assert.equal(store['videorc.scenes.v2'], undefined)
+})
+
+test('holdSeededScenes gives up after its tries and says so', async () => {
+  const visual = { layout: { layoutPreset: 'screen-only' }, sources: {}, background: null }
+  const scenes = baselineScenes(visual)
+  const workingScene = baselineWorkingScene(visual)
+  const rpc = async (method) =>
+    method === 'ui.settings.get' ? { values: { 'videorc.scenes.v2': '{"scenes":[]}' } } : {}
+  const hold = await holdSeededScenes({ rpc, scenes, workingScene, tries: 2, wait: async () => {} })
+  assert.deepEqual(hold, { held: false, rewrites: 2 })
 })
