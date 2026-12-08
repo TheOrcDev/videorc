@@ -29,8 +29,8 @@ function nm(stubs, wraps = stubbed) {
 }
 
 describe('the Linux backend’s PipeWire wrap (I10 post-link check)', () => {
-  it('reads build.rs’s 13 wrapped functions', () => {
-    assert.equal(stubbed.length, 13)
+  it('reads build.rs’s 17 wrapped functions', () => {
+    assert.equal(stubbed.length, 17)
     assert.ok(stubbed.includes('pw_init') && stubbed.includes('pw_stream_new'))
   })
 
