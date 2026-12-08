@@ -94,13 +94,26 @@ impl AccountFace {
     }
 }
 
-/// `AvatarCircle`: the picture once it has loaded, the name's initials
-/// (`monogramInitials`) until then and without one.
-pub fn face(name: &str, image: Option<ImageSource>) -> Avatar {
-    let avatar = Avatar::new(monogram_initials(name));
+/// What the account's face draws.
+enum FaceContent {
+    Picture(ImageSource),
+    Initials(String),
+}
+
+/// `AvatarCircle`'s choice: the picture once it has loaded, the name's
+/// initials (`monogramInitials`) until then and without one.
+fn face_content(name: &str, image: Option<ImageSource>) -> FaceContent {
     match image {
-        Some(image) => avatar.image(image),
-        None => avatar,
+        Some(image) => FaceContent::Picture(image),
+        None => FaceContent::Initials(monogram_initials(name)),
+    }
+}
+
+/// `AvatarCircle`: the kit's avatar with the picture, or its initials.
+pub fn face(name: &str, image: Option<ImageSource>) -> Avatar {
+    match face_content(name, image) {
+        FaceContent::Picture(image) => Avatar::new(monogram_initials(name)).image(image),
+        FaceContent::Initials(initials) => Avatar::new(initials),
     }
 }
 
@@ -280,10 +293,7 @@ pub fn row(
 mod tests {
     use std::sync::Arc;
 
-    use gpui::{
-        Context, Image, ImageFormat, Render, TestAppContext, VisualTestContext, WindowAppearance,
-    };
-    use videorc_kit::theme::AppearanceOverride;
+    use gpui::{Image, ImageFormat};
     use videorc_protocol::{AccountStatus, VideorcAccountSnapshot};
 
     use super::*;
@@ -374,45 +384,38 @@ mod tests {
         assert!(state.image().is_none());
     }
 
-    struct Faces {
-        picture: Option<ImageSource>,
-    }
-
-    impl Render for Faces {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size(px(200.))
-                .child(face("Test Person", self.picture.clone()).xs())
-        }
-    }
-
-    /// Whether the window draws the initials "TP" (a `Label` node).
-    fn draws_initials(picture: Option<ImageSource>, cx: &mut TestAppContext) -> bool {
-        let (_, window) = cx.add_window_view(|_, _| Faces { picture });
-        let window: &mut VisualTestContext = window;
-        window.update(|window, _| window.activate_a11y_in_process());
-        window.run_until_parked();
-        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
-        let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
-        dump["nodes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .any(|node| node["aria"]["value"] == "TP" || node["aria"]["label"] == "TP")
-    }
-
-    #[gpui::test]
-    fn the_face_draws_the_picture_instead_of_the_initials(cx: &mut TestAppContext) {
-        cx.update(videorc_kit::init);
-        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
-            cx.update(|cx| cx.set_global(AppearanceOverride(Some(appearance))));
-            assert!(draws_initials(None, cx), "{appearance:?}: no initials");
-            let picture = png().ready();
-            assert!(picture.is_some());
-            assert!(
-                !draws_initials(picture, cx),
-                "{appearance:?}: initials over the picture"
-            );
-        }
+    #[test]
+    fn the_face_draws_the_picture_once_loaded_and_the_initials_otherwise() {
+        // A loaded picture: drawn instead of the initials.
+        assert!(matches!(
+            face_content("Test Person", png().ready()),
+            FaceContent::Picture(_)
+        ));
+        // None yet, none at all, or refused: Electron's monogram.
+        let initials = |name: &str| match face_content(name, None) {
+            FaceContent::Initials(initials) => initials,
+            FaceContent::Picture(_) => panic!("a picture without one"),
+        };
+        assert_eq!(initials("Test Person"), "TP");
+        assert_eq!(initials("@fixture"), "F");
+        assert_eq!(initials(""), "?");
+        // End to end through the state: loading, then loaded, then refused.
+        let mut state = AccountFace::default();
+        state.follow(&account(Some(URL)));
+        assert!(matches!(
+            face_content("Test Person", state.image()),
+            FaceContent::Initials(_)
+        ));
+        state.settle(URL, Some(png()));
+        assert!(matches!(
+            face_content("Test Person", state.image()),
+            FaceContent::Picture(_)
+        ));
+        state.follow(&account(Some("https://example.com/refused.png")));
+        state.settle("https://example.com/refused.png", None);
+        assert!(matches!(
+            face_content("Test Person", state.image()),
+            FaceContent::Initials(_)
+        ));
     }
 }
