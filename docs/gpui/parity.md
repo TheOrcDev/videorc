@@ -150,6 +150,43 @@ Live…"). The 12 macOS-only rows those PRs ticked (Windows and Linux `n/a`) wer
 
 **P684, P691 and P807 are re-ticked on macOS (slices O and P, #2849).** Destinations reads the plan the caption feed reads, so the Livestreaming lock alert shows on a plan without Livestreaming. Ready to go live's Open expands the destination's card, scrolls it into view and focuses it. The Stream Manager's Chat commands… scrolls the section into view and focuses it. On the way, the reveals' frame request was fixed: `refresh()` is a no-op mid-draw, so they now call a one-shot `request_animation_frame()`. Proven per line on the PR's build with fake destinations and a debug-only plan seed, with no extra input after the click: status "Livestreaming isn't included in your plan.", group "Kick destination" focused at the top of the view, and group "Chat commands" in view, in dark, light and Increase Contrast (`evidence/not-built-slices/OP/proof/`, PASS 4/4). The app sits at 0.0–0.1 % CPU for 10 s after each reveal.
 
+## First Windows lines (2026-12-08, #2786)
+
+The first ticks in the Windows column, from the Windows developer runs on #2786: Windows 11 Home 26300, Core Ultra 7
+270K Plus, GTX 1650 SUPER, a GPUI debug build of main `d3bab1ebb` on a test profile (W14 on a release build). W01,
+W02 and W06 were checked by hand at the PC, the rest driven by script
+([item 3](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7444698810)).
+
+- **W01, W02, W06**: scaling at 100 to 200 % and across two displays, the title bar and snap layouts, and Win+., Ctrl+C,
+  Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste in Notes, Library search and the Go Live title.
+- **W09 and P1547**: Notes is always `WDA_EXCLUDEFROMCAPTURE` (0x11); the Stream Manager goes from 0 to 0x11 with
+  "Hide from stream"; the floating Preview stays 0 (P1548). A screen grab agrees.
+- **W14**: reported, as the line asks
+  ([corrected numbers](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7452679340)): Screen + camera,
+  Clips on, docked Preview, % of one core over 5 minutes, GPUI 99.7 to 109.4 idle and 100.5 to 103.1 recording, against
+  Electron 0.37.1's 92.2 and 141.2.
+- **P1509, P1514, P1553**: no menu bar; closing the window quits the app 212 ms after `WM_CLOSE`, and the backend is gone
+  3 s later; the main window opens at 1180×780 after every restart.
+- **W03** (debug build of main `1cbc50bc6`, 2026-12-08, 120 % scale, two displays): Notes, the Stream Manager and the
+  Captions reader, moved with `SetWindowPos` (the message a drag ends with), come back at their frame on each of two
+  restarts: the Captions reader to the pixel, Notes and the Stream Manager within 1 px (the saved frame is whole
+  logical pixels), with no drift between restarts. A frame left across two displays comes back inside one display's
+  work area (`clamp_frame_to_work_area`, Electron's `clampFrameToWorkArea`). The floating Preview's frame came back in
+  item 3, and the main window keeps none (P043, P1553).
+- **W12**: the open dialog (Import…, ~0.8 s, Cancel leaves the app working), Show in Explorer, drag-and-drop onto
+  Images and Sounds (#2938, checked from File Explorer) and the Recycle Bin (#2926) pass. Neither app has a save
+  dialog (Electron never calls `showSaveDialog`). The display stays awake while recording (same build as W03):
+  `CallNtPowerInformation(SystemExecutionState)` reads 0x1 idle, 0x3 (`ES_DISPLAY_REQUIRED` added) 3 s into a
+  recording and 0x1 again after Stop, and the app logs `display sleep guard on (1)` and `off (1)`. A livestream holds
+  the guard through the same capture state; only the recording was run.
+
+Left unticked, with what is missing: W04 (a contrast theme; dark and light follow Windows live), W05 (a real IME: the run pasted CJK text),
+W07 and W08 (Narrator gaps and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
+[item 6](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7496969489), and a second start focuses the
+first; a link that starts the app needs the installer), W11 (the watchdog toast and its click pass; "update ready" is
+unchecked), W13 (the installer) and P1522 (the dialog only shows below build
+22000, and its button reads "OK" rather than "Quit").
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2271,7 +2308,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1506 | Window: "Preview" ⌘P, "Notes" ⇧⌘N, "Stream Manager" ⇧⌘J, "Captions reader" ⇧⌘C | Toggles each window; reopens main window if needed *(macOS only; each removed by its VIDEORC_*_WINDOW=0 kill switch)* | `shared/app-menu-items.ts:38; main/index.ts:18341` | [x] | n/a | n/a |
 | P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [x] | n/a | n/a |
 | P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [x] | n/a | n/a |
-| P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [ ] | [x] |
+| P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [x] | [x] |
 | P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All | `main/context-menu.ts:25` | [x] | [ ] | [x] |
 
 **Known gaps in the GPUI menu bar** (plan 260 S2.6a part 1, #1857, lane L4).
@@ -2309,7 +2346,7 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1511 | Dock menu | None: no `app.dock.setMenu` anywhere *(n/a)* | `main/index.ts:10760` | n/a | n/a | n/a |
 | P1512 | Dock icon override | Sets the dock icon in dev builds only *(macOS dev only)* | `main/index.ts:10777` | dev | dev | dev |
 | P1513 | Dock click / `activate` | Recreates the main window when none is open *(macOS)* | `main/index.ts:20201` | [x] | n/a | n/a |
-| P1514 | Close all windows | Quits the app *(Windows and Linux (macOS stays running))* | `main/index.ts:20208` | n/a | [ ] | [x] |
+| P1514 | Close all windows | Quits the app *(Windows and Linux (macOS stays running))* | `main/index.ts:20208` | n/a | [x] | [x] |
 | P1515 | Close or quit while live | Holds the close and asks End livestream | `main/index.ts:3183` | [x] | [ ] | [x] |
 | P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [x] | [ ] | [x] |
 | P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [x] | [ ] | [x] |
@@ -2381,13 +2418,13 @@ are in `briefs/gpui-remaining-gaps.md`.
 | P1544 | Videorc Camera system extension activate/deactivate | OSSystemExtensionRequest; states include needs-approval and reboot *(macOS only (camera-extension.ts:181))* | `main/camera-extension.ts:181; main/index.ts:18431` | [x] | n/a | n/a |
 | P1545 | Virtual camera setup action | macOS extension; Windows setUp; Linux v4l2loopback module *(per-OS branches (virtual-camera-action.ts:107))* *(Windows: hidden until proven, plan 260 "What parity means")* | `main/virtual-camera-action.ts:91` | [x] | n/a | [x] |
 | P1546 | Sleep guard | Blocks display sleep while recording, live, or in a cloud room | `main/index.ts:1211; main/display-sleep-guard.ts:22` | [x] | [ ] | [x] |
-| P1547 | Stream Manager "Hide from stream" | Capture filter on mac; content protection on Windows *(macOS / Windows; unsupported on Linux)* | `main/window-capture-protection.ts:57; main/index.ts:4111` | [x] | [ ] | n/a |
+| P1547 | Stream Manager "Hide from stream" | Capture filter on mac; content protection on Windows *(macOS / Windows; unsupported on Linux)* | `main/window-capture-protection.ts:57; main/index.ts:4111` | [x] | [x] | n/a |
 | P1548 | Main, Preview, Captions windows | Never hidden from capture (stay visible) | `main/window-capture-protection.ts:92` | [x] | [ ] | [x] |
 | P1549 | Saved frame: Preview (`preview-window.json`: frame, open, keep on top, mode) | Restored, and clamped on-screen, at launch | `main/index.ts:3489` | [x] | [ ] | [x] |
 | P1550 | Saved frame: Notes (`notes-window.json`: frame, open, keep on top, text) | Restored on open | `main/index.ts:3581; index.ts:3844` | [x] | [ ] | [x] |
 | P1551 | Saved frame: Stream Manager (`comments-window.json`, per-screen frames) | Restored on open | `main/index.ts:3997; index.ts:4708` | [x] | [ ] | [x] |
 | P1552 | Saved frame: Captions reader (`captions-window.json`) | Restored on open | `main/index.ts:5068; index.ts:5209` | [x] | [ ] | [x] |
-| P1553 | Main window frame | Not persisted; always 1180×780 | `main/index.ts:3043` | [x] | [ ] | [x] |
+| P1553 | Main window frame | Not persisted; always 1180×780 | `main/index.ts:3043` | [x] | [x] | [x] |
 | P1554 | Update ready system notification "Videorc {v} is ready" | "Restart Videorc to finish updating…"; never during capture *(macOS / Windows)* | `main/updater.ts:380; main/updater-status.ts:133` | [x] | [ ] | n/a |
 | P1555 | Settings → About update row ("Check for updates", "Check again", "Restart & install {v}") | Check, install, or show reason; install refused while capturing *(macOS / Windows)* | `renderer/lib/about-update-view.ts:32; main/updater.ts:571` | [x] | [ ] | n/a |
 | P1556 | Linux update notice ("Open downloads page") | Points to videorc.com only, no auto-install *(Linux only)* | `main/updater.ts:75; renderer/src/lib/about-update-view.ts:81` | n/a | n/a | [x] |
@@ -2419,20 +2456,20 @@ a change there is made in both places in one PR.
 
 | # | Line | Windows |
 | --- | --- | :-: |
-| W01 | Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two displays with different scales: no blurry text, nothing cut off | [ ] |
-| W02 | Title bar: Windows' own minimise, maximise and close buttons and snap layouts | [ ] |
-| W03 | The window frame and saved window positions after restart | [ ] |
+| W01 | Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two displays with different scales: no blurry text, nothing cut off | [x] |
+| W02 | Title bar: Windows' own minimise, maximise and close buttons and snap layouts | [x] |
+| W03 | The window frame and saved window positions after restart | [x] |
 | W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
 | W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [ ] |
-| W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
+| W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [x] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
-| W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [ ] |
+| W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
 | W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [ ] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
-| W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [ ] |
+| W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [x] |
 | W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [ ] |
-| W14 | Performance on your PC: idle and live CPU of the app's process against the Electron baseline (S0.10), reported, not judged | [ ] |
+| W14 | Performance on your PC: idle and live CPU of the app's process against the Electron baseline (S0.10), reported, not judged | [x] |
 
 ## How this list was made, and how S5.0 remakes it
 

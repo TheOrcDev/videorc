@@ -522,9 +522,9 @@ theme, reachable by keyboard, and read by Narrator.
 **Windows-only rows** (on top of every row in plan 260's "What parity
 means"):
 
-- [ ] Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two
+- [x] Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two
       displays with different scales: no blurry text, nothing cut off.
-- [ ] Title bar: Windows' own minimise, maximise and close buttons and snap
+- [x] Title bar: Windows' own minimise, maximise and close buttons and snap
       layouts; the window frame and saved window positions after restart.
 - [ ] Dark, light and contrast themes follow Windows' setting live.
 - [ ] Text input: Japanese and Chinese IME in the chat composer, Notes and
@@ -534,20 +534,21 @@ means"):
       with arrow keys.
 - [ ] Keyboard: Tab order matches the screen; every shortcut shown in the
       app works; global shortcuts work with another app in front.
-- [ ] Hide from stream: Notes, the floating Preview and the Stream Manager
-      are absent from screen shares and from Videorc's own screen capture.
+- [x] Hide from stream: Notes, and the Stream Manager when Hide from stream
+      is on, are absent from screen shares and from Videorc's own screen
+      capture. The floating Preview stays visible (P1548).
 - [ ] `videorc://` links from the browser (sign-in, Stream Deck, remote)
       open the running app, or start it.
-- [ ] One instance: a second start focuses the first.
+- [x] One instance: a second start focuses the first.
 - [ ] Notifications: Windows notifications for the watchdog and "update
       ready"; clicking one opens the right page.
-- [ ] Files: open and save dialogs, "Show in folder", drag-and-drop of
+- [x] Files: open and save dialogs, "Show in folder", drag-and-drop of
       images and sounds, deleting to the Recycle Bin.
-- [ ] The display stays awake while recording or live.
+- [x] The display stays awake while recording or live.
 - [ ] Install, update and uninstall: the installer, SmartScreen and UAC
       prompts as today, the Start menu entry, the update from Electron, and
       an uninstall that leaves no app files.
-- [ ] Performance on your PC: idle and live CPU of the app's process
+- [x] Performance on your PC: idle and live CPU of the app's process
       against the Electron baseline (S0.10), reported, not judged.
 
 Videorc Camera is not on Windows today (hidden until proven), so it is not
