@@ -884,11 +884,25 @@ mod tests {
         assert_eq!(frame.bgra[..4], [((blue + 2) / 4) as u8, 50, 100, 255]);
     }
 
+    /// Held by every test that reaches the full-frame fallback's `warn!`.
+    /// A test that reaches it on another thread with no subscriber can cache
+    /// the callsite's interest as never (tracing-core's lock-free JustOne
+    /// rebuild), and the test reading it through `warnings()` then sees no
+    /// line (Windows CI 48130192580: 0 lines where 1 was due).
+    static FALLBACK_WARNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn fallback_warning_lock() -> std::sync::MutexGuard<'static, ()> {
+        FALLBACK_WARNING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn a_pass_that_cannot_draw_falls_back_to_full_frames_and_keeps_them_coming() {
         // CodeRabbit on #2956: a draw that failed (here the source view, for
         // a texture of the same size the pass cannot read) failed every step,
         // so no frame came back.
+        let _fallback_warning = fallback_warning_lock();
         let (device, context) = device();
         let readable = holding(&device, (1300, 4), &[0; 1300 * 4 * 4]);
         let mut readback = WindowsD3d11CpuReadback::create(&device, &readable, 1300, 4).unwrap();
@@ -926,15 +940,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let value = tracing::subscriber::with_default(subscriber, || {
-            // Another test on another thread can register the same `warn!`
-            // callsite while no subscriber wants it, and tracing caches that
-            // "never" interest: this thread's subscriber then sees nothing
-            // (Windows CI 48130192580, 0 lines where 1 was due). Rebuild the
-            // cache now that this thread's subscriber is in place.
-            tracing::callsite::rebuild_interest_cache();
-            run()
-        });
+        let value = tracing::subscriber::with_default(subscriber, run);
         let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         (value, text.lines().map(str::to_string).collect())
     }
@@ -944,6 +950,7 @@ mod tests {
         // Issue #2970: the warning came before the staging textures were
         // made. With the device removed mid-session the log then said full
         // frames were being read back, right before the error that none were.
+        let _fallback_warning = fallback_warning_lock();
         let (device, context) = device();
         let readable = holding(&device, (1300, 4), &[0; 1300 * 4 * 4]);
         let mut readback = WindowsD3d11CpuReadback::create(&device, &readable, 1300, 4).unwrap();
