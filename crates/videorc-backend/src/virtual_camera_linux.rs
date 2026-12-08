@@ -271,7 +271,8 @@ pub fn package_manager_for_os_release(text: &str) -> PackageManager {
             "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
                 return PackageManager::Dnf;
             }
-            "arch" | "archlinux" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "omarchy" => {
+            "arch" | "archlinux" | "artix" | "manjaro" | "endeavouros" | "cachyos" | "garuda"
+            | "omarchy" => {
                 return PackageManager::Pacman;
             }
             _ => {}
@@ -1127,6 +1128,10 @@ mod tests {
         );
         assert_eq!(
             package_manager_for_os_release("ID=manjaro\nID_LIKE=arch\n"),
+            PackageManager::Pacman
+        );
+        assert_eq!(
+            package_manager_for_os_release("ID=artix\n"),
             PackageManager::Pacman
         );
         assert_eq!(
