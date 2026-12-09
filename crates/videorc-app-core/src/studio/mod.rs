@@ -106,6 +106,7 @@ pub mod health_page;
 pub mod inspector;
 pub mod js_value;
 pub mod latency;
+pub mod launch_captures;
 pub mod linux_desktop;
 pub mod live_audio;
 pub mod live_chat;

@@ -953,10 +953,10 @@ fn main() -> Result<()> {
                         preview.sync_cover_probe(cx);
                     });
                 }
-                // On Windows a started element commits the scene and the
-                // launch task starts its captures. If the element failed,
-                // the follower does both. Captures wait for the workspace.
-                #[cfg(target_os = "windows")]
+                // A started element commits the scene and the launch task
+                // starts its captures, on every platform (W175). On Windows,
+                // if the element failed, the follower does both. Captures
+                // wait for the workspace.
                 {
                     let (first_run_tx, first_run_rx) =
                         tokio::sync::watch::channel(first_run.read(cx).shell_surface());
@@ -972,6 +972,7 @@ fn main() -> Result<()> {
                     match preview::scene_committer(preview::PreviewLife::at_start(
                         preview.read(cx).element_started(),
                     )) {
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                         Some(preview::SceneCommitter::Follower) => {
                             preview::follow_scene_without_preview(
                                 &studio,
@@ -987,7 +988,7 @@ fn main() -> Result<()> {
                                 first_run_rx,
                             );
                         }
-                        None => {}
+                        _ => {}
                     }
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
