@@ -63,7 +63,7 @@ pub fn capture_client(handle: u64) -> OsResult<ClientPicture> {
     }
 
     // SAFETY: every GDI object made below is released on every path by `Gdi`.
-    let gdi = unsafe { Gdi::new(hwnd, width, height)? };
+    let mut gdi = unsafe { Gdi::new(hwnd, width, height)? };
     // SAFETY: the memory DC holds a bitmap of the client area's size.
     if unsafe { PrintWindow(hwnd, gdi.memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT) } == 0 {
         return Err(format!("PrintWindow: {}", std::io::Error::last_os_error()));
@@ -81,7 +81,10 @@ pub fn capture_client(handle: u64) -> OsResult<ClientPicture> {
         ..unsafe { std::mem::zeroed() }
     };
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    // SAFETY: `pixels` holds `height` rows of 32-bit pixels, as `info` says.
+    // GetDIBits wants a bitmap that no DC has selected.
+    gdi.deselect()?;
+    // SAFETY: `pixels` holds `height` rows of 32-bit pixels, as `info` says,
+    // and the bitmap is no longer selected into `gdi.memory`.
     let rows = unsafe {
         GetDIBits(
             gdi.memory,
@@ -122,7 +125,14 @@ struct Gdi {
     screen: windows_sys::Win32::Graphics::Gdi::HDC,
     memory: windows_sys::Win32::Graphics::Gdi::HDC,
     bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
-    previous: HGDIOBJ,
+    /// The memory DC's own bitmap while ours is selected; `None` once
+    /// `deselect` put it back.
+    previous: Option<HGDIOBJ>,
+}
+
+/// `SelectObject`'s failure: NULL, or `HGDI_ERROR` (all bits set).
+fn select_failed(answer: HGDIOBJ) -> bool {
+    answer.is_null() || answer as isize == -1
 }
 
 impl Gdi {
@@ -147,13 +157,34 @@ impl Gdi {
             return Err("CreateCompatibleBitmap failed".into());
         }
         let previous = unsafe { SelectObject(memory, bitmap) };
+        if select_failed(previous) {
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(hwnd, screen);
+            }
+            return Err("SelectObject(bitmap) failed".into());
+        }
         Ok(Self {
             hwnd,
             screen,
             memory,
             bitmap,
-            previous,
+            previous: Some(previous),
         })
+    }
+
+    /// Puts the memory DC's own bitmap back, so ours can be read.
+    fn deselect(&mut self) -> OsResult<()> {
+        let Some(previous) = self.previous.take() else {
+            return Ok(());
+        };
+        // SAFETY: `previous` came from the memory DC in `new`.
+        if select_failed(unsafe { SelectObject(self.memory, previous) }) {
+            self.previous = Some(previous);
+            return Err("SelectObject(previous) failed".into());
+        }
+        Ok(())
     }
 }
 
@@ -162,7 +193,9 @@ impl Drop for Gdi {
         // SAFETY: the objects were made in `new` and are released once, in
         // reverse order; the bitmap is deselected before it is deleted.
         unsafe {
-            SelectObject(self.memory, self.previous);
+            if let Some(previous) = self.previous.take() {
+                SelectObject(self.memory, previous);
+            }
             DeleteObject(self.bitmap);
             DeleteDC(self.memory);
             ReleaseDC(self.hwnd, self.screen);
@@ -172,12 +205,34 @@ impl Drop for Gdi {
 
 #[cfg(test)]
 mod tests {
-    use super::bgra_to_opaque_rgba;
+    use super::{bgra_to_opaque_rgba, select_failed};
 
     #[test]
     fn gdi_pixels_become_opaque_rgba() {
         let mut pixels = vec![0x10, 0x20, 0x30, 0x00, 0xaa, 0xbb, 0xcc, 0x7f];
         bgra_to_opaque_rgba(&mut pixels);
         assert_eq!(pixels, vec![0x30, 0x20, 0x10, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+    }
+
+    #[test]
+    fn select_object_failures_are_null_and_hgdi_error() {
+        assert!(select_failed(std::ptr::null_mut()));
+        assert!(select_failed(-1isize as _));
+        assert!(!select_failed(0x1234usize as _));
+    }
+
+    /// Real GDI objects: `deselect` puts the memory DC's own bitmap back
+    /// once, and `Drop` then has nothing left to re-select.
+    #[test]
+    fn deselect_puts_the_dc_bitmap_back_once() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        // SAFETY: the desktop window always exists.
+        let desktop = unsafe { GetDesktopWindow() };
+        // SAFETY: a real window handle; the objects drop at the end.
+        let mut gdi = unsafe { super::Gdi::new(desktop, 4, 4) }.expect("GDI objects");
+        assert!(gdi.previous.is_some());
+        gdi.deselect().expect("first deselect");
+        assert!(gdi.previous.is_none());
+        gdi.deselect().expect("a second deselect does nothing");
     }
 }
