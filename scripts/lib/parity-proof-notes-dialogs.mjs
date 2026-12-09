@@ -1052,6 +1052,7 @@ export const ROWS = [
     title: 'YouTube consent agreement checkbox',
     kind: 'control',
     states: ['dialog-youtube-consent'],
+    label: '^I agree to the Videorc and YouTube terms',
     role: 'check-box'
   },
   {

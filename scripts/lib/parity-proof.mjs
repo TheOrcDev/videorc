@@ -301,34 +301,67 @@ export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
 }
 
 /**
+ * Why a row spec cannot be judged, or null. A row names what it checks with `label` (a regex source) or `words` (plain
+ * strings the tree must carry); a row with neither would match every node, so it never passes.
+ */
+export function rowSpecProblem(spec) {
+  const hasLabel = typeof spec?.label === 'string' && spec.label !== ''
+  const hasWords =
+    Array.isArray(spec?.words) &&
+    spec.words.length > 0 &&
+    spec.words.every((word) => typeof word === 'string' && word !== '')
+  if (spec?.label !== undefined && !hasLabel) return 'row label must be a non-empty string'
+  if (spec?.words !== undefined && !hasWords) return 'row words must be non-empty strings'
+  if (!hasLabel && !hasWords) return 'row has no label or words: it checks nothing'
+  if (!Array.isArray(spec?.states) || spec.states.length === 0) return 'row has no states'
+  return null
+}
+
+/**
  * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
- * source, role: string|null }. `readState(id)` returns { nodes, result, shots, private } for a swept state (nodes
- * from collectNodes, result the state's `-result.json`, shots { dark, light, contrast } booleans, private whether
- * the state shows personal window titles). A control line passes with its name, the `focus` action and the three
- * shots; a text line with a node carrying its words. The Tab column is separate: 'reached', 'not reached', 'skipped',
- * 'UNPROVEN' (a walk ran and focus never moved) or 'not run'; only 'not reached' fails a line.
+ * source, words: [plain strings], role: string|null }. A `words` row passes only when the state's node names carry
+ * every word (as plain text, in any nodes); a row with neither `label` nor `words` fails. `readState(id)` returns
+ * { nodes, result, shots, private } for a swept state (nodes from collectNodes, result the state's `-result.json`,
+ * shots { dark, light, contrast } booleans, private whether the state shows personal window titles). A control line
+ * passes with its name, the `focus` action and the three shots; a text line with a node carrying its words. The Tab
+ * column is separate: 'reached', 'not reached', 'skipped', 'UNPROVEN' (a walk ran and focus never moved) or 'not run';
+ * only 'not reached' fails a line.
  */
 export function buildVerdicts({ rows, readState }) {
   return rows.map((spec) => {
-    const rx = new RegExp(spec.label)
+    const problem = rowSpecProblem(spec)
+    // `new RegExp(undefined)` matches every node, so a row with no label is never turned into a regex.
+    const rx = typeof spec.label === 'string' && spec.label !== '' ? new RegExp(spec.label) : null
+    const words = Array.isArray(spec.words) ? spec.words : []
+    const fits = (candidate) =>
+      (!spec.role || candidate.role === spec.role) && (!spec.id || candidate.id === spec.id)
+    const carries = (candidate, word) =>
+      fits(candidate) && String(candidate.label ?? '').includes(word)
+    // One state judged: the node the row names (by its label, else by its first word) and the words no node carries,
+    // matched as plain text (they hold `·`, `+`, `/`). Label and words are always judged on the same state.
+    const judge = (state) => {
+      const nodes = state?.nodes ?? []
+      return {
+        at: rx
+          ? nodes.findIndex((candidate) => rx.test(candidate.label) && fits(candidate))
+          : nodes.findIndex((candidate) => carries(candidate, words[0])),
+        missing: words.filter((word) => !nodes.some((candidate) => carries(candidate, word)))
+      }
+    }
     let found = null
-    for (const id of spec.states) {
+    for (const id of problem ? [] : spec.states) {
       const state = readState(id)
-      const at = state?.nodes?.findIndex(
-        (candidate) =>
-          rx.test(candidate.label) &&
-          (!spec.role || candidate.role === spec.role) &&
-          (!spec.id || candidate.id === spec.id)
-      )
-      if (at >= 0) {
+      const { at, missing } = judge(state)
+      if (at >= 0 && missing.length === 0) {
         found = { id, node: state.nodes[at], index: at, state }
         break
       }
     }
-    const id = found?.id ?? spec.states[0]
-    const state = found?.state ?? readState(id) ?? {}
+    const id = found?.id ?? spec.states?.[0]
+    const state = found?.state ?? (id === undefined ? null : readState(id)) ?? {}
     const result = state.result ?? {}
     const reasons = []
+    if (problem) reasons.push(problem)
     const missingShots = RECORD_SHOTS.filter((look) => !state.shots?.[look])
     if (missingShots.length > 0) {
       reasons.push(
@@ -340,8 +373,18 @@ export function buildVerdicts({ rows, readState }) {
         `state not reached${state.private ? '' : `: ${String(result.error).slice(0, 80)}`}`
       )
     }
-    if (!found) reasons.push('no node with this name in the tree')
-    else if (spec.kind === 'control' && !found.node.focus) reasons.push('node has no focus action')
+    if (!found && !problem) {
+      // Judged on the state the verdict cites (its first), so the reasons match `verdict.state`.
+      const { at, missing } = judge(state)
+      if (rx && at < 0) reasons.push('no node with this name in the tree')
+      if (missing.length > 0) {
+        reasons.push(`words not in the tree: ${missing.map((word) => `"${word}"`).join(', ')}`)
+      }
+      // A row that found no node never passes, even if its first state alone looks complete.
+      if (reasons.length === 0) reasons.push('no node matched this row in any of its states')
+    } else if (found && spec.kind === 'control' && !found.node.focus) {
+      reasons.push('node has no focus action')
+    }
     // A row may also name the description the node must carry and whether it must be disabled (P607: a disabled
     // button says why, to a screen reader, not only on hover).
     if (
