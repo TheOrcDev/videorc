@@ -30,6 +30,10 @@
 //!   `studio-screen-privacy {hidden}` (Hide screen as the streamer's own).
 //!   `studio-scene-apply {id, wait: false}` answers at once.
 //!
+//! - `studio-live-audio-hold {held?}`: `smoke:rnnoise`'s hold on the live
+//!   audio sync, so a session it starts on the backend gets no
+//!   `audio.processing.update` from the app (what it does to Electron's
+//!   renderer socket); answers `{held, blockedUpdates}`.
 //! - `windows-live-audio-harness {action, …}`: the Windows live microphone
 //!   smoke's actions on the Studio, while `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE=1`
 //!   ([`super::windows_live_audio`]).
@@ -68,6 +72,7 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "scheduled-state",
     "scheduled-mutate",
     "studio-go-live",
+    "studio-live-audio-hold",
     "studio-microphone-mute",
     "select-camera-device",
     "select-camera-shape",
@@ -827,6 +832,18 @@ impl StudioSmoke {
             ));
         }
         Ok(json!({ "muted": muted }))
+    }
+
+    /// `studio-live-audio-hold {held?}`: the live audio sync held off the
+    /// sessions `smoke:rnnoise` starts on the backend
+    /// ([`Studio::hold_live_audio`]). Without `held` it only reads.
+    fn live_audio_hold(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        match params.get("held") {
+            None => {}
+            Some(Value::Bool(held)) => self.studio.hold_live_audio(*held),
+            Some(_) => return Err("studio-live-audio-hold takes held: true or false.".into()),
+        }
+        Ok(live_audio_hold_json(self.studio.live_audio_hold()))
     }
 
     async fn select_camera_shape(&self, params: Map<String, Value>) -> Result<Value, String> {
@@ -2240,6 +2257,7 @@ impl SmokeCommandHandler for StudioSmoke {
                 "select-camera-device" => self.select_camera(params).await,
                 "select-microphone-device" => self.select_microphone(params).await,
                 "studio-microphone-mute" => self.microphone_mute(params).await,
+                "studio-live-audio-hold" => self.live_audio_hold(&params),
                 "select-camera-shape" => self.select_camera_shape(params).await,
                 "select-layout-preset" => self.select_layout_preset(params).await,
                 "studio-scenes-state" => Ok(scenes_json(&self.studio.snapshot())),
@@ -2307,6 +2325,21 @@ fn scheduled_selection_json(capture: &Value) -> Value {
         "enabled": capture["streaming"]["enabled"], "targets": targets } })
 }
 
+/// The hold's answer: whether it holds, and the requests it kept (Electron's
+/// `blockedRendererUpdates`, as the sync would have sent them).
+fn live_audio_hold_json(
+    (held, kept): (bool, Vec<videorc_protocol::AudioProcessingUpdateParams>),
+) -> Value {
+    let blocked: Vec<Value> = kept
+        .iter()
+        .map(|params| {
+            json!({ "method": "audio.processing.update",
+                "params": serde_json::to_value(params).unwrap_or(Value::Null) })
+        })
+        .collect();
+    json!({ "held": held, "blockedUpdates": blocked })
+}
+
 /// The renderer hook's fields, read from the same owner as Upcoming.
 fn scheduled_state_json(state: &crate::studio::scheduled::ScheduledState) -> Value {
     json!({ "events": state.events, "capabilities": state.capabilities,
@@ -2351,6 +2384,29 @@ mod tests {
         assert_eq!(
             state, before,
             "a smoke read must not refresh or mutate Upcoming"
+        );
+    }
+
+    #[test]
+    fn the_hold_answers_its_kept_requests_as_the_renderer_messages() {
+        let kept: videorc_protocol::AudioProcessingUpdateParams = serde_json::from_value(json!({
+            "sessionId": "s1", "microphoneGainDb": 0.0, "microphoneMuted": false,
+            "microphoneNoiseSuppression": "rnnoise"
+        }))
+        .expect("update params");
+        let answer = live_audio_hold_json((true, vec![kept]));
+        assert_eq!(answer["held"], true);
+        let blocked = answer["blockedUpdates"].as_array().expect("a list");
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["method"], "audio.processing.update");
+        assert_eq!(blocked[0]["params"]["sessionId"], "s1");
+        assert_eq!(
+            blocked[0]["params"]["microphoneNoiseSuppression"],
+            "rnnoise"
+        );
+        assert_eq!(
+            live_audio_hold_json((false, Vec::new())),
+            json!({ "held": false, "blockedUpdates": [] })
         );
     }
 

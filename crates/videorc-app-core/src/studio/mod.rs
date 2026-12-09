@@ -936,6 +936,10 @@ struct Inner {
     /// What the live queue sent and heard back, for the Windows live
     /// microphone smoke ([`Studio::live_audio_telemetry`]).
     live_audio_telemetry: live_audio::LiveAudioTelemetry,
+    /// `smoke:rnnoise`'s hold (`studio-live-audio-hold`): while it holds,
+    /// the live sync's requests are kept here, never sent
+    /// ([`Studio::hold_live_audio`]).
+    live_audio_hold: Option<Vec<videorc_protocol::AudioProcessingUpdateParams>>,
     /// S1.6a part 6b: the facts last read, for the folder at that path.
     recordings_folder_facts: Option<(PathBuf, recordings_folder::DirectoryFacts)>,
     /// S1.6a part 6c: the Clips ring's controller, its timer and queue.
@@ -1352,6 +1356,7 @@ impl<B: StudioBackend> Studio<B> {
             live_audio_waiters: live_audio::MicrophoneWaiters::default(),
             live_audio_tokens: 0,
             live_audio_telemetry: live_audio::LiveAudioTelemetry::default(),
+            live_audio_hold: None,
             recordings_folder_facts: None,
             clips: clips_actions::ClipsCore::default(),
             scene_edit_mode: false,

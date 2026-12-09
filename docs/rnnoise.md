@@ -120,9 +120,11 @@ fail startup. The report records its path and SHA-256. Retention bounds reject
 silent wet output, silent startup, lost attached-microphone audio and failed
 unmute. These are signal-integrity checks, not intelligibility or listening
 quality scores. Both passes are needed; speech energy alone cannot prove noise
-suppression. The backend smoke blocks renderer processing updates
-to prevent them repairing a broken startup setting. Normal UI toggle acceptance
-is a separate check.
+suppression. The backend smoke blocks the app's own processing updates
+to prevent them repairing a broken startup setting: the renderer's on Electron,
+the Studio's live audio sync on the GPUI app (`VIDEORC_APP=gpui`, through the
+`studio-live-audio-hold` smoke command). Normal UI toggle acceptance is a
+separate check.
 
 The wrapper checks real-model delay, partial final frames, reset, finite input,
 headroom and noise suppression. The bus checks source positions, output retries,
