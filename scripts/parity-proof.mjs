@@ -106,11 +106,6 @@ const { values } = parseArgs({
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 const log = (line) => console.log(`proof: ${line}`)
 const isMac = process.platform === 'darwin'
-const privateStates = new Set([
-  ...PRIVATE_STATES,
-  ...(values.private ? values.private.split(',') : [])
-])
-const isPrivate = (id) => privateStates.has(id)
 const looks = values.contrast ? PROOF_LOOKS : LOOKS
 
 // `pathToFileURL`: a bare Windows path (C:...) is not an import specifier.
@@ -127,6 +122,14 @@ const badRows = rowSet.flatMap((spec) => {
   return problem ? [`${spec?.row} (${spec?.title}): ${problem}`] : []
 })
 if (badRows.length > 0) throw new Error(`Rows that cannot be judged:\n${badRows.join('\n')}`)
+// A scenarios or rows file's own PRIVATE_STATES are private too, without --private.
+const privateStates = new Set([
+  ...PRIVATE_STATES,
+  ...(scenarioModule.PRIVATE_STATES ?? []),
+  ...(rowModule.PRIVATE_STATES ?? []),
+  ...(values.private ? values.private.split(',') : [])
+])
+const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
 if (launchOverrides && !values.mitm) {
   throw new Error(
