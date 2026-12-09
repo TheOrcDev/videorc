@@ -19,6 +19,8 @@ pub const ALLOW_UNSUPPORTED_ENV: &str = "VIDEORC_ALLOW_UNSUPPORTED_WINDOWS";
 /// The dialog's title and message: Electron's words.
 pub const DIALOG_TITLE: &str = "Windows 11 required";
 pub const DIALOG_MESSAGE: &str = "Videorc requires Windows 11 or newer.";
+/// The dialog's one button, Electron's `buttons: ['Quit']`.
+pub const DIALOG_BUTTON: &str = "Quit";
 
 /// What the start-up check decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +135,7 @@ mod tests {
     fn the_words_are_electrons() {
         assert_eq!(DIALOG_TITLE, "Windows 11 required");
         assert_eq!(DIALOG_MESSAGE, "Videorc requires Windows 11 or newer.");
+        assert_eq!(DIALOG_BUTTON, "Quit");
         assert_eq!(
             dialog_detail("10.0.19045"),
             "This machine reports Windows build 10.0.19045. Videorc needs build 22000 (Windows 11) or later."

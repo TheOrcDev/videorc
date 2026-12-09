@@ -119,12 +119,15 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # locale and time format dates follow (`platform::system_date_style`).
 # `Wdk_System_SystemServices` + `Win32_System_SystemInformation`: the real
 # build (`RtlGetVersion`) for the Windows 11 floor (P1522).
+# `Win32_System_LibraryLoader`: the module handle for the contrast
+# listener's window class (`platform::windows::contrast`, #2990).
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
   "Win32_System_Power",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

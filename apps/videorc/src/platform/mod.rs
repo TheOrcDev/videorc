@@ -405,9 +405,9 @@ pub fn increase_contrast_now() -> Option<bool> {
 }
 
 /// Starts sending the OS's contrast on `sender` each time it changes (and
-/// first its value now on Linux). False where the app can't follow it live:
-/// Windows (gpui-pre-windows keeps the setting change, #2990), Linux without
-/// a session bus.
+/// first its value now on Linux and Windows). False where the app can't
+/// follow it live: Linux without a session bus, a Windows listener that
+/// could not start.
 pub fn watch_increase_contrast(sender: tokio::sync::mpsc::UnboundedSender<bool>) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -417,7 +417,11 @@ pub fn watch_increase_contrast(sender: tokio::sync::mpsc::UnboundedSender<bool>)
     {
         linux::contrast::watch(sender)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::contrast::watch(sender)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = sender;
         false

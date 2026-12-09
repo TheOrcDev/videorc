@@ -885,3 +885,163 @@ fn down_then_enter_on_a_checkbox_row_toggles_it_once(cx: &mut TestAppContext) {
     assert_eq!(changes.get(), 1, "Down then Enter ran the row once");
     assert!(checked.get());
 }
+
+/// #2542's patterns, built as the pages build them: a segmented choice
+/// (Settings' Theme), page tabs (Destinations), tabs (Library's Local and
+/// Cloud), a device select (Sources), a number stepper (Output's Width), a
+/// chevron row (Studio, Settings → Elsewhere) and an icon-and-words button
+/// (Import image…).
+struct UnnamedOnWindows {
+    width: Entity<InputState>,
+}
+
+impl Render for UnnamedOnWindows {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use videorc_kit::{
+            icon::IconName,
+            input::Input,
+            navigable_row::NavigableRow,
+            page_tabs::PageTabs,
+            segmented_control::{Segment, SegmentedControl},
+            select::Select,
+            tabs::Tabs,
+        };
+        div()
+            .child(
+                SegmentedControl::new("theme")
+                    .accessibility_label("Theme")
+                    .option(Segment::new("light", "Light"))
+                    .option(Segment::new("dark", "Dark"))
+                    .option(Segment::new("system", "System"))
+                    .value(Some("dark")),
+            )
+            .child(
+                PageTabs::new("destinations-tabs", "Destinations")
+                    .tab("Platforms")
+                    .tab("Schedule")
+                    .selected(0),
+            )
+            .child(
+                Tabs::new("library-tabs")
+                    .tab("Local")
+                    .tab("Cloud")
+                    .selected(0),
+            )
+            .child(
+                Select::new("camera")
+                    .accessibility_label("Camera")
+                    .option("cam-1", "FaceTime HD Camera")
+                    .value(Some("cam-1".into())),
+            )
+            .child(
+                Input::new("output-field-width", &self.width)
+                    .accessibility_label("Width")
+                    .stepper(1.0),
+            )
+            .child(
+                NavigableRow::new("studio-livestream", "Livestream", "Off")
+                    .on_navigate(|_, _, _| {}),
+            )
+            .child(
+                Button::new("import-image")
+                    .icon(IconName::UploadSimple)
+                    .label("Import image…"),
+            )
+    }
+}
+
+/// Every control a screen reader can land on has a name in the app's
+/// AccessKit tree, which is what Windows UI Automation's `Name` reads
+/// (`accesskit_windows`: the node's label, else its `labelled_by` nodes').
+/// #2542 found these patterns unnamed under Narrator on 2026-11-28; on
+/// `main` `230c3d7b8` all of them are named but the number stepper's buttons.
+#[gpui::test]
+fn the_controls_2542_found_unnamed_have_names(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (_, window) = cx.add_window_view(|window, cx| UnnamedOnWindows {
+        width: cx.new(|cx| InputState::new(window, cx)),
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    let dump: serde_json::Value = serde_json::from_str(&dump).unwrap();
+    let nodes = dump["nodes"].as_object().unwrap();
+    let interactive = [
+        "Button",
+        "Tab",
+        "RadioButton",
+        "ComboBox",
+        "TextInput",
+        "SpinButton",
+        "ListItem",
+        "MenuItem",
+        "Link",
+        "CheckBox",
+        "Switch",
+        "Slider",
+    ];
+    let labels_of = |ids: &serde_json::Value| -> bool {
+        ids.as_array().is_some_and(|ids| {
+            ids.iter().any(|id| {
+                id.as_str()
+                    .and_then(|id| nodes.get(id))
+                    .is_some_and(|node| {
+                        node["aria"]["label"]
+                            .as_str()
+                            .is_some_and(|l| !l.is_empty())
+                    })
+            })
+        })
+    };
+    let mut unnamed = Vec::new();
+    let mut named = Vec::new();
+    for node in nodes.values() {
+        let aria = &node["aria"];
+        let Some(role) = aria["role"].as_str() else {
+            continue;
+        };
+        if !interactive.contains(&role) {
+            continue;
+        }
+        let label = aria["label"].as_str().unwrap_or_default();
+        if label.is_empty() && !labels_of(&aria["labelled_by"]) {
+            unnamed.push(format!(
+                "{role} {}",
+                node["element_id"].as_str().unwrap_or("(no element id)")
+            ));
+        } else {
+            named.push(format!("{role} {label}"));
+        }
+    }
+    named.sort();
+    unnamed.sort();
+    assert_eq!(
+        named,
+        [
+            "Button Import image…",
+            "Button Livestream, Off",
+            "ComboBox Camera",
+            "RadioButton Dark",
+            "RadioButton Light",
+            "RadioButton System",
+            "Tab Cloud",
+            "Tab Local",
+            "Tab Platforms",
+            "Tab Schedule",
+            "TextInput Width",
+        ]
+    );
+    // Still unnamed on 2026-12-09: the number field's spin buttons. They come
+    // from the synced kit (`videorc-kit/src/input.rs`, `stepper_btn`), so the
+    // fix is videorc-ui's `input` item, then `pnpm ui:sync`. Electron's
+    // native number field keeps its spin buttons out of the tree. When the
+    // sync names them or takes them out, this fails: empty this list.
+    assert_eq!(
+        unnamed,
+        [
+            r#"Button Name("output-field-width/step-down")"#,
+            r#"Button Name("output-field-width/step-up")"#,
+        ],
+        "the stepper's buttons changed: if they are named or gone now, empty this list"
+    );
+}

@@ -4,6 +4,7 @@
 //! and the backend's D3D11 presenter path. Follow's front-app watcher is
 //! [`front_app`]. Smoke place/raise use `SetWindowPos` without activation.
 
+pub mod contrast;
 pub mod front_app;
 mod power;
 
@@ -114,10 +115,11 @@ pub fn os_release() -> Option<String> {
 /// `VIDEORC_ALLOW_UNSUPPORTED_WINDOWS=1` lets a dev or lab box through.
 ///
 /// The dialog is the native message box (Electron's `showMessageBoxSync`), with
-/// Electron's title, message and detail. Its one button reads "OK" rather
-/// than Electron's "Quit": a labelled button needs `TaskDialogIndirect`, which
-/// needs a common-controls v6 manifest the app does not embed (and a missing
-/// import would stop the app from starting at all).
+/// Electron's title, message, detail and one "Quit" button. `MessageBoxW` has
+/// no labelled buttons, and `TaskDialogIndirect` needs a common-controls v6
+/// manifest the app does not embed (a missing import would stop the app from
+/// starting at all), so a CBT hook on this thread relabels the box's OK button
+/// as the box activates ([`floor_button_hook`]). The box still returns `IDOK`.
 pub fn enforce_windows_floor() -> bool {
     use videorc_app_core::desktop::windows_floor::{
         ALLOW_UNSUPPORTED_ENV, DIALOG_MESSAGE, DIALOG_TITLE, WindowsFloor, dialog_detail, verdict,
@@ -133,14 +135,28 @@ pub fn enforce_windows_floor() -> bool {
             false
         }
         WindowsFloor::Unsupported { release } => {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
-            };
-            let wide = |text: &str| -> Vec<u16> {
-                text.encode_utf16().chain(std::iter::once(0)).collect()
+                MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SetWindowsHookExW,
+                UnhookWindowsHookEx, WH_CBT,
             };
             let text = wide(&format!("{DIALOG_MESSAGE}\n\n{}", dialog_detail(&release)));
             let title = wide(DIALOG_TITLE);
+            // SAFETY: a hook on this thread only (no module handle) with a
+            // `'static` procedure; removed below once the modal box returns.
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_CBT,
+                    Some(floor_button_hook),
+                    std::ptr::null_mut(),
+                    GetCurrentThreadId(),
+                )
+            };
+            if hook.is_null() {
+                eprintln!(
+                    "[videorc-app] the Windows 11 dialog's Quit label hook failed; it shows OK"
+                );
+            }
             // SAFETY: both strings are NUL-terminated UTF-16; no owner window.
             unsafe {
                 MessageBoxW(
@@ -150,9 +166,41 @@ pub fn enforce_windows_floor() -> bool {
                     MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
                 )
             };
+            if !hook.is_null() {
+                // SAFETY: `hook` is the live hook installed above.
+                unsafe { UnhookWindowsHookEx(hook) };
+            }
             true
         }
     }
+}
+
+/// `text` as NUL-terminated UTF-16.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The Windows 11 dialog's CBT hook: as the message box activates
+/// (`HCBT_ACTIVATE`, its `HWND` in `wparam`), its OK button takes Electron's
+/// "Quit" label. Every call is passed on unchanged.
+unsafe extern "system" fn floor_button_hook(
+    code: i32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use videorc_app_core::desktop::windows_floor::DIALOG_BUTTON;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HCBT_ACTIVATE, IDOK, SetDlgItemTextW,
+    };
+    if code == HCBT_ACTIVATE as i32 {
+        let label = wide(DIALOG_BUTTON);
+        // SAFETY: `wparam` is the activating window: the message box, the
+        // only window this thread has before the app starts. `label` is
+        // NUL-terminated UTF-16 that outlives the call.
+        unsafe { SetDlgItemTextW(wparam as _, IDOK, label.as_ptr()) };
+    }
+    // SAFETY: the hook's own arguments, passed on as a CBT hook must.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 /// The user's way of writing a day and a time (`format::day_label`): the
@@ -188,8 +236,8 @@ pub fn date_style() -> Option<videorc_app_core::format::DateStyle> {
 
 /// Whether a Windows contrast theme is on now (`SPI_GETHIGHCONTRAST`'s
 /// `HCF_HIGHCONTRASTON`), what Chromium's `prefers-contrast: more` follows.
-/// Read at start only: gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` setting
-/// changes to itself, so following a change live needs a GPUI patch (#2990).
+/// Read at start, and again by [`contrast::watch`] when a setting changes
+/// (gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` to itself, #2990).
 pub fn high_contrast_on() -> bool {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
