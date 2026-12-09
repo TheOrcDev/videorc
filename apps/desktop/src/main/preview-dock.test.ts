@@ -91,6 +91,22 @@ describe('previewWindowExternalResizePolicy (plan 213 D4)', () => {
     expect(previewWindowExternalResizePolicy('win32')).toBe('conform-window')
     expect(previewWindowExternalResizePolicy('linux')).toBe('conform-window')
   })
+
+  it('fits inside on Linux Wayland, however Electron spells or pads the switch', () => {
+    expect(previewWindowExternalResizePolicy('linux', 'wayland')).toBe('fit-inside')
+    expect(previewWindowExternalResizePolicy('linux', ' Wayland ')).toBe('fit-inside')
+  })
+
+  it('conforms on Linux X11, Linux without an Ozone switch, and Windows Wayland', () => {
+    expect(previewWindowExternalResizePolicy('linux', 'x11')).toBe('conform-window')
+    expect(previewWindowExternalResizePolicy('linux', '')).toBe('conform-window')
+    expect(previewWindowExternalResizePolicy('win32', 'wayland')).toBe('conform-window')
+  })
+
+  it('fits inside on macOS regardless of the Ozone switch value', () => {
+    expect(previewWindowExternalResizePolicy('darwin', '')).toBe('fit-inside')
+    expect(previewWindowExternalResizePolicy('darwin', 'wayland')).toBe('fit-inside')
+  })
 })
 
 describe('aspectFitRect', () => {
