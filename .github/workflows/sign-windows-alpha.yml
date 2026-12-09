@@ -731,26 +731,50 @@ jobs:
             }
           }
           Write-Host "Handoff verified: $($actual.Count) files match manifest $actualManifest."
-      - name: Make sure NSIS (makensis) is available before Azure login
+      - name: Install hash-pinned NSIS before Azure login
+        # The exact NSIS the Electron path packages with: electron-builder
+        # 26.8.1 (app-builder-lib nsisUtil.js) downloads nsis-3.0.4.1.7z from
+        # electron-builder-binaries and checks this SHA-512. Electron's own
+        # prewarm (package:windows:nsis-prewarm) cannot be reused here: it runs
+        # electron-builder against Electron's packed apps/desktop/release
+        # folder, which this job does not have. So the same archive is fetched
+        # and checked by SHA-256 and SHA-512, and unpacked with the lockfile's
+        # 7zip-bin 7za.exe (the extractor electron-builder uses), itself
+        # checked by SHA-256. Nothing from the runner image or a package
+        # manager is trusted; any mismatch fails the job before Azure login.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $find = {
-            @(
-              (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-              (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
-              (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
-            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          $nsisUri = 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z'
+          $nsisSha256 = '9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa'
+          $nsisSha512Base64 = 'VKMiizYdmNdJOWpRGz4trl4lD++BvYP2irAXpMilheUP0pc93iKlWAoP843Vlraj8YG19CVn0j+dCo/hURz9+Q=='
+          $sevenZip = Join-Path $env:GITHUB_WORKSPACE 'node_modules\.pnpm\7zip-bin@5.2.0\node_modules\7zip-bin\win\x64\7za.exe'
+          $sevenZipSha256 = 'b0cfdeaf429f5cc53f85123dd8f5a5feb92c19d31aa34df257edf9a26be05f95'
+
+          if (-not (Test-Path -LiteralPath $sevenZip)) {
+            throw "Pinned 7za.exe (7zip-bin 5.2.0) is missing at $sevenZip; refusing to unpack NSIS with anything else."
           }
-          $makensis = & $find
-          if (-not $makensis) {
-            Write-Host 'makensis not on this image; installing NSIS with Chocolatey.'
-            choco install nsis --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed.' }
-            $makensis = & $find
-          }
-          if (-not $makensis) { throw 'makensis.exe is missing.' }
+          $actual = (Get-FileHash -LiteralPath $sevenZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sevenZipSha256) { throw "7za.exe SHA-256 mismatch: $actual." }
+
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.0.4.1.7z'
+          Invoke-WebRequest -Uri $nsisUri -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $nsisSha256) { throw "NSIS archive SHA-256 mismatch: $actual." }
+          $sha512 = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead($archive)
+          try { $actual = [Convert]::ToBase64String($sha512.ComputeHash($stream)) } finally { $stream.Dispose(); $sha512.Dispose() }
+          if ($actual -ne $nsisSha512Base64) { throw "NSIS archive SHA-512 differs from electron-builder's pin: $actual." }
+
+          $nsisRoot = Join-Path $env:RUNNER_TEMP 'videorc-nsis-3.0.4.1'
+          if (Test-Path -LiteralPath $nsisRoot) { Remove-Item -LiteralPath $nsisRoot -Recurse -Force }
+          & $sevenZip x -bd -y "-o$nsisRoot" $archive | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7za.exe could not unpack the verified NSIS archive (exit $LASTEXITCODE)." }
+          # electron-builder runs Bin\makensis.exe on Windows (NsisTarget.js).
+          $makensis = Join-Path $nsisRoot 'Bin\makensis.exe'
+          if (-not (Test-Path -LiteralPath $makensis)) { throw "The verified NSIS archive has no $makensis." }
           & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'The pinned makensis.exe does not run.' }
           "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install hash-pinned Trusted Signing module
         # The same pinned module and dependencies as the Electron sign job.
@@ -1130,7 +1154,7 @@ jobs:
         with:
           name: gpui-windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            target/gpui-package/windows/Videorc-*-win-x64.exe
+            target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe
             target/gpui-package/windows/gpui-signed-installer.json
             target/gpui-package/windows/gpui-unsigned-staging.json
           if-no-files-found: error

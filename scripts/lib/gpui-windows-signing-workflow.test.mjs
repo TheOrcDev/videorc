@@ -110,3 +110,96 @@ test('the workflow check script matches the updater source', async () => {
   )
   assert.ok(check.run.includes(`$script = '${script}'`), script)
 })
+
+// Neon review of #3006: no package manager or runner-image NSIS inside the
+// protected OIDC job; makensis comes only from the hash-verified archive
+// Electron's electron-builder uses.
+const gpuiSign = sign.jobs['gpui-sign']
+const nsisStep = gpuiSign.steps.find(
+  (step) => step.name === 'Install hash-pinned NSIS before Azure login'
+)
+
+// electron-builder's own files, resolved the way apps/desktop resolves them.
+const electronBuilderFile = async () => {
+  const { createRequire } = await import('node:module')
+  const fromDesktop = createRequire(new URL('apps/desktop/package.json', repo))
+  const fromBuilder = createRequire(fromDesktop.resolve('electron-builder/package.json'))
+  const fromLib = createRequire(fromBuilder.resolve('app-builder-lib/package.json'))
+  return { fromLib, read: (file) => readFile(fromLib.resolve(file), 'utf8') }
+}
+
+test('the GPUI signing job installs nothing through a package manager or the runner image', () => {
+  const text = JSON.stringify(gpuiSign)
+  assert.doesNotMatch(text, /choco|chocolatey|winget|scoop|Get-Command makensis|Program Files/i)
+  assert.ok(nsisStep, 'missing the hash-pinned NSIS step')
+  const names = gpuiSign.steps.map((step) => step.name)
+  assert.ok(
+    names.indexOf(nsisStep.name) < names.indexOf('Log in to Azure with GitHub OIDC'),
+    'NSIS must be installed before Azure login'
+  )
+  // makensis is only ever the pinned one.
+  const signStep = gpuiSign.steps.find((step) => /^Sign staged GPUI/.test(step.name))
+  assert.match(signStep.run, /& \$env:MAKENSIS \/V3/)
+  assert.match(nsisStep.run, /"MAKENSIS=\$makensis"/)
+  assert.match(nsisStep.run, /\$makensis = Join-Path \$nsisRoot 'Bin\\makensis\.exe'/)
+})
+
+test('makensis comes from electron-builder’s own NSIS archive, verified by SHA-256 and SHA-512', async () => {
+  const { read } = await electronBuilderFile()
+  const nsisUtil = await read('app-builder-lib/out/targets/nsis/nsisUtil.js')
+  const pin = nsisUtil.match(
+    /getBinFromUrl\)\("nsis-([\d.]+)", "(nsis-[\d.]+\.7z)", "([A-Za-z0-9+/=]+)"\)/
+  )
+  assert.ok(pin, 'electron-builder no longer pins NSIS the way this test reads it')
+  const [, version, file, sha512] = pin
+  assert.match(
+    nsisStep.run,
+    new RegExp(
+      `\\$nsisUri = 'https://github\\.com/electron-userland/electron-builder-binaries/releases/download/nsis-${version.replaceAll('.', '\\.')}/${file.replaceAll('.', '\\.')}'`
+    )
+  )
+  assert.ok(
+    nsisStep.run.includes(`$nsisSha512Base64 = '${sha512}'`),
+    'SHA-512 differs from electron-builder’s pin'
+  )
+  assert.match(nsisStep.run, /\$nsisSha256 = '[a-f0-9]{64}'/)
+  assert.match(nsisStep.run, /if \(\$actual -ne \$nsisSha256\) \{ throw/)
+  assert.match(nsisStep.run, /if \(\$actual -ne \$nsisSha512Base64\) \{ throw/)
+})
+
+test('NSIS is unpacked only with the lockfile’s 7zip-bin, itself hash-checked', async () => {
+  const { fromLib } = await electronBuilderFile()
+  const sevenZip = JSON.parse(
+    await readFile(fromLib.resolve('7zip-bin/package.json'), 'utf8')
+  ).version
+  assert.ok(
+    nsisStep.run.includes(
+      `node_modules\\.pnpm\\7zip-bin@${sevenZip}\\node_modules\\7zip-bin\\win\\x64\\7za.exe`
+    ),
+    `the step must use the lockfile's 7zip-bin ${sevenZip}`
+  )
+  assert.match(nsisStep.run, /\$sevenZipSha256 = '[a-f0-9]{64}'/)
+  assert.match(nsisStep.run, /if \(\$actual -ne \$sevenZipSha256\) \{ throw/)
+  // The step runs after the frozen-lockfile install that provides 7za.exe.
+  const names = gpuiSign.steps.map((step) => step.name)
+  assert.ok(
+    names.indexOf('Install signing-job dependencies without lifecycle scripts') <
+      names.indexOf(nsisStep.name)
+  )
+})
+
+test('the signed upload names the exact installer, and no GPUI run block holds an expression', () => {
+  const upload = gpuiSign.steps.find((step) => /^Upload the signed GPUI installer/.test(step.name))
+  const paths = upload.with.path.trim().split('\n')
+  assert.ok(
+    paths.includes(
+      'target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe'
+    )
+  )
+  assert.ok(!paths.some((entry) => entry.includes('*')), 'no wildcard in the signed upload')
+  for (const job of ['gpui-build', 'gpui-sign']) {
+    for (const step of sign.jobs[job].steps) {
+      assert.doesNotMatch(step.run ?? '', /\$\{\{/, `${job}: ${step.name}`)
+    }
+  }
+})
