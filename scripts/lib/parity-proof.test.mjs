@@ -1,10 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { readdirSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import {
   PROOF_LOOKS,
   SWAY_BOUNDS_COMMAND_ROLES,
@@ -846,7 +854,7 @@ test('a row with neither label nor words fails instead of matching every node', 
   assert.equal(control.pass, false)
   assert.match(control.why, /no label or words/)
   assert.match(rowSpecProblem({ states: ['s'], words: [] }), /non-empty strings/)
-  assert.match(rowSpecProblem({ states: ['s'], label: '' }), /no label or words/)
+  assert.match(rowSpecProblem({ states: ['s'], label: '' }), /label must be a non-empty string/)
   assert.equal(rowSpecProblem({ states: ['s'], words: ['x'] }), null)
 })
 
@@ -856,9 +864,69 @@ test('every row of every parity-proof area file names a label or words', async (
   )
   assert.ok(files.length > 1)
   for (const name of files) {
-    const area = await import(join(import.meta.dirname, name))
+    // A file URL, not a bare path: Windows rejects `C:\\...` as an ESM specifier.
+    const area = await import(pathToFileURL(join(import.meta.dirname, name)).href)
     for (const spec of area.ROWS ?? area.default ?? []) {
       assert.equal(rowSpecProblem(spec), null, `${name} ${spec.row} ${spec.title}`)
     }
   }
+})
+
+test('label and words are judged on the same state: a label in one state and the words in another fail', () => {
+  const nodes = {
+    s1: [{ role: 'label', label: 'Sending…', depth: 1 }],
+    s2: [{ role: 'heading', label: 'Composer', depth: 1 }]
+  }
+  const verdict = buildVerdicts({
+    rows: [
+      {
+        row: 'P9',
+        title: 'Split',
+        kind: 'text',
+        states: ['s1', 's2'],
+        label: '^Composer$',
+        words: ['Sending…']
+      }
+    ],
+    readState: (id) => ({ nodes: nodes[id], result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.equal(verdict.verdict, 'FAIL')
+  assert.equal(verdict.node, '(none)')
+  assert.equal(verdict.state, 's1')
+  assert.equal(verdict.why, 'no node with this name in the tree')
+
+  // A later state that carries both passes, citing that state.
+  nodes.s2.push({ role: 'label', label: 'Sending…', depth: 1 })
+  const later = buildVerdicts({
+    rows: [
+      {
+        row: 'P9',
+        title: 'Split',
+        kind: 'text',
+        states: ['s1', 's2'],
+        label: '^Composer$',
+        words: ['Sending…']
+      }
+    ],
+    readState: (id) => ({ nodes: nodes[id], result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(later.pass, true)
+  assert.equal(later.state, 's2')
+})
+
+test('a row with no states is refused without reading an undefined state', () => {
+  const asked = []
+  const verdict = buildVerdicts({
+    rows: [{ row: 'P9', title: 'No states', kind: 'text', words: ['x'] }],
+    readState: (id) => {
+      asked.push(id)
+      return undefined
+    }
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.match(verdict.why, /no states/)
+  assert.deepEqual(asked, [])
+  assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: 7 }), /label must be/)
+  assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: '' }), /label must be/)
 })
