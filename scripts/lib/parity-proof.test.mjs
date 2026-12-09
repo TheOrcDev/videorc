@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { readdirSync } from 'node:fs'
 import {
   PROOF_LOOKS,
   SWAY_BOUNDS_COMMAND_ROLES,
@@ -23,6 +24,7 @@ import {
   personIsPresent,
   radioGroupLabels,
   renderSummary,
+  rowSpecProblem,
   selectSwayWindow,
   shiftTabExpectation,
   waitForQuiet,
@@ -800,4 +802,63 @@ test("the scenarios' ⌘ is Ctrl off macOS", () => {
   assert.deepEqual(platformModifiers(['cmd'], 'win32'), ['Control'])
   assert.deepEqual(platformModifiers(['Alt'], 'linux'), ['Alt'])
   assert.deepEqual(platformModifiers(undefined, 'linux'), [])
+})
+
+test('a words row passes only when the tree carries every word, as plain text', () => {
+  const nodes = [
+    { role: 'tab', label: 'Activity · On stream · 99+', depth: 1 },
+    { role: 'tab', label: 'Sidekick · 1', depth: 1 },
+    { role: 'label', label: '10/120', depth: 1 }
+  ]
+  const judge = (spec) =>
+    buildVerdicts({
+      rows: [{ row: 'P9', title: 'Words', kind: 'text', states: ['s'], ...spec }],
+      readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+    })[0]
+
+  const all = judge({ words: ['Activity · On stream · 99+', 'Sidekick · 1', '/120'] })
+  assert.equal(all.pass, true)
+  assert.equal(all.node, 'tab "Activity · On stream · 99+"')
+
+  const one = judge({ words: ['Sidekick · 1', 'Local · current session'] })
+  assert.equal(one.pass, false)
+  assert.equal(one.why, 'words not in the tree: "Local · current session"')
+
+  // `+` is not a regex quantifier here: "99+" must be in the label as written.
+  assert.equal(judge({ words: ['On stream · 999'] }).pass, false)
+  assert.equal(judge({ words: ['Sidekick · 1'], role: 'button' }).pass, false)
+})
+
+test('a row with neither label nor words fails instead of matching every node', () => {
+  const nodes = [{ role: 'label', label: 'Anything', depth: 1 }]
+  const verdict = buildVerdicts({
+    rows: [{ row: 'P9', title: 'Nothing', kind: 'text', states: ['s'] }],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.equal(verdict.verdict, 'FAIL')
+  assert.equal(verdict.node, '(none)')
+  assert.match(verdict.why, /no label or words/)
+  const control = buildVerdicts({
+    rows: [{ row: 'P9', title: 'Role only', kind: 'control', states: ['s'], role: 'check-box' }],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(control.pass, false)
+  assert.match(control.why, /no label or words/)
+  assert.match(rowSpecProblem({ states: ['s'], words: [] }), /non-empty strings/)
+  assert.match(rowSpecProblem({ states: ['s'], label: '' }), /no label or words/)
+  assert.equal(rowSpecProblem({ states: ['s'], words: ['x'] }), null)
+})
+
+test('every row of every parity-proof area file names a label or words', async () => {
+  const files = readdirSync(import.meta.dirname).filter((name) =>
+    /^parity-proof-.*\.mjs$/.test(name)
+  )
+  assert.ok(files.length > 1)
+  for (const name of files) {
+    const area = await import(join(import.meta.dirname, name))
+    for (const spec of area.ROWS ?? area.default ?? []) {
+      assert.equal(rowSpecProblem(spec), null, `${name} ${spec.row} ${spec.title}`)
+    }
+  }
 })

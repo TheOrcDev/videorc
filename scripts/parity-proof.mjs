@@ -63,6 +63,7 @@ import {
   platformModifiers,
   parseHidIdleTime,
   renderSummary,
+  rowSpecProblem,
   runCommandStep,
   runWithCleanup,
   selectSwayWindow,
@@ -117,6 +118,12 @@ const scenarioModule = await loadModule(values.scenarios, { SCENARIOS })
 const scenarioSet = scenarioModule.SCENARIOS ?? scenarioModule.default
 const rowModule = await loadModule(values.rows, { ROWS })
 const rowSet = rowModule.ROWS ?? rowModule.default
+// Fail closed before a sweep or a --summarize: a row that checks nothing would otherwise read as a pass.
+const badRows = rowSet.flatMap((spec) => {
+  const problem = rowSpecProblem(spec)
+  return problem ? [`${spec.row} (${spec.title}): ${problem}`] : []
+})
+if (badRows.length > 0) throw new Error(`Rows that cannot be judged:\n${badRows.join('\n')}`)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
 if (launchOverrides && !values.mitm) {
   throw new Error(
