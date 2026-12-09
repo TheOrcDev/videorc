@@ -519,12 +519,39 @@ export const ROWS = [
     role: 'button',
     label: '^Reconnect Twitch to let Sidekick remove messages\\.$'
   },
+  // P1002 is the talk control itself: its radio group named "{name} talks" and its three radios. Plain words matched
+  // anything (the stage image's "Clock: Off air" carried "Off"), so each check names the role it reads.
   {
     row: 'P1002',
-    title: 'Talk mode segmented control',
+    title: 'Talk mode segmented control named Grum talks',
     kind: 'text',
     states: ['sm-sidekick-cards'],
-    words: ['Off', 'Bubble', 'Suggest']
+    role: 'radio-group',
+    label: '^Grum talks$'
+  },
+  {
+    row: 'P1002',
+    title: 'Talk mode Bubble option (the selected stop)',
+    kind: 'control',
+    states: ['sm-sidekick-cards'],
+    role: 'radio-button',
+    label: '^Bubble$'
+  },
+  {
+    row: 'P1002',
+    title: 'Talk mode Off option',
+    kind: 'text',
+    states: ['sm-sidekick-cards'],
+    role: 'radio-button',
+    label: '^Off$'
+  },
+  {
+    row: 'P1002',
+    title: 'Talk mode Suggest option',
+    kind: 'text',
+    states: ['sm-sidekick-cards'],
+    role: 'radio-button',
+    label: '^Suggest$'
   },
   {
     row: 'P1003',
@@ -574,12 +601,15 @@ export const ROWS = [
     role: 'button',
     label: '^1 question$'
   },
+  // One open question reads in the singular (both apps once had "1 new questions"); the label is exact, so the plural
+  // never passes again.
   {
     row: 'P1259',
     title: 'Co-host status pill unread badge a11y node',
     kind: 'text',
     states: ['sm-cohost-triage'],
-    words: ['1 new questions']
+    role: 'status',
+    label: '^1 new question$'
   },
   {
     row: 'P1261',

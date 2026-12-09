@@ -17,7 +17,8 @@ use videorc_app_core::stream_manager::buddy::{
     alert_label, answered_on_air, askers_label, cloud_ai_uses, empty_state_copy, error_detail_text,
     flag_action_label, flag_chip_label, flag_detail, flag_row_key, highlight_message_id, pane_mode,
     pane_rows, presence_view, priority_label, promise_trigger_label, question_row_key,
-    resolve_selection, sorted_flags, sorted_questions, weather, words as pane_words,
+    resolve_selection, sorted_flags, sorted_questions, unread_badge_label, weather,
+    words as pane_words,
 };
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -156,11 +157,12 @@ impl SidekickPane {
         };
         let opens = live && self.cohost.gate.is_some();
         let unread_badge = (view.open_count > 0).then(|| {
-            if view.open_count > 99 {
+            let shown = if view.open_count > 99 {
                 "99+".to_string()
             } else {
                 view.open_count.to_string()
-            }
+            };
+            (shown, unread_badge_label(view.open_count))
         });
         div()
             .id("cohost-status")
@@ -193,14 +195,14 @@ impl SidekickPane {
                     .text_color(hsla(words))
                     .child(label),
             )
-            .when_some(unread_badge, |pill, count| {
+            .when_some(unread_badge, |pill, (shown, name)| {
                 pill.child(
                     div()
                         .id("cohost-status-unread")
                         .role(gpui::Role::Status)
-                        .aria_label(format!("{count} new questions"))
+                        .aria_label(name)
                         .child(
-                            Badge::new(count)
+                            Badge::new(shown)
                                 .variant(BadgeVariant::Outline)
                                 .tabular_nums(),
                         ),

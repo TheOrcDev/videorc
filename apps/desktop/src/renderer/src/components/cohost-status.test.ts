@@ -135,6 +135,12 @@ describe('CohostStatus', () => {
     expect(markup).toContain('3 new questions')
   })
 
+  it('names one unread question in the singular', () => {
+    const markup = renderStatus({ unread: 1 })
+    expect(markup).toContain('aria-label="1 new question"')
+    expect(markup).not.toContain('1 new questions')
+  })
+
   it('renders the tooltip as one fact per line', () => {
     const markup = renderStatus({
       state: listening({ pendingMessages: 2, nextTickAt: '2026-08-24T12:00:07.000Z' })

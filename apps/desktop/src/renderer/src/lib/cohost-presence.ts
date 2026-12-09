@@ -57,6 +57,11 @@ export interface CohostPresenceOptions {
   unread?: number
 }
 
+/** The unread badge's accessible name: "1 new question", "3 new questions". */
+export function unreadBadgeLabel(count: number): string {
+  return count === 1 ? '1 new question' : `${count} new questions`
+}
+
 /** "12s ago", "4m ago", "2h ago" — compact enough for a dense tooltip line. */
 export function cohostAgoLabel(iso: string | null | undefined, nowMs: number): string | null {
   if (!iso) return null
