@@ -39,7 +39,14 @@ import {
   withPreservedClipboard,
   platformModifiers
 } from './parity-proof.mjs'
-import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
+import {
+  ALL_ROWS,
+  ALL_SCENARIOS,
+  onPlatform,
+  PRIVATE_STATES,
+  ROWS,
+  SCENARIOS
+} from './parity-proof-rows.mjs'
 
 const tree = {
   role: 'window',
@@ -291,9 +298,30 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
 test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
   // 63 lines. Six Scene lines (P513, P515, P540, P595, P607, P608) show their parts in several states, so they have
   // several rows each: a line passes only when every one of its rows does.
-  assert.equal(ROWS.length, 78)
-  assert.equal(new Set(ROWS.map((row) => row.row)).size, 63)
-  const perLine = Object.groupBy(ROWS, (row) => row.row)
+  assert.equal(ALL_ROWS.length, 78)
+  assert.equal(new Set(ALL_ROWS.map((row) => row.row)).size, 63)
+  // Each platform leaves out the lines that are n/a there: the picker's Apps group (P305, P490) and Follow the app in front (P624) are macOS only, and the
+  // Scene canvas docks the live preview (P540) on macOS and Linux only, so Windows also skips the docked scenario.
+  const left = (platform) =>
+    ALL_ROWS.filter((row) => !onPlatform(row, platform)).map((row) => row.row)
+  assert.deepEqual(left('darwin'), [])
+  assert.deepEqual(left('linux'), ['P305', 'P490', 'P624'])
+  assert.deepEqual(left('win32'), ['P305', 'P490', 'P624', 'P540', 'P540'])
+  const leftScenarios = (platform) =>
+    ALL_SCENARIOS.filter((scenario) => !onPlatform(scenario, platform)).map(
+      (scenario) => scenario.id
+    )
+  assert.deepEqual(leftScenarios('linux'), [])
+  assert.deepEqual(leftScenarios('win32'), ['sc-preview-docked'])
+  assert.deepEqual(
+    ROWS,
+    ALL_ROWS.filter((row) => onPlatform(row))
+  )
+  assert.deepEqual(
+    SCENARIOS,
+    ALL_SCENARIOS.filter((scenario) => onPlatform(scenario))
+  )
+  const perLine = Object.groupBy(ALL_ROWS, (row) => row.row)
   assert.deepEqual(
     Object.fromEntries(
       Object.entries(perLine)
@@ -302,8 +330,8 @@ test('the default row set is the 45 I18 lines plus the C5 lines, each in a scena
     ),
     { P513: 3, P515: 4, P540: 2, P595: 2, P607: 4, P608: 6 }
   )
-  const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
-  for (const row of ROWS) {
+  const scenarioIds = new Set(ALL_SCENARIOS.map((scenario) => scenario.id))
+  for (const row of ALL_ROWS) {
     assert.ok(['control', 'text', 'menu-item'].includes(row.kind), row.row)
     assert.doesNotThrow(() => new RegExp(row.label), row.row)
     for (const state of row.states) assert.ok(scenarioIds.has(state), `${row.row}: ${state}`)
@@ -356,7 +384,7 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 78)
+    assert.equal(rows.length, ROWS.length)
 
     const refused = spawnSync(
       process.execPath,

@@ -24,9 +24,10 @@
 // (`--tabwalk`, macOS only, needs PARITY_OWNER_AWAY=1) additionally waits while a person is at the machine
 // (HIDIdleTime under 120 s). `--keywalk` sends keys into the Videorc process over its smoke socket and never takes OS focus.
 //
-// macOS is the proven platform (window shots by `screencapture -l <window id>`). Other platforms use the ui-driver's
-// `capture-page` for shots and the same driver for everything else; that path is written but UNTESTED (nobody has run it
-// on Linux or Windows yet).
+// macOS shoots windows with `screencapture -l <window id>`; other platforms use the ui-driver's `capture-page` (on
+// Windows a PrintWindow of the client area). Windows was first run on 2026-12-08 (#2786). Off macOS the scene picker has
+// no app cards, so the picker scenarios seed fixture devices (`studio-screen-privacy-seed`) and pick two of them, and
+// rows and scenarios for lines that are `n/a` on this platform (`platforms` in parity-proof-rows.mjs) are left out.
 
 import { execFileSync } from 'node:child_process'
 import {
@@ -43,7 +44,7 @@ import {
 import net from 'node:net'
 import { homedir, loadavg, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { requireAppRunLock } from './lib/app-run-lock.mjs'
@@ -112,7 +113,9 @@ const privateStates = new Set([
 const isPrivate = (id) => privateStates.has(id)
 const looks = values.contrast ? PROOF_LOOKS : LOOKS
 
-const loadModule = async (file, fallback) => (file ? await import(resolve(file)) : fallback)
+// `pathToFileURL`: a bare Windows path (C:...) is not an import specifier.
+const loadModule = async (file, fallback) =>
+  file ? await import(pathToFileURL(resolve(file)).href) : fallback
 // A scenarios or rows file may export `SCENARIOS` / `ROWS` or, as the older scratch scenario files do, a default array.
 const scenarioModule = await loadModule(values.scenarios, { SCENARIOS })
 const scenarioSet = scenarioModule.SCENARIOS ?? scenarioModule.default
@@ -255,7 +258,8 @@ const place = (name) => {
   }
   return target
 }
-const bins = { app: place('Videorc'), backend: place('videorc-backend') }
+const exe = process.platform === 'win32' ? '.exe' : ''
+const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
 const stateDir = mkdtempSync(join(tmpdir(), 'parity-proof-'))
 const shotsDir = join(stateDir, 'shots')
 mkdirSync(shotsDir, { recursive: true })
@@ -319,12 +323,25 @@ const launch = async (behindMitm = null) => {
 const descendants = (root) => {
   let table = []
   try {
-    table = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+    // Windows has no ps: the same pid/parent table from Win32_Process.
+    const listing =
+      process.platform === 'win32'
+        ? execFileSync(
+            'pwsh',
+            [
+              '-NoProfile',
+              '-Command',
+              'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'
+            ],
+            { encoding: 'utf8' }
+          )
+        : execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+    table = listing
       .trim()
       .split('\n')
       .map((line) => line.trim().split(/\s+/).map(Number))
   } catch {
-    /* No ps (Windows): the app's own stop() is all there is. */
+    /* No table: the app's own stop() is all there is. */
   }
   const out = []
   const walk = (pid) => {
@@ -428,12 +445,14 @@ async function seed(app) {
     merged.layout = { ...merged.layout, layoutPreset: 'screen-only' }
     merged.lastHorizontalPreset = 'screen-only'
     const visual = { layout: merged.layout, sources: merged.sources, background: null }
+    const scenes = seedLib.baselineScenes(visual)
+    const workingScene = seedLib.baselineWorkingScene(visual)
     await rpc('ui.settings.set', {
       put: {
         ...seedLib.baselineUiSettings({ whatsNewVersion: '9999.0.0' }),
         'videorc.captureConfig': JSON.stringify(merged),
-        'videorc.scene-presets.v1': JSON.stringify(seedLib.baselineScenes(visual)),
-        'videorc.working-scene.v1': JSON.stringify(seedLib.baselineWorkingScene(visual)),
+        'videorc.scene-presets.v1': JSON.stringify(scenes),
+        'videorc.working-scene.v1': JSON.stringify(workingScene),
         'videorc.firstRun': JSON.stringify({
           version: 2,
           status: 'done',
@@ -444,6 +463,12 @@ async function seed(app) {
       },
       delete: ['videorc.scenes.v2']
     })
+    const hold = await seedLib.holdSeededScenes({ rpc, scenes, workingScene })
+    log(
+      hold.held
+        ? `seeded scenes held${hold.rewrites > 0 ? ` (written again ${hold.rewrites}x after the Studio's own save)` : ''}`
+        : 'seeded scenes did NOT hold: the Studio kept writing its own; scene lines will fail'
+    )
   } finally {
     socket.close()
   }
@@ -768,18 +793,32 @@ try {
     )
   }
 
+  // The person's clipboard text, kept across a scenario that copies (macOS pbpaste/pbcopy, Windows Get-/Set-Clipboard).
   const readClipboard = () => {
-    if (process.platform !== 'darwin') return null
     try {
-      return execFileSync('pbpaste')
+      if (process.platform === 'darwin') return execFileSync('pbpaste')
+      if (process.platform === 'win32') {
+        return execFileSync('pwsh', ['-NoProfile', '-Command', 'Get-Clipboard -Raw'], {
+          encoding: 'utf8'
+        })
+      }
     } catch {
-      return null
+      /* Nothing kept. */
     }
+    return null
   }
   const writeClipboard = (data) => {
-    if (process.platform !== 'darwin') return
     try {
-      execFileSync('pbcopy', [], { input: data })
+      if (process.platform === 'darwin') execFileSync('pbcopy', [], { input: data })
+      if (process.platform === 'win32') {
+        execFileSync(
+          'pwsh',
+          ['-NoProfile', '-Command', 'Set-Clipboard -Value ([Console]::In.ReadToEnd())'],
+          {
+            input: data
+          }
+        )
+      }
     } catch {
       /* Best-effort restore. */
     }

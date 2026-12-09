@@ -7,6 +7,7 @@
 pub mod contrast;
 pub mod front_app;
 mod power;
+pub mod window_capture;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

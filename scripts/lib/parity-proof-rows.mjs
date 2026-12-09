@@ -13,22 +13,77 @@ const menu = (item) => [
   { group: [{ click: { name: 'Actions for Demo' } }, { click: { name: item, role: 'menu-item' } }] }
 ]
 const chip = (name) => [{ click: { name } }]
+// The Add scene / Change screen picker lists this machine's own apps and displays. macOS proves against the owner's Mac
+// (Calendar and Finder's app cards, the built-in display). Elsewhere the picker has no app cards (P305 and P490 are n/a
+// there) and is seeded with fixture devices (`studio-screen-privacy-seed`'s fixtureDevices), so the same lines read the
+// same cards on any machine: two of them are picked, a display and a window.
+const isMac = process.platform === 'darwin'
+const fixtureWindow = (id, app, pid, windowTitle) => ({
+  id: `window:screencapturekit:smoke-fixture-${id}`,
+  name: `${app} - ${windowTitle}`,
+  kind: 'window',
+  status: 'available',
+  windowTitle,
+  app: { bundleId: `com.videorc.fixture.${pid}`, name: app, pid }
+})
+export const PICKER_FIXTURE_DEVICES = Object.freeze([
+  {
+    id: 'screen:screencapturekit:smoke-fixture-display',
+    name: 'Fixture Display',
+    kind: 'screen',
+    status: 'available',
+    width: 1920,
+    height: 1080
+  },
+  fixtureWindow('app', 'Fixture App', 99991, 'Main'),
+  fixtureWindow('files-one', 'Fixture Files', 99992, 'One'),
+  fixtureWindow('files-two', 'Fixture Files', 99992, 'Two')
+])
+export const PICKER = isMac
+  ? {
+      app: 'Calendar',
+      first: 'Calendar',
+      second: 'Finder, 2 windows',
+      display: 'Built-in Retina Display'
+    }
+  : {
+      app: null,
+      first: 'Fixture Display, 1920 × 1080',
+      second: 'Fixture Files - One',
+      display: 'Fixture Display'
+    }
+const seedPicker = isMac
+  ? []
+  : [
+      {
+        cmd: ['studio-screen-privacy-seed', { clear: true, fixtureDevices: PICKER_FIXTURE_DEVICES }]
+      }
+    ]
+const unseedPicker = isMac ? [] : [{ cmd: ['studio-screen-privacy-seed', { clear: true }] }]
+const pickTwo = [{ click: { name: PICKER.first } }, { click: { name: PICKER.second } }]
 const sw = (name) => ({ click: { name, role: 'switch' } })
-export const SCENARIOS = [
+export const ALL_SCENARIOS = [
   // Studio page states
   { id: 'studio-idle', steps: [], close: esc },
   { id: 'studio-lower', steps: [lower], close: esc },
-  { id: 'add-scene', steps: [{ click: { name: 'Add scene…' } }], close: closeDlg },
+  {
+    id: 'add-scene',
+    steps: [...seedPicker, { click: { name: 'Add scene…' } }],
+    close: closeDlg,
+    finally: unseedPicker
+  },
   {
     id: 'add-scene-two',
-    steps: [
-      { click: { name: 'Add scene…' } },
-      { click: { name: 'Calendar' } },
-      { click: { name: 'Finder, 2 windows' } }
-    ],
-    close: closeDlg
+    steps: [...seedPicker, { click: { name: 'Add scene…' } }, ...pickTwo],
+    close: closeDlg,
+    finally: unseedPicker
   },
-  { id: 'change-screen', steps: [lower, { click: { name: 'Change screen…' } }], close: closeDlg },
+  {
+    id: 'change-screen',
+    steps: [...seedPicker, lower, { click: { name: 'Change screen…' } }],
+    close: closeDlg,
+    finally: unseedPicker
+  },
   { id: 'scene-setkey', steps: menu('Set key…'), close: closeDlg },
   { id: 'scene-guests', steps: menu('Guests in the room…'), close: closeDlg },
   { id: 'scene-delete', steps: menu('Delete'), close: cancel },
@@ -47,14 +102,17 @@ export const SCENARIOS = [
   {
     id: 'sc-add-two',
     open: sceneTab,
-    steps: [
-      { click: { name: 'Add scene…' } },
-      { click: { name: 'Calendar' } },
-      { click: { name: 'Finder, 2 windows' } }
-    ],
-    close: closeDlg
+    steps: [...seedPicker, { click: { name: 'Add scene…' } }, ...pickTwo],
+    close: closeDlg,
+    finally: unseedPicker
   },
-  { id: 'sc-change', open: sceneTab, steps: menu('Change screen…'), close: closeDlg },
+  {
+    id: 'sc-change',
+    open: sceneTab,
+    steps: [...seedPicker, ...menu('Change screen…')],
+    close: closeDlg,
+    finally: unseedPicker
+  },
   { id: 'sc-src-screen', open: sceneTab, steps: chip('Select Test pattern'), close: [] },
   { id: 'sc-src-banner', open: sceneTab, steps: chip('Select banner-lower-third'), close: [] },
   // C5: Scene page states beyond the I18 set (freeform editor, the four overlay inspectors, the banner's timing).
@@ -94,6 +152,7 @@ export const SCENARIOS = [
   // P540: the live preview docked here, so the stage offers "Pop out" (the first sweep saw only "Show preview here").
   {
     id: 'sc-preview-docked',
+    platforms: ['darwin', 'linux'],
     open: sceneTab,
     steps: [lower, { click: { name: 'Show preview here' } }],
     close: [{ cmd: ['preview-toggle-open'] }]
@@ -152,7 +211,8 @@ export const PRIVATE_STATES = Object.freeze([
   'sc-change'
 ])
 
-export const ROWS = [
+// `platforms`: the platforms where a line is not `n/a` in docs/gpui/parity.md; the sweep leaves it out elsewhere.
+export const ALL_ROWS = [
   {
     row: 'P248',
     title: '"Camera" picker',
@@ -195,10 +255,11 @@ export const ROWS = [
   },
   {
     row: 'P305',
+    platforms: ['darwin'],
     title: '"Apps" group',
     kind: 'control',
     states: ['add-scene'],
-    label: '^Calendar',
+    label: `^${PICKER.app}`,
     role: 'button'
   },
   {
@@ -206,7 +267,7 @@ export const ROWS = [
     title: '"Displays" group',
     kind: 'control',
     states: ['add-scene'],
-    label: '^Built-in Retina Display',
+    label: `^${PICKER.display}`,
     role: 'button'
   },
   {
@@ -347,10 +408,11 @@ export const ROWS = [
   },
   {
     row: 'P490',
+    platforms: ['darwin'],
     title: '"Apps" group (app cards)',
     kind: 'control',
     states: ['sc-add-two'],
-    label: '^Calendar',
+    label: `^${PICKER.app}`,
     role: 'button'
   },
   {
@@ -358,7 +420,7 @@ export const ROWS = [
     title: '"Displays" group (cards)',
     kind: 'control',
     states: ['sc-add-two', 'sc-change'],
-    label: '^Built-in Retina Display',
+    label: `^${PICKER.display}`,
     role: 'button'
   },
   {
@@ -451,6 +513,7 @@ export const ROWS = [
   },
   {
     row: 'P624',
+    platforms: ['darwin'],
     title: '"Follow the app in front" switch',
     kind: 'control',
     states: ['studio-idle'],
@@ -484,6 +547,7 @@ export const ROWS = [
   },
   {
     row: 'P540',
+    platforms: ['darwin', 'linux'],
     title: '"Show preview here" (dock the live preview)',
     kind: 'control',
     states: ['sc-idle'],
@@ -613,6 +677,7 @@ export const ROWS = [
   },
   {
     row: 'P540',
+    platforms: ['darwin', 'linux'],
     title: '"Pop out" (the live preview is docked here)',
     kind: 'control',
     states: ['sc-preview-docked'],
@@ -754,3 +819,9 @@ export const ROWS = [
     trigger: { state: 'sc-idle', label: 'Actions for Demo' }
   }
 ]
+
+// A row or scenario without `platforms` runs everywhere.
+export const onPlatform = (entry, platform = process.platform) =>
+  !entry.platforms || entry.platforms.includes(platform)
+export const SCENARIOS = ALL_SCENARIOS.filter((scenario) => onPlatform(scenario))
+export const ROWS = ALL_ROWS.filter((row) => onPlatform(row))

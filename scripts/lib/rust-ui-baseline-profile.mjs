@@ -272,6 +272,65 @@ export function baselineUiSettings({ whatsNewVersion }) {
   }
 }
 
+const SCENE_KEYS = Object.freeze({
+  library: 'videorc.scenes.v2',
+  presets: 'videorc.scene-presets.v1',
+  working: 'videorc.working-scene.v1'
+})
+
+/** One stored ui setting as an object (`ui.settings.get` answers strings), or null. */
+function storedJson(answer, key) {
+  const raw = answer?.values?.[key] ?? answer?.entries?.[key]
+  if (raw == null) return null
+  if (typeof raw !== 'string') return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+/** Whether the stored scene keys are still the seed's: no v2 library, the seed's v1 scenes and working scene. */
+export function seededScenesHeld(answer, { scenes, workingScene }) {
+  if (storedJson(answer, SCENE_KEYS.library) != null) return false
+  const names = (library) => (library?.scenes ?? []).map((scene) => scene.id).join('\n')
+  return (
+    names(storedJson(answer, SCENE_KEYS.presets)) === names(scenes) &&
+    storedJson(answer, SCENE_KEYS.working)?.sceneId === workingScene.sceneId
+  )
+}
+
+/**
+ * Keeps the seeded scenes from being written over by the seeding launch itself. The running Studio answers the
+ * seed's `ui.settings.changed` by reloading, and its scene follower's autosave then stores its own library and working
+ * scene (on Windows, where a scene is on stream from launch: the four default scenes, and the seed's "Demo" gone).
+ * After the Studio settles, the scene keys are written again until they hold; the rewrite alone moves no scene, so
+ * nothing answers it. Resolves `{ held, rewrites }`.
+ */
+export async function holdSeededScenes({
+  rpc,
+  scenes,
+  workingScene,
+  settleMs = 3_000,
+  tries = 5,
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+}) {
+  const keys = Object.values(SCENE_KEYS)
+  for (let rewrites = 0; rewrites < tries; rewrites++) {
+    await wait(settleMs)
+    const answer = await rpc('ui.settings.get', { keys })
+    if (seededScenesHeld(answer, { scenes, workingScene })) return { held: true, rewrites }
+    await rpc('ui.settings.set', {
+      put: {
+        [SCENE_KEYS.presets]: JSON.stringify(scenes),
+        [SCENE_KEYS.working]: JSON.stringify(workingScene)
+      },
+      delete: [SCENE_KEYS.library]
+    })
+  }
+  return { held: false, rewrites: tries }
+}
+
 // ---------------------------------------------------------------------------
 // The backend half
 // ---------------------------------------------------------------------------
