@@ -224,9 +224,9 @@ macOS, the accessible name is the tree's label, not a Narrator listening test, a
 
 ## Windows area sweep (2026-12-09, #2786)
 
-The 32 area files (`scripts/lib/parity-proof-<area>.mjs`) ran on Windows with `pnpm proof:parity --keywalk` (and
+The 34 area files (`scripts/lib/parity-proof-<area>.mjs`) ran on Windows with `pnpm proof:parity --keywalk` (and
 `--mitm` where a file has `LAUNCH`), on the same Windows 11 PC, with the debug build of this stack (main at `d66649610`). They ran overnight
-in about three hours. 353 more lines are ticked on Windows, every row of each passing: P003, P004, P082, P088, P164,
+in about three hours, and 33 of them added ticks. 353 more lines are ticked on Windows, every row of each passing: P003, P004, P082, P088, P164,
 P171, P172, P174, P176–P199, P250, P251, P253, P254, P257, P259, P260, P263–P267, P269, P315, P316, P323, P328,
 P331–P333, P341, P342, P344–P348, P350–P356, P365, P386, P387, P392, P393, P481–P485, P495, P529, P538, P541–P543,
 P546, P548, P551–P554, P557, P558, P566, P571, P573–P575, P578, P579, P584, P585, P587, P588, P590, P591, P598–P600,
@@ -254,21 +254,37 @@ P262, P311, P497, P530, P576, P577, P580, P586 and P1537.
 - **P530**: Windows has no "Show preview here" (P540), so the docked state docks the Preview in the Studio panel first.
 - **P1537**: the armed recorder takes every key, Tab included, so its Tab column is UNPROVEN by design.
 
+Two more targeted reruns after fixes ticked 21 more: P612, P686, P753–P757, P803, P846, P851–P855, P1021, P1078,
+P1260 and P1263–P1266.
+
+- **Upcoming** (P846, P851–P855): the walk took the second "Upcoming" tab for the first and stopped as if it had come
+  round. Stops are now told apart by their place in the tree, not only by name.
+- **Destinations category** (P753–P757): the category button is inside the Twitch details row, which starts closed on
+  Windows, so the states open it first (a step that runs only while "Choose a category…" isn't there).
+- **Arrow walks**: P612 walks the second banner's menu, where "Move earlier" is enabled (on the first it rightly isn't);
+  the narrow Stream Manager menu (P1021) has 16 items on Windows, and the walk now goes 18 deep.
+- **Co-host triage** (P1260, P1263–P1266): with questions waiting, the Sidekick tab's name carries its unseen badge
+  ("Sidekick · 2"), so that state tries the badged names.
+- **P1078**: the Avatar tab's own library sync was still running when step 1 opened, which keeps the gallery disabled;
+  the state now waits for "Syncing" to go.
+- **`mac-last-lines`** (P686, P803): the app accepts a backend only when it is the process the app started or that
+  process's child, which it reads from the backend's `OWNERSHIP` parent PID. The Windows backend never sent one, so a
+  backend behind the proof's proxy (or `--cargo-run`) was refused. It now sends it (a Toolhelp snapshot), and the proof
+  starts the proxy as Node itself, with no cmd.exe in between.
+- **Window sizes**: the smoke resize (`comments-window-set-bounds` and the others) passed points to `SetWindowPos`,
+  which takes pixels, so at 120 % scaling a 1120-point Stream Manager came out about 930 points wide. It now scales by
+  the window's scale factor.
+
 Still unticked on Windows (all ticked on macOS and Linux):
 
 - **Background effects**: P089 (the palette's blur command, hidden while effects are off) and P261 (the blur caveat,
   shown only with blur on) wait for the Windows stage (plan 258 S10).
-- **Scene canvas** (P516, P518, P534): the state passes in dark, then "Select Screen capture" isn't found in the light
-  and contrast looks.
-- **Arrow walks** never highlighted the item in the Images row menu (P612), the narrow Stream Manager menu (P1021) or
-  the text context menu (P1510, which also has no spelling items on Windows). P1369 passed without its arrow walk.
-- **States not reached**: the Destinations category search (P753–P757; the category button is inside the Twitch
-  details row, which starts closed), the Sidekick tab for the co-host triage (P1260, P1263–P1266) and the avatar
-  identity (P1275). The Upcoming event buttons (P846, P851–P855) are in the tree, but Tab only moves between the
-  Upcoming tab and Refresh.
-- **Not run**: the Library player (P1354, P1356, P1357, P1359) plays sound and waits for an attended run. P1078 was
-  disabled in its state. `mac-last-lines` (P686, P803) doesn't start: the app never reaches its engine with that file's
-  launch override.
+- **Scene canvas** (P516, P518, P534): after the dark look put the test pattern back, the light look stayed on "Test
+  pattern", so there was no "Select Screen capture" to click. The state now keeps the screen between looks.
+- **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
+  read.
+- **P1510**: the text context menu has no spelling items on Windows. P1369 passed without its arrow walk.
+- **Not run**: the Library player (P1354, P1356, P1357, P1359) plays sound and waits for an attended run.
 
 ## Counts
 
@@ -1100,7 +1116,7 @@ until the runtime, visual and accessibility checks above can run.
 | P609 | "Show every" (Off, 5/10/15/30 min) + "Repeats only while you're recording or live." | Repeat timer | `renderer/components/scene/banner-inspector.tsx:542-571; renderer/lib/banner-timing.ts:16-19` | [x] | [x] | [x] |
 | P610 | "Manage in Images" | Opens the Images page | `renderer/components/scene/banner-inspector.tsx:450-453` | [x] | [x] | [x] |
 | P611 | (Images page) "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106-135` | [x] | [x] | [x] |
-| P612 | (Images page) row menu: "Show/Hide", "Place on Scene", "Rename…", "Move earlier" (⌥←), "Move later" (⌥→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305-337; renderer/lib/takeover-order.ts:6-7` | [x] | [ ] | [x] |
+| P612 | (Images page) row menu: "Show/Hide", "Place on Scene", "Rename…", "Move earlier" (⌥←), "Move later" (⌥→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305-337; renderer/lib/takeover-order.ts:6-7` | [x] | [x] | [x] |
 | P613 | (Images page) drag reorder; inline rename (Enter / Escape) | Reorders and renames banners | `renderer/components/banners-section.tsx:165-177, 380-405` | [x] | [x] | [x] |
 | P614 | (Images page) "Delete banner?" confirm ("Delete banner" / "Deleting…") | Deletes the banner | `renderer/components/banners-section.tsx:215-237` | [x] | [x] | [x] |
 | P615 | (Images page) empty "No banners yet" / "Loading banners…" | Empty states | `renderer/components/banners-section.tsx:204-212` | [x] | [x] | [x] |
@@ -1222,7 +1238,7 @@ until the runtime, visual and accessibility checks above can run.
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
 | P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [x] |
 | P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
-| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [x] | [ ] | [x] |
+| P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [x] | [x] | [x] |
 | P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
 | P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
 | P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
@@ -1314,11 +1330,11 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P753 | Trigger "Choose a category…" | Opens category search popover | `renderer/components/streaming/category-combobox.tsx:110` | [x] | [ ] | [x] |
-| P754 | "Search categories…" input | Debounced (300 ms, ≥2 chars) platform search | `renderer/components/streaming/category-combobox.tsx:136` | [x] | [ ] | [x] |
-| P755 | Result items | Pick a category; closes popover | `renderer/components/streaming/category-combobox.tsx:146` | [x] | [ ] | [x] |
-| P756 | "Clear category" | Removes chosen category | `renderer/components/streaming/category-combobox.tsx:158` | [x] | [ ] | [x] |
-| P757 | Status lines ("Type 2 or more letters…", "Searching…", "No categories match.") | Search state | `renderer/components/streaming/category-combobox.tsx:35` | [x] | [ ] | [x] |
+| P753 | Trigger "Choose a category…" | Opens category search popover | `renderer/components/streaming/category-combobox.tsx:110` | [x] | [x] | [x] |
+| P754 | "Search categories…" input | Debounced (300 ms, ≥2 chars) platform search | `renderer/components/streaming/category-combobox.tsx:136` | [x] | [x] | [x] |
+| P755 | Result items | Pick a category; closes popover | `renderer/components/streaming/category-combobox.tsx:146` | [x] | [x] | [x] |
+| P756 | "Clear category" | Removes chosen category | `renderer/components/streaming/category-combobox.tsx:158` | [x] | [x] | [x] |
+| P757 | Status lines ("Type 2 or more letters…", "Searching…", "No categories match.") | Search state | `renderer/components/streaming/category-combobox.tsx:35` | [x] | [x] | [x] |
 
 ### Thumbnail field (thumbnail-field.tsx)
 
@@ -1399,7 +1415,7 @@ until the runtime, visual and accessibility checks above can run.
 | P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [ ] | [x] |
 | P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [ ] | [x] |
 | P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [ ] | [x] |
-| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [x] | [ ] | [x] |
+| P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [x] | [x] | [x] |
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
@@ -1457,16 +1473,16 @@ until the runtime, visual and accessibility checks above can run.
 | P843 | "Upcoming" / "Past" tabs | Switches list | `renderer/components/scheduled-streams.tsx:221` | [x] | [ ] | [x] |
 | P844 | Error alert / loading skeleton | Load error or loading | `renderer/components/scheduled-streams.tsx:143` | [x] | [x] | [x] |
 | P845 | Provider section (YouTube, X) + count | One section per platform | `renderer/components/scheduled-streams.tsx:451` | [x] | [ ] | [x] |
-| P846 | "Schedule on {platform}" | Opens schedule dialog | `renderer/components/scheduled-streams.tsx:461` | [x] | [ ] | [x] |
+| P846 | "Schedule on {platform}" | Opens schedule dialog | `renderer/components/scheduled-streams.tsx:461` | [x] | [x] | [x] |
 | P847 | Unavailable reason line | Why scheduling is off | `renderer/components/scheduled-streams.tsx:470` | [x] | [x] | [x] |
 | P848 | "No upcoming/past {platform} {noun}s." | Empty state | `renderer/components/scheduled-streams.tsx:478` | [x] | [x] | [x] |
 | P849 | Event row (thumbnail, title, lifecycle chip, privacy, meta, "Last checked" tooltip) | Event summary | `renderer/components/scheduled-streams.tsx:584` | [x] | [x] | [x] |
 | P850 | Event error alert / "Updating {noun}…" | Event error or pending | `renderer/components/scheduled-streams.tsx:612` | [x] | [x] | [x] |
-| P851 | "Retry thumbnail" | Retries thumbnail upload | `renderer/components/scheduled-streams.tsx:628` | [x] | [ ] | [x] |
-| P852 | "Recover" | Opens recovery dialog | `renderer/components/scheduled-streams.tsx:633` | [x] | [ ] | [x] |
-| P853 | "Use for Go Live…" | Picks event + destination for next Go Live | `renderer/components/scheduled-streams.tsx:639` | [x] | [ ] | [x] |
-| P854 | "Schedule" (draft) | Publishes draft to platform | `renderer/components/scheduled-streams.tsx:648` | [x] | [ ] | [x] |
-| P855 | ⋯ "Edit…", "Duplicate", "Copy link", "Open on {platform}", "Cancel {noun}"/"Move to Past" | Event actions | `renderer/components/scheduled-streams.tsx:528` | [x] | [ ] | [x] |
+| P851 | "Retry thumbnail" | Retries thumbnail upload | `renderer/components/scheduled-streams.tsx:628` | [x] | [x] | [x] |
+| P852 | "Recover" | Opens recovery dialog | `renderer/components/scheduled-streams.tsx:633` | [x] | [x] | [x] |
+| P853 | "Use for Go Live…" | Picks event + destination for next Go Live | `renderer/components/scheduled-streams.tsx:639` | [x] | [x] | [x] |
+| P854 | "Schedule" (draft) | Publishes draft to platform | `renderer/components/scheduled-streams.tsx:648` | [x] | [x] | [x] |
+| P855 | ⋯ "Edit…", "Duplicate", "Copy link", "Open on {platform}", "Cancel {noun}"/"Move to Past" | Event actions | `renderer/components/scheduled-streams.tsx:528` | [x] | [x] | [x] |
 | P856 | Dialog "Cancel this … ?" / "Move draft to Past?" | Confirms cancel/move | `renderer/components/scheduled-streams.tsx:248` | [x] | [x] | [x] |
 | P857 | Dialog "Find the … created" + candidate select + "Use selected candidate"/"Close" | Recovers uncertain creation | `renderer/components/scheduled-streams.tsx:272` | [x] | [x] | [x] |
 | P858 | Dialog "Use this … for Go Live" + destination select + "Use saved event"/"Cancel" | Assigns event to destination | `renderer/components/scheduled-streams.tsx:342` | [x] | [x] | [x] |
@@ -1722,7 +1738,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | [x] | [x] | [x] |
 | P1019 | "Open {Preview}" | Opens preview window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | [x] | [x] | [x] |
 | P1020 | Notification bell | Opens notification list | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | [x] | [x] | [x] |
-| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [x] | [ ] | [x] |
+| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [x] | [x] | [x] |
 | P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | [x] | [x] | [x] |
 
 ### Stream Manager — Sounds popover (sounds-popover.tsx)
@@ -1812,7 +1828,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1077 | Dialog title per step ("Meet your avatar", "Describe it", "Give it a personality", "Create your avatar") | Four-step wizard for creating an avatar | `renderer/components/buddy-onboarding.tsx:376` | [x] | [x] | [x] |
-| P1078 | Step 1 gallery card "Use this one" | Uses an official avatar | `renderer/components/buddy-onboarding.tsx:712` | [x] | [ ] | [x] |
+| P1078 | Step 1 gallery card "Use this one" | Uses an official avatar | `renderer/components/buddy-onboarding.tsx:712` | [x] | [x] | [x] |
 | P1079 | Step 1 "Create my own" (⌘/Ctrl+Enter) | Moves on to describing a custom avatar | `renderer/components/buddy-onboarding.tsx:529` | [x] | [x] | [x] |
 | P1080 | Step 2 "What does it look like?" textarea + example chips | Describes the avatar | `renderer/components/buddy-onboarding.tsx:790` | [x] | [x] | [x] |
 | P1081 | Step 2 "Choose a picture" / "Remove" | Adds or removes an optional inspiration picture | `renderer/components/buddy-onboarding.tsx:849` | [x] | [x] | [x] |
@@ -2054,13 +2070,13 @@ until the runtime, visual and accessibility checks above can run.
 | P1257 | "Sidekick needs cloud AI" + "Allow cloud AI…" | Consent prompt | `renderer/components/cohost-pane.tsx:284` | [x] | [x] | [x] |
 | P1258 | Nudge "Sidekick is off…" + "Turn on" / dismiss | Offers to turn Sidekick on | `renderer/components/cohost-nudge.tsx:28` | [x] | [x] | [x] |
 | P1259 | Status pill (tooltip, unread badge) | Sidekick state and new-question count | `renderer/components/cohost-status.tsx:48` | [x] | [x] | [x] |
-| P1260 | Trend alerts (warning) | Shows repeated chat themes | `renderer/components/cohost-pane.tsx:398` | [x] | [ ] | [x] |
+| P1260 | Trend alerts (warning) | Shows repeated chat themes | `renderer/components/cohost-pane.tsx:398` | [x] | [x] | [x] |
 | P1261 | "Sidekick questions and flags" list (↑/↓ select) | Questions and flags queue | `renderer/components/cohost-pane.tsx:436` | [x] | [x] | [x] |
 | P1262 | Question badges "On topic" / "Answered from About you" / "Talking about this" | Context on each question | `renderer/components/cohost-question-row.tsx:84` | [x] | [x] | [x] |
-| P1263 | "Reply" (R) | Drafts a reply | `renderer/components/cohost-pane.tsx:557` | [x] | [ ] | [x] |
-| P1264 | "Show on stream" (H) | Puts the question on stream | `renderer/components/cohost-pane.tsx:567` | [x] | [ ] | [x] |
-| P1265 | "Answered" (A) | Marks the question answered | `renderer/components/cohost-pane.tsx:577` | [x] | [ ] | [x] |
-| P1266 | "Dismiss" (Backspace) | Dismisses a question or flag | `renderer/components/cohost-pane.tsx:586` | [x] | [ ] | [x] |
+| P1263 | "Reply" (R) | Drafts a reply | `renderer/components/cohost-pane.tsx:557` | [x] | [x] | [x] |
+| P1264 | "Show on stream" (H) | Puts the question on stream | `renderer/components/cohost-pane.tsx:567` | [x] | [x] | [x] |
+| P1265 | "Answered" (A) | Marks the question answered | `renderer/components/cohost-pane.tsx:577` | [x] | [x] | [x] |
+| P1266 | "Dismiss" (Backspace) | Dismisses a question or flag | `renderer/components/cohost-pane.tsx:586` | [x] | [x] | [x] |
 | P1267 | "Jump to message" (Enter) | Scrolls chat to the flagged message | `renderer/components/cohost-pane.tsx:598` | [x] | [x] | [x] |
 | P1268 | Remove from chat (Shift+Backspace) | Deletes the flagged message on the platform | `renderer/components/cohost-pane.tsx:614` | [x] | [x] | [x] |
 | P1269 | "Draft a recap" | Writes a recap for new viewers | `renderer/components/cohost-pane.tsx:520` | [x] | [x] | [x] |
