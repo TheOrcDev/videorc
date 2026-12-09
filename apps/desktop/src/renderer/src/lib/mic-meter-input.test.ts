@@ -53,6 +53,26 @@ describe('micMeterInput during a session (issue 1064)', () => {
     expect(micMeterInput(base)).toEqual({ kind: 'source', source: analyser })
   })
 
+  it('never reads an armed analyser in a direct-Pulse session and says the level is unavailable', () => {
+    const meter = micMeterInput({
+      ...base,
+      backendSource: null,
+      backendPeakDb: null,
+      analyserDriven: true,
+      sessionActive: true
+    })
+
+    expect(meterHasNoReading(meter)).toBe(true)
+    expect(
+      micSessionLevelUnavailable({
+        microphoneSelected: true,
+        muted: false,
+        sessionActive: true,
+        meter
+      })
+    ).toBe(true)
+  })
+
   it('says the level is unavailable only for an unmuted session microphone with no reading', () => {
     const noReading = micMeterInput({ ...base, sessionActive: true })
     expect(meterHasNoReading(noReading)).toBe(true)

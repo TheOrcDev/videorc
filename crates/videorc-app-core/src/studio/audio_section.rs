@@ -248,7 +248,10 @@ impl AudioSectionView {
             } else {
                 words::NO_SIGNAL
             },
-            level_unavailable: bus_active && selected && !muted && !live,
+            level_unavailable: (bus_active || snapshot.session.is_session_active())
+                && selected
+                && !muted
+                && !live,
             focus_control: FocusControl::Picker,
         };
         let status = audio_mixer::system_audio_row_status(
@@ -424,7 +427,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::json;
-    use videorc_protocol::DeviceStatus;
+    use videorc_protocol::{DeviceStatus, RecordingState};
 
     use super::*;
 
@@ -477,6 +480,37 @@ mod tests {
             "a steady level settles to one look"
         );
         assert_ne!(tail[0].1, AudioMetersView::default(), "the meter shows it");
+    }
+
+    #[test]
+    fn direct_pulse_session_without_bus_levels_is_unavailable_and_has_no_peak() {
+        let mut snapshot = crate::studio::test_support::ready_snapshot();
+        snapshot.settings.capture.sources.microphone_id = Some("mic:test".to_string());
+        snapshot.settings.capture.audio.microphone_muted = false;
+        snapshot.system_audio.audio_bus_active = false;
+        let mut status = snapshot.session.status.clone();
+        status.state = RecordingState::Recording;
+        status.session_id = Some("session:test".to_string());
+        crate::studio::test_support::set_status(&mut snapshot, status);
+        assert!(snapshot.session.is_session_active());
+        assert!(!snapshot.system_audio.audio_bus_active);
+        let now = Instant::now();
+        let levels = MicLevels::default();
+
+        let section =
+            AudioSectionView::from_snapshot(&snapshot, &levels, now, AudioInputs::default());
+        assert!(
+            section.microphone.level_unavailable,
+            "an active session without the bus owns the microphone even when no levels arrive"
+        );
+
+        let mut meters = AudioMeters::default();
+        let meter_view = meters.step(&snapshot, &levels, now);
+        assert_eq!(
+            meter_view.microphone,
+            MeterView::default(),
+            "nothing honest reads, so the meter produces no peak"
+        );
     }
 
     #[test]
