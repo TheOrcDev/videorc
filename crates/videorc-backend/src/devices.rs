@@ -39,7 +39,69 @@ pub async fn list_devices(ffmpeg_path: &str) -> DeviceList {
     if let Some(device) = crate::camera_fixture::fixture_camera_device() {
         list.devices.push(device);
     }
+    // W180: the synthetic microphone (and its alternate) the debug caption and
+    // source-switch smokes record from, so the GPUI picker keeps a saved one.
+    list.devices.extend(synthetic_microphone_devices(
+        cfg!(debug_assertions),
+        std::env::var(SYNTHETIC_MICROPHONE_ENV).ok().as_deref(),
+        std::env::var(SYNTHETIC_SWITCH_MICROPHONE_ENV)
+            .ok()
+            .as_deref(),
+    ));
     list
+}
+
+/// Turns on the synthetic microphone (`audio.rs`,
+/// `CAPTION_CONTRACT_TEST_DEVICE_ID`) in a debug build.
+const SYNTHETIC_MICROPHONE_ENV: &str = "VIDEORC_CAPTION_CONTRACT_TEST";
+/// With it, also turns on the alternate, the id one below.
+const SYNTHETIC_SWITCH_MICROPHONE_ENV: &str = "VIDEORC_LIVE_SOURCE_SWITCH_TEST";
+/// The synthetic microphone's CoreAudio id. Release builds do not compile the
+/// constant in `audio.rs`, so this copy is checked against it in debug builds.
+const SYNTHETIC_MICROPHONE_DEVICE_ID: u32 = u32::MAX;
+#[cfg(debug_assertions)]
+const _: () =
+    assert!(crate::audio::CAPTION_CONTRACT_TEST_DEVICE_ID == SYNTHETIC_MICROPHONE_DEVICE_ID);
+const SYNTHETIC_MICROPHONE_NAME: &str = "Videorc test microphone";
+const SYNTHETIC_SWITCH_MICROPHONE_NAME: &str = "Videorc test microphone 2";
+
+/// Pure: the synthetic microphone rows `devices.list` adds, by the same rules
+/// `start_native_audio_source` opens them. Release builds add none. A debug
+/// build adds the synthetic microphone while `VIDEORC_CAPTION_CONTRACT_TEST=1`,
+/// and its alternate too while `VIDEORC_LIVE_SOURCE_SWITCH_TEST=1` is also set.
+fn synthetic_microphone_devices(
+    debug_build: bool,
+    caption_contract: Option<&str>,
+    live_source_switch: Option<&str>,
+) -> Vec<Device> {
+    if !debug_build || caption_contract != Some("1") {
+        return Vec::new();
+    }
+    let row = |device_id: u32, name: &str, detail: &str| Device {
+        app: None,
+        window_title: None,
+        display_uuid: None,
+        id: format!("microphone:coreaudio:{device_id}"),
+        name: name.to_string(),
+        kind: DeviceKind::Microphone,
+        status: DeviceStatus::Available,
+        detail: Some(detail.to_string()),
+        width: None,
+        height: None,
+    };
+    let mut devices = vec![row(
+        SYNTHETIC_MICROPHONE_DEVICE_ID,
+        SYNTHETIC_MICROPHONE_NAME,
+        "Dev-only synthetic microphone from VIDEORC_CAPTION_CONTRACT_TEST (debug builds).",
+    )];
+    if live_source_switch == Some("1") {
+        devices.push(row(
+            SYNTHETIC_MICROPHONE_DEVICE_ID - 1,
+            SYNTHETIC_SWITCH_MICROPHONE_NAME,
+            "Dev-only alternate synthetic microphone from VIDEORC_LIVE_SOURCE_SWITCH_TEST (debug builds).",
+        ));
+    }
+    devices
 }
 
 /// [`list_devices`] shared between callers that ask at the same time: the
@@ -1362,6 +1424,67 @@ fn parse_indexed_device_line(line: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(devices: &[Device]) -> Vec<&str> {
+        devices.iter().map(|device| device.id.as_str()).collect()
+    }
+
+    /// W180: with the caption contract env on, a debug build lists the
+    /// synthetic microphone as an available microphone; with the source
+    /// switch env too, its alternate as well.
+    #[test]
+    fn the_synthetic_microphones_are_listed_while_their_env_is_on() {
+        let one = synthetic_microphone_devices(true, Some("1"), None);
+        assert_eq!(ids(&one), ["microphone:coreaudio:4294967295"]);
+        assert_eq!(one[0].name, "Videorc test microphone");
+        assert_eq!(one[0].kind, DeviceKind::Microphone);
+        assert_eq!(one[0].status, DeviceStatus::Available);
+        assert_eq!(
+            parse_coreaudio_microphone_id(&one[0].id),
+            Some(SYNTHETIC_MICROPHONE_DEVICE_ID)
+        );
+
+        let two = synthetic_microphone_devices(true, Some("1"), Some("1"));
+        assert_eq!(
+            ids(&two),
+            [
+                "microphone:coreaudio:4294967295",
+                "microphone:coreaudio:4294967294"
+            ]
+        );
+        assert!(
+            two.iter()
+                .all(|device| device.kind == DeviceKind::Microphone
+                    && device.status == DeviceStatus::Available)
+        );
+        assert_ne!(two[0].name, two[1].name);
+    }
+
+    /// Without `VIDEORC_CAPTION_CONTRACT_TEST=1` nothing is added, even with
+    /// the source switch env on (the backend would refuse to open either).
+    #[test]
+    fn nothing_extra_is_listed_without_the_env() {
+        for (caption, switch) in [
+            (None, None),
+            (None, Some("1")),
+            (Some("0"), Some("1")),
+            (Some(""), None),
+            (Some("true"), Some("1")),
+        ] {
+            assert!(
+                synthetic_microphone_devices(true, caption, switch).is_empty(),
+                "{caption:?} {switch:?}"
+            );
+        }
+    }
+
+    /// A release build never lists either synthetic microphone.
+    #[test]
+    fn release_builds_never_list_the_synthetic_microphones() {
+        for (caption, switch) in [(Some("1"), None), (Some("1"), Some("1")), (None, Some("1"))] {
+            assert!(synthetic_microphone_devices(false, caption, switch).is_empty());
+        }
+    }
 
     /// Eight callers during one enumeration (the owner's lag burst, 12-08)
     /// cost two runs, not eight, and none gets the run that began first.
