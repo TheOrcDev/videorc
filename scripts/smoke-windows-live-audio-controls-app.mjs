@@ -28,6 +28,7 @@ import {
   windowsMicrophonePath
 } from './lib/windows-live-audio-gates.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 if (process.platform !== 'win32') {
   throw new Error('The physical Windows live-microphone smoke must run on Windows.')
@@ -90,6 +91,7 @@ const launched = await launchDevApp({
   requiredMarkers: ['backend-ready', 'preview-motion-ready'],
   packagedSmokeCommandCapability,
   env: {
+    ...realDevicesLaunchEnv(),
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',
@@ -130,6 +132,9 @@ try {
   }
   const deviceList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
   const devices = deviceList?.devices ?? []
+  requireRealDevicesOptIn(
+    'The physical Windows live-microphone smoke (a real DirectShow microphone and camera)'
+  )
   const microphone = selectWindowsDshowMicrophone(devices, preferredMicrophoneId)
   if (!microphone) {
     const discovered = devices

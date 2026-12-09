@@ -110,43 +110,83 @@ pub fn pick_smoke_device<'a>(
     }
 }
 
-/// `studio-capture-configure`'s check: the camera and microphone ids a
-/// patch's `sources` names. Each must be a fixture, or not a device in
-/// `devices` at all (a deliberately missing id, which opens nothing), unless
-/// the run allows real devices. `Err` names the first real one.
+/// Microphone ids the Linux lab's input fixtures name on purpose because no
+/// device has them (`scripts/fixtures/linux-input/standby-microphone.mjs`,
+/// `scenes-audio.mjs`): PulseAudio sources that do not exist, so they open
+/// nothing. Any other id that is not a fixture is refused, listed or not: the
+/// backend opens an unlisted id it can parse (`camera:avfoundation:0`).
+pub const KNOWN_MISSING_DEVICE_IDS: &[&str] = &[
+    // hex("alsa_input.videorc-harness-missing")
+    "microphone:linux-pulse:616c73615f696e7075742e766964656f72632d6861726e6573732d6d697373696e67",
+    // hex("lab-no-mic")
+    "microphone:linux-pulse:6c61622d6e6f2d6d6963",
+];
+
+/// The `sources` fields that pick a camera or microphone: its id field and
+/// the name field the Studio's reconcile matches a device by.
+const SOURCE_PICK_FIELDS: [(&str, &str, DeviceKind); 3] = [
+    ("cameraId", "cameraName", DeviceKind::Camera),
+    ("wantedCameraId", "wantedCameraName", DeviceKind::Camera),
+    ("microphoneId", "microphoneName", DeviceKind::Microphone),
+];
+
+fn configurable_id(id: &str) -> bool {
+    is_fixture_device_id(id) || KNOWN_MISSING_DEVICE_IDS.contains(&id)
+}
+
+/// `studio-capture-configure`'s check of a patch's `sources`, unless the run
+/// allows real devices: every camera or microphone id is a fixture (or a
+/// known missing one), and every name either goes with such an id in the
+/// patch or is the name of a fixture device in `fixture_names`. `Err` names
+/// the first that is not.
 pub fn check_configured_sources(
     patch: &serde_json::Value,
-    devices: &[Device],
+    fixture_names: &[String],
     allow_real: bool,
 ) -> Result<(), String> {
     if allow_real {
         return Ok(());
     }
-    for (key, kind) in [
-        ("cameraId", &DeviceKind::Camera),
-        ("microphoneId", &DeviceKind::Microphone),
-    ] {
-        let Some(id) = patch["sources"][key].as_str() else {
-            continue;
-        };
-        let listed = devices
-            .iter()
-            .any(|device| device.kind == *kind && device.id == id);
-        if listed && let Some(refusal) = refuse_explicit_id(kind, id, allow_real) {
-            return Err(refusal);
+    let sources = &patch["sources"];
+    for (id_key, name_key, kind) in &SOURCE_PICK_FIELDS {
+        let id = sources[*id_key].as_str();
+        if let Some(id) = id
+            && !configurable_id(id)
+        {
+            return Err(format!(
+                "Refused real {} {id} ({id_key}): smokes use fixture devices only; real devices need {ALLOW_REAL_DEVICES_ENV}=1.",
+                noun(kind)
+            ));
+        }
+        if let Some(name) = sources[*name_key].as_str()
+            && !id.is_some_and(configurable_id)
+            && !fixture_names.iter().any(|fixture| fixture == name)
+        {
+            return Err(format!(
+                "Refused {} name {name:?} ({name_key}): it is no fixture device's name, so it could match a real one; real devices need {ALLOW_REAL_DEVICES_ENV}=1.",
+                noun(kind)
+            ));
         }
     }
     Ok(())
 }
 
-/// Whether a patch names any camera or microphone id that is not a fixture
-/// (so the check needs the device list).
-pub fn names_non_fixture_source(patch: &serde_json::Value) -> bool {
-    ["cameraId", "microphoneId"].iter().any(|key| {
-        patch["sources"][*key]
-            .as_str()
-            .is_some_and(|id| !is_fixture_device_id(id))
+/// Whether the check needs the device list: a patch names a camera or
+/// microphone by name without a fixture id beside it.
+pub fn names_need_device_list(patch: &serde_json::Value) -> bool {
+    let sources = &patch["sources"];
+    SOURCE_PICK_FIELDS.iter().any(|(id_key, name_key, _)| {
+        sources[*name_key].is_string() && !sources[*id_key].as_str().is_some_and(configurable_id)
     })
+}
+
+/// The names of the fixture devices in a device list.
+pub fn fixture_device_names(devices: &[Device]) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|device| is_fixture_device_id(&device.id))
+        .map(|device| device.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -295,36 +335,70 @@ mod tests {
     }
 
     #[test]
-    fn capture_configure_refuses_a_listed_real_device() {
-        let devices = incident_list();
-        let real_camera = json!({ "sources": { "cameraId": BUILT_IN } });
-        let error = check_configured_sources(&real_camera, &devices, false).unwrap_err();
-        assert!(error.contains(BUILT_IN), "{error}");
-        let real_mic = json!({ "sources": { "microphoneId": REAL_MIC } });
-        assert!(check_configured_sources(&real_mic, &devices, false).is_err());
-        assert!(check_configured_sources(&real_mic, &devices, true).is_ok());
-        assert!(names_non_fixture_source(&real_mic));
+    fn capture_configure_refuses_every_real_id_listed_or_not() {
+        for patch in [
+            json!({ "sources": { "cameraId": BUILT_IN } }),
+            json!({ "sources": { "microphoneId": REAL_MIC } }),
+            json!({ "sources": { "wantedCameraId": BUILT_IN } }),
+            // Legacy index ids are never listed, yet the backend opens them.
+            json!({ "sources": { "cameraId": "camera:avfoundation:0" } }),
+            json!({ "sources": { "microphoneId": "microphone:avfoundation:0" } }),
+        ] {
+            let error = check_configured_sources(&patch, &[], false).unwrap_err();
+            assert!(
+                error.contains("VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1"),
+                "{error}"
+            );
+            assert!(
+                check_configured_sources(&patch, &[], true).is_ok(),
+                "{patch}"
+            );
+        }
     }
 
     #[test]
-    fn capture_configure_keeps_fixtures_nulls_and_missing_ids() {
-        let devices = incident_list();
+    fn capture_configure_refuses_a_name_that_could_match_a_real_device() {
+        let fixtures = fixture_device_names(&incident_list());
+        for patch in [
+            json!({ "sources": { "cameraName": "MacBook Pro Camera" } }),
+            json!({ "sources": { "wantedCameraName": "MacBook Pro Camera" } }),
+            json!({ "sources": { "microphoneName": "MacBook Pro Microphone" } }),
+        ] {
+            assert!(names_need_device_list(&patch), "{patch}");
+            let error = check_configured_sources(&patch, &fixtures, false).unwrap_err();
+            assert!(error.contains("name"), "{error}");
+        }
+        // A fixture's own name, or a name beside a fixture id, passes.
+        let fixture_name = json!({ "sources": { "cameraName": FIXTURE_CAMERA_ID } });
+        assert!(check_configured_sources(&fixture_name, &fixtures, false).is_ok());
+        let paired = json!({ "sources": { "microphoneId": "parity-microphone", "microphoneName": "Parity microphone" } });
+        assert!(!names_need_device_list(&paired));
+        assert!(check_configured_sources(&paired, &[], false).is_ok());
+    }
+
+    #[test]
+    fn capture_configure_keeps_fixtures_nulls_and_the_labs_missing_ids() {
         for patch in [
             json!({ "sources": { "microphoneId": "microphone:coreaudio:4294967295" } }),
             json!({ "sources": { "cameraId": FIXTURE_CAMERA_ID, "microphoneId": null } }),
             json!({ "sources": { "screenId": null } }),
             json!({ "video": { "fps": 30 } }),
-            // The Linux lab's deliberately missing microphone opens nothing.
             json!({ "sources": { "microphoneId": "microphone:linux-pulse:6c61622d6e6f2d6d6963" } }),
+            json!({ "sources": { "microphoneId": KNOWN_MISSING_DEVICE_IDS[0] } }),
         ] {
+            assert!(!names_need_device_list(&patch), "{patch}");
             assert!(
-                check_configured_sources(&patch, &devices, false).is_ok(),
+                check_configured_sources(&patch, &[], false).is_ok(),
                 "{patch}"
             );
         }
-        assert!(!names_non_fixture_source(
-            &json!({ "sources": { "cameraId": "parity-camera" } })
-        ));
-        assert!(!names_non_fixture_source(&json!({ "video": {} })));
+        let hex: String = "alsa_input.videorc-harness-missing"
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            KNOWN_MISSING_DEVICE_IDS[0],
+            format!("microphone:linux-pulse:{hex}")
+        );
     }
 }

@@ -84,3 +84,60 @@ export function pickSmokeDevice<T extends SmokeDevice>(
     (allowReal ? (available[0] ?? null) : null)
   )
 }
+
+/**
+ * Microphone ids the Linux lab's fixtures name because no device has them
+ * (PulseAudio sources that do not exist): they open nothing. Kept equal to
+ * `KNOWN_MISSING_DEVICE_IDS` in the Rust copy.
+ */
+export const KNOWN_MISSING_DEVICE_IDS: readonly string[] = [
+  // hex("alsa_input.videorc-harness-missing")
+  'microphone:linux-pulse:616c73615f696e7075742e766964656f72632d6861726e6573732d6d697373696e67',
+  // hex("lab-no-mic")
+  'microphone:linux-pulse:6c61622d6e6f2d6d6963'
+]
+
+const SOURCE_PICK_FIELDS = [
+  ['cameraId', 'cameraName', 'camera'],
+  ['wantedCameraId', 'wantedCameraName', 'camera'],
+  ['microphoneId', 'microphoneName', 'microphone']
+] as const
+
+function configurableId(id: string): boolean {
+  return isFixtureDeviceId(id) || KNOWN_MISSING_DEVICE_IDS.includes(id)
+}
+
+/**
+ * A smoke hook's check of the sources it is about to apply (the run did not
+ * opt in): every camera or microphone id is a fixture (or a known missing
+ * one), and every name goes with such an id or is a fixture device's name.
+ * Null when it may be applied, else the refusal. The id is refused listed or
+ * not: the backend opens an unlisted id it can parse (`camera:avfoundation:0`).
+ */
+export function configuredSourcesRefusal(
+  sources: Readonly<Record<string, unknown>> | null | undefined,
+  fixtureNames: readonly string[]
+): string | null {
+  if (!sources) return null
+  for (const [idKey, nameKey, kind] of SOURCE_PICK_FIELDS) {
+    const id = typeof sources[idKey] === 'string' ? (sources[idKey] as string) : undefined
+    if (id && !configurableId(id)) {
+      return `Refused real ${kind} ${id} (${idKey}): smokes use fixture devices only; real devices need ${ALLOW_REAL_DEVICES_ENV}=1.`
+    }
+    const name = sources[nameKey]
+    if (
+      typeof name === 'string' &&
+      name &&
+      !(id && configurableId(id)) &&
+      !fixtureNames.includes(name)
+    ) {
+      return `Refused ${kind} name ${JSON.stringify(name)} (${nameKey}): it is no fixture device's name, so it could match a real one; real devices need ${ALLOW_REAL_DEVICES_ENV}=1.`
+    }
+  }
+  return null
+}
+
+/** The names of the fixture devices in a device list. */
+export function fixtureDeviceNames(devices: readonly { id: string; name: string }[]): string[] {
+  return devices.filter((device) => isFixtureDeviceId(device.id)).map((device) => device.name)
+}

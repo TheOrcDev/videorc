@@ -45,6 +45,11 @@ import {
   finalizePreparedJsonArtifact,
   prepareExclusiveJsonArtifact
 } from './lib/exclusive-json-artifact.mjs'
+import {
+  isFixtureDeviceId,
+  realDevicesLaunchEnv,
+  requireRealDevicesOptIn
+} from './lib/smoke-fixture-devices.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1549,6 +1554,7 @@ async function preflightVideorc({
     requiredMarkers: ['backend-ready'],
     env: {
       ...appEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1'
     }
   })
@@ -1582,6 +1588,8 @@ async function preflightVideorc({
         `The required physical DXGI source ${displayId} was unavailable in the installed candidate.`
       )
     }
+    if (!isFixtureDeviceId(audioId))
+      requireRealDevicesOptIn(`The OBS side-by-side smoke (audio input ${audioId})`)
     const microphone = devices.find(
       (device) =>
         device?.id === audioId && device?.kind === 'microphone' && device?.status === 'available'
@@ -2968,6 +2976,7 @@ async function startVideorcPublisher({
     requiredMarkers: ['backend-ready'],
     env: {
       ...appEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
       ...(d3d11 ? { VIDEORC_WINDOWS_D3D11_MEDIA: '1' } : {}),
       ...(requireD3d11 ? { VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA: '1' } : {})

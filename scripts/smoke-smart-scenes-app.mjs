@@ -70,6 +70,7 @@ import {
   unwrapContentClockMs
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
+import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 class SmokeExit extends Error {
@@ -649,16 +650,15 @@ try {
     fail('STOP: black or wrong-layout frames in the switching recording')
   // D18: ten Camera only → app swaps, retaining the native capture owner.
   summary.steps.cameraReturn = await step('camera-return', async () => {
-    const camera = (devices.devices ?? []).find(
-      (device) => device.kind === 'camera' && device.status === 'available'
-    )
+    // The fixture camera, never a real one unless the run opts in.
+    const camera = pickSmokeDevice(devices.devices, 'camera')
     if (!camera)
       return {
         skipped: true,
         ok: true,
         failures: [],
-        reason: 'No available camera / Camera grant; Camera only acceptance needs the packaged app',
-        detail: 'SKIP: no camera grant'
+        reason: `No camera to select (${noSmokeDeviceReason('camera')}); Camera only acceptance needs the packaged app`,
+        detail: 'SKIP: no camera'
       }
     await requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs })
     const base = gpuiApp
@@ -1277,13 +1277,13 @@ try {
     // Separate source recordings (the Screen file) need a camera too. The dev
     // app has no Camera grant on most hosts, so the Screen file is a named
     // SKIP there, never a silent pass.
+    // The fixture camera, never a real one unless the run opts in: this step
+    // starts the session over RPC, past the Studio's own pickers.
     const cameraList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
-    const camera = (cameraList.devices ?? []).find(
-      (device) => device.kind === 'camera' && device.status === 'available'
-    )
+    const camera = pickSmokeDevice(cameraList.devices, 'camera')
     const screenFileSkip = camera
       ? null
-      : `the dev app has no available camera (Camera grant / TCC), and Separate source recordings need a camera and a screen; the Screen file is not written. Run smoke:separate-source-take on a packaged take for it.`
+      : `the dev app has no camera to use (${noSmokeDeviceReason('camera')}), and Separate source recordings need a camera and a screen; the Screen file is not written. Run smoke:separate-source-take on a packaged take for it.`
     if (screenFileSkip) log(`  Screen file: SKIP (${screenFileSkip})`)
     if (privacyBefore.hidden)
       fail(`the screen is already hidden before the step: ${JSON.stringify(privacyBefore)}`)

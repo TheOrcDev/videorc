@@ -9,6 +9,7 @@ import {
   auxiliaryStreamOutputVideoSettings,
   buildCameraSources,
   buildCaptureSources,
+  deviceDefaultsWithheld,
   buildMicrophoneSources,
   capturePickerDevices,
   coerceVideoToOrientation,
@@ -92,6 +93,51 @@ function captureConfigFixture(): CaptureConfig {
 }
 
 describe('reconcileSourceSelection', () => {
+  describe('withheld device defaults (smoke runs, incident 2026-12-09)', () => {
+    const devices: Device[] = [
+      { id: 'camera:built-in', name: 'MacBook Pro Camera', kind: 'camera', status: 'available' },
+      {
+        id: 'microphone:built-in',
+        name: 'MacBook Pro Mic',
+        kind: 'microphone',
+        status: 'available'
+      },
+      { id: 'screen:1', name: 'Display', kind: 'screen', status: 'available' }
+    ]
+
+    it('takes no first camera or microphone, on a reconcile or a layout commit', () => {
+      for (const reconcile of [
+        reconcileSourceSelection,
+        reconcileSourceSelectionForLayoutTransaction
+      ]) {
+        const next = reconcile({}, devices, { withholdDeviceDefaults: true })
+        expect(next.cameraId).toBeUndefined()
+        expect(next.microphoneId).toBeUndefined()
+      }
+    })
+
+    it('still finds a pick the smoke made, and the product still defaults', () => {
+      const picked = reconcileSourceSelection(
+        { cameraId: 'camera:built-in', microphoneId: 'microphone:built-in' },
+        devices,
+        { withholdDeviceDefaults: true }
+      )
+      expect(picked.cameraId).toBe('camera:built-in')
+      expect(picked.microphoneId).toBe('microphone:built-in')
+      const product = reconcileSourceSelection({}, devices)
+      expect(product.cameraId).toBe('camera:built-in')
+      expect(product.microphoneId).toBe('microphone:built-in')
+    })
+
+    it('withholds in a dev build until main answers, and never in a packaged one', () => {
+      expect(deviceDefaultsWithheld(null, true)).toBe(true)
+      expect(deviceDefaultsWithheld(null, false)).toBe(false)
+      expect(deviceDefaultsWithheld({ smokeDeviceDefaultsWithheld: true }, false)).toBe(true)
+      expect(deviceDefaultsWithheld({ smokeDeviceDefaultsWithheld: false }, true)).toBe(false)
+      expect(deviceDefaultsWithheld({}, true)).toBe(false)
+    })
+  })
+
   it('uses native preference order for a fresh profile and preserves an explicit camera', () => {
     const cameras: Device[] = [
       { id: 'builtin', name: 'Built-in', kind: 'camera', status: 'available' },

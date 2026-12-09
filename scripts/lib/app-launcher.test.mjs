@@ -73,6 +73,7 @@ const SMOKE_ENV_KEYS = [
   'VIDEORC_SMOKE_TRASH_DIR',
   'VIDEORC_PACKAGED_SMOKE_TEST',
   'VIDEORC_FIXTURE_CAMERA',
+  'VIDEORC_SMOKE_ALLOW_REAL_DEVICES',
   'XDG_DATA_HOME'
 ]
 
@@ -381,10 +382,52 @@ test('smokeAppEnv lists the fixture camera for every debug launch (incident 2026
       smokeAppEnv({ ...base, VIDEORC_FIXTURE_CAMERA: '/tmp/own-fixture' }).VIDEORC_FIXTURE_CAMERA,
       '/tmp/own-fixture'
     )
-    // A packaged build refuses the variable, so it gets none.
+    // A packaged build refuses the variable, so it gets none, even one the
+    // shell or the run exported.
     assert.equal(
       smokeAppEnv({ ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' }).VIDEORC_FIXTURE_CAMERA,
       undefined
+    )
+    process.env.VIDEORC_FIXTURE_CAMERA = '/tmp/shell-fixture'
+    assert.equal(smokeAppEnv(base).VIDEORC_FIXTURE_CAMERA, '/tmp/shell-fixture')
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
+    assert.equal(
+      smokeAppEnv({
+        ...base,
+        VIDEORC_PACKAGED_SMOKE_TEST: '1',
+        VIDEORC_FIXTURE_CAMERA: '/tmp/own-fixture'
+      }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
+    // A run opts out with an empty value, past the shell's too.
+    assert.equal(
+      'VIDEORC_FIXTURE_CAMERA' in smokeAppEnv({ ...base, VIDEORC_FIXTURE_CAMERA: '' }),
+      false
+    )
+  })
+})
+
+test('smokeAppEnv opts in to real devices only when the run itself asks (incident 2026-12-09)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    process.env.VIDEORC_SMOKE_ALLOW_REAL_DEVICES = '1'
+    assert.equal(
+      'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' in smokeAppEnv(base),
+      false,
+      'the shell does not count'
+    )
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' })
+        .VIDEORC_SMOKE_ALLOW_REAL_DEVICES,
+      '1'
+    )
+    assert.equal(
+      'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' in
+        smokeAppEnv({ ...base, VIDEORC_SMOKE_ALLOW_REAL_DEVICES: 'true' }),
+      false
     )
   })
 })

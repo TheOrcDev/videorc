@@ -57,7 +57,11 @@ import type { TakeoverImporter, TakeoverImportPhase } from '@/lib/takeover-impor
 import type { BannerImporter, BannerImportKind, BannerImportPhase } from '@/lib/banner-import'
 import { markChatDeliveryIncomplete } from '../../../shared/chat-delivery'
 import { WINDOW_NAMES } from '../../../shared/window-names'
-import { pickSmokeDevice } from '../../../shared/smoke-fixture-devices'
+import {
+  configuredSourcesRefusal,
+  fixtureDeviceNames,
+  pickSmokeDevice
+} from '../../../shared/smoke-fixture-devices'
 import type { CommentsViewSnapshot } from '../../../shared/backend'
 import { closeVisualMicrophoneStreams } from '@/lib/mic-visual-ownership'
 import { LazyLiveSourceSelectionController } from '@/lib/live-source-selection-loader'
@@ -311,6 +315,7 @@ import {
   providerStreamOutputPlanOptions,
   readyStreamTargetLabels,
   reconcileSourceSelectionForLayoutTransaction,
+  deviceDefaultsWithheld,
   resolveProviderStreamOutputPlan,
   separateSourceRecordingsForSession,
   simulcastArmed,
@@ -4460,6 +4465,25 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const [goLivePartialSetup, setGoLivePartialSetup] = useState<GoLivePartialSetup | null>(null)
   const [suppressCaptionsChoice, setSuppressCaptionsForSession] = useState(false)
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
+  // Smoke runs take no first camera or microphone on their own (incident
+  // 2026-12-09); read by every source reconcile.
+  const withholdDeviceDefaults = deviceDefaultsWithheld(runtimeInfo, import.meta.env.DEV)
+  const withholdDeviceDefaultsRef = useRef(withholdDeviceDefaults)
+  withholdDeviceDefaultsRef.current = withholdDeviceDefaults
+  // The smoke hooks that pick a camera or microphone by id or name
+  // (`__videorcSmokeScenePresets.camera`, `.configure`,
+  // `.roomMicrophoneSelect`) take only fixtures in such a run.
+  const refuseRealSmokeSources = useCallback(
+    (sources: Readonly<Record<string, unknown>> | null | undefined): void => {
+      if (!withholdDeviceDefaultsRef.current) return
+      const refusal = configuredSourcesRefusal(
+        sources,
+        fixtureDeviceNames(deviceListRef.current.devices)
+      )
+      if (refusal) throw new Error(refusal)
+    },
+    []
+  )
   // Plan 214 E: Videorc Camera's status, switch and actions, in its own context.
   const virtualCamera = useVirtualCameraController(client, wsStatus, runtimeInfo)
   // Linux can't caption at all (no native microphone path): every session
@@ -8296,7 +8320,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         disconnectedCameraId:
           previewCameraStatusRef.current.state === 'disconnected'
             ? previewCameraStatusRef.current.cameraId
-            : undefined
+            : undefined,
+        withholdDeviceDefaults
       }
     )
       .then(({ sources: nextSources, appState }) => {
@@ -8336,7 +8361,13 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     return () => {
       disposed = true
     }
-  }, [deviceList, sourceStatusKnown, recording.state, recordAutomaticSourceFallbacks])
+  }, [
+    deviceList,
+    sourceStatusKnown,
+    recording.state,
+    recordAutomaticSourceFallbacks,
+    withholdDeviceDefaults
+  ])
 
   useEffect(() => {
     if (!connection) {
@@ -11425,7 +11456,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
                 disconnectedCameraId:
                   previewCameraStatusRef.current.state === 'disconnected'
                     ? previewCameraStatusRef.current.cameraId
-                    : undefined
+                    : undefined,
+                withholdDeviceDefaults: withholdDeviceDefaultsRef.current
               }
             )
           layout = cameraOutputLayout(layout, requestedSources.cameraId, settingsRef.current)
@@ -21595,12 +21627,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       },
       roomMicrophoneDisconnect: (mode?: 'disconnect' | 'starve' | 'resume') =>
         roomControlsRef.current?.disconnectMicrophoneFixture(mode),
-      roomMicrophoneSelect: (id: string | null, name: string | null) =>
-        switchSourceDeviceLive('microphone', {
+      roomMicrophoneSelect: (id: string | null, name: string | null) => {
+        refuseRealSmokeSources({ microphoneId: id, microphoneName: name })
+        return switchSourceDeviceLive('microphone', {
           ...captureConfigRef.current.sources,
           microphoneId: id ?? undefined,
           microphoneName: name ?? undefined
-        }),
+        })
+      },
       roomPcmTest: (enabled?: boolean) => {
         if (enabled !== undefined) setRoomPcmTestEnabled(enabled)
         return roomPcmTestResources()
@@ -21738,19 +21772,23 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           roomControlsRef.current?.snapshot
         ),
       microphone: value.requestRemoteMicrophoneMute,
-      camera: (cameraId: string | null) =>
-        switchSourceDeviceLive('camera', {
+      camera: (cameraId: string | null) => {
+        refuseRealSmokeSources({ cameraId })
+        return switchSourceDeviceLive('camera', {
           ...captureConfigRef.current.sources,
           cameraId: cameraId ?? undefined,
           cameraOff: !cameraId
-        }),
+        })
+      },
       background: value.applyBackgroundSlot,
       backgroundStyle: value.applyWorkingBackgroundStyle,
       removeBackground: (id: string) =>
         setBackgroundRegistry((current) => removeSlotAsset(current, id)),
       layout: value.applyCameraPreset,
-      configure: (patch: Partial<CaptureConfig>) =>
-        value.setCaptureConfig((current) => ({ ...current, ...patch })),
+      configure: (patch: Partial<CaptureConfig>) => {
+        refuseRealSmokeSources(patch.sources as Record<string, unknown> | undefined)
+        value.setCaptureConfig((current) => ({ ...current, ...patch }))
+      },
       start: value.startSession,
       stop: value.stopSession,
       // Plan 212 S1: "Check this computer" the way the Output panel runs it

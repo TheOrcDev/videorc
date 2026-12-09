@@ -47,6 +47,7 @@ import {
 } from './host-lock.mjs'
 
 import { spawnProcessGroup } from './process-group.mjs'
+import { ALLOW_REAL_DEVICES_ENV } from './smoke-fixture-devices.mjs'
 
 import { assertSmokeCommandConnection } from './smoke-command-client.mjs'
 
@@ -63,6 +64,8 @@ const LAUNCH_SERVICES_COMPUTED_ENV_NAMES = [
   'VIDEORC_SMOKE_SKIP_FIRST_RUN',
   'VIDEORC_SMOKE_APP_OWNERSHIP_PATH',
   'VIDEORC_SMOKE_APP_OWNERSHIP_TOKEN',
+  // Set by smokeAppEnv only when the run itself opts in.
+  'VIDEORC_SMOKE_ALLOW_REAL_DEVICES',
   'VIDEORC_USER_DATA_DIR'
 ]
 
@@ -271,11 +274,17 @@ export function smokeAppEnv(env = {}, options = {}) {
     delete result.VIDEORC_SMOKE_TRASH_DIR
   }
   // Smokes never open a real camera or microphone unless the run opts in
-  // (VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1, incident 2026-12-09): the apps' device
-  // pickers take only fixture devices, so every debug launch lists the fixture
-  // camera unless the run names its own. Packaged builds refuse it anyway.
-  const fixtureCamera = smokeFixtureCameraDir(result)
+  // (incident 2026-12-09): the apps' device pickers take only fixture devices,
+  // so every debug launch lists the fixture camera unless the run names its
+  // own (or opts out with an empty value); packaged builds refuse it, so they
+  // get none. The opt-in counts only when the run itself passes it: a value
+  // left exported in the shell does not (as VIDEORC_STREAM_REPORT_EMAIL).
+  const fixtureCamera = smokeFixtureCameraDir(env, result)
   if (fixtureCamera) result.VIDEORC_FIXTURE_CAMERA = fixtureCamera
+  else delete result.VIDEORC_FIXTURE_CAMERA
+  if (explicitSmokeEnvValue(env, ALLOW_REAL_DEVICES_ENV) === '1')
+    result[ALLOW_REAL_DEVICES_ENV] = '1'
+  else delete result[ALLOW_REAL_DEVICES_ENV]
   // A packaged Linux build started through its AppImage writes the user's
   // videorc.desktop and icon under XDG_DATA_HOME, aimed at the AppImage it ran
   // from: a smoke of a scratch AppImage left the real app menu entry and the
@@ -303,15 +312,20 @@ export function smokeAppEnv(env = {}, options = {}) {
 export const SMOKE_FIXTURE_CAMERA_DIR = join(repoRoot, 'scripts', 'fixtures', 'camera-background')
 
 /**
- * The fixture camera directory a smoke launch gets: the run's own value, else
- * the committed fixture; none for a packaged build (it refuses the variable).
+ * The fixture camera directory a smoke launch gets, or undefined for none:
+ * none for a packaged build (it refuses the variable), none when the run
+ * passes an empty value, else the run's own value (`env`), the shell's
+ * (`merged`), or the committed fixture.
  */
-export function smokeFixtureCameraDir(env) {
-  const own =
-    typeof env.VIDEORC_FIXTURE_CAMERA === 'string' ? env.VIDEORC_FIXTURE_CAMERA.trim() : ''
-  if (own) return own
-  if (env.VIDEORC_PACKAGED_SMOKE_TEST === '1') return undefined
-  return SMOKE_FIXTURE_CAMERA_DIR
+export function smokeFixtureCameraDir(env, merged = env) {
+  if (merged.VIDEORC_PACKAGED_SMOKE_TEST === '1') return undefined
+  if (Object.prototype.hasOwnProperty.call(env, 'VIDEORC_FIXTURE_CAMERA')) {
+    const own = String(env.VIDEORC_FIXTURE_CAMERA ?? '').trim()
+    return own || undefined
+  }
+  const inherited =
+    typeof merged.VIDEORC_FIXTURE_CAMERA === 'string' ? merged.VIDEORC_FIXTURE_CAMERA.trim() : ''
+  return inherited || SMOKE_FIXTURE_CAMERA_DIR
 }
 
 function isolatedSmokePath(env, name, fallback, roots) {

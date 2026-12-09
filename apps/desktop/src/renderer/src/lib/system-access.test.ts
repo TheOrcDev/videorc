@@ -61,6 +61,17 @@ describe('cameraAccessState', () => {
   it('granted when cameras enumerate as available', () => {
     expect(cameraAccessState(devices([{ kind: 'camera', status: 'available' }]))).toBe('granted')
   })
+  it('never counts the dev fixture camera as a grant', () => {
+    const fixture = {
+      id: 'camera:avfoundation-native:766964656f72632d666978747572652d63616d657261',
+      kind: 'camera' as const,
+      status: 'available' as const
+    }
+    expect(cameraAccessState(devices([fixture]))).toBe('first-use')
+    expect(
+      cameraAccessState(devices([fixture, { kind: 'camera', status: 'permission-required' }]))
+    ).toBe('not-granted')
+  })
 })
 
 describe('microphoneAccessState', () => {

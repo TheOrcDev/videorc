@@ -44,6 +44,7 @@ import {
   windowsNativeScreenRequiresFinalDiagnostics
 } from './lib/windows-native-screen-gates.mjs'
 import { readWindowsPowerSource, windowsBatteryPowerWarning } from './lib/windows-power-source.mjs'
+import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
 import {
   assertBundledBackgroundFrame,
   connectBackend,
@@ -211,14 +212,11 @@ try {
   const screen = await startAvailableWindowsScreenPreview(ws, candidates)
   selectedScreen = screen
   const minimumBmpPreviewAdvances = requiredBmpPreviewAdvances(screen)
-  const camera = includeCamera
-    ? (deviceList?.devices ?? []).find(
-        (device) => device.kind === 'camera' && device.status === 'available'
-      )
-    : null
+  // The fixture camera, never a real one unless the run opts in.
+  const camera = includeCamera ? pickSmokeDevice(deviceList?.devices, 'camera') : null
   if (includeCamera && !camera) {
     throw new Error(
-      `Screen+camera smoke requested but no available camera was found: ${JSON.stringify(deviceList?.devices ?? [])}`
+      `Screen+camera smoke requested but there is ${noSmokeDeviceReason('camera')}: ${JSON.stringify(deviceList?.devices ?? [])}`
     )
   }
   selectedCamera = camera

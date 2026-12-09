@@ -16814,6 +16814,7 @@ async function runtimeInfo(): Promise<RuntimeInfo> {
     windowGlass: mainWindowGlassInfo(),
     globalShortcutsUnavailable,
     linuxKeyring: currentLinuxKeyring(),
+    smokeCommandServerEnabled,
     env: process.env
   })
 }

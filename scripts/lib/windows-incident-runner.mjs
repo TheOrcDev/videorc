@@ -35,6 +35,7 @@ import {
 } from './windows-stream-performance.mjs'
 
 import { probeIncidentPacketTail } from './windows-incident-packet-tail.mjs'
+import { requireRealDevicesOptIn } from './smoke-fixture-devices.mjs'
 
 const rpcDeadlineMs = 45000
 const hash = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -203,6 +204,9 @@ export async function runWindowsIncident(argv) {
               throw new Blocked(
                 'A real microphone must be selected with --microphone; sine is not worker/fallback evidence'
               )
+            requireRealDevicesOptIn(
+              `The Windows incident runner (microphone ${options.microphone})`
+            )
             const devices = await request(backend.ws, rpcDeadlineMs, 'devices.list', { ffmpegPath })
             if (
               !devices.devices?.some(

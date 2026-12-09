@@ -51,6 +51,7 @@ import {
   unloadLinuxRoomMicrophone
 } from './lib/room-linux-microphone.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
+import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 // Plan 224 S-G1: a talk show end to end on this Mac, nothing live anywhere.
@@ -1660,16 +1661,15 @@ async function seedHostDevices(smoke) {
     // The room's picture is the backend's fixture (VIDEORC_ROOM_CAMERA_FIXTURE),
     // but the Studio still needs a camera it can list to turn the room camera
     // on: a name the device list lacks is dropped from its view, so on Linux
-    // the host names the first camera the backend lists.
+    // the host names the fixture camera the backend lists (never a real V4L2
+    // camera unless the run opts in).
     hostCameraId = 'parity-camera'
     if (linuxBackendHost) {
       const listed = await request(backend, 15_000, 'devices.list', { ffmpegPath })
-      const camera = (listed?.devices ?? []).find(
-        (device) => device.kind === 'camera' && device.status === 'available'
-      )
+      const camera = pickSmokeDevice(listed?.devices, 'camera')
       if (!camera) {
         throw new Error(
-          'The backend lists no available camera; the Linux room smoke needs one (a V4L2 device) for the Studio to turn the room camera on.'
+          `The backend lists no camera the Linux room smoke may use (${noSmokeDeviceReason('camera')}); the Studio needs one to turn the room camera on.`
         )
       }
       hostCameraId = camera.id

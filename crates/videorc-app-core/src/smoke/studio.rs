@@ -507,22 +507,23 @@ impl StudioSmoke {
             .filter(|config| config.is_object())
             .cloned()
             .ok_or_else(|| "studio-capture-configure needs a config object.".to_string())?;
-        // A camera or microphone id that is not a fixture must not name a
-        // real device ([`fixture_devices`]); the check needs the device list.
+        // A camera or microphone this patch picks is a fixture
+        // ([`fixture_devices`]); a name needs the device list to tell.
         let allow_real = fixture_devices::real_devices_allowed_by_env();
-        if !allow_real && fixture_devices::names_non_fixture_source(&patch) {
-            let snapshot = wait_for(
-                self.studio.watch(),
-                DEVICE_LIST_WAIT,
-                "the device list to check a configured camera or microphone",
-                |snapshot| snapshot.sources.devices_known,
-            )
-            .await?;
-            fixture_devices::check_configured_sources(
-                &patch,
-                &snapshot.sources.devices.devices,
-                allow_real,
-            )?;
+        if !allow_real {
+            let fixture_names = if fixture_devices::names_need_device_list(&patch) {
+                let snapshot = wait_for(
+                    self.studio.watch(),
+                    DEVICE_LIST_WAIT,
+                    "the device list to check a configured camera or microphone name",
+                    |snapshot| snapshot.sources.devices_known,
+                )
+                .await?;
+                fixture_devices::fixture_device_names(&snapshot.sources.devices.devices)
+            } else {
+                Vec::new()
+            };
+            fixture_devices::check_configured_sources(&patch, &fixture_names, allow_real)?;
         }
         self.studio
             .update_capture_config(|config| merge_json(config, &patch))

@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest'
 import {
   FIXTURE_CAMERA_ID,
   FIXTURE_DEVICE_IDS,
+  KNOWN_MISSING_DEVICE_IDS,
+  configuredSourcesRefusal,
+  fixtureDeviceNames,
   isFixtureDeviceId,
   noSmokeDeviceError,
   pickSmokeDevice,
@@ -78,5 +81,46 @@ describe('smoke fixture devices', () => {
     for (const value of [undefined, '', '0', 'true', ' 1']) {
       expect(realDevicesAllowed(value)).toBe(false)
     }
+  })
+
+  it('refuses a smoke hook a real id, listed or not, and a name that is no fixture', () => {
+    const fixtures = fixtureDeviceNames([
+      { id: FIXTURE_CAMERA_ID, name: 'Fixture camera (dev)' },
+      { id: BUILT_IN, name: 'MacBook Pro Camera' }
+    ])
+    expect(fixtures).toEqual(['Fixture camera (dev)'])
+    for (const sources of [
+      { cameraId: BUILT_IN },
+      { cameraId: 'camera:avfoundation:0' },
+      { wantedCameraId: BUILT_IN },
+      { microphoneId: 'microphone:avfoundation:0' },
+      { cameraName: 'MacBook Pro Camera' },
+      { wantedCameraName: 'MacBook Pro Camera' },
+      { microphoneName: 'MacBook Pro Microphone' }
+    ]) {
+      expect(configuredSourcesRefusal(sources, fixtures)).toContain(
+        'VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1'
+      )
+    }
+    for (const sources of [
+      undefined,
+      {},
+      { cameraId: null, cameraName: null, cameraOff: true },
+      { cameraId: FIXTURE_CAMERA_ID, cameraName: 'Fixture camera (dev)' },
+      { cameraName: 'Fixture camera (dev)' },
+      { microphoneId: 'parity-microphone', microphoneName: 'Parity microphone' },
+      { microphoneId: KNOWN_MISSING_DEVICE_IDS[0] },
+      { screenId: 'screen:1' }
+    ]) {
+      expect(configuredSourcesRefusal(sources, fixtures)).toBeNull()
+    }
+  })
+
+  it('names the lab missing microphones by the hex of their sources', () => {
+    const hex = (text: string) => Buffer.from(text).toString('hex')
+    expect(KNOWN_MISSING_DEVICE_IDS).toEqual([
+      `microphone:linux-pulse:${hex('alsa_input.videorc-harness-missing')}`,
+      `microphone:linux-pulse:${hex('lab-no-mic')}`
+    ])
   })
 })

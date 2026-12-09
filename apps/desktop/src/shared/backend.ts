@@ -5195,6 +5195,11 @@ export interface RuntimeInfo {
   disableAutoPreview?: boolean
   disableAutoSourcePreview?: boolean
   nativePreviewSurfaceStageSuspended?: boolean
+  /**
+   * A smoke run: the Studio takes no first camera or microphone on its own,
+   * only what the smoke picks (incident 2026-12-09).
+   */
+  smokeDeviceDefaultsWithheld?: boolean
   /** Persisted backend crash evidence (most recent first, last 5). Survives
    * supervisor restarts and app relaunches so a support bundle exported after
    * "Backend crashed, restarting" still names the exit and its last stderr. */

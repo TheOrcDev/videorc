@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   assertPermissionShortcutSupported,
   buildRuntimeInfo,
+  smokeDeviceDefaultsWithheld,
   normalizeRuntimeGpuDevices,
   permissionTargetPath,
   permissionUrlForPane
@@ -124,6 +125,28 @@ describe('runtime info helpers', () => {
       disableAutoSourcePreview: true,
       nativePreviewSurfaceStageSuspended: true
     })
+  })
+
+  it('withholds device defaults in a smoke run unless it opts in to real devices', () => {
+    const base = {
+      appVersion: '1.0.0',
+      execPath: '/Applications/Videorc.app/Contents/MacOS/Videorc'
+    }
+    expect(buildRuntimeInfo({ ...base, env: {} }).smokeDeviceDefaultsWithheld).toBe(false)
+    expect(
+      buildRuntimeInfo({ ...base, smokeCommandServerEnabled: true, env: {} })
+        .smokeDeviceDefaultsWithheld
+    ).toBe(true)
+    expect(
+      buildRuntimeInfo({
+        ...base,
+        smokeCommandServerEnabled: true,
+        env: { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' }
+      }).smokeDeviceDefaultsWithheld
+    ).toBe(false)
+    expect(smokeDeviceDefaultsWithheld(true, { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: 'true' })).toBe(
+      true
+    )
   })
 
   it.each([undefined, '0', 'true', '1'])(

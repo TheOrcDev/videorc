@@ -61,6 +61,7 @@ import { isLinuxSmokeEvidenceLine } from './lib/linux-smoke-evidence.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const launchTimeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 180000)
 const stepTimeoutMs = Number(process.env.VIDEORC_LINUX_AV_STEP_TIMEOUT_MS ?? 45000)
@@ -310,6 +311,7 @@ let stopApp = async () => {}
 try {
   const launch = await launchDevApp({
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_LINUX_H264_ENCODER: encoder,
@@ -344,6 +346,7 @@ try {
     devices: (list.devices ?? []).map((device) => [device.id, device.kind, device.status]),
     warnings: list.warnings ?? []
   })
+  requireRealDevicesOptIn('smoke:linux-av-devices (a real V4L2 camera and PulseAudio microphone)')
   const mics = assessLinuxDeviceList(list.devices, 'microphone')
   const requestedMicrophoneId = process.env.VIDEORC_LINUX_AV_MICROPHONE_ID
   const microphoneId = requestedMicrophoneId ?? mics.devices[0]?.id ?? null

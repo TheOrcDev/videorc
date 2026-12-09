@@ -61,6 +61,7 @@ import {
   windowsStreamSelectionEnvironmentOverlay,
   windowsStreamCaptureProtectionPlacement
 } from './lib/windows-stream-performance.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 class BlockedRunError extends Error {
   constructor(message) {
@@ -603,7 +604,7 @@ async function runScenario({
       timeoutMs: timeoutMs(),
       requiredMarkers: ['backend-ready', 'preview-motion-ready'],
       packagedSmokeCommandCapability: capability,
-      env: appEnvironment
+      env: { ...appEnvironment, ...realDevicesLaunchEnv() }
     })
     smoke = launched.connections['preview-motion-ready']
     ws = await runtime.connectBackend(launched.connections['backend-ready'], timeoutMs())
@@ -726,6 +727,9 @@ async function runScenario({
     capturePlacement = windowsStreamCaptureProtectionPlacement(displayBounds, {
       electronDisplay
     })
+    requireRealDevicesOptIn(
+      'The Windows stream performance smoke (a real DirectShow microphone and camera)'
+    )
     selectedMicrophone = selectMicrophone(
       deviceList?.devices ?? [],
       process.env.VIDEORC_WINDOWS_STREAM_MICROPHONE_ID
@@ -2120,6 +2124,7 @@ async function preparePremiumProfile({
     requiredMarkers: ['backend-ready'],
     env: {
       ...acceptanceEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1'
     }
