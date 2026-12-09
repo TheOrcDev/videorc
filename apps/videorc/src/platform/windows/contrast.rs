@@ -12,10 +12,13 @@
 //! it on the main thread, under any forced look.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use tokio::sync::mpsc::UnboundedSender;
-use videorc_app_core::desktop::windows_contrast::{ContrastFollower, rereads_contrast};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use videorc_app_core::desktop::windows_contrast::{
+    ContrastFollower, class_is_usable, rereads_contrast,
+};
+use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
@@ -73,22 +76,47 @@ fn listen(sender: UnboundedSender<bool>, started: std::sync::mpsc::Sender<bool>)
     unsafe { DestroyWindow(window) };
 }
 
+/// Whether the listener's window class is registered: once per process. A
+/// class lives until the process ends and the listener never unregisters it,
+/// so a second `watch` (a restarted listener, the tests) reuses it; were it
+/// registered again, Windows would refuse with `ERROR_CLASS_ALREADY_EXISTS`,
+/// which [`class_is_usable`] accepts too.
+static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+fn register_class(instance: HINSTANCE, class_name: &[u16]) -> bool {
+    *CLASS_REGISTERED.get_or_init(|| {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_procedure),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `class` is filled in and its name is NUL-terminated UTF-16
+        // that outlives the call (the system copies it).
+        let atom = unsafe { RegisterClassExW(&class) };
+        let last_error = if atom == 0 {
+            // SAFETY: reads this thread's last error, right after the call.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        let usable = class_is_usable(atom, last_error);
+        if !usable {
+            eprintln!(
+                "[videorc-app] contrast: the listener's window class was refused ({last_error})"
+            );
+        }
+        usable
+    })
+}
+
 /// The hidden top-level window that receives setting broadcasts.
 fn create_window() -> Option<HWND> {
     let class_name = wide(CLASS_NAME);
     // SAFETY: a null name asks for this executable's own module.
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let class = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(window_procedure),
-        hInstance: instance,
-        lpszClassName: class_name.as_ptr(),
-        ..Default::default()
-    };
-    // SAFETY: `class` is filled in and its name is NUL-terminated UTF-16 that
-    // outlives the call (the system copies it).
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        eprintln!("[videorc-app] contrast: the listener's window class was refused");
+    if !register_class(instance, &class_name) {
         return None;
     }
     // SAFETY: the class registered above; no parent, menu or creation data.
@@ -117,9 +145,10 @@ fn create_window() -> Option<HWND> {
 }
 
 /// The listener window's procedure: a setting or colour change reads the
-/// contrast again and sends it when it changed. A send to an app that no
-/// longer listens ends the loop. Every message then goes to
-/// `DefWindowProcW`.
+/// contrast again and sends it when it changed. Once the app no longer
+/// listens (its receiver is gone, or a send fails), the next such message
+/// ends the loop, whether or not the contrast changed. Every message then
+/// goes to `DefWindowProcW`.
 unsafe extern "system" fn window_procedure(
     window: HWND,
     message: u32,
@@ -128,10 +157,15 @@ unsafe extern "system" fn window_procedure(
 ) -> LRESULT {
     if rereads_contrast(message) {
         LISTENER.with(|listener| {
-            if let Some((sender, follower)) = listener.borrow_mut().as_mut()
-                && let Some(on) = follower.observe(super::high_contrast_on())
-                && sender.send(on).is_err()
-            {
+            let mut listener = listener.borrow_mut();
+            let Some((sender, follower)) = listener.as_mut() else {
+                return;
+            };
+            let gone = sender.is_closed()
+                || follower
+                    .observe(super::high_contrast_on())
+                    .is_some_and(|on| sender.send(on).is_err());
+            if gone {
                 // SAFETY: called on this thread, which owns the loop.
                 unsafe { PostQuitMessage(0) };
             }
@@ -152,5 +186,56 @@ mod tests {
     fn the_messages_are_windows_own() {
         assert_eq!(windows_contrast::WM_SETTINGCHANGE, WM_SETTINGCHANGE);
         assert_eq!(windows_contrast::WM_SYSCOLORCHANGE, WM_SYSCOLORCHANGE);
+        assert_eq!(
+            windows_contrast::ERROR_CLASS_ALREADY_EXISTS,
+            windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+        );
+    }
+
+    /// Windows' own answer to a second registration of one class in one
+    /// process is `ERROR_CLASS_ALREADY_EXISTS`, and `class_is_usable` takes it
+    /// (a class of this test's own, so the listener's `OnceLock` is not used).
+    #[test]
+    fn a_second_registration_is_refused_as_already_existing_and_still_usable() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterClassExW, WNDCLASSEXW};
+
+        let name = super::wide("VideorcContrastListenerTwiceTest");
+        // SAFETY: a null name asks for this executable's own module.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(super::window_procedure),
+            hInstance: instance,
+            lpszClassName: name.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `class` is filled in; its name outlives both calls.
+        let first = unsafe { RegisterClassExW(&class) };
+        assert_ne!(first, 0, "the first registration");
+        // SAFETY: as above.
+        let second = unsafe { RegisterClassExW(&class) };
+        // SAFETY: this thread's last error, right after the call.
+        let error = unsafe { GetLastError() };
+        assert_eq!(
+            (second, error),
+            (0, windows_contrast::ERROR_CLASS_ALREADY_EXISTS)
+        );
+        assert!(windows_contrast::class_is_usable(second, error));
+    }
+
+    /// Two listeners in one process both start (Neon's review of #3004: the
+    /// second used to fail on its class and lose live contrast), and each
+    /// sends the contrast's value at start.
+    #[test]
+    fn a_second_watch_in_one_process_starts_too() {
+        let (first, mut first_values) = tokio::sync::mpsc::unbounded_channel();
+        let (second, mut second_values) = tokio::sync::mpsc::unbounded_channel();
+        assert!(super::watch(first), "the first listener");
+        assert!(super::watch(second), "the second listener");
+        let now = super::super::high_contrast_on();
+        assert_eq!(first_values.try_recv(), Ok(now));
+        assert_eq!(second_values.try_recv(), Ok(now));
     }
 }
