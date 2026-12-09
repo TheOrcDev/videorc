@@ -52,6 +52,7 @@ import { packagedSmokeLaunchOptions } from './lib/packaged-smoke-paths.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const { values: args } = parseArgs({
   options: {
@@ -392,11 +393,18 @@ if (process.platform !== 'linux') {
   process.exit(1)
 }
 
+// Before any launch: every take opens a PulseAudio microphone that is no
+// fixture (and a real V4L2 camera with --sources camera), so the run opts in.
+requireRealDevicesOptIn(
+  'smoke:linux-mic-continuity (a PulseAudio microphone and, with camera, a V4L2 camera)'
+)
+
 let stopApp = async () => {}
 try {
   if (loadCpus > 0) startLoad(loadCpus)
   const launch = await launchDevApp({
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_LINUX_H264_ENCODER: encoder,

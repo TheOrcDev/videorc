@@ -35,6 +35,7 @@ import { join, resolve } from 'node:path'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 if (process.platform !== 'linux') {
   console.error('Linux camera hotplug probe FAILED: this probe only runs on Linux')
@@ -122,10 +123,14 @@ function uvc(action) {
   })
 }
 
+// Before any launch: the probe drives a real V4L2 camera.
+requireRealDevicesOptIn('The Linux camera hotplug probe (a real V4L2 camera)')
+
 let stopApp = async () => {}
 try {
   const launch = await launchDevApp({
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_LINUX_H264_ENCODER: process.env.VIDEORC_LINUX_H264_ENCODER ?? 'openh264',
       // The probe drives the camera itself (see smoke-linux-av-devices.mjs).
       VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW: '1'

@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import {
+  SCENE_VISIBILITY_FIXTURE,
   evaluateVisibilityArtifacts,
   parseVisibilityFrames
 } from './lib/scene-presets-visibility-artifact.mjs'
@@ -24,6 +25,7 @@ import { scenePresetStateReadCode } from './lib/scene-presets-smoke-state.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv } from './lib/smoke-fixture-devices.mjs'
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
 const outputDirectory =
@@ -36,6 +38,8 @@ const launch = () =>
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     timeoutMs,
     env: {
+      // The run's own opt-in reaches the app, as this script's picks read it.
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
@@ -555,9 +559,13 @@ try {
     a.reduce((sum, channel, index) => sum + Math.abs(channel - b[index]), 0) > 8,
     `Saved background pixels did not change: ${a} / ${b}`
   )
-  // The camera control uses the existing real-device selection contract, not
-  // a synthetic source relabeled as camera. A denied/unavailable/dark camera
-  // must block acceptance; the visible artifact proves foreground pixels exist.
+  // The camera control is a camera device through the picker's own
+  // selection contract, not a synthetic source relabeled as camera: the
+  // fixture camera (VIDEORC_FIXTURE_CAMERA, which the launcher lists), never a
+  // real one unless the run sets VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1. Its room
+  // and figure are far above the dark threshold (SCENE_VISIBILITY_FIXTURE), so
+  // a missing/dark camera still blocks acceptance; the visible artifact proves
+  // foreground pixels exist.
   await (gpuiApp
     ? command('select-camera-device', { settleMs: 500 })
     : requestSmokeCommand(smoke, 'select-camera-device', { settleMs: 500 }, { timeoutMs }))
@@ -816,7 +824,7 @@ try {
     join(outputDirectory, 'scene-visibility-artifact.json'),
     JSON.stringify(
       {
-        fixture: 'selected real camera; camera-only; no background asset',
+        fixture: SCENE_VISIBILITY_FIXTURE,
         hiddenBoundary:
           'atomic hidden session.start and confirmed hidden live apply; all decoded frames',
         ...visibility

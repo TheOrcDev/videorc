@@ -122,6 +122,7 @@ import {
   readActivePerformanceBudget,
   selectActivePerformanceBudget
 } from './lib/performance-budget.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const config = {
   recordingMs: Number(process.env.VIDEORC_BASELINE_RECORDING_MS ?? 60000),
@@ -444,6 +445,11 @@ async function main() {
     config.streamManagerOverlay ||
     needsSmokeResourceAuthorization ||
     config.performanceReportRequested
+  // Before the launch: a real camera and microphone only with the run's
+  // opt-in (incident 2026-12-09); VIDEORC_BASELINE_NO_CAMERA / _NO_MIC leave
+  // them out.
+  if (process.env.VIDEORC_BASELINE_NO_CAMERA !== '1' || process.env.VIDEORC_BASELINE_NO_MIC !== '1')
+    requireRealDevicesOptIn('The real-source baseline (a real camera and microphone)')
   launched = await launchDevApp({
     timeoutMs: config.timeoutMs,
     packagedSmokeCommandCapability,
@@ -461,6 +467,7 @@ async function main() {
     // synthetic procedural preview). The harness owns preview setup explicitly so the
     // renderer cannot race it with automatic source/surface refreshes.
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: config.outputDirectory,
       VIDEORC_SMOKE_STATE_DIR: config.outputDirectory,
       VIDEORC_NATIVE_PREVIEW_SURFACE: config.noPreviewSurface ? '0' : '1',

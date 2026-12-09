@@ -114,6 +114,7 @@ import { createTonePlayer } from './lib/tone-player.mjs'
 import { missingWindowsCaptureWorker } from './lib/windows-capture-worker.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 import { removeProfileDir } from './lib/profile-dir-removal.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const ALL_CASES = ['clips-idle', 'on', 'toggle-off', 'toggle-on', 'off', 'self', 'stream']
 
@@ -1368,12 +1369,16 @@ try {
   } else {
     const missingWorker = missingWindowsCaptureWorker({ repoRoot })
     if (missingWorker) fail(missingWorker)
+    // Before the launch: --microphone opens the real MacBook microphone.
+    if (args.microphone)
+      requireRealDevicesOptIn('smoke:system-audio --microphone (the MacBook microphone)')
     mkdirSync(outputDirectory, { recursive: true })
     const tones = await generateTones(join(outputDirectory, 'tones'))
     await tonePlayer.startKeepAlive(tones.silence)
     await tonePlayer.prepare([tones[2], tones[3], tones[6], tones[8]])
     const launch = await launchDevApp({
       env: {
+        ...realDevicesLaunchEnv(),
         VIDEORC_SMOKE_COMMAND_SERVER: '1',
         VIDEORC_SMOKE_PREVIEW_MOTION: staticScreenId ? '0' : '1',
         VIDEORC_SMOKE_STATE_DIR: outputDirectory,

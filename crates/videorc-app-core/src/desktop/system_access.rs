@@ -139,12 +139,14 @@ pub fn screen_access_state(devices: &[Device]) -> SystemAccessState {
     SystemAccessState::FirstUse
 }
 
-/// `cameraAccessState`.
+/// `cameraAccessState`. The dev fixture camera needs no grant, so it proves
+/// nothing about one.
 pub fn camera_access_state(devices: &[Device]) -> SystemAccessState {
     let cameras = || {
-        devices
-            .iter()
-            .filter(|device| device.kind == DeviceKind::Camera)
+        devices.iter().filter(|device| {
+            device.kind == DeviceKind::Camera
+                && !crate::smoke::fixture_devices::is_fixture_device_id(&device.id)
+        })
     };
     if cameras().any(|device| device.status == DeviceStatus::PermissionRequired) {
         return SystemAccessState::NotGranted;
@@ -649,6 +651,23 @@ mod tests {
             camera_access_state(&[
                 device("a", DeviceKind::Camera, DeviceStatus::PermissionRequired),
                 device("b", DeviceKind::Camera, DeviceStatus::Available)
+            ]),
+            S::NotGranted
+        );
+        // The dev fixture camera is never a grant.
+        let fixture = device(
+            crate::smoke::fixture_devices::FIXTURE_CAMERA_ID,
+            DeviceKind::Camera,
+            DeviceStatus::Available,
+        );
+        assert_eq!(
+            camera_access_state(std::slice::from_ref(&fixture)),
+            S::FirstUse
+        );
+        assert_eq!(
+            camera_access_state(&[
+                fixture,
+                device("a", DeviceKind::Camera, DeviceStatus::PermissionRequired)
             ]),
             S::NotGranted
         );

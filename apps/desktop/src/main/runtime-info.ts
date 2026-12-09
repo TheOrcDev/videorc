@@ -53,6 +53,8 @@ export interface RuntimeInfoInput {
   globalShortcutsUnavailable?: string | null
   /** Linux: the keyring safeStorage settled on (see linux-password-store.ts). */
   linuxKeyring?: RuntimeInfo['linuxKeyring'] | null
+  /** The smoke command server is on for this run (main's `smokeCommandServerEnabled`). */
+  smokeCommandServerEnabled?: boolean
   env: Partial<
     Pick<
       NodeJS.ProcessEnv,
@@ -68,6 +70,8 @@ export interface RuntimeInfoInput {
       | 'VIDEORC_COMMENTS_RECORDING_OVERLAY'
       | 'VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE'
       | 'VIDEORC_WINDOWS_D3D11_PREVIEW_SMOKE'
+      | 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES'
+      | 'VIDEORC_SMOKE_RUN'
     >
   >
 }
@@ -130,6 +134,7 @@ export function buildRuntimeInfo({
   windowGlass,
   globalShortcutsUnavailable = null,
   linuxKeyring = null,
+  smokeCommandServerEnabled = false,
   env
 }: RuntimeInfoInput): RuntimeInfo {
   const targetPath = permissionTargetPath(execPath)
@@ -168,7 +173,12 @@ export function buildRuntimeInfo({
     windowsD3d11PreviewSmokeMode: env.VIDEORC_WINDOWS_D3D11_PREVIEW_SMOKE === '1',
     disableAutoPreview: env.VIDEORC_DISABLE_AUTO_PREVIEW === '1',
     disableAutoSourcePreview: env.VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW === '1',
-    nativePreviewSurfaceStageSuspended: env.VIDEORC_SMOKE_NATIVE_PREVIEW_SUSPENDED === '1'
+    nativePreviewSurfaceStageSuspended: env.VIDEORC_SMOKE_NATIVE_PREVIEW_SUSPENDED === '1',
+    smokeDeviceDefaultsWithheld: smokeDeviceDefaultsWithheld(
+      smokeCommandServerEnabled,
+      isPackaged,
+      env
+    )
   }
 }
 
@@ -227,4 +237,21 @@ function stringOrNumber(value: unknown): string | number | undefined {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined
+}
+
+/**
+ * A smoke run takes no first camera or microphone on its own (incident
+ * 2026-12-09; GPUI's `withhold_device_defaults`): only a device the smoke
+ * picks, a fixture unless the run sets VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1.
+ * A smoke run is any launch by the smoke launcher (VIDEORC_SMOKE_RUN=1, which
+ * `smokeAppEnv` always sets; read in dev builds) whatever flags it passes,
+ * and any run with the smoke command server on.
+ */
+export function smokeDeviceDefaultsWithheld(
+  smokeCommandServerEnabled: boolean,
+  isPackaged: boolean,
+  env: Partial<Pick<NodeJS.ProcessEnv, 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' | 'VIDEORC_SMOKE_RUN'>>
+): boolean {
+  const smokeRun = smokeCommandServerEnabled || (!isPackaged && env.VIDEORC_SMOKE_RUN === '1')
+  return smokeRun && env.VIDEORC_SMOKE_ALLOW_REAL_DEVICES !== '1'
 }

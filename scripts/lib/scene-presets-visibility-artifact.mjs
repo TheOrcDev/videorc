@@ -2,6 +2,24 @@
 // startup/rebuild camera flash. YMAX also catches a bright pixel within a frame.
 export const VISIBILITY_BACKGROUND_MAX_LUMA = 32
 
+// The camera the visible control selects: the fixture camera, never a real
+// one (incident 2026-12-09; VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1 opts in).
+export const SCENE_VISIBILITY_FIXTURE =
+  'selected fixture camera (or a real one only with VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1); camera-only; no background asset'
+
+/**
+ * The darkest full-range BT.601 luma among the fixture camera's colours
+ * (`scripts/fixtures/camera-background/fixture.json`, room and figure; the
+ * hair is a few small spans): whether its frames can pass the visible
+ * control's foreground gate at all.
+ */
+export function fixtureCameraMinLuma(spec) {
+  const luma = ([r, g, b]) => Math.round(0.299 * r + 0.587 * g + 0.114 * b)
+  return Math.min(
+    ...[spec.room.magenta, spec.room.cyan, spec.person.skin, spec.person.shirt].map(luma)
+  )
+}
+
 export function parseVisibilityFrames(output) {
   const frames = []
   let current = null

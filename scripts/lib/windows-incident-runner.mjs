@@ -35,6 +35,7 @@ import {
 } from './windows-stream-performance.mjs'
 
 import { probeIncidentPacketTail } from './windows-incident-packet-tail.mjs'
+import { requireRealDevicesOptIn } from './smoke-fixture-devices.mjs'
 
 const rpcDeadlineMs = 45000
 const hash = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -187,6 +188,11 @@ export async function runWindowsIncident(argv) {
         let backend
         let unsafeReceiver = false
         try {
+          // Before the backend starts: a real microphone only with the opt-in.
+          if (['worker', 'direct-fallback'].includes(scenario.audio) && options.microphone)
+            requireRealDevicesOptIn(
+              `The Windows incident runner (microphone ${options.microphone})`
+            )
           backend = await launchBackend({
             runtime,
             backendPath,

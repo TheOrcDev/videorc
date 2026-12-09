@@ -28,6 +28,7 @@ import {
   windowsMicrophonePath
 } from './lib/windows-live-audio-gates.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 if (process.platform !== 'win32') {
   throw new Error('The physical Windows live-microphone smoke must run on Windows.')
@@ -83,6 +84,10 @@ console.log(
   'Windows live microphone smoke requires a steady, unclipped calibration tone at the selected physical microphone.'
 )
 
+// Before the launch: the physical smoke opens a real microphone and camera.
+requireRealDevicesOptIn(
+  'The physical Windows live-microphone smoke (a real DirectShow microphone and camera)'
+)
 const packagedSmokeCommandCapability = randomBytes(32).toString('base64url')
 const launched = await launchDevApp({
   spawnSpec,
@@ -90,6 +95,7 @@ const launched = await launchDevApp({
   requiredMarkers: ['backend-ready', 'preview-motion-ready'],
   packagedSmokeCommandCapability,
   env: {
+    ...realDevicesLaunchEnv(),
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',

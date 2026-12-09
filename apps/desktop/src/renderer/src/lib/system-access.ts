@@ -7,6 +7,7 @@ import type {
   SystemPermissionPane
 } from '@/lib/backend'
 import { appPlatform, osSettingsName } from '@/lib/platform'
+import { isFixtureDeviceId } from '../../../shared/smoke-fixture-devices'
 
 // ST3 (Settings rework): live permission states for the System access rows.
 // Derived from the SAME signals the rest of the app already trusts (device
@@ -94,7 +95,10 @@ export function screenAccessState(deviceList: DeviceList): SystemAccessState {
 }
 
 export function cameraAccessState(deviceList: DeviceList): SystemAccessState {
-  const cameras = deviceList.devices.filter((device) => device.kind === 'camera')
+  // The dev fixture camera needs no grant, so it proves nothing about one.
+  const cameras = deviceList.devices.filter(
+    (device) => device.kind === 'camera' && !isFixtureDeviceId(device.id)
+  )
   if (cameras.some((device) => device.status === 'permission-required')) {
     return 'not-granted'
   }
