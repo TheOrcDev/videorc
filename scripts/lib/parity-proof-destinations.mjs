@@ -55,6 +55,14 @@ const YOUTUBE_OAUTH_TARGET = {
   wait: 300
 }
 
+// The category picker is inside Twitch's own details row, which opens by itself only when the row has an issue: open
+// it unless the picker is already showing.
+const OPEN_TWITCH_DETAILS = {
+  cmd: ['ui-click', { id: 'stream-details-twitch', role: 'button' }],
+  unless: 'Choose a category…',
+  wait: 400
+}
+
 const ENABLE_TWITCH_TARGET = {
   cmd: [
     'studio-capture-configure',
@@ -169,6 +177,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 }
     ],
     close: closeCategoryPopover,
@@ -192,6 +201,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'co' }],
@@ -219,6 +229,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'zzzz' }],
@@ -247,6 +258,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      { ...OPEN_TWITCH_DETAILS, unless: 'Just Chatting' },
       { click: { name: 'Just Chatting', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'dev' }],

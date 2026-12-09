@@ -37,6 +37,9 @@ if (process.env.VIDEORC_MITM_INIT_OVERRIDES) {
 const appSockets = new Set()
 const servers = []
 
+// On Windows the proof starts this file as a NODE_OPTIONS preload (`parity-proof.mjs`); the backend must not
+// inherit it.
+if (process.env.NODE_OPTIONS?.includes('backend-mitm')) delete process.env.NODE_OPTIONS
 const backend = spawn(realBackend, process.argv.slice(2), {
   env: process.env,
   // As the app starts the backend itself (`process.rs`: stdin null).

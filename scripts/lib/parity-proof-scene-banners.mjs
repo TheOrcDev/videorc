@@ -412,6 +412,18 @@ export const SCENARIOS = [
     close: ESC,
     finally: CLEAR_SEED
   },
+  // P612's "Move earlier" on the second banner: the first banner's is disabled (it is first already).
+  {
+    id: 'images-banners-menu-second',
+    open: ASSETS_TAB,
+    steps: [
+      { scroll: { dy: 450 }, wait: 250 },
+      { click: { name: 'Actions for banner-logo', role: 'button' }, wait: 300 }
+    ],
+    menuWalk: 8,
+    close: ESC,
+    finally: CLEAR_SEED
+  },
 
   // P614: Images "Delete banner?" confirm dialog.
   {
@@ -1054,9 +1066,9 @@ export const ROWS = [
   },
   {
     row: 'P612',
-    title: 'Images row menu: Move earlier',
+    title: 'Images row menu: Move earlier (the second banner)',
     kind: 'menu-item',
-    states: ['images-banners-menu'],
+    states: ['images-banners-menu-second'],
     label: '^Move earlier$',
     role: 'menu-item'
   },

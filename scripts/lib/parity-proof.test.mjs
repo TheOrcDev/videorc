@@ -21,6 +21,7 @@ import {
   buildVerdicts,
   collectNodes,
   flatTree,
+  focusedKey,
   focusedStop,
   isInside,
   lookParams,
@@ -81,6 +82,29 @@ test('a static-text node is named by its value, other nodes by their label', () 
   assert.equal(focusedStop(tree), 'switch Visible in scene')
   assert.equal(focusedStop({ role: 'window', children: [] }), '(none)')
   assert.equal(focusedStop(null), '(none)')
+})
+
+test('a Tab walk tells two stops of the same name apart by their place in the tree', () => {
+  // The Destinations page's "Upcoming" tab and the Upcoming/Past switch's "Upcoming" tab, both numbered from 0.
+  const tabs = (focusedIndex) => ({
+    role: 'window',
+    children: [
+      {
+        role: 'tab-list',
+        children: [{ role: 'tab', label: 'Upcoming', id: '1', focused: focusedIndex === 0 }]
+      },
+      { role: 'button', label: 'Refresh', id: 'upcoming-refresh', focused: focusedIndex === 1 },
+      {
+        role: 'tab-list',
+        children: [{ role: 'tab', label: 'Upcoming', id: '0', focused: focusedIndex === 2 }]
+      }
+    ]
+  })
+  assert.equal(focusedStop(tabs(0)), focusedStop(tabs(2)))
+  assert.notEqual(focusedKey(tabs(0)), focusedKey(tabs(2)))
+  assert.equal(focusedKey(tabs(0)), focusedKey(tabs(0)))
+  assert.equal(focusedKey(tabs(1)), '1:button Refresh')
+  assert.equal(focusedKey({ role: 'window', children: [] }), '(none)')
 })
 
 test('the looks are dark, light and dark with Increase Contrast forced in the app', () => {

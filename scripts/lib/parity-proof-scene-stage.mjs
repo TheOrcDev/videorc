@@ -193,16 +193,9 @@ export const SCENARIOS = [
       // Turn on Snap so footer shows "no snap / crop edge" (P534).
       { click: { name: 'Snap', role: 'button' }, wait: 250 }
     ],
-    close: [
-      { click: { name: 'Snap', role: 'button' }, opt: true, wait: 200 },
-      {
-        cmd: [
-          'studio-capture-configure',
-          { config: { sources: { screenId: null, screenName: null, testPattern: true } } }
-        ],
-        optional: true
-      }
-    ],
+    // The screen stays between looks (`finally` puts the test pattern back): a look that set it back to the test pattern
+    // left the next look on "Test pattern" on Windows, with no "Select Screen capture" to click.
+    close: [{ click: { name: 'Snap', role: 'button' }, opt: true, wait: 200 }],
     finally: [
       { cmd: ['select-camera-device', { off: true, settleMs: 200 }], optional: true },
       {
