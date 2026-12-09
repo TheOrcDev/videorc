@@ -16,6 +16,19 @@ lines GPUI already has, which only in part, which not at all). That audit
 reads code only: it ticks nothing, because a tick still means the by-eye,
 keyboard, screen-reader and smoke proof described below.
 
+**Checked again by S5.0-FINAL on `origin/main` `a4e219d2a` (2026-12-09), the
+release candidate for both platforms:** Electron's renderer and shared code
+changed in three commits (8 files, +143/-6) since `0a840ec05`, and none of them
+adds, moves or removes a control. #2923 changes the wording of a note in both
+apps (the "you asked for ..." text on the Cloud output rows, no new control),
+#2601 changes when a guest is sent the stage (room logic, no control), and #2731
+adds a read-only "switch on hold" row to Electron's About for the bridge build
+(no button; the bridge hands installs to GPUI, so GPUI has no such row). The
+main process and preload changed for the same bridge (updater, comments-window
+relay) with no new menu, shortcut, tray or deep-link entry. So no line is added
+and none is removed, and `node scripts/gpui-parity.mjs check` still passes: 1534
+control lines, 14 of them Windows-only.
+
 Electron lines whose control changed since 0b32fb218 keep their IDs: the
 text-link actions that became real buttons (#2485 to #2490, #2519 to #2522,
 #2543), Studio's single "Open Destinations" button for a blocked row
