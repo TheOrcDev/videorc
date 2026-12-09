@@ -1280,8 +1280,6 @@ impl SidekickPane {
     }
 }
 
-/// A platform's mark in a card (`ChatPlatformIcon`): YouTube's keeps its
-/// clear space.
 /// A card's frame (`BuddyCard`: `role="group"` with `aria-label`). GPUI
 /// drops a name on an element with no role, so without the group a screen
 /// reader never heard "Which comment did you mean?", "Remove quinn_x's
@@ -1307,16 +1305,21 @@ fn waiting_line(words: String, muted: gpui::Hsla) -> AnyElement {
 }
 
 /// The polite line for a screen reader, drawn nowhere (`role="status"`
-/// `aria-live="polite"`): the new cards' names.
+/// `aria-live="polite"`): the new cards' names. The words are the value as
+/// well as the name: VoiceOver speaks a live region's value only, while
+/// AT-SPI and UIA read the name.
 fn cards_announcement(words: String) -> AnyElement {
+    let value = words.clone();
     div()
         .id("buddy-cards-announcement")
         .role(gpui::Role::Status)
         .aria_label(words)
-        .a11y_synthetic_children(|builder| {
-            builder
-                .parent_node()
-                .set_live(gpui::accesskit::Live::Polite);
+        .a11y_synthetic_children(move |builder| {
+            let node = builder.parent_node();
+            node.set_live(gpui::accesskit::Live::Polite);
+            if !value.is_empty() {
+                node.set_value(value);
+            }
         })
         .absolute()
         .w(px(1.))
@@ -1325,6 +1328,8 @@ fn cards_announcement(words: String) -> AnyElement {
         .into_any_element()
 }
 
+/// A platform's mark in a card (`ChatPlatformIcon`): YouTube's keeps its
+/// clear space.
 fn mark(platform: &str) -> AnyElement {
     let kind = chat_platform(platform);
     let glyph = PlatformMark::new(kind).size(MARK_PX);
