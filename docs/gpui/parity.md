@@ -275,6 +275,19 @@ P1260 and P1263–P1266.
   which takes pixels, so at 120 % scaling a 1120-point Stream Manager came out about 930 points wide. It now scales by
   the window's scale factor.
 
+Rejudged with the fixed checker (#3009, which made `words:` rows check their words), from the sweep's saved records:
+P952, P976, P982, P990, P999, P1002, P1006, P1259, P1262 and P1450 still pass. Nine lines the sweep had ticked are
+unticked again, each naming the words the tree doesn't have:
+
+- P972 ("Local · current session"), P974 ("10/120", "/140"), P977 ("Sidekick is connecting to hear marker commands…")
+  and P979 ("Sidekick's draft.", "sends it.") in the composer states.
+- P992 ("waiting"): the pane draws "5 waiting", but the words aren't in the tree.
+- P994 ("Which comment did you mean?"), P996 ("Remove quinn_x's message from Twitch?"), P997 ("wants to post") and
+  P998 ("milestone"): these cards are below the fold of the Sidekick pane at the state's window size, and a card that
+  isn't drawn isn't in the tree.
+- P1259 passes, and the tree reads "1 new questions", as the row expects. The plural is wrong for one question, in
+  Electron too (`cohost-status.tsx:171`, `cohost_list.rs:201`).
+
 Still unticked on Windows (all ticked on macOS and Linux):
 
 - **Background effects**: P089 (the palette's blur command, hidden while effects are off) and P261 (the blur caveat,
@@ -1674,14 +1687,14 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P971 | "To: {All/None/platforms}" send-to menu + "Every writable destination" | Choose chat destinations | `renderer/components/stream-manager/chat-pane.tsx:1184` | [x] | [x] | [x] |
-| P972 | Mode tag ("Local · current session", "Sidekick", "All chats", "Local") | Shows local command target | `renderer/components/stream-manager/chat-pane.tsx:1170` | [x] | [x] | [x] |
+| P972 | Mode tag ("Local · current session", "Sidekick", "All chats", "Local") | Shows local command target | `renderer/components/stream-manager/chat-pane.tsx:1170` | [x] | [ ] | [x] |
 | P973 | Message input ("Message, /marker [title] or /clip…") | Type message or command; Enter sends | `renderer/components/stream-manager/chat-pane.tsx:1233` | [x] | [x] | [x] |
-| P974 | Character counter (n/max, marker n/120) | Length and over-limit icon | `renderer/components/stream-manager/chat-pane.tsx:1280` | [x] | [x] | [x] |
+| P974 | Character counter (n/max, marker n/120) | Length and over-limit icon | `renderer/components/stream-manager/chat-pane.tsx:1280` | [x] | [ ] | [x] |
 | P975 | Send button (varied aria labels) | Sends message / runs command | `renderer/components/stream-manager/chat-pane.tsx:1301` | [x] | [x] | [x] |
 | P976 | Completions: /hide, /show, /marker, /clip, /clip 60, /banner, /sound, /buddy, /help, !commands, "Edit chat commands…" | Arrow/Tab/Enter completion list | `renderer/components/stream-manager/chat-pane.tsx:755,1325` | [x] | [x] | [x] |
-| P977 | Marker voice status line | Sidekick connecting for markers | `renderer/components/stream-manager/chat-pane.tsx:1346` | [x] | [x] | [x] |
+| P977 | Marker voice status line | Sidekick connecting for markers | `renderer/components/stream-manager/chat-pane.tsx:1346` | [x] | [ ] | [x] |
 | P978 | Notice line + "Undo" (marker) | Command result; undo saved marker | `renderer/components/stream-manager/chat-pane.tsx:1354` | [x] | [x] | [x] |
-| P979 | "Sidekick's draft. Enter sends it." | Question reply draft hint | `renderer/components/stream-manager/chat-pane.tsx:1384` | [x] | [x] | [x] |
+| P979 | "Sidekick's draft. Enter sends it." | Question reply draft hint | `renderer/components/stream-manager/chat-pane.tsx:1384` | [x] | [ ] | [x] |
 | P980 | Destination status + "Retry" | Failed send retry | `renderer/components/stream-manager/chat-pane.tsx:1392,1398` | [x] | [x] | [x] |
 | P981 | Sidekick-off nudge "Turn on" / "Dismiss" | Offer to enable Sidekick | `renderer/components/cohost-nudge.tsx — renderer/components/cohost-nudge.tsx:30` | [x] | [x] | [x] |
 | P982 | "Sending…" delivery badge | In-flight send (text on hover) | `renderer/components/stream-manager/chat-pane.tsx:1428` | [x] | [x] | [x] |
@@ -1704,13 +1717,13 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P990 | Header "Sidekick" + "Alpha" + listening indicator + status | Sidekick identity and state | `renderer/components/stream-manager/stream-manager.tsx:1057` | [x] | [x] | [x] |
 | P991 | "Sidekick Live" switch | Turns Sidekick on/off (consent first) | `renderer/components/cohost-status.tsx:101` | [x] | [x] | [x] |
-| P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [x] | [x] |
+| P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [ ] | [x] |
 | P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [x] |
-| P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [x] | [x] |
+| P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [ ] | [x] |
 | P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [x] |
-| P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [x] | [x] |
-| P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [x] | [x] |
-| P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [x] | [x] |
+| P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [ ] | [x] |
+| P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [ ] | [x] |
+| P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [ ] | [x] |
 | P999 | "Linked A and B" ("Undo"/"Keep") | Undo community link | `renderer/components/stream-manager/link-made-cards.tsx:46` | [x] | [x] | [x] |
 | P1000 | "Reconnect {platform} to let Sidekick remove messages." + "Reconnect" | Missing moderation scope | `renderer/components/stream-manager/remove-messages-reconnect.tsx:38` | [x] | [x] | [x] |
 | P1001 | Sidekick empty "Sidekick reads chat during a live stream…" | Pane empty state | `renderer/components/stream-manager/stream-manager.tsx:1232` | [x] | [ ] | [x] |
