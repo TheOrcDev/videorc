@@ -6844,6 +6844,16 @@ async fn start_session_with_timeline(
             )?;
         }
     }
+    let direct_pulse_microphone = match (
+        direct_pulse_microphone_input_index(&args, capture.microphone.as_ref()),
+        capture.microphone.as_ref(),
+    ) {
+        (Some(input_index), Some(MicrophoneInput::LinuxPulse { source_name })) => Some((
+            input_index,
+            direct_pulse_microphone_device_name(&ffmpeg_path, source_name).await,
+        )),
+        _ => None,
+    };
     let ffmpeg_live_audio_filter_count = ffmpeg_live_microphone_filter_count(&args);
     #[cfg(debug_assertions)]
     let source_switch_output_audio_timing = inspect_source_switch_output_audio_timing(
@@ -7160,6 +7170,8 @@ async fn start_session_with_timeline(
             let mut pending_stream_health = ParsedStreamHealthDelta::default();
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
+            let mut direct_pulse_microphone_loss_seen = false;
+            let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
                 let (line, informational) = match stderr_events.recv().await {
                     Some(FfmpegStderrEvent::Line(line)) => (line, false),
@@ -7312,6 +7324,33 @@ async fn start_session_with_timeline(
                 if repeat_admitted && looks_like_ffmpeg_health_event(trimmed) {
                     publish_ffmpeg_health_event_if_active(&log_state, &log_session_id, trimmed)
                         .await;
+                }
+                if !direct_pulse_microphone_loss_reported
+                    && let Some((input_index, device_name)) = direct_pulse_microphone.as_ref()
+                {
+                    if pulse_input_demux_error_index(trimmed) == Some(*input_index) {
+                        direct_pulse_microphone_loss_seen = true;
+                    }
+                    if direct_pulse_microphone_loss_seen {
+                        match direct_pulse_loss_should_emit(&log_state, &log_session_id) {
+                            Some(true) => {
+                                direct_pulse_microphone_loss_reported = true;
+                                emit_microphone_input_lost_health_event(
+                                    &log_state,
+                                    &log_session_id,
+                                    device_name,
+                                    progress_beacon.media_micros() / 1_000,
+                                    crate::session_audio::SourceLossReason::CaptureStopped,
+                                );
+                            }
+                            // Stop already asked FFmpeg to close, or this
+                            // process's session is no longer the active one.
+                            // Do not emit, and do not try again.
+                            Some(false) => direct_pulse_microphone_loss_reported = true,
+                            // Lock busy, or this session is not installed yet.
+                            None => {}
+                        }
+                    }
                 }
                 // A `tee` slave dropping mid-session (onfail=ignore keeps the rest
                 // running) — attribute it to the specific target and re-emit the
@@ -30963,6 +31002,22 @@ pub(crate) fn handle_recording_output_failure_if_active(
     }
 }
 
+/// `Some(true)` when this session is installed and not stopping, so a direct
+/// Pulse demux error is a lost microphone. `Some(false)` when the session has
+/// moved on or Stop already asked FFmpeg to close. `None` when the recording
+/// lock is busy or the session is not published yet: the stderr task retries,
+/// and never waits on the lock Stop holds while it tears the process down.
+fn direct_pulse_loss_should_emit(state: &AppState, session_id: &str) -> Option<bool> {
+    let Ok(recording) = state.recording.try_lock() else {
+        return None;
+    };
+    match recording.as_ref() {
+        Some(active) if active.session_id == session_id => Some(!active.stop_requested),
+        Some(_) => Some(false),
+        None => None,
+    }
+}
+
 async fn publish_ffmpeg_health_event_if_active(state: &AppState, session_id: &str, message: &str) {
     // The stderr consumer has a bounded abort join. Keep its final persistent
     // health write and broadcast behind exact-session ownership in case an
@@ -31884,6 +31939,94 @@ fn looks_like_ffmpeg_health_event(line: &str) -> bool {
         || normalized.contains("error muxing")
 }
 
+/// The input index in FFmpeg's `[in#<index>/pulse …] Error during demuxing`
+/// line for a direct Pulse microphone whose source disappeared. Keep this
+/// out of `looks_like_ffmpeg_health_event`: input demuxing errors are exact
+/// device-loss evidence here, never a generic `ffmpeg-warning`.
+fn pulse_input_demux_error_index(line: &str) -> Option<usize> {
+    if !line.to_lowercase().contains("error during demuxing") {
+        return None;
+    }
+    let mut rest = line;
+    while let Some(marker) = rest.find("[in#") {
+        rest = &rest[marker + "[in#".len()..];
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            continue;
+        }
+        let (digits, after_digits) = rest.split_at(digits_len);
+        let Some(after_pulse) = after_digits.strip_prefix("/pulse") else {
+            continue;
+        };
+        if matches!(after_pulse.chars().next(), Some(' ' | ']' | '@')) {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// The FFmpeg input index of the session's direct Pulse microphone, matched
+/// by both input format and exact source. FFmpeg applies the most recent
+/// input `-f` to each `-i`; every `-i` advances the input index.
+fn direct_pulse_microphone_input_index(
+    args: &[String],
+    microphone: Option<&MicrophoneInput>,
+) -> Option<usize> {
+    let Some(MicrophoneInput::LinuxPulse { source_name }) = microphone else {
+        return None;
+    };
+    let mut input_index = 0;
+    let mut input_format = None;
+    let mut at = 0;
+    while at < args.len() {
+        match args[at].as_str() {
+            "-f" => {
+                input_format = args.get(at + 1).map(String::as_str);
+                at += 2;
+            }
+            "-i" => {
+                let input = args.get(at + 1)?;
+                if input_format == Some("pulse") && input == source_name {
+                    return Some(input_index);
+                }
+                input_index += 1;
+                input_format = None;
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// The label the devices list showed for a direct Pulse source. The source
+/// name itself is the fallback: it is always exact, but it is the Pulse
+/// machine name rather than the microphone description the picker showed.
+async fn direct_pulse_microphone_device_name(ffmpeg_path: &str, source_name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let selected_id = crate::linux_pulse_audio::linux_pulse_microphone_id(source_name);
+        if let Some(name) = crate::linux_pulse_audio::list_linux_microphones(ffmpeg_path)
+            .await
+            .into_iter()
+            .find(|device| device.id == selected_id)
+            .map(|device| device.name)
+            .and_then(|name| {
+                let trimmed = name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        {
+            return name;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ffmpeg_path;
+    source_name.to_string()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ParsedStreamHealthDelta {
     fps: Option<f64>,
@@ -32535,6 +32678,119 @@ mod tests {
             "x=1", // unknown key=value stays visible
         ] {
             assert!(!is_ffmpeg_progress_noise(line), "should keep: {line}");
+        }
+    }
+
+    #[test]
+    fn pulse_demux_error_parser_matches_only_direct_pulse_input_losses() {
+        let issue_1009_line =
+            "[in#1/pulse @ 0x55a1] Error during demuxing: Generic error in an external library";
+        assert_eq!(pulse_input_demux_error_index(issue_1009_line), Some(1));
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#0/pulse @ 0x1] Error during demuxing: Input/output error"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#1/lavfi @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index("[in#1/pulse @ 0x1] warning"),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#/pulse @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#999999999999999999999999/pulse @ 0x1] Error during demuxing"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#1/pulse-other @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert!(
+            !looks_like_ffmpeg_health_event(issue_1009_line),
+            "the exact microphone-loss line is handled as microphone-input-lost, not ffmpeg-warning"
+        );
+    }
+
+    #[test]
+    fn direct_pulse_microphone_input_index_matches_the_exact_input() {
+        let microphone = MicrophoneInput::LinuxPulse {
+            source_name: "alsa_input.usb_mic".to_string(),
+        };
+        let capture = CaptureInputs {
+            video: VideoInput::TestPattern,
+            camera_index: None,
+            microphone: Some(microphone.clone()),
+        };
+        let params = base_params(true, false);
+        let fifo = Path::new("/tmp/videorc-direct-pulse-test.yuv");
+        for (output, expected) in [
+            (EncoderBridgeVideoOutput::RawYuv420p, 1),
+            (EncoderBridgeVideoOutput::VideoToolboxH264MpegTs, 0),
+        ] {
+            let mut args = Vec::new();
+            append_bridge_recording_input_args(&mut args, &capture, &params, fifo, output);
+            assert_eq!(
+                direct_pulse_microphone_input_index(&args, capture.microphone.as_ref()),
+                Some(expected),
+                "{output:?}: {args:?}"
+            );
+        }
+
+        let wrong_source = MicrophoneInput::LinuxPulse {
+            source_name: "alsa_input.other_mic".to_string(),
+        };
+        let mut args = Vec::new();
+        append_bridge_recording_input_args(
+            &mut args,
+            &capture,
+            &params,
+            fifo,
+            EncoderBridgeVideoOutput::RawYuv420p,
+        );
+        assert_eq!(
+            direct_pulse_microphone_input_index(&args, Some(&wrong_source)),
+            None
+        );
+
+        for microphone in [
+            Some(MicrophoneInput::SessionPcm {
+                fifo_path: PathBuf::from("/tmp/videorc-test-mic.pcm"),
+            }),
+            None,
+        ] {
+            let capture = CaptureInputs {
+                video: VideoInput::TestPattern,
+                camera_index: None,
+                microphone: microphone.clone(),
+            };
+            let mut args = Vec::new();
+            append_bridge_recording_input_args(
+                &mut args,
+                &capture,
+                &params,
+                fifo,
+                EncoderBridgeVideoOutput::RawYuv420p,
+            );
+            assert_eq!(
+                direct_pulse_microphone_input_index(&args, microphone.as_ref()),
+                None,
+                "{microphone:?}"
+            );
         }
     }
 

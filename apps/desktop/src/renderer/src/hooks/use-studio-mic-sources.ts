@@ -139,10 +139,11 @@ export function useMicrophoneMeter(): MicrophoneMeter {
   const micVisual = useStudioMicVisualLifecycle()
   const backendLevelsLive = useBackendAudioLevelsLive()
   const backendMicrophoneSilent = useBackendMicrophoneSilent()
+  const sessionOrBusActive = audioBusActive || isSessionActive
   // The visible meter owns fallback demand even before the analyser is active.
   // Backend levels own painting while live, so this retain ends when they
-  // return; a running bus never paints from the analyser, so it asks for none.
-  useStudioMicVisualDemand(!roomOpen && !backendLevelsLive && !audioBusActive)
+  // return; a running session or bus never paints from the analyser, so it asks for none.
+  useStudioMicVisualDemand(!roomOpen && !backendLevelsLive && !sessionOrBusActive)
   const analyserSource = useStudioMicMeterSource({
     gainDb: captureConfig.audio.microphoneGainDb,
     muted
@@ -157,10 +158,10 @@ export function useMicrophoneMeter(): MicrophoneMeter {
     analyserDriven: micVisual.active && !muted,
     source: analyserSource,
     backendPeakDb: liveLevel === null ? null : finiteOrNull(diagnosticStats?.micLivePeakDb),
-    sessionActive: audioBusActive
+    sessionActive: sessionOrBusActive
   })
   const signalLive =
-    !muted && (backendLevelsLive || (micVisual.active && !audioBusActive) || liveLevel !== null)
+    !muted && (backendLevelsLive || (micVisual.active && !sessionOrBusActive) || liveLevel !== null)
   if (roomOpen) {
     // Levels stop with a null tick (unpublished, context not running) or
     // the close, either of which changes the view.
@@ -188,7 +189,7 @@ export function useMicrophoneMeter(): MicrophoneMeter {
       silent: microphoneSelected && backendLevelsLive && backendMicrophoneSilent
     }),
     unavailableReason:
-      microphoneSelected && !audioBusActive && meterHasNoReading(meter)
+      microphoneSelected && !sessionOrBusActive && meterHasNoReading(meter)
         ? idleLevelUnavailableReason({
             backendMetered: isBackendMeteredMicrophoneId(selectedMicrophone?.id),
             warmMicrophone,
@@ -198,7 +199,7 @@ export function useMicrophoneMeter(): MicrophoneMeter {
     sessionLevelUnavailable: micSessionLevelUnavailable({
       microphoneSelected,
       muted,
-      sessionActive: audioBusActive,
+      sessionActive: sessionOrBusActive,
       meter
     })
   }
