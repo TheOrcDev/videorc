@@ -1403,7 +1403,14 @@ fn current_parent_pid() -> Option<u32> {
     Some(std::os::unix::process::parent_id())
 }
 
-#[cfg(not(unix))]
+/// From a Toolhelp snapshot: the GPUI app accepts a backend behind one
+/// wrapper (`--cargo-run`, the proof's proxy) only when it names its parent.
+#[cfg(windows)]
+fn current_parent_pid() -> Option<u32> {
+    system_audio_capture_windows::parent_pid()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn current_parent_pid() -> Option<u32> {
     None
 }

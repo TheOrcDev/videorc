@@ -361,7 +361,7 @@ impl LoopbackRoot {
 }
 
 #[cfg(windows)]
-#[allow(unused_imports)] // `SystemAudioCaptureInfo` and `parent_pid` serve the tests
+#[allow(unused_imports)] // `SystemAudioCaptureInfo` serves the tests
 pub(crate) use capture::{
     SystemAudioCapture, SystemAudioCaptureInfo, SystemAudioCaptureOptions, parent_pid,
 };
