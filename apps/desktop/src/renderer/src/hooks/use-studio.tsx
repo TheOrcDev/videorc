@@ -17450,7 +17450,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   // out after the dialog asked, and a Retry can come long after. A Retry
   // never carries "Go live anyway". Without it, no signal refuses the start,
   // and Go Live opens again to ask. Before the SRT chunk lands there is no
-  // SRT state, so no SRT Camera to check: no gate.
+  // gate: the dialog and the agent's Go Live already treat an unloaded SRT
+  // state as no signal, so only a Retry in that short window skips it.
   const dialogSrtStartGate = useCallback(
     (goLiveAnyway: boolean): GoLiveStartGate | undefined =>
       srtInputHostChunk?.srtStartGate(srtInputStateRef, goLiveAnyway),
@@ -19044,7 +19045,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       await runGoLiveConfirmation(undefined, gate)
       askAgainAfterSrtRefusal(gate)
     },
-    [askAgainAfterSrtRefusal, runGoLiveConfirmation]
+    [askAgainAfterSrtRefusal, dialogSrtStartGate, runGoLiveConfirmation]
   )
   confirmGoLiveRef.current = confirmGoLive
 
@@ -19116,7 +19117,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         ...new Set([...goLiveExcludedTargetIdsRef.current, ...failed])
       ])
     },
-    [askAgainAfterSrtRefusal, goLivePartialSetup, startOnReadyDestinations]
+    [askAgainAfterSrtRefusal, dialogSrtStartGate, goLivePartialSetup, startOnReadyDestinations]
   )
 
   const stopSession = useCallback(
