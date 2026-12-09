@@ -176,8 +176,10 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
   Images and Sounds (#2938, checked from File Explorer) and the Recycle Bin (#2926) pass. Neither app has a save
   dialog (Electron never calls `showSaveDialog`). The display stays awake while recording (same build as W03):
   `CallNtPowerInformation(SystemExecutionState)` reads 0x1 idle, 0x3 (`ES_DISPLAY_REQUIRED` added) 3 s into a
-  recording and 0x1 again after Stop, and the app logs `display sleep guard on (1)` and `off (1)`. A livestream holds
-  the guard through the same capture state; only the recording was run.
+  recording and 0x1 again after Stop, and the app logs `display sleep guard on (1)` and `off (1)`. Live too
+  (2026-12-09): a stream-only session to a local FFmpeg RTMP sink (`-listen 1`, started over the backend's
+  `session.start`, since the remote's `streamStart` is refused by design) reads 0x1 idle, 0x3 3 s into the stream and
+  0x1 after Stop, with the same guard lines in the log, and the sink got 106 H.264 frames.
 
 **W04 fails on its contrast part ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light follow Windows live (item 3), but a contrast theme does not: with
 `SPI_SETHIGHCONTRAST` switched on for 4 s (same build as W03), `window-theme-tokens` read the same dark tokens with
