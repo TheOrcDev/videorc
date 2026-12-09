@@ -335,21 +335,15 @@ pub fn copy_to_bgra(
         match layout {
             PortalPixelLayout::Bgra => dst_row.copy_from_slice(src_row),
             PortalPixelLayout::Bgrx => {
-                dst_row.copy_from_slice(src_row);
-                for px in dst_row.chunks_exact_mut(4) {
-                    px[3] = 0xff;
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
                 }
             }
             PortalPixelLayout::Rgbx | PortalPixelLayout::Rgba => {
+                let has_alpha = layout == PortalPixelLayout::Rgba;
                 for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = if layout == PortalPixelLayout::Rgba {
-                        s[3]
-                    } else {
-                        0xff
-                    };
+                    let alpha = if has_alpha { s[3] } else { 0xff };
+                    d.copy_from_slice(&[s[2], s[1], s[0], alpha]);
                 }
             }
         }
@@ -614,7 +608,10 @@ mod tests {
             2,
             &mut dst
         ));
-        assert_eq!(&dst[0..8], &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(
+            dst,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
         assert!(copy_to_bgra(
             PortalPixelLayout::Bgra,
             &src,

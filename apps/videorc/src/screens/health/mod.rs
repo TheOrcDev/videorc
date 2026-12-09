@@ -3,7 +3,10 @@
 mod actions;
 mod render;
 
-use crate::app::{camera::Camera, permissions::Permissions};
+use crate::app::{
+    camera::{Camera, VIRTUAL_CAMERA_CHANGED},
+    permissions::Permissions,
+};
 use crate::screens::linux_setup;
 use gpui::Context;
 use serde_json::{Value, json};
@@ -104,11 +107,11 @@ impl HealthScreen {
                     changed = cloud.changed() => { if changed.is_err() { break; } None },
                     event = events.recv() => match event { Ok(event) => Some(event), Err(tokio::sync::broadcast::error::RecvError::Closed) => break, Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => Some(BackendEvent::ClientLagged { skipped }) },
                 };
-                // Only the events the update below reads hop to the UI thread:
-                // a new arm in its `match` needs its event here too.
+                // Health receives diagnostics.stats through the Studio telemetry
+                // watch. Only events read directly below also wake this loop.
                 if let Some(event) = &event
                     && !matches!(event, BackendEvent::CompositorStatus(_) | BackendEvent::HealthEvent(_))
-                    && !crate::app::backend_events::wants(event, &["virtualCamera.changed", "session.log"])
+                    && !crate::app::backend_events::wants(event, &[VIRTUAL_CAMERA_CHANGED, "session.log"])
                 {
                     continue;
                 }
@@ -149,7 +152,7 @@ impl HealthScreen {
                             this.compositor_revision = this.compositor_revision.wrapping_add(1);
                             this.compositor = Some(status.frame_pipeline);
                         }
-                        Some(BackendEvent::Untyped { event, payload }) if event == "virtualCamera.changed" => {
+                        Some(BackendEvent::Untyped { event, payload }) if event == VIRTUAL_CAMERA_CHANGED => {
                             this.camera_revision = this.camera_revision.wrapping_add(1);
                             this.camera_status = serde_json::from_value(payload).ok();
                         }

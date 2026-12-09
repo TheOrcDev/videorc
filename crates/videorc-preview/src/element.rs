@@ -22,7 +22,7 @@
 //! its first is on screen), then the old one stops; the layer hides or
 //! shows in that same step. No frame is blank or stale on the way.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -212,7 +212,7 @@ pub fn texture_showing(route: Route, handover: Option<Handover>) -> bool {
 pub enum UiRequest {
     /// The status changed; show its hint.
     Status(PreviewStatus),
-    /// `present-kick`'s UI half: place the layer again.
+    /// Reapply placement and send any bounds invalidated by the watchdog.
     Kick,
     /// `reset-native-path`: rebuild the presenter and the layer
     /// ([`PreviewElement::reset_native_path`]).
@@ -625,7 +625,9 @@ pub struct PreviewElement {
     /// purpose behind a dialog; the reason is the host's to report).
     visible: bool,
     /// The bounds last handed to the feed (the status reports them).
-    last_bounds: Option<PreviewSurfaceBounds>,
+    last_bounds: Option<PlacedBounds>,
+    /// Resend the current bounds after a feed or presenter lifecycle change.
+    bounds_invalidated: Arc<AtomicBool>,
     /// S2.3c: the route asked for, the switch in flight, and the sink.
     route: Route,
     handover: Option<Handover>,
@@ -667,6 +669,7 @@ impl PreviewElement {
         let route = Route::Layer;
         let (status_tx, status) = watch::channel(PreviewStatus::initial());
         let rearm = Arc::new(AtomicU64::new(0));
+        let bounds_invalidated = Arc::new(AtomicBool::new(false));
         let (host_away, host_away_rx) = watch::channel(false);
         let (occluded, occluded_rx) = watch::channel(false);
         let rest = handle.spawn(rest_controller(
@@ -682,6 +685,7 @@ impl PreviewElement {
             config.logger.clone(),
             status_tx,
             rearm.clone(),
+            bounds_invalidated.clone(),
         ));
         let mut element = Self {
             handle: handle.clone(),
@@ -693,6 +697,7 @@ impl PreviewElement {
             corner_radius: config.corner_radius,
             visible: true,
             last_bounds: None,
+            bounds_invalidated,
             route,
             handover: None,
             texture: config.texture,
@@ -907,8 +912,7 @@ impl PreviewElement {
             && shown
             && let Some(feed) = &self.feed
         {
-            // Zero-copy ring slots detached while hidden may have been
-            // overwritten; kick the feed so the latest slot shows at once.
+            // Replace the held picture with the latest ring frame at once.
             feed.send(FeedCommand::Kick);
         }
     }
@@ -963,6 +967,7 @@ impl PreviewElement {
             ),
         );
         self.native.presenter = Some(presenter);
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
         if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
             self.place(rect, geometry);
         }
@@ -1145,6 +1150,7 @@ impl PreviewElement {
         }
         self.rect = None;
         self.geometry = None;
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
         self.native.present_into_layer(false);
     }
 
@@ -1156,10 +1162,15 @@ impl PreviewElement {
     /// and the surface's bounds follow the layer. Returns true when the
     /// layer's frame changed.
     pub fn place(&mut self, rect: LayerRect, geometry: WindowGeometry) -> bool {
-        self.rect = Some(rect);
-        self.geometry = Some(geometry);
+        let previous_rect = self.rect.replace(rect);
+        let previous_geometry = self.geometry.replace(geometry);
         let changed = self.native.set_frame(rect, &geometry);
-        self.send_bounds();
+        if previous_rect != Some(rect)
+            || previous_geometry != Some(geometry)
+            || self.bounds_invalidated.load(Ordering::Relaxed)
+        {
+            self.send_bounds();
+        }
         changed
     }
 
@@ -1169,8 +1180,17 @@ impl PreviewElement {
         };
         let mut bounds = surface_bounds(&geometry, rect, self.canvas, self.corner_radius);
         bounds.visible = Some(self.visible && rect.width > 0.0 && rect.height > 0.0);
+        let bounds = PlacedBounds::new(rect, bounds);
+        if !self.bounds_invalidated.swap(false, Ordering::Relaxed)
+            && self
+                .last_bounds
+                .as_ref()
+                .is_some_and(|last| last.matches(&bounds))
+        {
+            return;
+        }
         if let Some(feed) = &self.feed {
-            feed.send(FeedCommand::Bounds(bounds.clone()));
+            feed.send(FeedCommand::Bounds(bounds.surface.clone()));
         }
         self.last_bounds = Some(bounds);
     }
@@ -1220,7 +1240,7 @@ impl PreviewElement {
 
     /// The bounds last handed to the feed.
     pub fn last_bounds(&self) -> Option<&PreviewSurfaceBounds> {
-        self.last_bounds.as_ref()
+        self.last_bounds.as_ref().map(|bounds| &bounds.surface)
     }
 
     /// The layer's drawable in backing pixels, and its contents scale.
@@ -1238,6 +1258,9 @@ impl PreviewElement {
 
     /// `present-kick`'s UI half: the layer's frame again, in one transaction.
     pub fn kick(&mut self) {
+        if self.bounds_invalidated.load(Ordering::Relaxed) {
+            self.send_bounds();
+        }
         self.native.reapply_frame();
     }
 
@@ -1248,6 +1271,8 @@ impl PreviewElement {
     /// host rebuilds its native path first ([`Self::reset_native_path`]),
     /// on the window that holds the layer, so this one is platform-free.
     pub fn rearm(&mut self) {
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
+        self.send_bounds();
         let count = self.rearm.fetch_add(1, Ordering::Relaxed) + 1;
         self.logger.log(
             Level::Info,
@@ -1277,12 +1302,12 @@ impl PreviewElement {
             feed.send(FeedCommand::Presenter(None));
         }
         let presenter = Presenter::start().map_err(|error| format!("Metal presenter: {error}"))?;
-        if let Some(feed) = &self.feed {
-            if layer_presents(self.route, self.handover) {
-                feed.send(FeedCommand::Presenter(Some(presenter.client())));
-            }
-            feed.send(FeedCommand::RecreateSurface);
+        if let Some(feed) = &self.feed
+            && layer_presents(self.route, self.handover)
+        {
+            feed.send(FeedCommand::Presenter(Some(presenter.client())));
         }
+        self.recreate_surface();
         self.native.presenter = Some(presenter);
         self.attach(window)
     }
@@ -1299,8 +1324,8 @@ impl PreviewElement {
         self.native.presenter = None;
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
-            feed.send(FeedCommand::RecreateSurface);
         }
+        self.recreate_surface();
         self.attach(window)
     }
 
@@ -1316,8 +1341,8 @@ impl PreviewElement {
         );
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
-            feed.send(FeedCommand::RecreateSurface);
         }
+        self.recreate_surface();
         self.attach()
     }
 
@@ -1339,8 +1364,8 @@ impl PreviewElement {
         );
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
-            feed.send(FeedCommand::RecreateSurface);
         }
+        self.recreate_surface();
         self.attach_image()
     }
 
@@ -1433,6 +1458,10 @@ impl PreviewElement {
     /// the smokes exercise); the feed, the presenter and the layer stay.
     pub fn recreate_surface(&self) {
         if let Some(feed) = &self.feed {
+            // The feed uses its latest bounds in the create request.
+            if let Some(bounds) = self.last_bounds() {
+                feed.send(FeedCommand::Bounds(bounds.clone()));
+            }
             feed.send(FeedCommand::RecreateSurface);
         }
     }
@@ -1496,6 +1525,49 @@ impl PreviewElement {
     }
 }
 
+struct PlacedBounds {
+    logical_rect: LayerRect,
+    surface: PreviewSurfaceBounds,
+}
+
+impl PlacedBounds {
+    fn new(rect: LayerRect, surface: PreviewSurfaceBounds) -> Self {
+        Self {
+            logical_rect: LayerRect::new(
+                rect.x.round(),
+                rect.y.round(),
+                rect.width.round(),
+                rect.height.round(),
+            ),
+            surface,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        // Wayland places in logical points, while the feed sizes in device
+        // pixels. At fractional scales their rounding boundaries can differ.
+        self.logical_rect == other.logical_rect
+            && (self.surface == other.surface
+                || quantized_bounds(self.surface.clone())
+                    == quantized_bounds(other.surface.clone()))
+    }
+}
+
+/// Compare layout in backing pixels while sending the original point values.
+fn quantized_bounds(mut bounds: PreviewSurfaceBounds) -> PreviewSurfaceBounds {
+    let scale = bounds.scale_factor;
+    let pixels = |points: f64| (points * scale).round();
+    bounds.screen_x = pixels(bounds.screen_x);
+    bounds.screen_y = pixels(bounds.screen_y);
+    bounds.width = pixels(bounds.width);
+    bounds.height = pixels(bounds.height);
+    bounds.screen_height = bounds.screen_height.map(pixels);
+    bounds.host_x = bounds.host_x.map(pixels);
+    bounds.host_y = bounds.host_y.map(pixels);
+    bounds.host_height = bounds.host_height.map(pixels);
+    bounds
+}
+
 enum Mode {
     FirstFrame { started_at: Instant, ledger: Ledger },
     Presenting { watch: PresentingWatch },
@@ -1533,6 +1605,7 @@ async fn watchdog(
     logger: Logger,
     status_tx: watch::Sender<PreviewStatus>,
     rearm: Arc<AtomicU64>,
+    bounds_invalidated: Arc<AtomicBool>,
 ) {
     let mut seen_rearm = rearm.load(Ordering::Relaxed);
     let mut tick = tokio::time::interval(TICK);
@@ -1542,6 +1615,7 @@ async fn watchdog(
         ledger: Ledger::default(),
     };
     let mut was_connected = false;
+    let mut bounds_session = None;
     // P141/P146: since when the feed has been trying to open (the start,
     // the last loss, or Retry), and how many of its sessions had failed then.
     let mut opening_since = Instant::now();
@@ -1571,6 +1645,23 @@ async fn watchdog(
             Ok(t) => t.clone(),
             Err(_) => continue,
         };
+        let session = (
+            t.connected,
+            t.failed_sessions,
+            t.suspended,
+            t.parked,
+            t.resting,
+            t.cpu_ring_open.then_some(t.cpu_ring_generation),
+        );
+        if bounds_session
+            .replace(session)
+            .is_some_and(|previous| previous != session)
+        {
+            bounds_invalidated.store(true, Ordering::Relaxed);
+            // A new ring or rest transition can keep the same phase. Ask
+            // the UI to send bounds even if the slot never lays out again.
+            notify(UiRequest::Kick);
+        }
         let base = |phase: Phase, reason: Option<String>| PreviewStatus {
             phase,
             reason,
@@ -1861,6 +1952,121 @@ fn block_on_within<F: std::future::Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_comparison_requires_both_logical_points_and_device_pixels_to_match() {
+        let placed = |rect, scale_factor| {
+            let window = WindowGeometry {
+                screen_x: 40.0,
+                screen_y: 60.0,
+                content_width: 800.0,
+                content_height: 600.0,
+                screen_height: 1000.0,
+                scale_factor,
+            };
+            PlacedBounds::new(rect, surface_bounds(&window, rect, Canvas::Slot, 0.0))
+        };
+        let rect = LayerRect::new(10.0, 20.0, 100.0, 60.0);
+        for scale in [1.25, 1.4, 2.0] {
+            let base = placed(rect, scale);
+            let jitter = placed(
+                LayerRect {
+                    width: 100.1,
+                    ..rect
+                },
+                scale,
+            );
+            assert!(base.matches(&jitter), "jitter at {scale}x");
+
+            let pixel_resize = placed(
+                LayerRect {
+                    width: 100.45,
+                    ..rect
+                },
+                scale,
+            );
+            assert_eq!(base.logical_rect, pixel_resize.logical_rect);
+            assert!(
+                !base.matches(&pixel_resize),
+                "device-pixel resize at {scale}x"
+            );
+
+            let before = LayerRect::new(10.49, 20.49, 100.49, 60.49);
+            let before_bounds = placed(before, scale);
+            for after in [
+                LayerRect { x: 10.51, ..before },
+                LayerRect { y: 20.51, ..before },
+                LayerRect {
+                    width: 100.51,
+                    ..before
+                },
+                LayerRect {
+                    height: 60.51,
+                    ..before
+                },
+            ] {
+                let after_bounds = placed(after, scale);
+                assert_eq!(
+                    quantized_bounds(before_bounds.surface.clone()),
+                    quantized_bounds(after_bounds.surface.clone()),
+                );
+                assert!(
+                    !before_bounds.matches(&after_bounds),
+                    "logical move or resize at {scale}x"
+                );
+            }
+        }
+        assert!(!placed(rect, 1.4).matches(&placed(rect, 1.401)));
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_requests_bounds_without_a_status_change() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.presented_frame_id = 1;
+        initial.presented_scene_revision = Some(1);
+        initial.renderer_scene_revision = Some(1);
+        initial.metal_target_present = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, mut ui) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(move |request| requests.send(request).unwrap()),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            invalidated.clone(),
+        ));
+
+        let deadline = TICK * 4;
+        let first = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert!(
+            matches!(first, Some(UiRequest::Status(status)) if status.phase == Phase::Presenting)
+        );
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.cpu_ring_generation += 1;
+            t.presented_frame_id += 1;
+        }
+        let request = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert_eq!(request, Some(UiRequest::Kick));
+        assert!(invalidated.swap(false, Ordering::Relaxed));
+
+        telemetry.lock().unwrap().resting = true;
+        let request = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert_eq!(request, Some(UiRequest::Kick));
+        assert!(invalidated.load(Ordering::Relaxed));
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+        task.abort();
+    }
 
     #[test]
     fn a_blocking_wait_from_a_plain_thread_neither_panics_nor_hangs() {

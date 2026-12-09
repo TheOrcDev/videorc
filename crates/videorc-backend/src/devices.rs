@@ -219,7 +219,7 @@ async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
 
 /// Linux: the portal screen/window entries (Plan 0006, L4), V4L2 cameras
 /// (L3), PulseAudio / PipeWire microphones through FFmpeg (L2), and the
-/// system audio device (Unavailable: Linux system audio is out of scope).
+/// PipeWire system audio device.
 #[cfg(target_os = "linux")]
 async fn list_linux_devices(ffmpeg_path: &str) -> DeviceList {
     let native_capture_sources = crate::screen_capture::list_native_capture_sources_checked().await;
@@ -514,8 +514,8 @@ fn avfoundation_probe_failed_screen_device() -> Device {
     }
 }
 
-/// Stable id of the one system-audio device (plan 069). Everything the
-/// computer plays, except Videorc, is one source; there is no per-output pick.
+/// Stable id of the one system-audio device (plan 069). There is no
+/// per-output picker.
 pub(crate) const SYSTEM_AUDIO_DEVICE_ID: &str = "system-audio:default";
 
 /// What the platform says about capturing system audio. It comes from a cheap
@@ -529,8 +529,9 @@ enum SystemAudioSupport {
     Ready,
     /// macOS: system audio rides the Screen Recording grant, which is missing.
     ScreenRecordingPermissionMissing,
-    /// No system audio capture here: Windows before build 20348 (no process
-    /// loopback), or Linux (out of scope).
+    /// Linux: no PipeWire socket at the configured runtime path.
+    PipeWireUnavailable,
+    /// No system audio capture here (including Windows before build 20348).
     UnsupportedPlatform,
 }
 
@@ -590,6 +591,47 @@ pub(crate) fn windows_system_audio_supported() -> bool {
     })
 }
 
+/// Locate the local PipeWire socket without opening a client or a stream.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_pipewire_socket() -> Option<std::path::PathBuf> {
+    let remote = std::env::var_os("PIPEWIRE_REMOTE");
+    let pipewire_dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR");
+    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let fallback = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    pipewire_socket(
+        remote.as_deref(),
+        pipewire_dir.as_deref().map(std::path::Path::new),
+        xdg_dir.as_deref().map(std::path::Path::new),
+        &fallback,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn pipewire_socket(
+    remote: Option<&std::ffi::OsStr>,
+    pipewire_dir: Option<&std::path::Path>,
+    xdg_dir: Option<&std::path::Path>,
+    fallback: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let runtime = [pipewire_dir, xdg_dir]
+        .into_iter()
+        .flatten()
+        .find(|path| !path.as_os_str().is_empty())
+        .unwrap_or(fallback);
+    let remote = remote
+        .filter(|name| !name.is_empty())
+        .unwrap_or(std::ffi::OsStr::new("pipewire-0"));
+    // An absolute PIPEWIRE_REMOTE supersedes the runtime directory.
+    let path = runtime.join(remote);
+    std::fs::metadata(&path)
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
+        .then_some(path)
+}
+
 fn system_audio_support() -> SystemAudioSupport {
     #[cfg(target_os = "macos")]
     {
@@ -610,7 +652,15 @@ fn system_audio_support() -> SystemAudioSupport {
             SystemAudioSupport::UnsupportedPlatform
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        if linux_pipewire_socket().is_some() {
+            SystemAudioSupport::Ready
+        } else {
+            SystemAudioSupport::PipeWireUnavailable
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         SystemAudioSupport::UnsupportedPlatform
     }
@@ -633,6 +683,10 @@ fn system_audio_device_for(support: SystemAudioSupport) -> Device {
                 "System audio needs the Screen Recording permission. Allow Videorc in System Settings > Privacy & Security > Screen & System Audio Recording."
                     .to_string(),
             ),
+        ),
+        SystemAudioSupport::PipeWireUnavailable => (
+            DeviceStatus::Unavailable,
+            Some("System audio capture needs a running PipeWire session.".to_string()),
         ),
         SystemAudioSupport::UnsupportedPlatform => (
             DeviceStatus::Unavailable,
@@ -1789,7 +1843,11 @@ mod tests {
         assert_eq!(unsupported.status, DeviceStatus::Unavailable);
         assert!(unsupported.detail.is_some());
 
-        for device in [ready, missing, unsupported] {
+        let pipewire = system_audio_device_for(SystemAudioSupport::PipeWireUnavailable);
+        assert_eq!(pipewire.status, DeviceStatus::Unavailable);
+        assert!(pipewire.detail.as_deref().unwrap().contains("PipeWire"));
+
+        for device in [ready, missing, unsupported, pipewire] {
             let detail = device.detail.clone().unwrap_or_default();
             assert!(
                 !detail.contains('\u{2014}'),
@@ -1869,9 +1927,65 @@ mod tests {
             },
             "{device:?}"
         );
-        // Linux is out of scope: the row stays hidden.
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            device.status,
+            if linux_pipewire_socket().is_some() {
+                DeviceStatus::Available
+            } else {
+                DeviceStatus::Unavailable
+            }
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         assert_eq!(device.status, DeviceStatus::Unavailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_runtime_probe_resolves_the_configured_local_socket() {
+        use std::ffi::OsStr;
+        use std::os::unix::net::UnixListener;
+
+        let root = crate::test_temp_dir::TestTempDir::new("pw-socket");
+        let xdg = root.join("xdg");
+        let pipewire = root.join("pw");
+        std::fs::create_dir(&xdg).unwrap();
+        std::fs::create_dir(&pipewire).unwrap();
+        let default = xdg.join("pipewire-0");
+        let custom = pipewire.join("custom");
+        let fallback = root.join("pipewire-0");
+        let _default = UnixListener::bind(&default).unwrap();
+        let _custom = UnixListener::bind(&custom).unwrap();
+        let _fallback = UnixListener::bind(&fallback).unwrap();
+
+        assert_eq!(
+            pipewire_socket(None, None, Some(&xdg), &root),
+            Some(default)
+        );
+        assert_eq!(pipewire_socket(None, None, None, &root), Some(fallback));
+        assert_eq!(
+            pipewire_socket(
+                Some(OsStr::new("custom")),
+                Some(&pipewire),
+                Some(&xdg),
+                &root
+            ),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            pipewire_socket(Some(custom.as_os_str()), None, Some(&xdg), &root),
+            Some(custom)
+        );
+        assert_eq!(
+            pipewire_socket(None, Some(&pipewire), Some(&xdg), &root),
+            None
+        );
+        assert_eq!(
+            pipewire_socket(Some(OsStr::new("missing")), None, Some(&xdg), &root),
+            None
+        );
+        std::fs::write(pipewire.join("pipewire-0"), b"regular file").unwrap();
+        assert_eq!(pipewire_socket(None, None, Some(&pipewire), &root), None);
     }
 
     #[test]

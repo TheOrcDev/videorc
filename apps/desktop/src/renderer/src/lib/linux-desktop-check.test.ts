@@ -43,6 +43,10 @@ const desktop = (patch: Partial<LinuxDesktopCheck> = {}): LinuxDesktopCheck => (
 describe('keyring', () => {
   it('names the store that works', () => {
     expect(keyringCheck(keyring(), 'running')).toEqual({ value: 'Secret Service', tone: 'good' })
+    expect(keyringCheck(keyring({ backend: 'secret_service' }))).toEqual({
+      value: 'Secret Service',
+      tone: 'good'
+    })
     expect(keyringCheck(keyring({ backend: 'kwallet6' }))).toEqual({
       value: 'KWallet',
       tone: 'good'
@@ -54,16 +58,22 @@ describe('keyring', () => {
     expect(keyringCheck(noKeyring, 'missing')).toEqual({ value: 'Not found', tone: 'error' })
     const issue = keyringIssue(noKeyring, 'missing')
     expect(issue?.title).toBe('No keyring on this desktop')
-    expect(issue?.description).toContain('Install GNOME Keyring (gnome-keyring) or KWallet')
-    expect(issue?.description).toContain('then restart Videorc')
+    expect(issue?.description).toContain(
+      'Set up a Secret Service keyring such as KWallet, GNOME Keyring, or KeePassXC'
+    )
+    expect(issue?.description).toContain(
+      'Make sure its Secret Service integration is enabled and running, then restart Videorc.'
+    )
   })
 
-  it('points at libsecret when a keyring runs but Videorc could not use it', () => {
+  it('asks to unlock and enable Secret Service when the keyring cannot open', () => {
     for (const state of ['running', 'activatable'] as const) {
       expect(keyringCheck(noKeyring, state).value).toBe("Can't open")
       const issue = keyringIssue(noKeyring, state)
       expect(issue?.title).toBe("Videorc can't open your keyring")
-      expect(issue?.description).toContain('libsecret-1-0')
+      expect(issue?.description).toContain(
+        'Unlock it and make sure its Secret Service integration is enabled in KWallet, GNOME Keyring, or KeePassXC'
+      )
     }
   })
 

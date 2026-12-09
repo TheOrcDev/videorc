@@ -36,7 +36,7 @@ const KEYRING_NEEDS =
 
 function keyringBackendLabel(backend: string): string {
   if (backend.startsWith('kwallet')) return 'KWallet'
-  if (backend === 'gnome_libsecret') return 'Secret Service'
+  if (backend === 'gnome_libsecret' || backend === 'secret_service') return 'Secret Service'
   return 'Available'
 }
 
@@ -78,7 +78,7 @@ export function keyringIssue(
   secretService?: LinuxBusServiceState
 ): LinuxSetupIssue | null {
   const install =
-    'Install GNOME Keyring (gnome-keyring) or KWallet, make sure it starts with your desktop, then restart Videorc.'
+    'Set up a Secret Service keyring such as KWallet, GNOME Keyring, or KeePassXC. Make sure its Secret Service integration is enabled and running, then restart Videorc.'
   switch (keyringProblem(keyring, secretService)) {
     case null:
       return null
@@ -98,7 +98,7 @@ export function keyringIssue(
       return {
         id: 'keyring',
         title: "Videorc can't open your keyring",
-        description: `${KEYRING_NEEDS} One is running, but Videorc couldn't use it. Unlock it if your desktop asks; otherwise install libsecret (libsecret-1-0 on Ubuntu and Debian), then restart Videorc.`
+        description: `${KEYRING_NEEDS} Videorc couldn't open the keyring. Unlock it and make sure its Secret Service integration is enabled in KWallet, GNOME Keyring, or KeePassXC, then restart Videorc.`
       }
     default:
       return {

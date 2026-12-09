@@ -28,6 +28,7 @@ pub(crate) const SOUND_MONITOR_MARKER: &str = "videorc.sound-monitor";
 
 const CHANNELS: usize = 2;
 const FRAME_BYTES: usize = CHANNELS * std::mem::size_of::<f32>();
+const SCRATCH_FRAMES: usize = 8192;
 /// 10 ms quanta at 48 kHz: the latency CoreAudio's default output gives.
 const NODE_LATENCY: &str = "480/48000";
 /// How long `open` waits for the loop to come up and connect the stream.
@@ -142,7 +143,7 @@ fn run(
     let _listener = stream
         .add_local_listener_with_user_data(Filler {
             render,
-            scratch: Vec::new(),
+            scratch: Vec::with_capacity(SCRATCH_FRAMES * CHANNELS),
         })
         .process(|stream, filler| {
             let Some(mut buffer) = stream.dequeue_buffer() else {

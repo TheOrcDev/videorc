@@ -141,11 +141,11 @@ pub struct SetupIssue {
 const KEYRING_NEEDS: &str =
     "Signing in to Videorc and remembering your recordings folder need a keyring (Secret Service).";
 
-const KEYRING_INSTALL: &str = "Install GNOME Keyring (gnome-keyring) or KWallet, make sure it starts with your desktop, then restart Videorc.";
+const KEYRING_INSTALL: &str = "Set up a Secret Service keyring such as KWallet, GNOME Keyring, or KeePassXC. Make sure its Secret Service integration is enabled and running, then restart Videorc.";
 
 /// Main's refusal when sign-in starts with no keyring Videorc can use
 /// (`shared/linux-keyring.ts`).
-pub const KEYRING_SIGN_IN_REFUSAL: &str = "Signing in needs a keyring (Secret Service), and Videorc found none it can use. Install GNOME Keyring or KWallet, make sure it starts with your desktop, then restart Videorc. Health has the details.";
+pub const KEYRING_SIGN_IN_REFUSAL: &str = "Signing in needs a keyring (Secret Service), and Videorc found none it can use. Enable Secret Service in KWallet, GNOME Keyring, or KeePassXC, then restart Videorc. Health has the details.";
 
 fn keyring_backend_label(backend: &str) -> &'static str {
     if backend.starts_with("kwallet") {
@@ -227,7 +227,7 @@ pub fn keyring_issue(
         KeyringProblem::CannotOpen => Some(issue(
             "Videorc can't open your keyring".to_string(),
             format!(
-                "{KEYRING_NEEDS} One is running, but Videorc couldn't use it. Unlock it if your desktop asks; otherwise install libsecret (libsecret-1-0 on Ubuntu and Debian), then restart Videorc."
+                "{KEYRING_NEEDS} Videorc couldn't open the keyring. Unlock it and make sure its Secret Service integration is enabled in KWallet, GNOME Keyring, or KeePassXC, then restart Videorc."
             ),
         )),
         KeyringProblem::Unavailable => Some(issue(
@@ -521,13 +521,18 @@ mod tests {
     }
 
     #[test]
-    fn points_at_libsecret_when_a_keyring_runs_but_videorc_could_not_use_it() {
+    fn asks_the_user_to_unlock_and_enable_secret_service_when_the_keyring_cannot_open() {
         let k = keyring("basic_text", false, None);
         assert_eq!(keyring_check(&k, Some(Running)).value, "Can't open");
         assert_eq!(keyring_check(&k, Some(Activatable)).value, "Can't open");
         let issue = keyring_issue(&k, Some(Running)).unwrap();
         assert_eq!(issue.title, "Videorc can't open your keyring");
-        assert!(issue.description.contains("libsecret-1-0"));
+        assert!(issue.description.contains("Unlock it"));
+        assert!(
+            issue
+                .description
+                .contains("KWallet, GNOME Keyring, or KeePassXC")
+        );
     }
 
     #[test]

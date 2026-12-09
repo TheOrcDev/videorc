@@ -36,7 +36,8 @@
 //!   `preview.cpu.status` is a plain observation.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ use crate::state::AppState;
 use crate::virtual_camera::{PixelDemand, PixelDemandGuard};
 
 /// How long the writer sleeps without a tick before looking again (a
-/// stopped compositor, or a missed notify).
+/// compositor can stop without sending another tick).
 const IDLE_WAIT: Duration = Duration::from_millis(250);
 
 /// Which store the writer reads each tick (the virtual camera's picker).
@@ -80,39 +81,43 @@ struct Counters {
 
 /// The thread's shared state: the stop flag, the tick's wake and the ring
 /// the app should map now.
-#[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    ticked: StdMutex<bool>,
-    tick: Condvar,
+    tick: SyncSender<()>,
+    ticks: StdMutex<Receiver<()>>,
     ring: StdMutex<Option<PreviewCpuRing>>,
     counters: Counters,
 }
 
+impl Default for Shared {
+    fn default() -> Self {
+        let (tick, ticks) = sync_channel(1);
+        Self {
+            stop: AtomicBool::default(),
+            tick,
+            ticks: StdMutex::new(ticks),
+            ring: StdMutex::default(),
+            counters: Counters::default(),
+        }
+    }
+}
+
 impl Shared {
     fn wake(&self) {
-        // Never block the compositor: a busy flag means the thread is about
-        // to look anyway.
-        if let Ok(mut ticked) = self.ticked.try_lock() {
-            *ticked = true;
-            self.tick.notify_one();
-        }
+        // One queued tick is enough: the writer always picks the latest frame.
+        // The compositor never needs the receiver's lock.
+        let _ = self.tick.try_send(());
     }
 
     /// Waits for a tick, the stop, or `IDLE_WAIT`.
     fn wait_tick(&self) {
-        let mut ticked = self
-            .ticked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*ticked && !self.stop.load(Ordering::Acquire) {
-            let (guard, _) = self
-                .tick
-                .wait_timeout(ticked, IDLE_WAIT)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ticked = guard;
+        if !self.stop.load(Ordering::Acquire) {
+            let _ = self
+                .ticks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(IDLE_WAIT);
         }
-        *ticked = false;
     }
 }
 
@@ -1087,6 +1092,16 @@ mod tests {
     /// process id and its generation, so two services in one test process
     /// would both create generation 1 under the same name.
     static RING_TESTS: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn wake_is_queued_while_the_waiter_holds_the_mutex() {
+        let shared = Shared::default();
+        let ticks = shared.ticks.lock().unwrap();
+        shared.wake();
+        shared.wake();
+        assert_eq!(ticks.try_recv(), Ok(()));
+        assert_eq!(ticks.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    }
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;

@@ -780,7 +780,7 @@ impl ProducerSource {
     /// Windows) for [`SystemAudioHandle::prepare`]. The bus never retires it
     /// for silence; it retires only when `failure` is filled or the receiver
     /// disconnects.
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
     pub fn system(
         device_id: String,
         device_name: String,
