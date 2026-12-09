@@ -517,12 +517,11 @@ fn main() -> Result<()> {
     }
     // Electron's `replayAutoPreviewStarts`: the Clips ring waits for the
     // screen and camera previews' first frames only when the app starts
-    // those previews itself. Electron's renderer does (`preview.screen.start`
-    // at idle); this app shows the program and sends `preview.screen.start`
-    // only before a session (the ring's own included), so a ring that waited
-    // would wait for good
-    // ("Waiting for the screen preview to start."), as in Electron with
-    // VIDEORC_DISABLE_AUTO_PREVIEW=1.
+    // those previews itself. This app starts them at launch only once a
+    // saved scene, the device list and the workspace are ready
+    // (`Studio::follow_launch_captures`), so a ring that waited could wait
+    // for good ("Waiting for the screen preview to start."), as in Electron
+    // with VIDEORC_DISABLE_AUTO_PREVIEW=1.
     studio.set_clips_auto_preview(false);
     // Keep the Clips ring's start gates in step with `StartGates::of_snapshot`
     // (entitlements + destination readiness) whenever Studio snapshots change.
