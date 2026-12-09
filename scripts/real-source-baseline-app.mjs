@@ -445,6 +445,11 @@ async function main() {
     config.streamManagerOverlay ||
     needsSmokeResourceAuthorization ||
     config.performanceReportRequested
+  // Before the launch: a real camera and microphone only with the run's
+  // opt-in (incident 2026-12-09); VIDEORC_BASELINE_NO_CAMERA / _NO_MIC leave
+  // them out.
+  if (process.env.VIDEORC_BASELINE_NO_CAMERA !== '1' || process.env.VIDEORC_BASELINE_NO_MIC !== '1')
+    requireRealDevicesOptIn('The real-source baseline (a real camera and microphone)')
   launched = await launchDevApp({
     timeoutMs: config.timeoutMs,
     packagedSmokeCommandCapability,
@@ -994,10 +999,6 @@ async function main() {
 
 function selectSources(devices) {
   const requested4k = requires4kMediaEvidence() ? requestedOutputSettings() : null
-  // A real camera and microphone only with the run's opt-in (incident
-  // 2026-12-09); VIDEORC_BASELINE_NO_CAMERA / _NO_MIC leave them out.
-  if (process.env.VIDEORC_BASELINE_NO_CAMERA !== '1' || process.env.VIDEORC_BASELINE_NO_MIC !== '1')
-    requireRealDevicesOptIn('The real-source baseline (a real camera and microphone)')
   return {
     screen: pickDevice(devices, 'screen', {
       override: process.env.VIDEORC_BASELINE_SCREEN_ID,

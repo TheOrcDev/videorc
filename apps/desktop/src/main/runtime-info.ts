@@ -71,6 +71,7 @@ export interface RuntimeInfoInput {
       | 'VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE'
       | 'VIDEORC_WINDOWS_D3D11_PREVIEW_SMOKE'
       | 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES'
+      | 'VIDEORC_SMOKE_RUN'
     >
   >
 }
@@ -173,7 +174,11 @@ export function buildRuntimeInfo({
     disableAutoPreview: env.VIDEORC_DISABLE_AUTO_PREVIEW === '1',
     disableAutoSourcePreview: env.VIDEORC_DISABLE_AUTO_SOURCE_PREVIEW === '1',
     nativePreviewSurfaceStageSuspended: env.VIDEORC_SMOKE_NATIVE_PREVIEW_SUSPENDED === '1',
-    smokeDeviceDefaultsWithheld: smokeDeviceDefaultsWithheld(smokeCommandServerEnabled, env)
+    smokeDeviceDefaultsWithheld: smokeDeviceDefaultsWithheld(
+      smokeCommandServerEnabled,
+      isPackaged,
+      env
+    )
   }
 }
 
@@ -238,10 +243,15 @@ function stringValue(value: unknown): string | undefined {
  * A smoke run takes no first camera or microphone on its own (incident
  * 2026-12-09; GPUI's `withhold_device_defaults`): only a device the smoke
  * picks, a fixture unless the run sets VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1.
+ * A smoke run is any launch by the smoke launcher (VIDEORC_SMOKE_RUN=1, which
+ * `smokeAppEnv` always sets; read in dev builds) whatever flags it passes,
+ * and any run with the smoke command server on.
  */
 export function smokeDeviceDefaultsWithheld(
   smokeCommandServerEnabled: boolean,
-  env: Partial<Pick<NodeJS.ProcessEnv, 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES'>>
+  isPackaged: boolean,
+  env: Partial<Pick<NodeJS.ProcessEnv, 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' | 'VIDEORC_SMOKE_RUN'>>
 ): boolean {
-  return smokeCommandServerEnabled && env.VIDEORC_SMOKE_ALLOW_REAL_DEVICES !== '1'
+  const smokeRun = smokeCommandServerEnabled || (!isPackaged && env.VIDEORC_SMOKE_RUN === '1')
+  return smokeRun && env.VIDEORC_SMOKE_ALLOW_REAL_DEVICES !== '1'
 }

@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -408,6 +409,46 @@ test('smokeAppEnv lists the fixture camera for every debug launch (incident 2026
       false
     )
   })
+})
+
+test('every smoke launch path carries VIDEORC_SMOKE_RUN=1 (review round 2 of #2999)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    // Whatever flags the run passes, and even if it tries to turn it off.
+    for (const env of [
+      base,
+      { ...base, VIDEORC_SMOKE_COMMAND_SERVER: '1' },
+      { ...base, VIDEORC_APP: 'gpui' },
+      { ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' },
+      { ...base, VIDEORC_SMOKE_RUN: '0' }
+    ]) {
+      assert.equal(smokeAppEnv(env).VIDEORC_SMOKE_RUN, '1', JSON.stringify(env))
+    }
+    const childEnv = smokeAppEnv(base)
+    // The dev app, a caller's own executable, and the macOS LaunchServices
+    // launch all carry it to the app.
+    assert.equal(devAppSpawnSpec({ env: childEnv }).options.env.VIDEORC_SMOKE_RUN, '1')
+    assert.equal(
+      appSpawnSpec({ command: '/tmp/Videorc', env: childEnv }).options.env.VIDEORC_SMOKE_RUN,
+      '1'
+    )
+    const launchServices = macosLaunchServicesAppSpawnSpec({
+      command: '/private/tmp/Videorc.app/Contents/MacOS/Videorc',
+      env: childEnv,
+      requestedEnv: {},
+      outputPaths: { stdout: '/private/tmp/o.log', stderr: '/private/tmp/e.log' },
+      appOwnership: { path: '/private/tmp/launch.app-ownership.json', token: 'o'.repeat(43) },
+      platform: 'darwin'
+    })
+    assert.ok(launchServices.args.includes('VIDEORC_SMOKE_RUN=1'), launchServices.args.join(' '))
+  })
+  // launchDevApp builds its child env only through smokeAppEnv, and every
+  // spawn spec it chooses takes that env.
+  const source = readFileSync(join(import.meta.dirname, 'app-launcher.mjs'), 'utf8')
+  assert.match(source, /const childEnv = smokeAppEnv\(env\)/)
+  assert.match(source, /macosLaunchServicesAppSpawnSpec\(\{[\s\S]*?env: childEnv/)
+  assert.match(source, /appSpawnSpec\(\{ \.\.\.requestedSpawnSpec, env: childEnv \}\)/)
+  assert.match(source, /devAppSpawnSpec\(\{ env: childEnv \}\)/)
 })
 
 test('smokeAppEnv opts in to real devices only when the run itself asks (incident 2026-12-09)', () => {

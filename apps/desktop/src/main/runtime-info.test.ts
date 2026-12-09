@@ -144,9 +144,32 @@ describe('runtime info helpers', () => {
         env: { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' }
       }).smokeDeviceDefaultsWithheld
     ).toBe(false)
-    expect(smokeDeviceDefaultsWithheld(true, { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: 'true' })).toBe(
-      true
-    )
+    expect(
+      smokeDeviceDefaultsWithheld(true, true, { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: 'true' })
+    ).toBe(true)
+  })
+
+  it('withholds for any smoke launcher run in a dev build, server or not (round 2)', () => {
+    // The launcher's marker alone: no command server, no preview motion.
+    expect(smokeDeviceDefaultsWithheld(false, false, { VIDEORC_SMOKE_RUN: '1' })).toBe(true)
+    expect(
+      smokeDeviceDefaultsWithheld(false, false, {
+        VIDEORC_SMOKE_RUN: '1',
+        VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1'
+      })
+    ).toBe(false)
+    // A packaged build ignores the marker (only its harness server counts).
+    expect(smokeDeviceDefaultsWithheld(false, true, { VIDEORC_SMOKE_RUN: '1' })).toBe(false)
+    expect(smokeDeviceDefaultsWithheld(false, false, { VIDEORC_SMOKE_RUN: '0' })).toBe(false)
+    expect(smokeDeviceDefaultsWithheld(false, false, {})).toBe(false)
+    expect(
+      buildRuntimeInfo({
+        appVersion: '1.0.0',
+        execPath: '/x/Electron.app/Contents/MacOS/Electron',
+        isPackaged: false,
+        env: { VIDEORC_SMOKE_RUN: '1' }
+      }).smokeDeviceDefaultsWithheld
+    ).toBe(true)
   })
 
   it.each([undefined, '0', 'true', '1'])(

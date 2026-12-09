@@ -70,7 +70,11 @@ import {
   unwrapContentClockMs
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
-import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
+import {
+  noSmokeDeviceReason,
+  pickSmokeDevice,
+  realDevicesLaunchEnv
+} from './lib/smoke-fixture-devices.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 class SmokeExit extends Error {
@@ -188,6 +192,8 @@ try {
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     timeoutMs,
     env: {
+      // The run's own opt-in reaches the app, as this script's picks read it.
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',

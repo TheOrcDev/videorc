@@ -148,7 +148,6 @@ async function resolveRealSources(ws) {
     console.log(`[session-decay] real screen: ${screen.name} (${screen.id})`)
   }
   if (realCamera) {
-    requireRealDevicesOptIn('VIDEORC_DECAY_REAL_CAMERA=1 (the first real camera)')
     const camera = pickDevice(devices, 'camera', {
       override: process.env.VIDEORC_DECAY_CAMERA_ID,
       nativePrefix: 'camera:avfoundation-native:'
@@ -487,6 +486,8 @@ if (!realScreen && !realCamera) {
       'it does not prove real-device source freshness (run with REAL_SCREEN/REAL_CAMERA under TCC).'
   )
 }
+// Before the launch: the first real camera only with the run's opt-in.
+if (realCamera) requireRealDevicesOptIn('VIDEORC_DECAY_REAL_CAMERA=1 (the first real camera)')
 try {
   const launch = await launchDevApp({
     spawnSpec: packagedAppExecutable ? { command: packagedAppExecutable, args: [] } : undefined,

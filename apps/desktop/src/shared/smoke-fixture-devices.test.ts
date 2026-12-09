@@ -96,7 +96,12 @@ describe('smoke fixture devices', () => {
       { microphoneId: 'microphone:avfoundation:0' },
       { cameraName: 'MacBook Pro Camera' },
       { wantedCameraName: 'MacBook Pro Camera' },
-      { microphoneName: 'MacBook Pro Microphone' }
+      { microphoneName: 'MacBook Pro Microphone' },
+      // A fixture or known missing id never carries a real name past the
+      // check: the reconcile would match the name when the id is absent.
+      { microphoneId: KNOWN_MISSING_DEVICE_IDS[0], microphoneName: 'MacBook Pro Microphone' },
+      { cameraId: 'parity-camera', cameraName: 'MacBook Pro Camera' },
+      { wantedCameraId: FIXTURE_CAMERA_ID, wantedCameraName: 'MacBook Pro Camera' }
     ]) {
       expect(configuredSourcesRefusal(sources, fixtures)).toContain(
         'VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1'
@@ -109,6 +114,7 @@ describe('smoke fixture devices', () => {
       { cameraId: FIXTURE_CAMERA_ID, cameraName: 'Fixture camera (dev)' },
       { cameraName: 'Fixture camera (dev)' },
       { microphoneId: 'parity-microphone', microphoneName: 'Parity microphone' },
+      { cameraName: 'Parity camera' },
       { microphoneId: KNOWN_MISSING_DEVICE_IDS[0] },
       { screenId: 'screen:1' }
     ]) {

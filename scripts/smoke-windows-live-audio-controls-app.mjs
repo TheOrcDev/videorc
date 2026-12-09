@@ -84,6 +84,10 @@ console.log(
   'Windows live microphone smoke requires a steady, unclipped calibration tone at the selected physical microphone.'
 )
 
+// Before the launch: the physical smoke opens a real microphone and camera.
+requireRealDevicesOptIn(
+  'The physical Windows live-microphone smoke (a real DirectShow microphone and camera)'
+)
 const packagedSmokeCommandCapability = randomBytes(32).toString('base64url')
 const launched = await launchDevApp({
   spawnSpec,
@@ -132,9 +136,6 @@ try {
   }
   const deviceList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
   const devices = deviceList?.devices ?? []
-  requireRealDevicesOptIn(
-    'The physical Windows live-microphone smoke (a real DirectShow microphone and camera)'
-  )
   const microphone = selectWindowsDshowMicrophone(devices, preferredMicrophoneId)
   if (!microphone) {
     const discovered = devices

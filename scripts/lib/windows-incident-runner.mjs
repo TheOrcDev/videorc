@@ -188,6 +188,11 @@ export async function runWindowsIncident(argv) {
         let backend
         let unsafeReceiver = false
         try {
+          // Before the backend starts: a real microphone only with the opt-in.
+          if (['worker', 'direct-fallback'].includes(scenario.audio) && options.microphone)
+            requireRealDevicesOptIn(
+              `The Windows incident runner (microphone ${options.microphone})`
+            )
           backend = await launchBackend({
             runtime,
             backendPath,
@@ -204,9 +209,6 @@ export async function runWindowsIncident(argv) {
               throw new Blocked(
                 'A real microphone must be selected with --microphone; sine is not worker/fallback evidence'
               )
-            requireRealDevicesOptIn(
-              `The Windows incident runner (microphone ${options.microphone})`
-            )
             const devices = await request(backend.ws, rpcDeadlineMs, 'devices.list', { ffmpegPath })
             if (
               !devices.devices?.some(

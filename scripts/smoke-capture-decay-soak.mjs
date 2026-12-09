@@ -230,6 +230,9 @@ try {
     }
   }
 
+  // Before the launch: the real-source soak opens a real camera and microphone.
+  if (config.realSources)
+    requireRealDevicesOptIn('smoke:capture-decay-soak (a real camera, screen and microphone)')
   const launch = await launchDevApp({
     spawnSpec: packagedAppExecutable ? { command: packagedAppExecutable, args: [] } : undefined,
     launchViaMacosLaunchServices: Boolean(packagedAppExecutable),
@@ -1072,7 +1075,6 @@ function evaluateRecoveryForRun() {
 }
 
 async function prepareRealSources(connection) {
-  requireRealDevicesOptIn('smoke:capture-decay-soak (a real camera, screen and microphone)')
   const listed = await backendRequest(connection, 'devices.list', { ffmpegPath })
   const sources = selectNativeSoakSources(listed?.devices ?? [], {
     cameraOverride: process.env.VIDEORC_SOAK_CAMERA_ID,

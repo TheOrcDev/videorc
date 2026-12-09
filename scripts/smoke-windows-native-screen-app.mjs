@@ -44,7 +44,11 @@ import {
   windowsNativeScreenRequiresFinalDiagnostics
 } from './lib/windows-native-screen-gates.mjs'
 import { readWindowsPowerSource, windowsBatteryPowerWarning } from './lib/windows-power-source.mjs'
-import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
+import {
+  noSmokeDeviceReason,
+  pickSmokeDevice,
+  realDevicesLaunchEnv
+} from './lib/smoke-fixture-devices.mjs'
 import {
   assertBundledBackgroundFrame,
   connectBackend,
@@ -147,6 +151,8 @@ const launched = await launchDevApp({
     : ['backend-ready'],
   packagedSmokeCommandCapability,
   env: {
+    // The run's own opt-in reaches the app, as this script's picks read it.
+    ...realDevicesLaunchEnv(),
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',

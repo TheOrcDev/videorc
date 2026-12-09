@@ -60,6 +60,27 @@ test('the scripts, Electron and GPUI keep the same fixture ids', () => {
   }
 })
 
+test('Electron and GPUI keep the same fixture names', () => {
+  const block = (source, open, close) => {
+    const start = source.indexOf(open)
+    assert.ok(start >= 0, open)
+    return source
+      .slice(start + open.length, source.indexOf(close, start + open.length))
+      .split(',')
+      .map((entry) => entry.trim().replace(/^["']|["']$/g, ''))
+      .filter(Boolean)
+  }
+  const rust = readFileSync(
+    join(repo, 'crates/videorc-app-core/src/smoke/fixture_devices.rs'),
+    'utf8'
+  )
+  const ts = readFileSync(join(repo, 'apps/desktop/src/shared/smoke-fixture-devices.ts'), 'utf8')
+  const backend = readFileSync(join(repo, 'crates/videorc-backend/src/camera_fixture.rs'), 'utf8')
+  const names = block(rust, 'FIXTURE_DEVICE_NAMES: &[&str] = &[', '];')
+  assert.deepEqual(block(ts, 'FIXTURE_DEVICE_NAMES: readonly string[] = [', ']'), names)
+  assert.ok(backend.includes(`FIXTURE_CAMERA_NAME: &str = "${names[0]}"`), names[0])
+})
+
 test('the Linux lab fixtures still use the missing microphones both apps accept', () => {
   const rust = readFileSync(
     join(repo, 'crates/videorc-app-core/src/smoke/fixture_devices.rs'),
@@ -121,4 +142,34 @@ test('only exactly 1 opts in, and the reasons and refusals name it', () => {
     requireRealDevicesOptIn('The soak', { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' })
   )
   assert.equal(isFixtureDeviceId(undefined), false)
+})
+
+// Review round 2 of #2999: a real-hardware script refuses before it starts
+// anything, and hands its opt-in to the app it launches.
+const REAL_HARDWARE_SCRIPTS = [
+  'scripts/probe-linux-camera-hotplug.mjs',
+  'scripts/real-source-baseline-app.mjs',
+  'scripts/smoke-capture-decay-soak.mjs',
+  'scripts/smoke-linux-av-devices.mjs',
+  'scripts/smoke-linux-mic-continuity.mjs',
+  'scripts/smoke-recording-session-decay.mjs',
+  'scripts/smoke-system-audio-app.mjs',
+  'scripts/smoke-windows-live-audio-controls-app.mjs',
+  'scripts/smoke-windows-obs-side-by-side.mjs',
+  'scripts/smoke-windows-stream-performance.mjs',
+  'scripts/lib/windows-incident-runner.mjs'
+]
+
+test('real-hardware scripts check the opt-in before any launch', () => {
+  for (const path of REAL_HARDWARE_SCRIPTS) {
+    const source = readFileSync(join(repo, path), 'utf8')
+    const optIn = source.indexOf('requireRealDevicesOptIn(')
+    assert.ok(optIn >= 0, `${path} never checks the opt-in`)
+    for (const launch of ['launchDevApp({', 'launchBackend({']) {
+      const at = source.indexOf(launch)
+      if (at >= 0) assert.ok(optIn < at, `${path} checks the opt-in after ${launch}`)
+    }
+    if (source.includes('launchDevApp({'))
+      assert.ok(source.includes('realDevicesLaunchEnv()'), `${path} does not hand on the opt-in`)
+  }
 })

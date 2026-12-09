@@ -146,6 +146,11 @@ let runtime
 try {
   runtime = await loadRuntime()
   assertWindowsStreamSelectionEnvironmentIsRunnerOwned(process.env)
+  // Before any launch: every scenario opens a real DirectShow microphone
+  // (and a camera for screen-camera).
+  requireRealDevicesOptIn(
+    'The Windows stream performance smoke (a real DirectShow microphone and camera)'
+  )
   const candidateExecutable =
     process.env.VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE?.trim() ||
     process.env.VIDEORC_PERF_APP_EXECUTABLE?.trim()
@@ -727,9 +732,6 @@ async function runScenario({
     capturePlacement = windowsStreamCaptureProtectionPlacement(displayBounds, {
       electronDisplay
     })
-    requireRealDevicesOptIn(
-      'The Windows stream performance smoke (a real DirectShow microphone and camera)'
-    )
     selectedMicrophone = selectMicrophone(
       deviceList?.devices ?? [],
       process.env.VIDEORC_WINDOWS_STREAM_MICROPHONE_ID

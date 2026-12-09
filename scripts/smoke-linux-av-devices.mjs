@@ -307,6 +307,9 @@ if (process.platform !== 'linux') {
   process.exit(1)
 }
 
+// Before any launch: this smoke opens a real camera and microphone.
+requireRealDevicesOptIn('smoke:linux-av-devices (a real V4L2 camera and PulseAudio microphone)')
+
 let stopApp = async () => {}
 try {
   const launch = await launchDevApp({
@@ -346,7 +349,6 @@ try {
     devices: (list.devices ?? []).map((device) => [device.id, device.kind, device.status]),
     warnings: list.warnings ?? []
   })
-  requireRealDevicesOptIn('smoke:linux-av-devices (a real V4L2 camera and PulseAudio microphone)')
   const mics = assessLinuxDeviceList(list.devices, 'microphone')
   const requestedMicrophoneId = process.env.VIDEORC_LINUX_AV_MICROPHONE_ID
   const microphoneId = requestedMicrophoneId ?? mics.devices[0]?.id ?? null

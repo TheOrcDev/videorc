@@ -123,6 +123,9 @@ function uvc(action) {
   })
 }
 
+// Before any launch: the probe drives a real V4L2 camera.
+requireRealDevicesOptIn('The Linux camera hotplug probe (a real V4L2 camera)')
+
 let stopApp = async () => {}
 try {
   const launch = await launchDevApp({
@@ -173,7 +176,6 @@ try {
   const listsCamera = (devices, id) =>
     devices.some((device) => device.id === id && device.status === 'available')
 
-  requireRealDevicesOptIn('The Linux camera hotplug probe (a real V4L2 camera)')
   const list = await request(ws, stepTimeoutMs, 'devices.list', { ffmpegPath })
   const cameras = (list.devices ?? []).filter(
     (device) => device.kind === 'camera' && device.status === 'available'

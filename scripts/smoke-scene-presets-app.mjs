@@ -25,6 +25,7 @@ import { scenePresetStateReadCode } from './lib/scene-presets-smoke-state.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv } from './lib/smoke-fixture-devices.mjs'
 
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 120000)
 const outputDirectory =
@@ -37,6 +38,8 @@ const launch = () =>
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     timeoutMs,
     env: {
+      // The run's own opt-in reaches the app, as this script's picks read it.
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',

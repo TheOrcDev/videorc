@@ -45,11 +45,7 @@ import {
   finalizePreparedJsonArtifact,
   prepareExclusiveJsonArtifact
 } from './lib/exclusive-json-artifact.mjs'
-import {
-  isFixtureDeviceId,
-  realDevicesLaunchEnv,
-  requireRealDevicesOptIn
-} from './lib/smoke-fixture-devices.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -150,6 +146,9 @@ async function executeCalibration() {
   const monitorId = requiredEnvironment('VIDEORC_OBS_MONITOR_ID')
   const videorcDisplayId = requiredEnvironment('VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_ID')
   const videorcAudioId = requiredEnvironment('VIDEORC_WINDOWS_ACCEPTANCE_AUDIO_DEVICE_ID')
+  // Before any launch: the installed candidate opens this audio input (and
+  // takes its own first camera), so the physical run must opt in.
+  requireRealDevicesOptIn(`The OBS side-by-side smoke (audio input ${videorcAudioId})`)
   const obsAudioId = requiredEnvironment('VIDEORC_OBS_AUDIO_DEVICE_ID')
   const displayBounds = process.env.VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_BOUNDS?.trim()
     ? parseWindowsStreamDisplayBounds(process.env.VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_BOUNDS)
@@ -1588,8 +1587,6 @@ async function preflightVideorc({
         `The required physical DXGI source ${displayId} was unavailable in the installed candidate.`
       )
     }
-    if (!isFixtureDeviceId(audioId))
-      requireRealDevicesOptIn(`The OBS side-by-side smoke (audio input ${audioId})`)
     const microphone = devices.find(
       (device) =>
         device?.id === audioId && device?.kind === 'microphone' && device?.status === 'available'

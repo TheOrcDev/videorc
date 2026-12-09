@@ -1369,6 +1369,9 @@ try {
   } else {
     const missingWorker = missingWindowsCaptureWorker({ repoRoot })
     if (missingWorker) fail(missingWorker)
+    // Before the launch: --microphone opens the real MacBook microphone.
+    if (args.microphone)
+      requireRealDevicesOptIn('smoke:system-audio --microphone (the MacBook microphone)')
     mkdirSync(outputDirectory, { recursive: true })
     const tones = await generateTones(join(outputDirectory, 'tones'))
     await tonePlayer.startKeepAlive(tones.silence)
@@ -1418,8 +1421,6 @@ try {
       fail(reason)
     }
 
-    if (args.microphone)
-      requireRealDevicesOptIn('smoke:system-audio --microphone (the MacBook microphone)')
     const microphone = args.microphone
       ? devices.devices.find(
           (entry) =>

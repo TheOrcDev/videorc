@@ -51,7 +51,11 @@ import {
   unloadLinuxRoomMicrophone
 } from './lib/room-linux-microphone.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
-import { noSmokeDeviceReason, pickSmokeDevice } from './lib/smoke-fixture-devices.mjs'
+import {
+  noSmokeDeviceReason,
+  pickSmokeDevice,
+  realDevicesLaunchEnv
+} from './lib/smoke-fixture-devices.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 // Plan 224 S-G1: a talk show end to end on this Mac, nothing live anywhere.
@@ -1616,7 +1620,8 @@ async function launchApp(env, attempt) {
   const launchedApp = await launchDevApp({
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     timeoutMs,
-    env,
+    // The run's own opt-in reaches the app, as this script's picks read it.
+    env: { ...realDevicesLaunchEnv(), ...env },
     skipPrebuild: true,
     onLine
   })

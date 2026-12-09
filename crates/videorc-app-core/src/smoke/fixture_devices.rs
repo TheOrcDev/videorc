@@ -35,6 +35,38 @@ pub const FIXTURE_DEVICE_IDS: &[&str] = &[
     "microphone:coreaudio:4294967294",
 ];
 
+/// Set by the smoke launcher (`smokeAppEnv`) on every launch, whatever flags
+/// it passes: a debug build that carries it takes no first camera or
+/// microphone (round 2 of the review of #2999).
+pub const SMOKE_RUN_ENV: &str = "VIDEORC_SMOKE_RUN";
+
+/// How the Studio picks devices nobody chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmokeDeviceDefaults {
+    /// `StudioConfig::withhold_device_defaults`.
+    pub withhold: bool,
+    /// `StudioConfig::allow_default_screen`.
+    pub allow_default_screen: bool,
+}
+
+/// The Studio's device defaults for this run: withheld with the smoke
+/// command server on, or for any smoke launcher run of a debug build
+/// (`VIDEORC_SMOKE_RUN=1`). A launcher run without the command server has no
+/// way to pick a screen, so it still takes the first display (never a
+/// window, camera or microphone); Windows always does (#2786).
+pub fn smoke_device_defaults(
+    smoke_server: bool,
+    smoke_run_marker: Option<&str>,
+    debug_build: bool,
+    windows: bool,
+) -> SmokeDeviceDefaults {
+    let launcher_run = debug_build && smoke_run_marker == Some("1");
+    SmokeDeviceDefaults {
+        withhold: smoke_server || launcher_run,
+        allow_default_screen: windows || (launcher_run && !smoke_server),
+    }
+}
+
 /// Whether this run opted in to real devices (`=1` exactly).
 pub fn real_devices_allowed(value: Option<&str>) -> bool {
     value == Some("1")
@@ -158,8 +190,11 @@ pub fn check_configured_sources(
                 noun(kind)
             ));
         }
+        // A name is checked whatever id goes with it: when the id is missing
+        // from the list (a known missing one, or unseeded parity devices) the
+        // Studio's reconcile falls back to matching the name.
         if let Some(name) = sources[*name_key].as_str()
-            && !id.is_some_and(configurable_id)
+            && !is_fixture_device_name(name)
             && !fixture_names.iter().any(|fixture| fixture == name)
         {
             return Err(format!(
@@ -175,9 +210,25 @@ pub fn check_configured_sources(
 /// microphone by name without a fixture id beside it.
 pub fn names_need_device_list(patch: &serde_json::Value) -> bool {
     let sources = &patch["sources"];
-    SOURCE_PICK_FIELDS.iter().any(|(id_key, name_key, _)| {
-        sources[*name_key].is_string() && !sources[*id_key].as_str().is_some_and(configurable_id)
+    SOURCE_PICK_FIELDS.iter().any(|(_, name_key, _)| {
+        sources[*name_key]
+            .as_str()
+            .is_some_and(|name| !is_fixture_device_name(name))
     })
+}
+
+/// The names the fixture devices carry (`camera_fixture.rs`
+/// `FIXTURE_CAMERA_NAME`, `roomFixtureDevices`): a name the Studio may match
+/// without the device list.
+pub const FIXTURE_DEVICE_NAMES: &[&str] = &[
+    "Fixture camera (dev)",
+    "Parity camera",
+    "Parity microphone",
+    "Alternate parity microphone",
+];
+
+pub fn is_fixture_device_name(name: &str) -> bool {
+    FIXTURE_DEVICE_NAMES.contains(&name)
 }
 
 /// The names of the fixture devices in a device list.
@@ -374,6 +425,17 @@ mod tests {
         let paired = json!({ "sources": { "microphoneId": "parity-microphone", "microphoneName": "Parity microphone" } });
         assert!(!names_need_device_list(&paired));
         assert!(check_configured_sources(&paired, &[], false).is_ok());
+        // A fixture or known missing id never carries a real name past the
+        // check: the reconcile would match the name when the id is absent.
+        for patch in [
+            json!({ "sources": { "microphoneId": KNOWN_MISSING_DEVICE_IDS[0], "microphoneName": "MacBook Pro Microphone" } }),
+            json!({ "sources": { "cameraId": "parity-camera", "cameraName": "MacBook Pro Camera" } }),
+            json!({ "sources": { "wantedCameraId": FIXTURE_CAMERA_ID, "wantedCameraName": "MacBook Pro Camera" } }),
+        ] {
+            assert!(names_need_device_list(&patch), "{patch}");
+            let error = check_configured_sources(&patch, &fixtures, false).unwrap_err();
+            assert!(error.contains("name"), "{error}");
+        }
     }
 
     #[test]
@@ -400,5 +462,44 @@ mod tests {
             KNOWN_MISSING_DEVICE_IDS[0],
             format!("microphone:linux-pulse:{hex}")
         );
+    }
+
+    #[test]
+    fn every_smoke_launcher_run_withholds_device_defaults() {
+        // The launcher's marker alone, no command server: no camera or
+        // microphone, the first display still.
+        assert_eq!(
+            smoke_device_defaults(false, Some("1"), true, false),
+            SmokeDeviceDefaults {
+                withhold: true,
+                allow_default_screen: true
+            }
+        );
+        // The command server: as before, nothing, Windows keeps its display.
+        assert_eq!(
+            smoke_device_defaults(true, Some("1"), true, false),
+            SmokeDeviceDefaults {
+                withhold: true,
+                allow_default_screen: false
+            }
+        );
+        assert_eq!(
+            smoke_device_defaults(true, None, false, true),
+            SmokeDeviceDefaults {
+                withhold: true,
+                allow_default_screen: true
+            }
+        );
+        // A release build ignores the marker; no marker, no server: product.
+        for (marker, debug) in [(Some("1"), false), (Some("0"), true), (None, true)] {
+            assert_eq!(
+                smoke_device_defaults(false, marker, debug, false),
+                SmokeDeviceDefaults {
+                    withhold: false,
+                    allow_default_screen: false
+                },
+                "{marker:?} {debug}"
+            );
+        }
     }
 }

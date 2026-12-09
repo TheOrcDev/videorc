@@ -15,6 +15,12 @@
 /** The run's opt-in to real cameras and microphones. */
 export const ALLOW_REAL_DEVICES_ENV = 'VIDEORC_SMOKE_ALLOW_REAL_DEVICES'
 
+/**
+ * Set by the smoke launcher (`smokeAppEnv`) on every launch: both apps take
+ * no first camera or microphone in a run that carries it (debug builds).
+ */
+export const SMOKE_RUN_ENV = 'VIDEORC_SMOKE_RUN'
+
 /** `camera:avfoundation-native:` + hex(`videorc-fixture-camera`). */
 export const FIXTURE_CAMERA_ID =
   'camera:avfoundation-native:766964656f72632d666978747572652d63616d657261'

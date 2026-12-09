@@ -47,7 +47,7 @@ import {
 } from './host-lock.mjs'
 
 import { spawnProcessGroup } from './process-group.mjs'
-import { ALLOW_REAL_DEVICES_ENV } from './smoke-fixture-devices.mjs'
+import { ALLOW_REAL_DEVICES_ENV, SMOKE_RUN_ENV } from './smoke-fixture-devices.mjs'
 
 import { assertSmokeCommandConnection } from './smoke-command-client.mjs'
 
@@ -66,6 +66,8 @@ const LAUNCH_SERVICES_COMPUTED_ENV_NAMES = [
   'VIDEORC_SMOKE_APP_OWNERSHIP_TOKEN',
   // Set by smokeAppEnv only when the run itself opts in.
   'VIDEORC_SMOKE_ALLOW_REAL_DEVICES',
+  // Set by smokeAppEnv on every launch: the apps withhold device defaults.
+  'VIDEORC_SMOKE_RUN',
   'VIDEORC_USER_DATA_DIR'
 ]
 
@@ -279,6 +281,9 @@ export function smokeAppEnv(env = {}, options = {}) {
   // own (or opts out with an empty value); packaged builds refuse it, so they
   // get none. The opt-in counts only when the run itself passes it: a value
   // left exported in the shell does not (as VIDEORC_STREAM_REPORT_EMAIL).
+  // Every launch through here is a smoke run, whatever flags it passes: both
+  // apps withhold their first camera and microphone for it (dev builds).
+  result[SMOKE_RUN_ENV] = '1'
   const fixtureCamera = smokeFixtureCameraDir(env, result)
   if (fixtureCamera) result.VIDEORC_FIXTURE_CAMERA = fixtureCamera
   else delete result.VIDEORC_FIXTURE_CAMERA

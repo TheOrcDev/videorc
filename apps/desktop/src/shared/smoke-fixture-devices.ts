@@ -97,6 +97,17 @@ export const KNOWN_MISSING_DEVICE_IDS: readonly string[] = [
   'microphone:linux-pulse:6c61622d6e6f2d6d6963'
 ]
 
+/**
+ * The names the fixture devices carry (camera_fixture.rs
+ * `FIXTURE_CAMERA_NAME`, `roomFixtureDevices`); kept equal to the Rust copy.
+ */
+export const FIXTURE_DEVICE_NAMES: readonly string[] = [
+  'Fixture camera (dev)',
+  'Parity camera',
+  'Parity microphone',
+  'Alternate parity microphone'
+]
+
 const SOURCE_PICK_FIELDS = [
   ['cameraId', 'cameraName', 'camera'],
   ['wantedCameraId', 'wantedCameraName', 'camera'],
@@ -125,10 +136,13 @@ export function configuredSourcesRefusal(
       return `Refused real ${kind} ${id} (${idKey}): smokes use fixture devices only; real devices need ${ALLOW_REAL_DEVICES_ENV}=1.`
     }
     const name = sources[nameKey]
+    // Checked whatever id goes with it: with the id missing from the list
+    // (a known missing one, unseeded parity devices) the reconcile falls back
+    // to matching the name.
     if (
       typeof name === 'string' &&
       name &&
-      !(id && configurableId(id)) &&
+      !FIXTURE_DEVICE_NAMES.includes(name) &&
       !fixtureNames.includes(name)
     ) {
       return `Refused ${kind} name ${JSON.stringify(name)} (${nameKey}): it is no fixture device's name, so it could match a real one; real devices need ${ALLOW_REAL_DEVICES_ENV}=1.`

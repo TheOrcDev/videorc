@@ -359,6 +359,16 @@ fn main() -> Result<()> {
         smoke_packaged,
     );
     let smoke_run = smoke_switch.is_some();
+    // Any smoke launcher run (VIDEORC_SMOKE_RUN=1, debug builds) withholds
+    // the first camera and microphone too, server or not (#2999 review).
+    let device_defaults = videorc_app_core::smoke::fixture_devices::smoke_device_defaults(
+        smoke_run,
+        std::env::var(videorc_app_core::smoke::fixture_devices::SMOKE_RUN_ENV)
+            .ok()
+            .as_deref(),
+        cfg!(debug_assertions),
+        cfg!(target_os = "windows"),
+    );
     // Electron's main sets VIDEORC_ENABLE_SMOKE_RPC=1 for its backend when
     // the smoke server is on in a dev app (the smokes' backend RPCs, the
     // recording matrix's FFmpeg tone); the launch's default is 0.
@@ -436,12 +446,12 @@ fn main() -> Result<()> {
             app_version: Some(app::update_feed::running_version()),
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.
-            withhold_device_defaults: smoke_run,
+            withhold_device_defaults: device_defaults.withhold,
             // A Windows display needs no OS grant, unlike macOS Screen
             // Recording or a Linux portal share. A smoke run still takes the
             // first display: the D3D11 session draws the committed scene,
             // and a screenless one records black (#2786).
-            allow_default_screen: cfg!(target_os = "windows"),
+            allow_default_screen: device_defaults.allow_default_screen,
             ..StudioConfig::default()
         },
     ));
