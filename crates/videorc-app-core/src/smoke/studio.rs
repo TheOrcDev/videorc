@@ -15,7 +15,9 @@
 //! - `select-screen-device {sourceId?}`, `select-camera-device {cameraId?,
 //!   off?}`: the Sources page's pickers (`__videorcSmokeSelectScreen`,
 //!   `__videorcSmokeSelectFirstCamera`); without an id, the first available
-//!   ScreenCaptureKit screen or window, or the first available camera.
+//!   ScreenCaptureKit screen or window, or the first available fixture
+//!   camera. Cameras and microphones are fixtures only unless the run sets
+//!   `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1` ([`super::fixture_devices`]).
 //! - `select-layout-preset {preset}`: the Scene page's layout button.
 //! - The saved scenes (`__videorcSmokeScenePresets`): `studio-scenes-state`,
 //!   `studio-scene-save {name, updateId?}` (the look on stream, then on
@@ -43,6 +45,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use super::fixture_devices;
 use super::windows_live_audio::{self, Request as LiveAudioRequest};
 use super::{CommandFuture, SmokeCommandHandler};
 use crate::desktop::global_shortcuts::scene_for_action;
@@ -137,6 +140,9 @@ const DEFAULT_SETTLE_MS: u64 = 600;
 const SWITCH_WAIT: Duration = Duration::from_secs(5);
 /// How long a settings write waits for the first `ui.settings.get`.
 const SETTINGS_WAIT: Duration = Duration::from_secs(30);
+/// How long `studio-capture-configure` waits for the device list it checks a
+/// configured camera or microphone against.
+const DEVICE_LIST_WAIT: Duration = Duration::from_secs(15);
 /// How long a take may take to start or stop by default.
 const DEFAULT_SESSION_WAIT_MS: u64 = 30_000;
 /// The longest wait a smoke may ask for.
@@ -501,6 +507,23 @@ impl StudioSmoke {
             .filter(|config| config.is_object())
             .cloned()
             .ok_or_else(|| "studio-capture-configure needs a config object.".to_string())?;
+        // A camera or microphone id that is not a fixture must not name a
+        // real device ([`fixture_devices`]); the check needs the device list.
+        let allow_real = fixture_devices::real_devices_allowed_by_env();
+        if !allow_real && fixture_devices::names_non_fixture_source(&patch) {
+            let snapshot = wait_for(
+                self.studio.watch(),
+                DEVICE_LIST_WAIT,
+                "the device list to check a configured camera or microphone",
+                |snapshot| snapshot.sources.devices_known,
+            )
+            .await?;
+            fixture_devices::check_configured_sources(
+                &patch,
+                &snapshot.sources.devices.devices,
+                allow_real,
+            )?;
+        }
         self.studio
             .update_capture_config(|config| merge_json(config, &patch))
             .await
@@ -715,6 +738,33 @@ impl StudioSmoke {
         pick(&snapshot.sources.devices.devices).ok_or_else(|| format!("{what}: none."))
     }
 
+    /// A camera or microphone for a smoke ([`fixture_devices`]): a fixture
+    /// only, unless the run sets `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1`. An
+    /// explicit real id is refused at once; with no id, the wait ends with
+    /// the opt-in named.
+    async fn wait_for_smoke_device(
+        &self,
+        wait: Duration,
+        kind: DeviceKind,
+        wanted: Option<&str>,
+    ) -> Result<Device, String> {
+        let allow_real = fixture_devices::real_devices_allowed_by_env();
+        if let Some(refusal) =
+            wanted.and_then(|id| fixture_devices::refuse_explicit_id(&kind, id, allow_real))
+        {
+            return Err(refusal);
+        }
+        let what = match wanted {
+            Some(id) => format!("{kind:?} {id} is not available to select."),
+            None => fixture_devices::no_device_error(&kind, allow_real),
+        };
+        self.wait_for_device(wait, &what, |devices| {
+            fixture_devices::pick_smoke_device(devices, &kind, wanted, allow_real).cloned()
+        })
+        .await
+        .map_err(|_| what.clone())
+    }
+
     async fn select_screen(&self, params: Map<String, Value>) -> Result<Value, String> {
         let wait = Duration::from_millis(millis(&params, "timeoutMs", 15_000));
         let settle = Duration::from_millis(millis(&params, "settleMs", 1000));
@@ -766,11 +816,8 @@ impl StudioSmoke {
         }
         let wanted = text_param(&params, "cameraId").map(str::to_string);
         let device = self
-            .wait_for_device(wait, "No camera device available to select", |devices| {
-                pick_device(devices, &[DeviceKind::Camera], wanted.as_deref(), |_| true).cloned()
-            })
-            .await
-            .map_err(|_| "No camera device available to select.".to_string())?;
+            .wait_for_smoke_device(wait, DeviceKind::Camera, wanted.as_deref())
+            .await?;
         self.studio
             .select_source_device(SourceKind::Camera, Some(&device.id))
             .await?;
@@ -780,8 +827,8 @@ impl StudioSmoke {
 
     /// The microphone switched the way its picker switches it, live in a
     /// session (Electron's `roomMicrophoneSelect`: `switchSourceDeviceLive`).
-    /// `{microphoneId?}` picks that one, else the first; `{off: true}` picks
-    /// none.
+    /// `{microphoneId?}` picks that one, else the first fixture microphone;
+    /// `{off: true}` picks none.
     async fn select_microphone(&self, params: Map<String, Value>) -> Result<Value, String> {
         let wait = Duration::from_millis(millis(&params, "timeoutMs", 10_000));
         let settle = Duration::from_millis(millis(&params, "settleMs", 600));
@@ -794,17 +841,8 @@ impl StudioSmoke {
         }
         let wanted = text_param(&params, "microphoneId").map(str::to_string);
         let device = self
-            .wait_for_device(wait, "No microphone available to select", |devices| {
-                pick_device(
-                    devices,
-                    &[DeviceKind::Microphone],
-                    wanted.as_deref(),
-                    |_| true,
-                )
-                .cloned()
-            })
-            .await
-            .map_err(|_| "No microphone available to select.".to_string())?;
+            .wait_for_smoke_device(wait, DeviceKind::Microphone, wanted.as_deref())
+            .await?;
         self.studio
             .select_source_device(SourceKind::Microphone, Some(&device.id))
             .await?;

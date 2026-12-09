@@ -861,6 +861,12 @@ import type {
 } from '../shared/backend'
 import { previewProgramShape } from '../shared/preview-program'
 import {
+  ALLOW_REAL_DEVICES_ENV,
+  noSmokeDeviceError,
+  realDevicesAllowed,
+  refuseExplicitDeviceId
+} from '../shared/smoke-fixture-devices'
+import {
   COHOST_ACTION_KINDS,
   normalizeCommentHighlightAnchor,
   offCohostWindowState
@@ -15846,6 +15852,18 @@ function windowsD3d11PreviewSmokeRendererScript(request: WindowsD3d11PreviewSmok
 
 function smokeRendererScript(command: string, params: Record<string, unknown>): string {
   const paramsJson = JSON.stringify(params)
+  // Smokes never open a real camera unless the run opts in
+  // (shared/smoke-fixture-devices.ts): an explicit real id is refused before
+  // the renderer runs, and without an id only a fixture camera is picked.
+  const allowRealDevices = realDevicesAllowed(process.env[ALLOW_REAL_DEVICES_ENV])
+  const wantedCameraId =
+    typeof params.cameraId === 'string' && params.cameraId ? params.cameraId : null
+  const cameraRefusal = wantedCameraId
+    ? refuseExplicitDeviceId('camera', wantedCameraId, allowRealDevices)
+    : null
+  const noCameraError = wantedCameraId
+    ? `Camera ${wantedCameraId} is not available to select.`
+    : noSmokeDeviceError('camera', allowRealDevices)
   return `
     (async () => {
       const params = ${paramsJson};
@@ -15945,16 +15963,22 @@ function smokeRendererScript(command: string, params: Record<string, unknown>): 
       }
 
       if (${JSON.stringify(command)} === 'select-camera-device') {
+        const refusal = ${JSON.stringify(cameraRefusal)};
+        if (refusal) throw new Error(refusal);
+        const request = {
+          cameraId: ${JSON.stringify(wantedCameraId)} ?? undefined,
+          allowRealDevices: ${JSON.stringify(allowRealDevices)}
+        };
         const deadline = Date.now() + Number(params.timeoutMs ?? 10000);
         while (Date.now() < deadline) {
-          const cameraId = window.__videorcSmokeSelectFirstCamera?.() ?? null;
+          const cameraId = window.__videorcSmokeSelectFirstCamera?.(request) ?? null;
           if (cameraId) {
             await sleep(Number(params.settleMs ?? 600));
             return { cameraId };
           }
           await sleep(200);
         }
-        throw new Error('No camera device available to select.');
+        throw new Error(${JSON.stringify(noCameraError)});
       }
 
       if (${JSON.stringify(command)} === 'select-screen-device') {

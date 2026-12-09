@@ -270,6 +270,12 @@ export function smokeAppEnv(env = {}, options = {}) {
   } else {
     delete result.VIDEORC_SMOKE_TRASH_DIR
   }
+  // Smokes never open a real camera or microphone unless the run opts in
+  // (VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1, incident 2026-12-09): the apps' device
+  // pickers take only fixture devices, so every debug launch lists the fixture
+  // camera unless the run names its own. Packaged builds refuse it anyway.
+  const fixtureCamera = smokeFixtureCameraDir(result)
+  if (fixtureCamera) result.VIDEORC_FIXTURE_CAMERA = fixtureCamera
   // A packaged Linux build started through its AppImage writes the user's
   // videorc.desktop and icon under XDG_DATA_HOME, aimed at the AppImage it ran
   // from: a smoke of a scratch AppImage left the real app menu entry and the
@@ -291,6 +297,21 @@ export function smokeAppEnv(env = {}, options = {}) {
     )
   }
   return result
+}
+
+/** The committed fixture camera (`scripts/fixtures/camera-background`). */
+export const SMOKE_FIXTURE_CAMERA_DIR = join(repoRoot, 'scripts', 'fixtures', 'camera-background')
+
+/**
+ * The fixture camera directory a smoke launch gets: the run's own value, else
+ * the committed fixture; none for a packaged build (it refuses the variable).
+ */
+export function smokeFixtureCameraDir(env) {
+  const own =
+    typeof env.VIDEORC_FIXTURE_CAMERA === 'string' ? env.VIDEORC_FIXTURE_CAMERA.trim() : ''
+  if (own) return own
+  if (env.VIDEORC_PACKAGED_SMOKE_TEST === '1') return undefined
+  return SMOKE_FIXTURE_CAMERA_DIR
 }
 
 function isolatedSmokePath(env, name, fallback, roots) {

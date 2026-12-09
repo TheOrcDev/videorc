@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   realpathSync,
@@ -39,6 +40,7 @@ import {
   readMacosLaunchServicesAppOwnership,
   resolveMacosLaunchServicesAppPid,
   resolveSmokeAppDirs,
+  SMOKE_FIXTURE_CAMERA_DIR,
   smokeAppEnv,
   stopProcess,
   terminateMacosLaunchServicesOwnedProcess,
@@ -70,6 +72,7 @@ const SMOKE_ENV_KEYS = [
   'VIDEORC_SMOKE_APP_OWNERSHIP_TOKEN',
   'VIDEORC_SMOKE_TRASH_DIR',
   'VIDEORC_PACKAGED_SMOKE_TEST',
+  'VIDEORC_FIXTURE_CAMERA',
   'XDG_DATA_HOME'
 ]
 
@@ -365,6 +368,24 @@ test('smokeAppEnv enables ledger reaping by default for isolated smoke launches'
     assert.equal(env.VIDEORC_SMOKE_PRINT_BACKEND_READY, '1')
     assert.equal(env.VIDEORC_APP_DATA_DIR, resolve(stateDir, 'app-data'))
     assert.equal(env.VIDEORC_USER_DATA_DIR, resolve(stateDir, 'user-data'))
+  })
+})
+
+test('smokeAppEnv lists the fixture camera for every debug launch (incident 2026-12-09)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    assert.equal(smokeAppEnv(base).VIDEORC_FIXTURE_CAMERA, SMOKE_FIXTURE_CAMERA_DIR)
+    assert.ok(existsSync(join(SMOKE_FIXTURE_CAMERA_DIR, 'fixture.json')))
+    // A run's own fixture wins.
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_FIXTURE_CAMERA: '/tmp/own-fixture' }).VIDEORC_FIXTURE_CAMERA,
+      '/tmp/own-fixture'
+    )
+    // A packaged build refuses the variable, so it gets none.
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
   })
 })
 

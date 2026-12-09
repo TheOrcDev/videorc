@@ -38,6 +38,7 @@ pub mod admin;
 pub mod capture;
 pub mod commands;
 pub mod comments;
+pub mod fixture_devices;
 pub mod gpui_tree;
 pub mod ownership;
 pub mod security;

@@ -57,6 +57,7 @@ import type { TakeoverImporter, TakeoverImportPhase } from '@/lib/takeover-impor
 import type { BannerImporter, BannerImportKind, BannerImportPhase } from '@/lib/banner-import'
 import { markChatDeliveryIncomplete } from '../../../shared/chat-delivery'
 import { WINDOW_NAMES } from '../../../shared/window-names'
+import { pickSmokeDevice } from '../../../shared/smoke-fixture-devices'
 import type { CommentsViewSnapshot } from '../../../shared/backend'
 import { closeVisualMicrophoneStreams } from '@/lib/mic-visual-ownership'
 import { LazyLiveSourceSelectionController } from '@/lib/live-source-selection-loader'
@@ -4982,7 +4983,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   // Smoke-only: isolated smoke profiles persist no camera selection, so
   // camera-dependent layout presets would always be disabled under gates.
   // DEV-gated like the synthetic-source toggle; driven by the
-  // select-camera-device smoke command.
+  // select-camera-device smoke command (a fixture camera unless the run
+  // opts in to real devices).
   useEffect(() => {
     if (!import.meta.env.DEV) {
       return
@@ -4994,7 +4996,10 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         status: CloudStatus | null,
         opts?: { cameraOff?: boolean }
       ) => boolean
-      __videorcSmokeSelectFirstCamera?: () => string | null
+      __videorcSmokeSelectFirstCamera?: (request?: {
+        cameraId?: string
+        allowRealDevices?: boolean
+      }) => string | null
       __videorcSmokeSelectFirstScreen?: (
         sourceId?: string
       ) => { id: string; kind: 'screen' | 'window' } | null
@@ -5052,9 +5057,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       }
       return true
     }
-    smokeWindow.__videorcSmokeSelectFirstCamera = (): string | null => {
-      const camera = deviceList.devices.find(
-        (device) => device.kind === 'camera' && device.status === 'available'
+    // A fixture camera only, unless main says the run opted in to real
+    // devices (shared/smoke-fixture-devices.ts, incident 2026-12-09).
+    smokeWindow.__videorcSmokeSelectFirstCamera = (request): string | null => {
+      const camera = pickSmokeDevice(
+        deviceList.devices,
+        'camera',
+        request?.cameraId,
+        request?.allowRealDevices === true
       )
       if (!camera) {
         return null
