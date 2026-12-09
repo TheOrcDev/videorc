@@ -59,6 +59,7 @@ import {
   collectNodes,
   flatTree,
   focusedStop,
+  focusedKey,
   isInside,
   lookParams,
   platformModifiers,
@@ -73,7 +74,7 @@ import {
   waitForQuiet,
   withPreservedClipboard
 } from './lib/parity-proof.mjs'
-import { PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
+import { onPlatform, PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
 import * as seedLib from './lib/rust-ui-baseline-profile.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver, gpuiSelector } from './lib/ui-driver.mjs'
@@ -106,27 +107,33 @@ const { values } = parseArgs({
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 const log = (line) => console.log(`proof: ${line}`)
 const isMac = process.platform === 'darwin'
-const privateStates = new Set([
-  ...PRIVATE_STATES,
-  ...(values.private ? values.private.split(',') : [])
-])
-const isPrivate = (id) => privateStates.has(id)
 const looks = values.contrast ? PROOF_LOOKS : LOOKS
 
 // `pathToFileURL`: a bare Windows path (C:...) is not an import specifier.
 const loadModule = async (file, fallback) =>
   file ? await import(pathToFileURL(resolve(file)).href) : fallback
 // A scenarios or rows file may export `SCENARIOS` / `ROWS` or, as the older scratch scenario files do, a default array.
+// An entry with `platforms` runs only there (the default set is filtered already; an area file's is filtered here).
 const scenarioModule = await loadModule(values.scenarios, { SCENARIOS })
-const scenarioSet = scenarioModule.SCENARIOS ?? scenarioModule.default
+const scenarioSet = (scenarioModule.SCENARIOS ?? scenarioModule.default).filter((entry) =>
+  onPlatform(entry)
+)
 const rowModule = await loadModule(values.rows, { ROWS })
-const rowSet = rowModule.ROWS ?? rowModule.default
+const rowSet = (rowModule.ROWS ?? rowModule.default).filter((row) => onPlatform(row))
 // Fail closed before a sweep or a --summarize: a row that checks nothing would otherwise read as a pass.
 const badRows = rowSet.flatMap((spec) => {
   const problem = rowSpecProblem(spec)
   return problem ? [`${spec?.row} (${spec?.title}): ${problem}`] : []
 })
 if (badRows.length > 0) throw new Error(`Rows that cannot be judged:\n${badRows.join('\n')}`)
+// A scenarios or rows file's own PRIVATE_STATES are private too, without --private.
+const privateStates = new Set([
+  ...PRIVATE_STATES,
+  ...(scenarioModule.PRIVATE_STATES ?? []),
+  ...(rowModule.PRIVATE_STATES ?? []),
+  ...(values.private ? values.private.split(',') : [])
+])
+const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
 if (launchOverrides && !values.mitm) {
   throw new Error(
@@ -282,9 +289,22 @@ const mitmLaunch = async () => {
     env: {
       VIDEORC_REAL_BACKEND: bins.backend,
       VIDEORC_MITM_CONTROL_PORT: String(controlPort),
-      ...(launchOverrides ? { VIDEORC_MITM_INIT_OVERRIDES: JSON.stringify(launchOverrides) } : {})
+      ...(launchOverrides ? { VIDEORC_MITM_INIT_OVERRIDES: JSON.stringify(launchOverrides) } : {}),
+      ...mitmBackend().env
     },
-    backend: join(repo, 'scripts', 'backend-mitm.mjs')
+    backend: mitmBackend().program
+  }
+}
+// The proxy is a Node script the app starts as its backend. Windows can't start a .mjs as a program, and a .cmd shim
+// would put cmd.exe between the app and Node: the app accepts only a backend that is its child or its child's child
+// (`process.rs`, the OWNERSHIP lineage). So there the app starts this Node itself, with an empty main script (its
+// stdin is null) and the proxy preloaded through NODE_OPTIONS, which the proxy removes before it starts the backend.
+const mitmBackend = () => {
+  const script = join(repo, 'scripts', 'backend-mitm.mjs')
+  if (process.platform !== 'win32') return { program: script, env: {} }
+  return {
+    program: process.execPath,
+    env: { NODE_OPTIONS: `--import="${pathToFileURL(script).href}"` }
   }
 }
 
@@ -667,6 +687,30 @@ try {
   let currentId = ''
   const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
+      // `unless: '<label>'` skips the step when a node with that name is already in the tree (a row that opens itself
+      // on one platform and has to be opened on another; clicking an open row would close it).
+      if (step.unless) {
+        const tree = await command('ui-tree', {
+          depth: Number(values.depth),
+          ...(windowName ? { window: windowName } : inWindow())
+        }).catch(() => null)
+        if (tree && labelsIn(tree).has(step.unless)) continue
+      }
+      // `gone: '<label>'` waits (up to `timeoutMs`, 15 s by default) for a node with that name to leave the tree, such
+      // as a sync the tab started on open that keeps its controls busy. It never fails: a state still busy shows up in
+      // its rows' verdicts.
+      if (step.gone) {
+        const deadline = Date.now() + (step.timeoutMs ?? 15000)
+        while (Date.now() < deadline) {
+          const tree = await command('ui-tree', {
+            depth: Number(values.depth),
+            ...(windowName ? { window: windowName } : inWindow())
+          }).catch(() => null)
+          if (tree && !labelsIn(tree).has(step.gone)) break
+          await sleep(300)
+        }
+        continue
+      }
       if (step.group) {
         let failure
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -741,16 +785,19 @@ try {
     const focusable = collectNodes(tree).filter((node) => node.focus && node.role !== 'window')
     const initial = focusedStop(tree)
     const walk = initial && initial !== '(none)' ? [initial] : []
+    // The walk has cycled when the same node (by its place in the tree, `focusedKey`) has the focus again; two stops
+    // may share a name.
+    const firstKey = walk.length > 0 ? focusedKey(tree) : null
     let firstAfterTab = null
     for (let i = 0; i < maxTabs; i++) {
       await pressKey('Tab')
       await sleep(200)
-      const here = focusedStop(
-        await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null)
-      )
-      if (walk.length > 0 && here === walk[0]) break
-      if (firstAfterTab && here === firstAfterTab) break
-      if (i === 0 && here !== '(none)') firstAfterTab = here
+      const now = await command('ui-tree', { depth: 40, ...inWindow() }).catch(() => null)
+      const here = focusedStop(now)
+      const key = focusedKey(now)
+      if (firstKey && key === firstKey) break
+      if (firstAfterTab && key === firstAfterTab) break
+      if (i === 0 && here !== '(none)') firstAfterTab = key
       walk.push(here)
     }
     result.tabWalk = walk

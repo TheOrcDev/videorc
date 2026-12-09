@@ -13,6 +13,13 @@ const OPEN_SM = [
 ]
 
 const SELECT_SIDEKICK_TAB = [{ click: { role: 'tab', name: 'Sidekick' }, wait: 350 }]
+// The tab's name carries its unseen badge ("Sidekick · 2") while cards it has not shown wait behind it, so a state that
+// seeds questions tries each likely name; a click on the already selected tab changes nothing.
+const SELECT_SIDEKICK_TAB_WITH_BADGE = ['', ' · 1', ' · 2', ' · 3', ' · New'].map((badge) => ({
+  click: { role: 'tab', name: `Sidekick${badge}` },
+  opt: true,
+  wait: 200
+}))
 
 const CLEAR_COHOST = [
   { cmd: ['studio-cohost-parity-seed', { clear: true }], optional: true },
@@ -210,7 +217,7 @@ export const SCENARIOS = [
     id: 'cohost-triage-question',
     open: STUDIO_TAB,
     window: 'stream-manager',
-    windowSteps: SELECT_SIDEKICK_TAB,
+    windowSteps: SELECT_SIDEKICK_TAB_WITH_BADGE,
     steps: [
       ...OPEN_SM,
       {

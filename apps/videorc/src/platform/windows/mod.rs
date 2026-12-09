@@ -391,29 +391,26 @@ impl Platform for WindowsOs {
     }
 
     /// Electron's `setBounds` on Windows: top-left screen points, shown
-    /// without taking focus (`SWP_NOACTIVATE`).
+    /// without taking focus (`SWP_NOACTIVATE`). `SetWindowPos` takes
+    /// physical pixels, so the points are scaled by the window's own factor
+    /// (a 1120-point Stream Manager on a 125 % display is 1400 pixels wide).
     fn set_window_frame(&self, window: &Window, frame: ScreenFrame) -> OsResult<()> {
-        let hwnd = hwnd(window)?;
-        let x = frame.x.round() as i32;
-        let y = frame.y.round() as i32;
-        let cx = frame.width.round().max(1.0) as i32;
-        let cy = frame.height.round().max(1.0) as i32;
-        // SAFETY: live HWND; flags keep Z-order and skip activation.
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                x,
-                y,
-                cx,
-                cy,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        };
-        if ok == 0 {
-            return Err("SetWindowPos(place) failed".into());
-        }
-        Ok(())
+        let scale = f64::from(window.scale_factor());
+        set_native_frame(
+            window,
+            ScreenFrame {
+                x: frame.x * scale,
+                y: frame.y * scale,
+                width: frame.width * scale,
+                height: frame.height * scale,
+            },
+        )
+    }
+
+    /// The Screen key's placement takes `window_frame`'s own coordinates,
+    /// which are already physical pixels (`GetWindowRect`).
+    fn set_remote_window_frame(&self, window: &Window, frame: ScreenFrame) -> OsResult<()> {
+        set_native_frame(window, frame)
     }
 
     fn window_frame(
@@ -580,6 +577,31 @@ fn media_access_status(status: DeviceAccessStatus) -> MediaAccessStatus {
         DeviceAccessStatus::DeniedByUser => MediaAccessStatus::Denied,
         _ => MediaAccessStatus::Unknown,
     }
+}
+
+/// `SetWindowPos` in physical pixels, shown without taking focus.
+fn set_native_frame(window: &Window, frame: ScreenFrame) -> OsResult<()> {
+    let hwnd = hwnd(window)?;
+    let x = frame.x.round() as i32;
+    let y = frame.y.round() as i32;
+    let cx = frame.width.round().max(1.0) as i32;
+    let cy = frame.height.round().max(1.0) as i32;
+    // SAFETY: live HWND; flags keep Z-order and skip activation.
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            x,
+            y,
+            cx,
+            cy,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        return Err("SetWindowPos(place) failed".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

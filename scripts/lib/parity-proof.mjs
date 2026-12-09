@@ -270,6 +270,24 @@ export function focusedStop(tree) {
 }
 
 /**
+ * Which node has the focus, by its place in the tree (the child index at each level) as well as its stop name. Two
+ * stops can share a name (the Destinations page's "Upcoming" tab and the Upcoming/Past switch's), so a Tab walk that
+ * compared names alone would take the second for the first and stop early.
+ */
+export function focusedKey(tree) {
+  const keys = []
+  const walk = (node, path) => {
+    if (!node || typeof node !== 'object') return
+    if (node.focused === true && node.role !== 'window') {
+      keys.push(`${path.join('.')}:${node.role ?? '?'} ${nodeName(node)}`)
+    }
+    ;(node.children ?? []).forEach((child, index) => walk(child, [...path, index]))
+  }
+  walk(tree?.tree ?? tree, [])
+  return keys.join(' / ') || '(none)'
+}
+
+/**
  * What Shift-Tab from the last stop must visit if it retraces the walk. A walk that cycled (shorter than the cap)
  * ends back on its first stop, so the first step back is its last stop; one that did not cycle ends on its last.
  */

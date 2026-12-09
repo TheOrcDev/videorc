@@ -150,7 +150,8 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-rows'],
     label: '^(Hide screen|Show screen)$',
-    role: null
+    role: 'button',
+    id: 'hide-screen'
   },
   {
     row: 'P089',
@@ -158,7 +159,7 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-rows'],
     label: '^(Blur background|Turn off background effect)$',
-    role: null
+    role: 'button'
   },
   {
     row: 'P090',
@@ -166,7 +167,7 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-rows', 'a-palette-green-on'],
     label: '^Turn (on|off) (green|blue) screen$',
-    role: null
+    role: 'button'
   },
   {
     row: 'P094',
@@ -174,7 +175,7 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-stop-agents'],
     label: '^Stop agents$',
-    role: null
+    role: 'button'
   },
   {
     row: 'P100',
@@ -182,7 +183,7 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-rows', 'a-palette-sm-hidden'],
     label: '^(Hide Stream Manager from stream|Show Stream Manager on stream)$',
-    role: null
+    role: 'button'
   },
   {
     row: 'P102',
@@ -190,6 +191,6 @@ export const ROWS = [
     kind: 'control',
     states: ['a-palette-rows', 'a-palette-banner-hidden'],
     label: '^(Show|Hide) banner: ',
-    role: null
+    role: 'button'
   }
 ]

@@ -414,7 +414,8 @@ export const SCENARIOS = [
     window: 'stream-manager',
     steps: openStreamManager(NARROW_BOUNDS, LIVE_SEED),
     windowSteps: [{ click: { name: 'More Stream Manager actions', role: 'button' }, wait: 600 }],
-    menuWalk: 12,
+    // 16 items on Windows (Hide screen and Keep on top are there too): walk past the last, Clear view.
+    menuWalk: 18,
     close: [{ key: 'Escape' }, ...closeStreamManager],
     finally: finallyStreamManager
   }
