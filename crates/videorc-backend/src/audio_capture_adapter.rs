@@ -89,9 +89,17 @@ fn max_capture_age(protocol: CaptureProtocol) -> Duration {
 /// Big-buffer DirectShow drivers deliver 500 ms packets (plan 195 W2); the
 /// 20 ms the worker asks for is a request, not a contract.
 const MAX_PCM_PACKET_FRAMES: usize = 48_000;
-/// Raw PCM bytes buffered between the stdout reader and the assembler: a
-/// 1 s float-stereo packet (384 KB) must fit when its metadata line is late.
-const RAW_PCM_QUEUE_CHUNKS: usize = 64;
+/// Five seconds of 48 kHz stereo f32 (1_920_000 bytes). The bound is bytes,
+/// not reads: a Pulse stdout read is 10 ms (3840 bytes) and a DirectShow read
+/// can be a full second (384 KB), and both share this queue. Issue #985: 64
+/// reads held only ~640 ms of Pulse, so a CPU stall overflowed it and the
+/// reader tore the microphone worker down.
+const RAW_PCM_QUEUE_MAX_BYTES: usize = 5 * MAX_PCM_PACKET_FRAMES * 8;
+/// Stderr records waiting on the assembler. Pulse writes one ashowinfo record
+/// per 10 ms packet, so 1024 records are 10.24 s. A clock line plus ashowinfo
+/// is two records per 10 ms packet, still more than 5.1 s. The age check drops
+/// what arrives stale after a stall.
+const METADATA_QUEUE_RECORDS: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct PcmDescription {
@@ -736,7 +744,7 @@ use crate::process_job::{output_owned_std_with_timeout, spawn_owned_std};
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -1417,6 +1425,164 @@ fn stderr_line_failure(text: &str) -> Option<String> {
     None
 }
 
+/// `try_send` refused the bytes. Nothing was queued: PCM stays aligned with
+/// the metadata that describes it.
+#[derive(Debug, PartialEq, Eq)]
+enum RawPcmSendError {
+    /// `buf.len() + bytes.len()` would pass [`RAW_PCM_QUEUE_MAX_BYTES`].
+    Full,
+    /// The assembler dropped its receiver.
+    Disconnected,
+}
+
+struct RawPcmState {
+    buf: VecDeque<u8>,
+    senders: usize,
+    receivers: usize,
+}
+
+struct RawPcmShared {
+    state: Mutex<RawPcmState>,
+    readable: Condvar,
+}
+
+struct RawPcmSender {
+    shared: Arc<RawPcmShared>,
+}
+
+struct RawPcmReceiver {
+    shared: Arc<RawPcmShared>,
+}
+
+fn raw_pcm_queue() -> (RawPcmSender, RawPcmReceiver) {
+    let shared = Arc::new(RawPcmShared {
+        state: Mutex::new(RawPcmState {
+            buf: VecDeque::new(),
+            senders: 1,
+            receivers: 1,
+        }),
+        readable: Condvar::new(),
+    });
+    (
+        RawPcmSender {
+            shared: Arc::clone(&shared),
+        },
+        RawPcmReceiver { shared },
+    )
+}
+
+fn take_pcm_bytes(state: &mut RawPcmState) -> Option<Vec<u8>> {
+    if state.buf.is_empty() {
+        None
+    } else {
+        Some(state.buf.drain(..).collect())
+    }
+}
+
+impl RawPcmSender {
+    /// Copies `bytes` onto the queue, or leaves the queue untouched.
+    fn try_send(&self, bytes: &[u8]) -> Result<(), RawPcmSendError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.receivers == 0 {
+            return Err(RawPcmSendError::Disconnected);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if state.buf.len().saturating_add(bytes.len()) > RAW_PCM_QUEUE_MAX_BYTES {
+            return Err(RawPcmSendError::Full);
+        }
+        state.buf.extend(bytes.iter().copied());
+        drop(state);
+        self.shared.readable.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for RawPcmSender {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.senders = state.senders.saturating_sub(1);
+        let closed = state.senders == 0;
+        drop(state);
+        if closed {
+            self.shared.readable.notify_all();
+        }
+    }
+}
+
+impl RawPcmReceiver {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(bytes) = take_pcm_bytes(&mut state) {
+                return Ok(bytes);
+            }
+            if state.senders == 0 {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            let (guard, waited) = self
+                .shared
+                .readable
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if waited.timed_out() {
+                if let Some(bytes) = take_pcm_bytes(&mut state) {
+                    return Ok(bytes);
+                }
+                if state.senders == 0 {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+        }
+    }
+
+    fn try_recv(&self) -> Result<Vec<u8>, mpsc::TryRecvError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bytes) = take_pcm_bytes(&mut state) {
+            Ok(bytes)
+        } else if state.senders == 0 {
+            Err(mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+}
+
+impl Drop for RawPcmReceiver {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.receivers = state.receivers.saturating_sub(1);
+    }
+}
+
 fn fail(failure: &Failure, message: impl Into<String>) {
     let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
     if slot.is_none() {
@@ -1468,14 +1634,13 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         .stderr
         .take()
         .context("Capture metadata pipe is unavailable")?;
-    let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<u8>>(RAW_PCM_QUEUE_CHUNKS);
-    // Two records per packet (clock, then ashowinfo). FFmpeg drains its
-    // 17-packet real-time buffer in a burst after a stall; with the assembler
-    // starved by the same load, 64 records overflowed 9.7 s into a field
-    // session. 256 holds 2.5 s of 20 ms packets; the age check drops what
-    // arrives stale.
-    let (metadata_tx, metadata_rx) = mpsc::sync_channel::<String>(256);
-    let (pcm_tx, receiver) = mpsc::sync_channel::<AudioFrame>(4);
+    let (raw_tx, raw_rx) = raw_pcm_queue();
+    // 10.24 s of single-record 10 ms Pulse packets, or more than 5.1 s when a
+    // packet is a clock line plus ashowinfo. See `METADATA_QUEUE_RECORDS`.
+    let (metadata_tx, metadata_rx) = mpsc::sync_channel::<String>(METADATA_QUEUE_RECORDS);
+    // 16 packets is 160 ms of 10 ms frames, matching `SYSTEM_AUDIO_PLAYOUT_DELAY`.
+    // Delivery stays `try_send`: a full queue drops one packet and never blocks.
+    let (pcm_tx, receiver) = mpsc::sync_channel::<AudioFrame>(16);
     let read_stop = stop.clone();
     let read_failure = failure.clone();
     owner.threads.push(
@@ -1487,12 +1652,15 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                 while !read_stop.load(Ordering::Acquire) {
                     match stdout.read(&mut bytes) {
                         Ok(0) => break,
-                        Ok(count) => {
-                            if raw_tx.try_send(bytes[..count].to_vec()).is_err() {
+                        Ok(count) => match raw_tx.try_send(&bytes[..count]) {
+                            Ok(()) => {}
+                            Err(RawPcmSendError::Full) => {
                                 fail(&read_failure, "Capture PCM exceeded its bounded queue");
                                 break;
                             }
-                        }
+                            // The assembler is gone. Do not record that as an overflow.
+                            Err(RawPcmSendError::Disconnected) => break,
+                        },
                         Err(error) => {
                             fail(&read_failure, format!("Capture PCM read failed: {error}"));
                             break;
@@ -1526,12 +1694,17 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push(&text);
                             for record in metadata_records(&text) {
-                                if metadata_tx.try_send(record).is_err() {
-                                    fail(
-                                        &read_failure,
-                                        "Capture timestamp metadata exceeded its bounded queue",
-                                    );
-                                    return;
+                                match metadata_tx.try_send(record) {
+                                    Ok(()) => {}
+                                    Err(mpsc::TrySendError::Full(_)) => {
+                                        fail(
+                                            &read_failure,
+                                            "Capture timestamp metadata exceeded its bounded queue",
+                                        );
+                                        return;
+                                    }
+                                    // The assembler is gone. Do not record that as an overflow.
+                                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                                 }
                             }
                             if let Some(reason) = stderr_line_failure(&text) {
@@ -1639,14 +1812,14 @@ trait CaptureTime {
     /// A monotonic instant and the wall clock (ns) read at it, for
     /// `observe_wall`.
     fn wall_now(&self) -> Option<(Instant, i128)>;
-    /// Waits up to `poll` for the next PCM chunk.
+    /// Waits up to `poll` for the next PCM bytes.
     fn recv_pcm(
         &self,
-        raw: &mpsc::Receiver<Vec<u8>>,
+        raw: &RawPcmReceiver,
         poll: Duration,
     ) -> Result<Vec<u8>, mpsc::RecvTimeoutError>;
-    /// The PCM chunk already queued, if any, without waiting.
-    fn try_recv_pcm(&self, raw: &mpsc::Receiver<Vec<u8>>) -> Result<Vec<u8>, mpsc::TryRecvError>;
+    /// PCM bytes already queued, if any, without waiting.
+    fn try_recv_pcm(&self, raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError>;
 }
 
 struct HostTime;
@@ -1660,12 +1833,12 @@ impl CaptureTime for HostTime {
     }
     fn recv_pcm(
         &self,
-        raw: &mpsc::Receiver<Vec<u8>>,
+        raw: &RawPcmReceiver,
         poll: Duration,
     ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
         raw.recv_timeout(poll)
     }
-    fn try_recv_pcm(&self, raw: &mpsc::Receiver<Vec<u8>>) -> Result<Vec<u8>, mpsc::TryRecvError> {
+    fn try_recv_pcm(&self, raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
         raw.try_recv()
     }
 }
@@ -1703,7 +1876,7 @@ fn assemble_pcm(
     protocol: CaptureProtocol,
     clock_pair: ClockPair,
     metadata: mpsc::Receiver<String>,
-    raw: mpsc::Receiver<Vec<u8>>,
+    raw: RawPcmReceiver,
     output: mpsc::SyncSender<AudioFrame>,
     stop: &AtomicBool,
     stats: &AudioCaptureStats,
@@ -1719,7 +1892,7 @@ fn assemble_pcm_with(
     protocol: CaptureProtocol,
     mut clock_pair: ClockPair,
     metadata: mpsc::Receiver<String>,
-    raw: mpsc::Receiver<Vec<u8>>,
+    raw: RawPcmReceiver,
     output: mpsc::SyncSender<AudioFrame>,
     stop: &AtomicBool,
     stats: &AudioCaptureStats,
@@ -2196,9 +2369,9 @@ mod tests {
         meta_tx.send(anchor).unwrap();
         meta_tx.send(description).unwrap();
         drop(meta_tx);
-        let (raw_tx, raw_rx) = mpsc::channel();
+        let (raw_tx, raw_rx) = raw_pcm_queue();
         for bytes in raw_bytes {
-            raw_tx.send(bytes).unwrap();
+            raw_tx.try_send(&bytes).unwrap();
         }
         drop(raw_tx);
         let (out_tx, out_rx) = mpsc::sync_channel(4);
@@ -2288,8 +2461,8 @@ mod tests {
             .unwrap();
         meta_tx.send(pcm(0, 0, 24_000)).unwrap();
         drop(meta_tx);
-        let (raw_tx, raw_rx) = mpsc::channel();
-        raw_tx.send(bytes).unwrap();
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        raw_tx.try_send(&bytes).unwrap();
         drop(raw_tx);
         let (out_tx, out_rx) = mpsc::sync_channel(4);
         let stats = Arc::new(AudioCaptureStats::default());
@@ -2831,8 +3004,8 @@ mod tests {
                 meta_tx.send(record.clone()).unwrap();
             }
             drop(meta_tx);
-            let (raw_tx, raw_rx) = mpsc::channel();
-            raw_tx.send(bytes.clone()).unwrap();
+            let (raw_tx, raw_rx) = raw_pcm_queue();
+            raw_tx.try_send(&bytes).unwrap();
             drop(raw_tx);
             let (out_tx, out_rx) = mpsc::sync_channel(4);
             let stats = Arc::new(AudioCaptureStats::default());
@@ -2894,7 +3067,7 @@ mod tests {
         }
         fn recv_pcm(
             &self,
-            _raw: &mpsc::Receiver<Vec<u8>>,
+            _raw: &RawPcmReceiver,
             poll: Duration,
         ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
             if self.now.get().duration_since(self.start) >= self.pcm_at
@@ -2905,10 +3078,7 @@ mod tests {
             self.now.set(self.now.get() + poll);
             Err(mpsc::RecvTimeoutError::Timeout)
         }
-        fn try_recv_pcm(
-            &self,
-            _raw: &mpsc::Receiver<Vec<u8>>,
-        ) -> Result<Vec<u8>, mpsc::TryRecvError> {
+        fn try_recv_pcm(&self, _raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
             if self.now.get().duration_since(self.start) >= self.pcm_at
                 && let Some(bytes) = self.pcm.borrow_mut().take()
             {
@@ -2940,7 +3110,7 @@ mod tests {
         }
         drop(meta_tx);
         // Held open: only the scripted clock delivers PCM.
-        let (_raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>();
+        let (_raw_tx, raw_rx) = raw_pcm_queue();
         let (out_tx, out_rx) = mpsc::sync_channel(4);
         let stats = AudioCaptureStats::default();
         let result = assemble_pcm_with(
@@ -3071,6 +3241,163 @@ mod tests {
         );
         assert!(frames.is_empty());
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn raw_pcm_queue_budgets_by_bytes_not_small_read_count() {
+        assert_eq!(RAW_PCM_QUEUE_MAX_BYTES, 1_920_000);
+        let (sender, receiver) = raw_pcm_queue();
+        let pulse_read = [0u8; 3840];
+        let mut expected = Vec::new();
+        // 200 reads is 2.0 s, past the old 64-read (~640 ms) cap.
+        for index in 0..200 {
+            let mut chunk = pulse_read;
+            chunk[..2].copy_from_slice(&u16::try_from(index).unwrap().to_le_bytes());
+            sender.try_send(&chunk).unwrap();
+            expected.extend_from_slice(&chunk);
+        }
+        assert!(expected.len() > 64 * pulse_read.len());
+        let mut index = 200u16;
+        while expected.len() + pulse_read.len() <= RAW_PCM_QUEUE_MAX_BYTES {
+            let mut chunk = pulse_read;
+            chunk[..2].copy_from_slice(&index.to_le_bytes());
+            sender.try_send(&chunk).unwrap();
+            expected.extend_from_slice(&chunk);
+            index += 1;
+        }
+        assert_eq!(expected.len(), RAW_PCM_QUEUE_MAX_BYTES);
+        assert_eq!(sender.try_send(&[0xFF]), Err(RawPcmSendError::Full));
+
+        let mut got = Vec::new();
+        while let Ok(bytes) = receiver.try_recv() {
+            got.extend(bytes);
+        }
+        assert_eq!(got, expected);
+
+        drop(receiver);
+        assert_eq!(sender.try_send(&[0xFF]), Err(RawPcmSendError::Disconnected));
+    }
+
+    /// Capture clock pinned to one sample, so a stalled assembler ages packets
+    /// against that instant rather than against whenever the thread is run.
+    struct FrozenTime {
+        now: Instant,
+        wall_ns: i128,
+    }
+
+    impl CaptureTime for FrozenTime {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn wall_now(&self) -> Option<(Instant, i128)> {
+            Some((self.now, self.wall_ns))
+        }
+        fn recv_pcm(
+            &self,
+            raw: &RawPcmReceiver,
+            poll: Duration,
+        ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+            raw.recv_timeout(poll)
+        }
+        fn try_recv_pcm(&self, raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
+            raw.try_recv()
+        }
+    }
+
+    #[test]
+    fn pulse_assembler_recovers_from_a_multi_second_stall_without_killing_the_worker() {
+        // 120 Pulse packets (1.2 s) sit in the queues while the assembler is
+        // not running, the stall that used to overflow a 64-read PCM queue.
+        // When it wakes, packets whose end is older than 250 ms are dropped
+        // and the fresh tail is delivered. Neither path is a worker error.
+        let clock = ClockPair::sample().unwrap();
+        let packets = 120usize;
+        let packet_frames = 480usize;
+        let packet = vec![0u8; packet_frames * 8];
+        assert!(packets * packet.len() < RAW_PCM_QUEUE_MAX_BYTES);
+        assert!(packets > 64);
+        let origin_ns = clock.wall_ns - 1_200_000_000;
+        let stamp = |index: usize| -> i64 {
+            let start_ns = origin_ns + 10_000_000 * i128::from(u32::try_from(index).unwrap());
+            i64::try_from(start_ns * 48_000 / 1_000_000_000).unwrap()
+        };
+        let (metadata_tx, metadata_rx) = mpsc::sync_channel(METADATA_QUEUE_RECORDS);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        for index in 0..packets {
+            metadata_tx
+                .try_send(pcm(
+                    u64::try_from(index).unwrap(),
+                    stamp(index),
+                    packet_frames,
+                ))
+                .expect("metadata queue holds a 1.2 s stall");
+            raw_tx
+                .try_send(&packet)
+                .expect("pcm queue holds a 1.2 s stall");
+        }
+        let stale_packets = (0..packets)
+            .filter(|index| (packets - index - 1) * 10 > 250)
+            .count();
+        assert!(stale_packets > 0 && stale_packets < packets);
+
+        // The capture clock stays at the sample instant, so a slow runner does
+        // not age the buffered tail past 250 ms while the thread is scheduled.
+        let clock_now = clock.monotonic;
+        let frozen = FrozenTime {
+            now: clock_now,
+            wall_ns: clock.wall_ns,
+        };
+        let (out_tx, out_rx) = mpsc::sync_channel(packets);
+        let stats = Arc::new(AudioCaptureStats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let assemble_stop = Arc::clone(&stop);
+        let assemble_stats = Arc::clone(&stats);
+        let worker = thread::spawn(move || {
+            assemble_pcm_with(
+                &frozen,
+                CaptureProtocol::Pulse,
+                clock,
+                metadata_rx,
+                raw_rx,
+                out_tx,
+                &assemble_stop,
+                &assemble_stats,
+            )
+        });
+        let total_frames = u64::try_from(packets * packet_frames).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if worker.is_finished() {
+                break;
+            }
+            if stats.captured_frames() + stats.dropped_frames() >= total_frames {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, Ordering::Release);
+        let result = worker.join().expect("assembler thread");
+        assert!(result.is_ok(), "{result:?}");
+
+        let fresh: Vec<_> = out_rx.try_iter().collect();
+        assert!(stats.dropped_frames() >= u64::try_from(stale_packets * packet_frames).unwrap());
+        assert!(!fresh.is_empty());
+        assert_eq!(
+            fresh.len() * packet_frames,
+            usize::try_from(stats.captured_frames()).unwrap()
+        );
+        assert_eq!(
+            stats.dropped_frames() + stats.captured_frames(),
+            total_frames
+        );
+        for frame in &fresh {
+            assert_eq!(frame.samples, vec![0.0; packet_frames * 2]);
+            assert!(
+                clock_now.saturating_duration_since(frame.captured_at) <= PULSE_MAX_CAPTURE_AGE
+            );
+        }
+        drop(metadata_tx);
+        drop(raw_tx);
     }
 
     /// On-device check (release test 147, plan 0001): opens the real Pulse
