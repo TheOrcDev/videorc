@@ -58,14 +58,21 @@ export function initialPreviewWindowMode(
  * already keeps the user's own drags on the output aspect, so the window
  * keeps the size and draws the video aspect-fit inside, with bars; setting
  * the size back would start a fight with the manager (AeroSpace re-tiles, we
- * conform, it re-tiles). Elsewhere the backstop conforms the window.
+ * conform, it re-tiles). Wayland has no client aspect-ratio hint and fights
+ * client setContentSize calls during compositor resizes (#975), so Linux on
+ * Wayland keeps the size and aspect-fits the video inside too. Elsewhere the
+ * backstop conforms the window.
  */
 export type PreviewWindowExternalResizePolicy = 'fit-inside' | 'conform-window'
 
 export function previewWindowExternalResizePolicy(
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  ozonePlatform = ''
 ): PreviewWindowExternalResizePolicy {
-  return platform === 'darwin' ? 'fit-inside' : 'conform-window'
+  return platform === 'darwin' ||
+    (platform === 'linux' && ozonePlatform.trim().toLowerCase() === 'wayland')
+    ? 'fit-inside'
+    : 'conform-window'
 }
 
 /**

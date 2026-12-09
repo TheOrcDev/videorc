@@ -3492,7 +3492,10 @@ function previewWindowVideoBounds(window: BrowserWindow): Electron.Rectangle {
   // inside, centred, with the window's glass as bars.
   if (
     previewWindowMode !== 'docked' &&
-    previewWindowExternalResizePolicy(process.platform) === 'fit-inside'
+    previewWindowExternalResizePolicy(
+      process.platform,
+      app.commandLine.getSwitchValue('ozone-platform')
+    ) === 'fit-inside'
   ) {
     return aspectFitRect(region, previewWindowAspectRatio())
   }
@@ -5807,7 +5810,10 @@ async function openPreviewWindow(): Promise<PreviewWindowState> {
   window.on('resize', () => {
     if (
       previewWindow === window &&
-      previewWindowExternalResizePolicy(process.platform) === 'conform-window'
+      previewWindowExternalResizePolicy(
+        process.platform,
+        app.commandLine.getSwitchValue('ozone-platform')
+      ) === 'conform-window'
     ) {
       conformPreviewWindowToAspect(window)
     }
