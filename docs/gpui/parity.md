@@ -293,8 +293,9 @@ Still unticked on Windows (all ticked on macOS and Linux):
 
 - **Background effects**: P089 (the palette's blur command, hidden while effects are off) and P261 (the blur caveat,
   shown only with blur on) wait for the Windows stage (plan 258 S10).
-- **Scene canvas** (P516, P518, P534): after the dark look put the test pattern back, the light look stayed on "Test
-  pattern", so there was no "Select Screen capture" to click. The state now keeps the screen between looks.
+- **Scene canvas** (P516, P518, P534): the dark look passes. In the light look the scene still shows "Test pattern"
+  after the state sets the fixture screen (`display:smoke-stage`), so there is no "Select Screen capture" to click.
+  Keeping the screen between looks didn't change that; the cause isn't found yet.
 - **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
   read.
 - **P1510**: the text context menu has no spelling items on Windows.
