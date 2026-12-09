@@ -143,7 +143,14 @@ export const SCENARIOS = [
     open: SETTINGS_SHORTCUTS,
     steps: [
       { cmd: ['os-integration-parity-seed', { clear: true }], wait: 200 },
-      { click: { name: 'Hide screen: ⌃⌥H', role: 'button' }, wait: 300 }
+      // The default Control+Alt+H, spelled the platform's way (`accelerator_label`).
+      {
+        click: {
+          name: process.platform === 'darwin' ? 'Hide screen: ⌃⌥H' : 'Hide screen: Ctrl+Alt+H',
+          role: 'button'
+        },
+        wait: 300
+      }
     ],
     close: [
       { key: 'Escape', wait: 200 },

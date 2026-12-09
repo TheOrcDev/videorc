@@ -77,6 +77,8 @@ const clearPrivacyAndSources = [
 export const SCENARIOS = [
   {
     id: 'scene-picker-no-match',
+    // The search field is macOS only (picker.rs), so this state is too.
+    platforms: ['darwin'],
     steps: [
       {
         cmd: ['studio-screen-privacy-seed', { clear: true, fixtureDevices: PICKER_FIXTURE_DEVICES }]
@@ -102,14 +104,19 @@ export const SCENARIOS = [
       { scroll: { dy: 350 }, wait: 300 },
       { click: { name: 'Actions for Camera only' }, wait: 350 },
       { click: { name: 'Change screen…', role: 'menu-item' }, wait: 500 },
-      {
-        type: {
-          selector: { name: 'Search apps, windows and displays' },
-          text: 'Fixture'
-        },
-        wait: 350
-      },
-      { click: { name: 'Fixture App, Main' }, wait: 350 }
+      // Off macOS the picker has no search field and no app cards (picker.rs): pick the display card.
+      ...(process.platform === 'darwin'
+        ? [
+            {
+              type: {
+                selector: { name: 'Search apps, windows and displays' },
+                text: 'Fixture'
+              },
+              wait: 350
+            },
+            { click: { name: 'Fixture App, Main' }, wait: 350 }
+          ]
+        : [{ click: { name: 'Fixture Display, 1920 × 1080' }, wait: 350 }])
     ],
     close: closeDialog,
     finally: [...closeDialog, { cmd: ['studio-screen-privacy-seed', { clear: true }] }]
@@ -225,7 +232,8 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-picker-no-match'],
     label: '^Nothing matches \u201czzzz-no-match\u201d\\.$',
-    role: null
+    role: null,
+    platforms: ['darwin']
   },
   {
     row: 'P311',

@@ -73,7 +73,7 @@ import {
   waitForQuiet,
   withPreservedClipboard
 } from './lib/parity-proof.mjs'
-import { PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
+import { onPlatform, PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
 import * as seedLib from './lib/rust-ui-baseline-profile.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver, gpuiSelector } from './lib/ui-driver.mjs'
@@ -112,10 +112,13 @@ const looks = values.contrast ? PROOF_LOOKS : LOOKS
 const loadModule = async (file, fallback) =>
   file ? await import(pathToFileURL(resolve(file)).href) : fallback
 // A scenarios or rows file may export `SCENARIOS` / `ROWS` or, as the older scratch scenario files do, a default array.
+// An entry with `platforms` runs only there (the default set is filtered already; an area file's is filtered here).
 const scenarioModule = await loadModule(values.scenarios, { SCENARIOS })
-const scenarioSet = scenarioModule.SCENARIOS ?? scenarioModule.default
+const scenarioSet = (scenarioModule.SCENARIOS ?? scenarioModule.default).filter((entry) =>
+  onPlatform(entry)
+)
 const rowModule = await loadModule(values.rows, { ROWS })
-const rowSet = rowModule.ROWS ?? rowModule.default
+const rowSet = (rowModule.ROWS ?? rowModule.default).filter((row) => onPlatform(row))
 // Fail closed before a sweep or a --summarize: a row that checks nothing would otherwise read as a pass.
 const badRows = rowSet.flatMap((spec) => {
   const problem = rowSpecProblem(spec)

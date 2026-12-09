@@ -107,8 +107,14 @@ export const SCENARIOS = [
       { cmd: ['scene-stage-parity-seed', { layoutOnly: false }], wait: 200 },
       SCROLL_CANVAS,
       // `closeDock()` closes Preview before each look; click "Show preview here"
-      // to open it docked, then flip layout-only on.
-      { click: { name: 'Show preview here', role: 'button' }, opt: true, wait: 300 },
+      // to open it docked, then flip layout-only on. Windows has no "Show preview here" (P540 is n/a there): dock the
+      // Preview in the Studio panel and open it the way the menu does.
+      ...(process.platform === 'win32'
+        ? [
+            { cmd: ['preview-window-close', {}], wait: 300 },
+            { cmd: ['preview-toggle-open', {}], wait: 600 }
+          ]
+        : [{ click: { name: 'Show preview here', role: 'button' }, opt: true, wait: 300 }]),
       { cmd: ['scene-stage-parity-seed', { layoutOnly: true }], wait: 350 }
     ],
     close: [{ cmd: ['scene-stage-parity-seed', { reset: true }], optional: true }],
