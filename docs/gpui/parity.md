@@ -255,7 +255,8 @@ P262, P311, P497, P530, P576, P577, P580, P586 and P1537.
 - **P1537**: the armed recorder takes every key, Tab included, so its Tab column is UNPROVEN by design.
 
 Two more targeted reruns after fixes ticked 21 more: P612, P686, P753–P757, P803, P846, P851–P855, P1021, P1078,
-P1260 and P1263–P1266.
+P1260 and P1263–P1266. An attended run of the Library player's playing state (it presses Play, then Mute), judged with
+the sweep's records of its paused state, ticked P1354, P1356 and P1357.
 
 - **Upcoming** (P846, P851–P855): the walk took the second "Upcoming" tab for the first and stopped as if it had come
   round. Stops are now told apart by their place in the tree, not only by name.
@@ -296,8 +297,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
   pattern", so there was no "Select Screen capture" to click. The state now keeps the screen between looks.
 - **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
   read.
-- **P1510**: the text context menu has no spelling items on Windows. P1369 passed without its arrow walk.
-- **Not run**: the Library player (P1354, P1356, P1357, P1359) plays sound and waits for an attended run.
+- **P1510**: the text context menu has no spelling items on Windows.
+- **Arrow walks not run**: P1369, and P1359's marker cluster menu.
 
 ## Counts
 
@@ -2197,10 +2198,10 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1352 | Dialog "Markers · {title}" | Lists markers with a player | `renderer/components/session-markers-dialog.tsx:255` | [x] | [x] | [x] |
 | P1353 | "Recording player" video | In-app playback | `renderer/components/media/session-player.tsx:379` | [x] | [x] | [x] |
-| P1354 | "Play" / "Pause" (Space) | Toggles playback | `renderer/components/media/session-player.tsx:562` | [x] | [ ] | [x] |
+| P1354 | "Play" / "Pause" (Space) | Toggles playback | `renderer/components/media/session-player.tsx:562` | [x] | [x] | [x] |
 | P1355 | "Playhead" slider | Seeks | `renderer/components/media/session-player.tsx:583` | [x] | [x] | [x] |
-| P1356 | "Mute" / "Unmute" (M) | Toggles audio | `renderer/components/media/session-player.tsx:609` | [x] | [ ] | [x] |
-| P1357 | Keys ←/→ seek, Home/End | Player keyboard control | `renderer/lib/session-player-view.ts:97` | [x] | [ ] | [x] |
+| P1356 | "Mute" / "Unmute" (M) | Toggles audio | `renderer/components/media/session-player.tsx:609` | [x] | [x] | [x] |
+| P1357 | Keys ←/→ seek, Home/End | Player keyboard control | `renderer/lib/session-player-view.ts:97` | [x] | [x] | [x] |
 | P1358 | Player error: "Try again", "Open in default player", Show in Finder/Explorer | Recovery when the video won't play *(Reveal label varies by OS)* | `renderer/components/media/session-player.tsx:507` | [x] | [x] | [x] |
 | P1359 | "Marker timeline" pins (tooltip) and cluster dropdown | Jumps to a marker | `renderer/components/media/marker-pins.tsx:63` | [x] | [ ] | [x] |
 | P1360 | "Saved markers" list: rename (inline input, Enter) / delete (toast "Undo") | Edits markers | `renderer/components/session-markers-dialog.tsx:302` | [x] | [x] | [x] |
