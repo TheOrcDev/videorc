@@ -1,7 +1,7 @@
 //! Increase Contrast follows the OS (#2990), as Electron's
 //! `@media (prefers-contrast: more)` does: macOS's Increase Contrast, the
 //! Linux portal's `org.freedesktop.appearance` `contrast`, and a Windows
-//! contrast theme at start (`platform::increase_contrast_now` and
+//! contrast theme (`platform::increase_contrast_now` and
 //! `platform::watch_increase_contrast` say what each OS gives).
 //!
 //! The kit draws from [`IncreaseContrast`]; this module is its only writer.

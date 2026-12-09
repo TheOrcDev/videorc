@@ -4,6 +4,7 @@
 //! and the backend's D3D11 presenter path. Follow's front-app watcher is
 //! [`front_app`]. Smoke place/raise use `SetWindowPos` without activation.
 
+pub mod contrast;
 pub mod front_app;
 mod power;
 
@@ -235,8 +236,8 @@ pub fn date_style() -> Option<videorc_app_core::format::DateStyle> {
 
 /// Whether a Windows contrast theme is on now (`SPI_GETHIGHCONTRAST`'s
 /// `HCF_HIGHCONTRASTON`), what Chromium's `prefers-contrast: more` follows.
-/// Read at start only: gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` setting
-/// changes to itself, so following a change live needs a GPUI patch (#2990).
+/// Read at start, and again by [`contrast::watch`] when a setting changes
+/// (gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` to itself, #2990).
 pub fn high_contrast_on() -> bool {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
