@@ -590,6 +590,33 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    // --- the RNNoise smoke's hold ---
+
+    /// `studio-live-audio-hold`: what `smoke:rnnoise` does to Electron's
+    /// renderer socket (it drops every `audio.processing.update`). The smoke
+    /// starts sessions on the backend and drives their audio itself; the
+    /// sync must not repair a broken startup setting with the capture
+    /// config's values, nor race the smoke's own updates. `true` starts a
+    /// fresh hold: from then on each request the sync takes is kept, never
+    /// sent and never answered, as a dropped message is. The session's
+    /// queue then waits on it until that session ends, so nothing follows
+    /// it. `false` ends the hold and forgets what it kept; it never resends.
+    /// A debug build's own, like the smoke command.
+    #[cfg(debug_assertions)]
+    pub fn hold_live_audio(&self, held: bool) {
+        self.lock().live_audio_hold = held.then(Vec::new);
+    }
+
+    /// Whether the hold is on, and the requests it kept since it began.
+    #[cfg(debug_assertions)]
+    pub fn live_audio_hold(&self) -> (bool, Vec<AudioProcessingUpdateParams>) {
+        let inner = self.lock();
+        (
+            inner.live_audio_hold.is_some(),
+            inner.live_audio_hold.clone().unwrap_or_default(),
+        )
+    }
+
     /// The microphone's Gain and mute set together as one control write
     /// (Electron's harness `applyAudio`), the sync's pass run and the drive
     /// woken, without waiting for the store: a burst of these coalesces on
@@ -692,19 +719,31 @@ impl<B: StudioBackend> Studio<B> {
             armed: true,
         };
         loop {
+            // Taken, and held or counted as sent, under one lock: a hold
+            // turned on or off meanwhile never splits the two.
             let requested = {
                 let mut inner = self.lock();
-                inner
+                let Some(requested) = inner
                     .live_audio
                     .as_mut()
                     .filter(|sync| sync.token == token)
                     .and_then(|sync| sync.queue.take_next())
+                else {
+                    claim.armed = false;
+                    return;
+                };
+                // The smoke's hold: taken as if sent, never answered. The
+                // queue keeps it in flight, and this drain claim with it,
+                // until the session's sync ends.
+                #[cfg(debug_assertions)]
+                if let Some(kept) = inner.live_audio_hold.as_mut() {
+                    kept.push(requested);
+                    claim.armed = false;
+                    return;
+                }
+                inner.live_audio_telemetry.record_request();
+                requested
             };
-            let Some(requested) = requested else {
-                claim.armed = false;
-                return;
-            };
-            self.lock().live_audio_telemetry.record_request();
             let answer = self
                 .backend
                 .audio_processing_update(requested.clone())

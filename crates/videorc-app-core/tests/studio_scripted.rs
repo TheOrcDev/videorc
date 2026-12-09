@@ -3755,6 +3755,113 @@ async fn a_capture_config_write_reaches_the_running_session() {
     assert_eq!(sent[0].system_audio_enabled, Some(on));
 }
 
+/// A connected Studio whose drive runs, for recordings it did not start (a
+/// smoke's `session.start` on the backend), heard through their status.
+async fn driven_studio(backend: &Arc<Scripted>) -> Arc<Studio<Scripted>> {
+    let studio = new_studio(backend);
+    let (keep_open, events) = broadcast::channel::<BackendEvent>(16);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move {
+            let _keep_open = keep_open;
+            studio.drive(events).await;
+        }
+    });
+    studio.handle_event(ready()).await;
+    studio
+}
+
+/// The backend says `session_id` records (the Studio adopts it), or that
+/// nothing does (its sync ends).
+async fn recording_status_is(studio: &Studio<Scripted>, session_id: Option<&str>) {
+    let state = if session_id.is_some() {
+        RecordingState::Recording
+    } else {
+        RecordingState::Idle
+    };
+    studio
+        .handle_event(BackendEvent::RecordingStatus(Box::new(status(
+            state, session_id,
+        ))))
+        .await;
+}
+
+/// Without the hold, the adopted session gets the capture config's audio:
+/// the update `smoke:rnnoise` must keep from repairing its startup probe.
+#[tokio::test]
+async fn an_adopted_recording_hears_the_capture_configs_audio() {
+    let backend = Scripted::new();
+    backend.with(|script| script.audio_answers.push_back(None));
+    let studio = driven_studio(&backend).await;
+    recording_status_is(&studio, Some("s9")).await;
+    eventually("the sync tells the adopted session", || {
+        backend.count("audio.processing.update") == 1
+    })
+    .await;
+    assert_eq!(
+        backend.script.lock().unwrap().audio_updates[0].session_id,
+        "s9"
+    );
+}
+
+/// The hold keeps that request and every later one: the session hears
+/// nothing from the app until it ends, and the hold reports what it kept.
+/// The stuck queue is that session's only: the next session's sync starts
+/// fresh, under a fresh hold and after the hold is off.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_rnnoise_smokes_hold_keeps_the_syncs_requests_from_the_session() {
+    let backend = Scripted::new();
+    let studio = driven_studio(&backend).await;
+    studio.hold_live_audio(true);
+    recording_status_is(&studio, Some("s9")).await;
+    eventually("the hold keeps the adopted session's update", || {
+        studio.live_audio_hold().1.len() == 1
+    })
+    .await;
+    let (held, kept) = studio.live_audio_hold();
+    assert!(held);
+    assert_eq!(kept[0].session_id, "s9");
+
+    // A later control change waits behind the kept request.
+    studio.set_microphone_gain(6.0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(backend.count("audio.processing.update"), 0);
+    assert_eq!(studio.live_audio_hold().1.len(), 1);
+
+    // Releasing never resends what was kept; a fresh hold starts empty.
+    studio.hold_live_audio(false);
+    assert_eq!(studio.live_audio_hold(), (false, Vec::new()));
+    studio.hold_live_audio(true);
+    assert_eq!(studio.live_audio_hold(), (true, Vec::new()));
+    assert_eq!(backend.count("audio.processing.update"), 0);
+
+    // s9 ends; s10 starts under the fresh hold: its sync drains again, and
+    // the hold keeps its request (s9's stuck one never blocks it).
+    recording_status_is(&studio, None).await;
+    recording_status_is(&studio, Some("s10")).await;
+    eventually("the fresh hold keeps the next session's update", || {
+        studio.live_audio_hold().1.len() == 1
+    })
+    .await;
+    assert_eq!(studio.live_audio_hold().1[0].session_id, "s10");
+    assert_eq!(backend.count("audio.processing.update"), 0);
+
+    // s10 ends; with the hold off, s11 hears the capture config's audio.
+    recording_status_is(&studio, None).await;
+    studio.hold_live_audio(false);
+    backend.with(|script| script.audio_answers.push_back(None));
+    recording_status_is(&studio, Some("s11")).await;
+    eventually("the next session is told once the hold is off", || {
+        backend.count("audio.processing.update") == 1
+    })
+    .await;
+    let sent = backend.script.lock().unwrap().audio_updates.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].session_id, "s11");
+    assert_eq!(sent[0].microphone_gain_db, 6.0, "the gain set during s9");
+}
+
 // S1.6b part 3c: the start races (#1643), apply-after-proof and the failure
 // reconciliation, the switch's progress (#1275), the manual-apply
 // listeners.

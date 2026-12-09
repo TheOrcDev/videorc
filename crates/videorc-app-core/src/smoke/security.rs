@@ -450,6 +450,8 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "studio-shortcut",
     // S3.1d: the Studio's live audio sync held off a session a smoke starts
     // on the backend, what `smoke:rnnoise` does to the renderer's socket.
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
     "studio-live-audio-hold",
     // S3.5d: Upcoming's saved streams through the Studio, what
     // `smoke:scheduled-streams` reaches through
