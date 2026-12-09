@@ -101,6 +101,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-go-live",
     #[cfg(debug_assertions)]
     "studio-library-cloud-parity-seed",
+    #[cfg(debug_assertions)]
     "studio-live-audio-hold",
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
@@ -899,6 +900,29 @@ mod tests {
         let name = "studio-watchdog-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// `smoke:rnnoise`'s hold on the live audio sync: a debug build's own,
+    /// and never in a packaged app's harness.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_live_audio_hold_is_debug_only_unpackaged_command() {
+        let name = "studio-live-audio-hold";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(crate::smoke::STUDIO_SMOKE_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// Run with `cargo test --release -p videorc-app-core --lib`.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_live_audio_hold_command() {
+        let name = "studio-live-audio-hold";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!crate::smoke::STUDIO_SMOKE_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 
