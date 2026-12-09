@@ -116,6 +116,7 @@ pub fn configure(settings: SrtInputSettings, passphrase: String) -> SrtInputStat
         service.settings = settings;
         service.passphrase = passphrase;
         service.generation = service.generation.wrapping_add(1);
+        LISTEN_GENERATION.store(service.generation, std::sync::atomic::Ordering::Release);
         notify(&service);
     }
     state_of(&service)
@@ -123,6 +124,16 @@ pub fn configure(settings: SrtInputSettings, passphrase: String) -> SrtInputStat
 
 pub fn current_state() -> SrtInputState {
     state_of(&service().lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// `Service::generation`, readable without the lock: a running listener
+/// checks it on every message it receives.
+static LISTEN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The setting's generation alone: no lock, no passphrase copied.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn listen_generation() -> u64 {
+    LISTEN_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn listen_config() -> (u64, ListenConfig) {
@@ -198,6 +209,17 @@ fn worth_announcing(old: &SrtCameraStatus, new: &SrtCameraStatus) -> bool {
     counted != *new
 }
 
+/// The passphrase a setting runs with: made and kept the first time the
+/// input is on (D4). While it is off nothing listens, so the secret store is
+/// not touched: a user who never turns the input on never gets one written.
+fn passphrase_for(enabled: bool, vault: &impl settings::PassphraseVault) -> anyhow::Result<String> {
+    if enabled {
+        settings::passphrase(vault)
+    } else {
+        Ok(String::new())
+    }
+}
+
 /// The saved setting, loaded at start. Off macOS the passphrase is never
 /// made: the setting does not exist there (D9).
 pub fn load_saved(
@@ -208,7 +230,7 @@ pub fn load_saved(
     if !supported() {
         return Ok(configure(saved, String::new()));
     }
-    match settings::passphrase(vault) {
+    match passphrase_for(saved.enabled, vault) {
         Ok(passphrase) => Ok(configure(saved, passphrase)),
         // The setting stays as saved. With no passphrase the receiver does
         // not listen, and its state says so, until a setting change, a
@@ -244,11 +266,7 @@ pub fn apply(
     // The passphrase first: a setting that could not get one is never saved.
     // Turning the input off needs none, so a failing secret store can't keep
     // it on.
-    let passphrase = match settings::passphrase(vault) {
-        Ok(passphrase) => passphrase,
-        Err(_) if !next.enabled => String::new(),
-        Err(error) => return Err(error),
-    };
+    let passphrase = passphrase_for(next.enabled, vault)?;
     settings::save_settings(database, &next)?;
     Ok(configure(next, passphrase))
 }
@@ -332,13 +350,20 @@ mod tests {
             assert!(renew(&database, &vault).is_err());
             return;
         }
-        assert_eq!(loaded.passphrase.len(), 32);
+        // Off, nothing listens and the secret store is not touched.
+        assert!(loaded.passphrase.is_empty());
+        assert!(vault.0.borrow().is_none());
         let generation_before = listen_config().0;
         let applied = apply(&database, &vault, &params).unwrap();
         assert!(applied.enabled);
         assert_eq!(applied.port, 9123);
         assert_eq!(applied.latency_ms, 500);
-        assert_eq!(applied.passphrase, loaded.passphrase);
+        // Turned on, the passphrase is made and kept.
+        assert_eq!(applied.passphrase.len(), 32);
+        assert_eq!(
+            vault.0.borrow().as_deref(),
+            Some(applied.passphrase.as_str())
+        );
         assert_ne!(
             listen_config().0,
             generation_before,
@@ -351,11 +376,12 @@ mod tests {
                 enabled: true,
                 port: 9123,
                 latency_ms: 500,
-                passphrase: loaded.passphrase.clone()
+                passphrase: applied.passphrase.clone()
             }
         );
+        assert_eq!(listen_generation(), listen_config().0);
         let renewed = renew(&database, &vault).unwrap();
-        assert_ne!(renewed.passphrase, loaded.passphrase);
+        assert_ne!(renewed.passphrase, applied.passphrase);
         assert_eq!(listen_config().1.passphrase, renewed.passphrase);
         assert_eq!(
             settings::load_settings(&database).unwrap().port,
@@ -399,6 +425,31 @@ mod tests {
             "saved"
         );
         configure(settings::SrtInputSettings::default(), String::new());
+    }
+
+    /// Lane A review: a user who never turns the input on never gets a
+    /// passphrase written to the secret store.
+    #[test]
+    fn srt_passphrase_is_made_only_once_the_input_is_on() {
+        let vault = settings::tests::MemoryVault::default();
+        assert_eq!(passphrase_for(false, &vault).unwrap(), "");
+        assert!(vault.0.borrow().is_none(), "off writes nothing");
+        let made = passphrase_for(true, &vault).unwrap();
+        assert_eq!(made.len(), 32);
+        assert_eq!(vault.0.borrow().as_deref(), Some(made.as_str()));
+        assert_eq!(passphrase_for(true, &vault).unwrap(), made, "kept");
+        // Turning off never reads the store, so a locked one can't stop it.
+        struct LockedVault;
+        impl settings::PassphraseVault for LockedVault {
+            fn load(&self) -> anyhow::Result<Option<String>> {
+                anyhow::bail!("the secret store is locked")
+            }
+            fn save(&self, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("the secret store is locked")
+            }
+        }
+        assert_eq!(passphrase_for(false, &LockedVault).unwrap(), "");
+        assert!(passphrase_for(true, &LockedVault).is_err());
     }
 
     #[test]

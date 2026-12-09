@@ -5871,6 +5871,50 @@ fn publish_srt_frame(
     true
 }
 
+/// Plan 255: the SRT Camera's waiting still, drawn once per text and
+/// mirroring. The pacer still publishes it on every canvas tick, like any
+/// camera frame: a camera frame older than 1 s is refreshed under a blocking
+/// lock, one older than 2 s draws the placeholder, and capture health reads
+/// a slower camera as starved, or stalled and worth a restart. So each tick
+/// copies the drawn still into one of the store's recycled buffers instead
+/// of allocating a new frame (3.7 MB at 1280×720).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct SrtStill {
+    drawn: Option<((String, bool), Vec<u8>)>,
+}
+
+impl SrtStill {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn publish(
+        &mut self,
+        shared: &Arc<StdMutex<PreviewCameraShared>>,
+        (width, height): (u32, u32),
+        text: &str,
+        mirrored: bool,
+        draw: impl FnOnce(&str, bool) -> Vec<u8>,
+    ) {
+        let stale = self
+            .drawn
+            .as_ref()
+            .is_none_or(|((shown, flipped), _)| shown != text || *flipped != mirrored);
+        if stale {
+            self.drawn = Some(((text.to_string(), mirrored), draw(text, mirrored)));
+        }
+        let Some((_, still)) = self.drawn.as_ref() else {
+            return;
+        };
+        let mut bytes = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_store
+            .checkout_overwrite_buffer(still.len());
+        // Copied outside the lock: the compositor reads frames under it.
+        bytes.copy_from_slice(still);
+        publish_srt_frame(shared, SrtPicture::Still, width, height, bytes, None);
+    }
+}
+
 /// Plan 258 S2: the fixture camera's capture loop. It draws the fixture at
 /// the capture box and the requested rate and publishes each frame like a
 /// pipe camera, until the stop channel fires or its sender drops.
@@ -6077,7 +6121,7 @@ mod srt {
                         .to_string(),
                 ),
             });
-            let mut still: Option<((String, bool), Vec<u8>)> = None;
+            let mut still = super::SrtStill::default();
             // Frames in a row whose pixels could not be read: one warning per
             // streak, as a readable frame resets it.
             let mut unreadable = 0_u32;
@@ -6120,25 +6164,12 @@ mod srt {
                 },
                 |text: &str| {
                     let mirrored = crate::srt_camera::scene_mirrors_camera();
-                    let stale = still
-                        .as_ref()
-                        .is_none_or(|((shown, flipped), _)| shown != text || *flipped != mirrored);
-                    if stale {
-                        let bgra = render_still(STILL_WIDTH, STILL_HEIGHT, text, mirrored);
-                        still = Some(((text.to_string(), mirrored), bgra));
-                    }
-                    let Some((_, bgra)) = still.as_ref() else {
-                        return;
-                    };
-                    // Copied before the lock: the compositor reads frames under it.
-                    let bytes = bgra.clone();
-                    super::publish_srt_frame(
+                    still.publish(
                         &camera,
-                        super::SrtPicture::Still,
-                        STILL_WIDTH,
-                        STILL_HEIGHT,
-                        bytes,
-                        None,
+                        (STILL_WIDTH, STILL_HEIGHT),
+                        text,
+                        mirrored,
+                        |text, mirrored| render_still(STILL_WIDTH, STILL_HEIGHT, text, mirrored),
                     );
                 },
             );
@@ -8522,6 +8553,78 @@ mod tests {
     };
     use crate::storage::Database;
     use tokio::sync::{broadcast, oneshot};
+
+    /// Plan 255 review: the waiting still goes out on every tick, as a camera
+    /// frame must, but it is drawn once per text and copied into the store's
+    /// recycled buffers, never a new frame-sized allocation per tick.
+    #[test]
+    fn the_srt_still_is_drawn_once_and_reuses_the_stores_buffers() {
+        let shared = Arc::new(StdMutex::new(PreviewCameraShared::default()));
+        let (width, height) = (16_u32, 9_u32);
+        let len = (width * height * 4) as usize;
+        let mut still = SrtStill::default();
+        let mut draws = Vec::new();
+        let latest = |shared: &Arc<StdMutex<PreviewCameraShared>>| {
+            let guard = shared.lock().unwrap();
+            let frame = guard.frame_store.latest().expect("a published still");
+            (
+                frame.sequence,
+                frame.bytes.clone(),
+                guard.frame_store.stats(),
+            )
+        };
+
+        for _ in 0..30 {
+            still.publish(
+                &shared,
+                (width, height),
+                "Waiting",
+                false,
+                |text, mirrored| {
+                    draws.push((text.to_string(), mirrored));
+                    vec![0x11; len]
+                },
+            );
+        }
+        let (sequence, bytes, stats) = latest(&shared);
+        assert_eq!(draws, [("Waiting".to_string(), false)]);
+        assert_eq!(
+            sequence, 30,
+            "every tick publishes, so the camera stays live"
+        );
+        assert_eq!(bytes, vec![0x11; len]);
+        // The one on air and the one being filled: the rest are recycled.
+        assert_eq!(stats.buffer_allocations, 2);
+
+        // A new text or mirroring draws once more, and the frame shows it.
+        for _ in 0..3 {
+            still.publish(
+                &shared,
+                (width, height),
+                "Waiting",
+                true,
+                |text, mirrored| {
+                    draws.push((text.to_string(), mirrored));
+                    vec![0x22; len]
+                },
+            );
+        }
+        still.publish(
+            &shared,
+            (width, height),
+            "No signal",
+            true,
+            |text, mirrored| {
+                draws.push((text.to_string(), mirrored));
+                vec![0x33; len]
+            },
+        );
+        let (sequence, bytes, stats) = latest(&shared);
+        assert_eq!(draws.len(), 3);
+        assert_eq!(sequence, 34);
+        assert_eq!(bytes, vec![0x33; len]);
+        assert_eq!(stats.buffer_allocations, 2);
+    }
 
     #[test]
     fn capture_drop_reason_counts_preserve_every_bucket() {

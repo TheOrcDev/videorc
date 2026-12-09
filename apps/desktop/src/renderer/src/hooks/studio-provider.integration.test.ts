@@ -17337,6 +17337,60 @@ describe('real StudioProvider lifecycle', () => {
     })
   })
 
+  // Plan 255 review: the SRT start check is built in the click, never
+  // awaited, so Go Live claims its lock before any await ("Checking…" from
+  // the first click, B-7) and the second click of a double click joins it.
+  it('claims the Go Live lock in the click with the SRT input off, so a double click starts once', async () => {
+    const backend = new StudioBackend()
+    enableYouTubeOauthForTest(backend)
+    backend.srtInput = { ...backend.srtInput, supported: true, enabled: false }
+    TestWebSocket.backend = backend
+    vi.stubGlobal('WebSocket', TestWebSocket)
+    const testDom = installProviderTestEnvironment(
+      createVideorcApi({
+        acknowledge: async () => true,
+        pending: async () => [],
+        acknowledgeProvider: async () => true,
+        pendingProvider: async () => []
+      })
+    )
+    restoreEnvironment = testDom.restore
+    const observations: StudioObservation[] = []
+    const latest = (): StudioObservation | undefined => observations.at(-1)
+    root = await mountStudioProvider(testDom.container, (value) => {
+      observations.push(value)
+    })
+    await waitForObservation(
+      () =>
+        latest()?.core.wsStatus === 'connected' &&
+        latest()?.core.captureConfig.sources.microphoneId === 'mic:1'
+    )
+    // The SRT input's chunk is in and has read the setting: off.
+    await waitForObservation(() =>
+      backend.commands.some((command) => command.method === 'srtInput.get')
+    )
+    await openYouTubeGoLiveConfirmation(latest)
+    const starts = () =>
+      backend.sentCommands.filter((command) => command.method === 'session.start')
+
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = latest()!.core.confirmGoLive()
+    })
+    // Rendered with the click itself: nothing was awaited first.
+    expect(latest()?.core.goLiveConfirmationPending).toBe(true)
+    act(() => {
+      second = latest()!.core.confirmGoLive()
+    })
+    await act(async () => {
+      await Promise.all([first, second])
+    })
+
+    expect(starts()).toHaveLength(1)
+    expect(backend.youtubePrepareCount).toBe(1)
+  })
+
   it('retains rejected pre-session cleanup and retries it before preparing another broadcast', async () => {
     const backend = new StudioBackend()
     enableYouTubeOauthForTest(backend)
@@ -18176,18 +18230,6 @@ describe('real StudioProvider lifecycle', () => {
     await waitForObservation(() => latest()?.core.goLiveConfirmationOpen === true)
     expect(starts()).toHaveLength(0)
     expect(latest()?.recording.recording.state).toBe('idle')
-
-    // Cancelled while the confirm loads the gate: nothing starts.
-    await act(async () => {
-      void latest()!.core.confirmGoLive(true)
-      latest()!.core.cancelGoLiveConfirmation()
-    })
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50))
-    })
-    expect(starts()).toHaveLength(0)
-    expect(latest()?.core.goLiveConfirmationOpen).toBe(false)
-    await openGoLive()
 
     // "Go live anyway" in the dialog: the same start goes ahead.
     await setSrt(srt('holding'))

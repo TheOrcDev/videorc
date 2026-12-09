@@ -199,7 +199,7 @@ import {
   recentStreamDrops,
   type RecentStreamDrops,
   type StreamDropActivity
-} from '@/lib/stream-health-attribution'
+} from '@/lib/stream-drop-activity'
 import {
   connectionBlockedReason,
   sceneSourceOffBlockedReason,
@@ -250,7 +250,9 @@ import type { RemoteSurfacePublisher, RemoteSurfaceValues } from '@/lib/remote-s
 import { useScreenPrivacy } from './use-screen-privacy'
 import { useMarkerContextPublisher } from './use-marker-context-publisher'
 import type { MarkerContext } from '../../../shared/session-markers'
-import { SrtInputContext, useSrtInputController } from './use-srt-input'
+import { SrtInputContext } from './srt-input-context'
+import type { SrtInputControls } from './use-srt-input'
+import type * as SrtInputHostChunk from './srt-input-host'
 import { VirtualCameraContext, useVirtualCameraController } from './use-virtual-camera'
 import type { FollowFrontAppHost, FollowSceneApply } from './use-follow-front-app'
 import type { AgentIntent, AgentIntentOutcome, StudioActionSource } from '@/lib/studio-actions'
@@ -653,7 +655,7 @@ import {
   offCohostState
 } from '@/lib/backend'
 import type { WatchdogAlert, WatchdogAlertFix, WatchdogAlertsView } from '@/lib/backend'
-import type { RoomMediaStatus } from '@/lib/backend'
+import type { RoomMediaStatus, SrtInputState } from '@/lib/backend'
 import type { SceneContent } from '@/lib/room-scene-publisher'
 import { backendAudioLevels } from '@/lib/backend-audio-levels'
 import { soundboard } from '@/lib/soundboard-store'
@@ -680,11 +682,7 @@ import {
   type GoLiveCaptionsReadiness
 } from '@/lib/captions-preflight'
 import { sceneVisibilityIdentity } from '@/lib/scene-visibility-identity'
-import {
-  streamingWithoutTargets,
-  targetsLeftOut,
-  updateGoLiveExclusions
-} from '@/lib/go-live-exclusions'
+import { streamingWithoutTargets, updateGoLiveExclusions } from '@/lib/go-live-exclusions'
 import type { GoLivePhase } from '@/lib/go-live-dialog-view'
 import {
   goLiveEntitlementGate,
@@ -927,6 +925,15 @@ async function loadChatOverlayDriver(client: BackendClient): Promise<ChatOverlay
 // macOS once the backend is up, never in the eager shell.
 function loadFollowFrontApp() {
   return import('./use-follow-front-app')
+}
+
+// Plan 255: the SRT input's controller and its Go Live start check load once
+// the backend is up, never in the eager shell. Once in, Go Live builds its
+// check synchronously, so a click claims the Go Live lock before any await.
+let srtInputHostChunk: typeof SrtInputHostChunk | null = null
+
+function loadSrtInputHost(): Promise<typeof SrtInputHostChunk> {
+  return import('./srt-input-host').then((chunk) => (srtInputHostChunk = chunk))
 }
 
 // Plan 210 D5: a saved scene's app-window resolution and strict preflight live
@@ -4475,8 +4482,19 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
   // Plan 214 E: Videorc Camera's status, switch and actions, in its own context.
   const virtualCamera = useVirtualCameraController(client, wsStatus, runtimeInfo)
-  // Plan 255: the SRT input setting and its camera's status.
-  const srtInput = useSrtInputController(client, wsStatus)
+  // Plan 255: the SRT input setting and its camera's status, unknown until
+  // its controller's chunk lands.
+  const srtInputStateRef = useRef<SrtInputState | null>(null)
+  const [srtInput, setSrtInput] = useState<SrtInputControls | null>(null)
+  const [SrtInputHost, setSrtInputHost] = useState<typeof SrtInputHostChunk.SrtInputHost | null>(
+    () => srtInputHostChunk?.SrtInputHost ?? null
+  )
+  useEffect(() => {
+    if (wsStatus !== 'connected' || SrtInputHost) return
+    void loadSrtInputHost()
+      .then((chunk) => setSrtInputHost(() => chunk.SrtInputHost))
+      .catch((error: unknown) => console.warn('[srt-input] load failed', error))
+  }, [wsStatus, SrtInputHost])
   // Linux can't caption at all (no native microphone path): every session
   // skips captions there, as if "Continue without captions" were chosen.
   const captionsPlatformUnavailable = captionsPlatformUnavailableReason(runtimeInfo?.platform)
@@ -17431,22 +17449,12 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   // checks the SRT Camera right before `session.start`: the hold can run
   // out after the dialog asked, and a Retry can come long after. A Retry
   // never carries "Go live anyway". Without it, no signal refuses the start,
-  // and Go Live opens again to ask.
-  // The SRT view loads with the gate, so it stays out of the eager bundle.
-  // A confirm that awaits the gate's chunk stops if Go Live was cancelled meanwhile.
-  const goLiveCancelsRef = useRef(0)
+  // and Go Live opens again to ask. Before the SRT chunk lands there is no
+  // SRT state, so no SRT Camera to check: no gate.
   const dialogSrtStartGate = useCallback(
-    async (goLiveAnyway: boolean): Promise<GoLiveStartGate> => {
-      const { SRT_NO_SIGNAL_CONFIRM, srtCameraHasNoSignal } = await import('@/lib/srt-input-view')
-      return {
-        refusal: null,
-        check: (params) =>
-          !goLiveAnyway && srtCameraHasNoSignal(srtInput.stateRef.current, params)
-            ? SRT_NO_SIGNAL_CONFIRM.description
-            : null
-      }
-    },
-    [srtInput.stateRef]
+    (goLiveAnyway: boolean): GoLiveStartGate | undefined =>
+      srtInputHostChunk?.srtStartGate(srtInputStateRef, goLiveAnyway),
+    []
   )
   // The refused start is still pending when the gate answers, and Go Live
   // refuses to open over a pending start: it opens again once both settle,
@@ -17458,11 +17466,12 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   } | null>(null)
   const askAgainAfterSrtRefusal = useCallback(
     (
-      gate: GoLiveStartGate,
+      gate: GoLiveStartGate | undefined,
       excludedTargetIds: readonly string[] = goLiveExcludedTargetIdsRef.current
     ): void => {
-      if (gate.refusal === null) return
+      if (!gate || gate.refusal === null) return
       toast.warning('The SRT Camera has no signal', {
+        id: 'srt-no-signal-start',
         description: 'Go Live opens again to ask before it starts.'
       })
       setSrtAskAgain({
@@ -17984,27 +17993,29 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             reportSessionStartFailure(
               error,
               () => {
-                void dialogSrtStartGate(false).then((gate) =>
-                  runStartSessionRef
-                    .current?.(
-                      streamingOverride,
-                      preparedOutput,
-                      intent,
-                      suppressCaptionsOverride,
-                      rpc,
-                      gate
+                const gate = dialogSrtStartGate(false)
+                void runStartSessionRef
+                  .current?.(
+                    streamingOverride,
+                    preparedOutput,
+                    intent,
+                    suppressCaptionsOverride,
+                    rpc,
+                    gate
+                  )
+                  .then(() =>
+                    // The failed start ended the attempt and its list; the
+                    // Retry's own streaming still says what it left out.
+                    askAgainAfterSrtRefusal(
+                      gate,
+                      streamingOverride && srtInputHostChunk
+                        ? srtInputHostChunk.targetsLeftOut(
+                            captureConfigRef.current.streaming,
+                            streamingOverride
+                          )
+                        : []
                     )
-                    .then(() =>
-                      // The failed start ended the attempt and its list; the
-                      // Retry's own streaming still says what it left out.
-                      askAgainAfterSrtRefusal(
-                        gate,
-                        streamingOverride
-                          ? targetsLeftOut(captureConfigRef.current.streaming, streamingOverride)
-                          : []
-                      )
-                    )
-                )
+                  )
               },
               resumingCloudShow ? 'resume' : streamingOverride ? 'live' : 'record'
             )
@@ -18831,7 +18842,6 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     if (decision.kind === 'ignore') {
       return
     }
-    goLiveCancelsRef.current += 1
     if (decision.cleanupStreaming) {
       void settlePreparedPlatformLifecycle(decision.cleanupStreaming)
     }
@@ -19028,14 +19038,13 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     ]
   )
   const confirmGoLive = useCallback(
+    // No await before the confirmation: it claims the Go Live lock in the click.
     async (goLiveAnyway = false): Promise<void> => {
-      const attempt = goLiveCancelsRef.current
-      const gate = await dialogSrtStartGate(goLiveAnyway)
-      if (goLiveCancelsRef.current !== attempt) return
+      const gate = dialogSrtStartGate(goLiveAnyway)
       await runGoLiveConfirmation(undefined, gate)
       askAgainAfterSrtRefusal(gate)
     },
-    [askAgainAfterSrtRefusal, dialogSrtStartGate, runGoLiveConfirmation]
+    [askAgainAfterSrtRefusal, runGoLiveConfirmation]
   )
   confirmGoLiveRef.current = confirmGoLive
 
@@ -19098,9 +19107,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   )
   const continueGoLiveWithReadyDestinations = useCallback(
     async (goLiveAnyway = false): Promise<void> => {
-      const attempt = goLiveCancelsRef.current
-      const gate = await dialogSrtStartGate(goLiveAnyway)
-      if (goLiveCancelsRef.current !== attempt) return
+      const gate = dialogSrtStartGate(goLiveAnyway)
       // "Go live on {ready}" leaves out the destinations whose setup failed;
       // they are not in the list.
       const failed = goLivePartialSetup?.failures.map((failure) => failure.targetId) ?? []
@@ -19109,7 +19116,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         ...new Set([...goLiveExcludedTargetIdsRef.current, ...failed])
       ])
     },
-    [askAgainAfterSrtRefusal, dialogSrtStartGate, goLivePartialSetup, startOnReadyDestinations]
+    [askAgainAfterSrtRefusal, goLivePartialSetup, startOnReadyDestinations]
   )
 
   const stopSession = useCallback(
@@ -20952,7 +20959,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       startOnReadyDestinations,
       // Plan 255 D15: the dialog's "Go live anyway?" for an SRT Camera with
       // no signal.
-      srtInputRef: srtInput.stateRef,
+      srtInputRef: srtInputStateRef,
       sceneOnStream: () => storedScene(activeSavedSceneIdRef.current),
       goLiveMainScene: () => goLiveMainSceneRef.current,
       talkShowRoomOpenRef,
@@ -22468,6 +22475,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             >
               {children}
               {FollowFrontApp ? <FollowFrontApp {...followFrontAppHost} /> : null}
+              {SrtInputHost ? (
+                <SrtInputHost
+                  client={client}
+                  connectionState={wsStatus}
+                  stateRef={srtInputStateRef}
+                  onControls={setSrtInput}
+                />
+              ) : null}
             </StudioContextProviders>
           </SrtInputContext.Provider>
         </VirtualCameraContext.Provider>

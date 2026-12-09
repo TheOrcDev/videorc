@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BackendClient } from '@/backendClient'
 import type { SrtInputState } from '@/lib/backend'
-import { useSrtInputController } from './use-srt-input'
+import { useSrtInputController } from './srt-input-host'
 
 const state = { enabled: true, port: 9000 } as SrtInputState
 

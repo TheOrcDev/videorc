@@ -19,7 +19,8 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { useSrtInput, useSrtInputChange, type SrtInputControls } from '@/hooks/use-srt-input'
+import { useSrtInput, type SrtInputControls } from '@/hooks/use-srt-input'
+import { useSrtInputChange } from '@/hooks/use-srt-input-change'
 import { useStudioCore } from '@/hooks/use-studio'
 import type { SrtInputConnection } from '@/lib/backend'
 import { useCopyText } from '@/lib/copy-text'

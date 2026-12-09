@@ -2,11 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import type { StreamingSettings } from './backend'
 import { defaultCaptureConfig } from './capture'
-import {
-  streamingWithoutTargets,
-  targetsLeftOut,
-  updateGoLiveExclusions
-} from './go-live-exclusions'
+import { streamingWithoutTargets, updateGoLiveExclusions } from './go-live-exclusions'
+import { targetsLeftOut } from './go-live-left-out'
 
 function twoDestinations(): StreamingSettings {
   const base = defaultCaptureConfig.streaming

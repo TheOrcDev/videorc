@@ -35,7 +35,10 @@ pub fn listener_options(config: &ListenConfig) -> Vec<SocketOption> {
         SocketOption::Text(libsrt::SRTO_PASSPHRASE, config.passphrase.clone()),
         SocketOption::Int(libsrt::SRTO_ENFORCEDENCRYPTION, 1),
         // The v4 handshake exchanges keys only after `accept`, so a caller
-        // with a wrong passphrase could reach the gate. v5 checks it first.
+        // with a wrong passphrase could reach the gate. v5 refuses it before
+        // `accept`, though libsrt runs the listen callback before that check:
+        // such a caller can reach the busy check, which only refuses. Only
+        // `accept`, which needs the passphrase, picks a sender.
         SocketOption::Int(libsrt::SRTO_MINVERSION, libsrt::SRT_VERSION_HSV5),
         // The listener never blocks: accept is polled so stop is prompt.
         SocketOption::Int(libsrt::SRTO_RCVSYN, 0),

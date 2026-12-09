@@ -341,6 +341,7 @@ pub fn receive_loop<D: FrameDecoder>(
         &shared,
         &stop,
         &super::listen_config,
+        &super::listen_generation,
         &mut listener::run,
         &mut |delay| sleep_unless_stopped(&stop, delay),
     );
@@ -374,6 +375,8 @@ pub fn receive_loop_with<D: FrameDecoder>(
     shared: &Shared<D::Frame>,
     stop: &AtomicBool,
     config: &dyn Fn() -> (u64, ListenConfig),
+    // `config`'s generation alone, checked on every message: no lock, no copy.
+    generation_now: &dyn Fn() -> u64,
     listen: &mut Listen<'_>,
     sleep: &mut dyn FnMut(Duration),
 ) {
@@ -393,7 +396,7 @@ pub fn receive_loop_with<D: FrameDecoder>(
             sleep(Duration::from_millis(250));
             continue;
         }
-        let keep_running = || !stop.load(Ordering::Acquire) && config().0 == generation;
+        let keep_running = || !stop.load(Ordering::Acquire) && generation_now() == generation;
         let mut heard_listening = false;
         let result = listen(&settings, &keep_running, &mut |event| {
             heard_listening |= event == ListenerEvent::Listening;
@@ -1085,6 +1088,7 @@ mod tests {
             &shared,
             &stop,
             &config,
+            &|| config().0,
             &mut listen,
             &mut sleep,
         );
@@ -1134,6 +1138,7 @@ mod tests {
             &shared,
             &stop,
             &config,
+            &|| config().0,
             &mut listen,
             &mut sleep,
         );
@@ -1198,6 +1203,7 @@ mod tests {
             &shared,
             &stop,
             &config,
+            &|| config().0,
             &mut listen,
             &mut sleep,
         );

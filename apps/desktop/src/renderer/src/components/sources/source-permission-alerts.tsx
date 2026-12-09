@@ -8,7 +8,7 @@ import { useStudioCore } from '@/hooks/use-studio'
 import { OPEN_HEALTH_LABEL, openHealth } from '@/lib/health-door'
 import { sourcePermissionAlerts, type SourcePermissionAlert } from '@/lib/source-permissions'
 import { unknownDeviceWarnings } from '@/lib/source-status'
-import { isSrtCameraId } from '@/lib/srt-input-view'
+import { isSrtCameraId } from '@/lib/srt-camera-id'
 import {
   isMediaAccessSnapshotReady,
   systemAccessAction,
