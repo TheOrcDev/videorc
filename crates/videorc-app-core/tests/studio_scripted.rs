@@ -7593,3 +7593,160 @@ async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it(
         2
     );
 }
+
+/// W175: the saved scene's captures, started by the Studio at launch on
+/// every platform (Electron's launch `refreshPreview`), with first-run
+/// setup closed and no pick made.
+async fn launch_studio(
+    config: Value,
+) -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(config.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    // Setup is open (or not yet decided) at launch.
+    let (workspace, surface) = tokio::sync::watch::channel(false);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.follow_launch_captures(surface, |shown| *shown).await }
+    });
+    (backend, studio, workspace)
+}
+
+/// Waits for `method` to have been sent `count` times, then a little more
+/// to catch an extra send.
+async fn sent_times(backend: &Scripted, method: &str, count: usize) {
+    for _ in 0..400 {
+        if backend.count(method) >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(backend.count(method), count, "{method}");
+}
+
+fn screen_and_camera() -> Value {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({"layoutPreset": "screen-camera"});
+    config
+}
+
+fn camera_status(status: DeviceStatus) -> BackendEvent {
+    let mut list = devices(&["camera:1", "screen:screencapturekit:1"]);
+    list.devices[0].status = status;
+    BackendEvent::DevicesChanged(Box::new(list))
+}
+
+#[tokio::test]
+async fn the_saved_scenes_camera_starts_at_launch_once_setup_closes() {
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    studio.handle_event(ready()).await;
+    assert!(studio.snapshot().sources.devices_known);
+    // Never under first-run setup.
+    sent_times(&backend, "preview.camera.start", 0).await;
+
+    workspace.send(true).unwrap();
+    sent_times(&backend, "preview.camera.start", 1).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    {
+        let script = backend.script.lock().unwrap();
+        let (_, params) = script.camera_requests.last().unwrap();
+        assert_eq!(params["sources"]["cameraId"], "camera:1");
+        assert_eq!(params["layout"]["layoutPreset"], "screen-camera");
+    }
+
+    // Once per connection: a device-list change with the camera still
+    // there starts nothing more.
+    studio
+        .handle_event(camera_status(DeviceStatus::Available))
+        .await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+
+    // The camera went away and came back (the reconcile restores the pick
+    // but starts nothing): it starts again, as Electron's device-list
+    // effect does.
+    studio
+        .handle_event(camera_status(DeviceStatus::Unavailable))
+        .await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+    assert_eq!(
+        studio.snapshot().settings.capture_doc["sources"]["wantedCameraId"],
+        "camera:1",
+        "the reconcile keeps the pick to restore"
+    );
+    studio
+        .handle_event(camera_status(DeviceStatus::Available))
+        .await;
+    sent_times(&backend, "preview.camera.start", 2).await;
+    // Both, as `refreshPreview` does (a running screen capture is reused).
+    sent_times(&backend, "preview.screen.start", 2).await;
+
+    // A new backend (a restart or an adopted one) holds no capture.
+    studio
+        .handle_event(BackendEvent::ConnectionClosed {
+            reason: "gone".to_string(),
+        })
+        .await;
+    sent_times(&backend, "preview.camera.start", 2).await;
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.camera.start", 3).await;
+    sent_times(&backend, "preview.screen.start", 3).await;
+}
+
+#[tokio::test]
+async fn a_screen_only_or_camera_off_scene_starts_no_camera_at_launch() {
+    let mut screen_only = capture_config_with_camera();
+    screen_only["layout"] = json!({"layoutPreset": "screen-only"});
+    let (backend, studio, workspace) = launch_studio(screen_only).await;
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    sent_times(&backend, "preview.camera.start", 0).await;
+
+    let mut camera_off = screen_and_camera();
+    camera_off["sources"] = json!({
+        "cameraOff": true, "cameraName": "",
+        "screenId": "screen:screencapturekit:1", "screenName": "screen:screencapturekit:1"
+    });
+    let (backend, studio, workspace) = launch_studio(camera_off).await;
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    sent_times(&backend, "preview.camera.start", 0).await;
+}
+
+#[tokio::test]
+async fn a_camera_pick_after_launch_is_not_started_again_by_the_launch() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:1".to_string(),
+            "camera:2".to_string(),
+            "screen:screencapturekit:1".to_string(),
+        ]);
+    });
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .expect("the pick lands");
+    // The pick's own start, nothing from the launch.
+    sent_times(&backend, "preview.camera.start", 2).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    let script = backend.script.lock().unwrap();
+    let (_, params) = script.camera_requests.last().unwrap();
+    assert_eq!(params["sources"]["cameraId"], "camera:2");
+}
