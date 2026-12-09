@@ -14,6 +14,7 @@ import {
   SCREEN_SHARE_GRANTED_MESSAGE
 } from './replay-buffer-grants'
 import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from './source-status'
+import { SRT_CAMERA_ID } from './srt-camera-id'
 
 const sources = {
   screenId: 'screen:screencapturekit:1',
@@ -125,6 +126,16 @@ describe('replayStartWaitsForGrant (plan 203 S2)', () => {
           microphoneOff: true,
           microphoneId: undefined
         },
+        layoutPreset: 'side-by-side'
+      })
+    ).toBeNull()
+  })
+
+  it('never waits on a camera grant for the SRT Camera, which opens no device', () => {
+    expect(
+      replayStartWaitsForGrant({
+        mediaAccess: { camera: 'not-determined', microphone: 'granted', screen: 'granted' },
+        sources: { ...sources, cameraId: SRT_CAMERA_ID },
         layoutPreset: 'side-by-side'
       })
     ).toBeNull()

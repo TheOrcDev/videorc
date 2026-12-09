@@ -659,6 +659,17 @@ pub struct PreviewCameraFrameSource {
 }
 
 impl PreviewCameraFrameSource {
+    #[cfg(test)]
+    pub(crate) fn for_test(camera_id: &str) -> Self {
+        Self {
+            shared: Arc::default(),
+            layout: crate::protocol::default_layout_settings(),
+            source_key: Some(SourceKey::camera(camera_id)),
+            target_fps: 30,
+            generation: 1,
+        }
+    }
+
     pub fn source_key(&self) -> Option<&SourceKey> {
         self.source_key.as_ref()
     }
@@ -4766,8 +4777,6 @@ fn scale_preserving_aspect(source_dimension: u32, target_dimension: u32, source_
 
 #[derive(Clone)]
 struct NativeCameraPreviewConfig {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    // the AVFoundation start and the Studio Effects watch read it
     camera_id: String,
     unique_id: String,
     ffmpeg_path: String,
@@ -4780,9 +4789,17 @@ struct NativeCameraPreviewConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectedCameraSource {
-    MacAvFoundation { unique_id: String },
-    WindowsDshow { device_name: String },
-    LinuxV4l2 { device_path: String },
+    MacAvFoundation {
+        unique_id: String,
+    },
+    WindowsDshow {
+        device_name: String,
+    },
+    LinuxV4l2 {
+        device_path: String,
+    },
+    /// Plan 255: the SRT Camera, while its setting is on.
+    SrtInput,
 }
 
 impl SelectedCameraSource {
@@ -4791,11 +4808,18 @@ impl SelectedCameraSource {
             SelectedCameraSource::MacAvFoundation { unique_id } => unique_id,
             SelectedCameraSource::WindowsDshow { device_name } => device_name,
             SelectedCameraSource::LinuxV4l2 { device_path } => device_path,
+            SelectedCameraSource::SrtInput => crate::srt_camera::SRT_CAMERA_ID,
         }
     }
 }
 
 fn selected_camera_source(camera_id: &str) -> Option<SelectedCameraSource> {
+    if crate::srt_camera::is_srt_camera_id(camera_id) {
+        return crate::srt_camera::listen_config()
+            .1
+            .enabled
+            .then_some(SelectedCameraSource::SrtInput);
+    }
     parse_native_camera_id(camera_id)
         .map(|unique_id| SelectedCameraSource::MacAvFoundation { unique_id })
         .or_else(|| {
@@ -4823,6 +4847,7 @@ impl SelectedCameraSource {
             Self::LinuxV4l2 { device_path } => {
                 crate::virtual_camera::is_videorc_camera_linux_path(device_path)
             }
+            Self::SrtInput => false,
         }
     }
 }
@@ -5786,6 +5811,123 @@ fn publish_bgra_frame(
     next_buffer
 }
 
+/// Plan 255: what the SRT Camera's pacer publishes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrtPicture {
+    /// The sender's picture: it takes the camera's background effect.
+    Sender,
+    /// Videorc's own still: never the camera's, so no effect hides its text.
+    Still,
+}
+
+/// Plan 255: one SRT Camera frame or still from its pacer, counted like a
+/// capture callback so cadence checks and recovery see a live camera.
+/// False when an effect's stage took it: it reaches the store later.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn publish_srt_frame(
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    picture: SrtPicture,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    pixel_buffer: Option<crate::frame_store::RetainedPixelBuffer>,
+) -> bool {
+    let started_at = Instant::now();
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.record_pipe_frame_callback(started_at);
+    guard.frames_captured = guard.frames_captured.saturating_add(1);
+    guard.frames_in_window = guard.frames_in_window.saturating_add(1);
+    let window_started = *guard.window_started_at.get_or_insert(started_at);
+    let elapsed = window_started.elapsed();
+    if elapsed >= Duration::from_millis(500) {
+        guard.source_fps = Some(guard.frames_in_window as f64 / elapsed.as_secs_f64().max(0.001));
+        guard.frames_in_window = 0;
+        guard.window_started_at = Some(started_at);
+    }
+    let frame_bytes = bytes.len() as u64;
+    let sequence = guard.frames_captured;
+    if picture == SrtPicture::Sender && guard.effect.is_armed() {
+        let pixels = match pixel_buffer {
+            #[cfg(target_os = "macos")]
+            Some(pixel_buffer) => effect_stage::EffectPixels::PixelBuffer(pixel_buffer),
+            _ => effect_stage::EffectPixels::Bytes(bytes),
+        };
+        let frame = effect_stage::EffectFrame {
+            width,
+            height,
+            pixels,
+        };
+        let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, started_at);
+        drop(guard);
+        if let Some(pending) = pending {
+            effect_stage::finish_cover(shared, pending);
+        }
+        return false;
+    }
+    guard.frame_store.publish_with_source_handles(
+        sequence,
+        width,
+        height,
+        PreviewCameraPixelFormat::Bgra8,
+        started_at,
+        bytes,
+        None,
+        pixel_buffer,
+    );
+    let publish_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+    guard
+        .capture_timings
+        .record_valid_frame(0.0, 0.0, publish_ms, frame_bytes);
+    true
+}
+
+/// Plan 255: the SRT Camera's waiting still, drawn once per text and
+/// mirroring. The pacer still publishes it on every canvas tick, like any
+/// camera frame: a camera frame older than 1 s is refreshed under a blocking
+/// lock, one older than 2 s draws the placeholder, and capture health reads
+/// a slower camera as starved, or stalled and worth a restart. So each tick
+/// copies the drawn still into one of the store's recycled buffers instead
+/// of allocating a new frame (3.7 MB at 1280×720).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct SrtStill {
+    drawn: Option<((String, bool), Vec<u8>)>,
+}
+
+impl SrtStill {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn publish(
+        &mut self,
+        shared: &Arc<StdMutex<PreviewCameraShared>>,
+        (width, height): (u32, u32),
+        text: &str,
+        mirrored: bool,
+        draw: impl FnOnce(&str, bool) -> Vec<u8>,
+    ) {
+        let stale = self
+            .drawn
+            .as_ref()
+            .is_none_or(|((shown, flipped), _)| shown != text || *flipped != mirrored);
+        if stale {
+            self.drawn = Some(((text.to_string(), mirrored), draw(text, mirrored)));
+        }
+        let Some((_, still)) = self.drawn.as_ref() else {
+            return;
+        };
+        let mut bytes = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_store
+            .checkout_overwrite_buffer(still.len());
+        // Copied outside the lock: the compositor reads frames under it.
+        bytes.copy_from_slice(still);
+        publish_srt_frame(shared, SrtPicture::Still, width, height, bytes, None);
+    }
+}
+
 /// Plan 258 S2: the fixture camera's capture loop. It draws the fixture at
 /// the capture box and the requested rate and publishes each frame like a
 /// pipe camera, until the stop channel fires or its sender drops.
@@ -5851,6 +5993,11 @@ fn run_native_camera_preview(
 ) {
     let _ = config.ffmpeg_path.as_str();
 
+    if crate::srt_camera::is_srt_camera_id(&config.camera_id) {
+        srt::run_srt_camera_preview(&config, shared, stop_rx, startup_tx);
+        return;
+    }
+
     // Plan 258 S2: the dev-only fixture camera stands in for the device.
     if crate::camera_fixture::is_fixture_unique_id(&config.unique_id) {
         match crate::camera_fixture::active_fixture() {
@@ -5889,6 +6036,166 @@ fn run_native_camera_preview(
         let _ = startup_tx.send(NativeCameraStartup::Failed(
             "Native camera preview is only available on macOS, Windows and Linux.".to_string(),
         ));
+    }
+}
+
+/// Plan 255: the SRT Camera. No device and no camera grant: the listener
+/// and the pacer run for exactly as long as this camera session (D16).
+mod srt {
+    use super::*;
+
+    pub fn run_srt_camera_preview(
+        config: &NativeCameraPreviewConfig,
+        camera: Arc<StdMutex<PreviewCameraShared>>,
+        stop_rx: std_mpsc::Receiver<()>,
+        startup_tx: std_mpsc::Sender<NativeCameraStartup>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::srt_camera::apple_decode::{DecodedFrame, VideoToolboxDecoder, copy_bgra};
+            use crate::srt_camera::camera::{CameraState, Shared};
+            use crate::srt_camera::still::{STILL_HEIGHT, STILL_WIDTH, render_still};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let fps = config.video.fps.clamp(1, 120);
+            let stop = Arc::new(AtomicBool::new(false));
+            let shared: Shared<DecodedFrame> = Arc::new(StdMutex::new(CameraState::default()));
+            let receiver = {
+                let shared = Arc::clone(&shared);
+                let stop = Arc::clone(&stop);
+                thread::Builder::new()
+                    .name("videorc-srt-camera".to_string())
+                    .spawn(move || {
+                        // A panic in the receiver must not leave a dead
+                        // port behind a "Waiting" still: start it again.
+                        loop {
+                            let receiver = crate::srt_camera::camera::Receiver::new(
+                                VideoToolboxDecoder::default(),
+                            );
+                            // A development tap on the decoded frames, when set.
+                            #[cfg(debug_assertions)]
+                            let receiver = match crate::srt_camera::frame_tap::FrameTap::from_env()
+                            {
+                                Some(mut tap) => {
+                                    receiver.with_frame_hook(Box::new(move |frame, meta| {
+                                        tap.on_frame(frame, meta)
+                                    }))
+                                }
+                                None => receiver,
+                            };
+                            let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
+                            let run =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    crate::srt_camera::camera::receive_loop(
+                                        receiver,
+                                        Arc::clone(&shared),
+                                        Arc::clone(&stop),
+                                    );
+                                }));
+                            if run.is_ok() || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tracing::error!("[srt-camera] the receiver panicked; it starts again");
+                            let mut state = shared
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            state.listening = false;
+                            state.tracker.on_sender_left();
+                            drop(state);
+                            thread::sleep(Duration::from_secs(1));
+                        }
+                    })
+            };
+            let Ok(receiver) = receiver else {
+                let _ = startup_tx.send(NativeCameraStartup::Failed(
+                    "The SRT Camera could not start its receiver.".to_string(),
+                ));
+                return;
+            };
+            {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    let _ = stop_rx.recv();
+                    stop.store(true, Ordering::Release);
+                });
+            }
+            let _ = startup_tx.send(NativeCameraStartup::Live {
+                requested_width: STILL_WIDTH,
+                requested_height: STILL_HEIGHT,
+                selected_format_width: STILL_WIDTH,
+                selected_format_height: STILL_HEIGHT,
+                selected_format_min_fps: f64::from(fps),
+                selected_format_max_fps: f64::from(fps),
+                width: STILL_WIDTH,
+                height: STILL_HEIGHT,
+                selected_fps: f64::from(fps),
+                message: Some(
+                    "SRT Camera: the sender picks the size and rate; Videorc fits them to the canvas."
+                        .to_string(),
+                ),
+            });
+            let mut still = super::SrtStill::default();
+            // Frames in a row whose pixels could not be read: one warning per
+            // streak, as a readable frame resets it.
+            let mut unreadable = 0_u32;
+            crate::srt_camera::camera::pace_loop(
+                shared,
+                Arc::clone(&stop),
+                fps,
+                |frame: &DecodedFrame| {
+                    // Plan 260 S1.8c: while a room keeps the camera (the
+                    // backend publishes it), the frames keep their CPU bytes.
+                    let zero_copy = should_skip_camera_capture_cpu_copy(true)
+                        && !crate::room_camera_source::kept_for_room();
+                    let bytes = if zero_copy {
+                        Vec::new()
+                    } else {
+                        match copy_bgra(frame) {
+                            Some(bytes) => {
+                                unreadable = 0;
+                                bytes
+                            }
+                            None => {
+                                if unreadable == 0 {
+                                    tracing::warn!(
+                                        "[srt-camera] a frame's pixels could not be read"
+                                    );
+                                }
+                                unreadable += 1;
+                                return false;
+                            }
+                        }
+                    };
+                    super::publish_srt_frame(
+                        &camera,
+                        super::SrtPicture::Sender,
+                        frame.width,
+                        frame.height,
+                        bytes,
+                        zero_copy.then(|| frame.pixel_buffer.clone()),
+                    )
+                },
+                |text: &str| {
+                    let mirrored = crate::srt_camera::scene_mirrors_camera();
+                    still.publish(
+                        &camera,
+                        (STILL_WIDTH, STILL_HEIGHT),
+                        text,
+                        mirrored,
+                        |text, mirrored| render_still(STILL_WIDTH, STILL_HEIGHT, text, mirrored),
+                    );
+                },
+            );
+            let _ = receiver.join();
+            crate::srt_camera::camera_session_ended();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (config, camera, stop_rx);
+            let _ = startup_tx.send(NativeCameraStartup::Failed(
+                "The SRT Camera is not available on this computer.".to_string(),
+            ));
+        }
     }
 }
 
@@ -8259,6 +8566,78 @@ mod tests {
     };
     use crate::storage::Database;
     use tokio::sync::{broadcast, oneshot};
+
+    /// Plan 255 review: the waiting still goes out on every tick, as a camera
+    /// frame must, but it is drawn once per text and copied into the store's
+    /// recycled buffers, never a new frame-sized allocation per tick.
+    #[test]
+    fn the_srt_still_is_drawn_once_and_reuses_the_stores_buffers() {
+        let shared = Arc::new(StdMutex::new(PreviewCameraShared::default()));
+        let (width, height) = (16_u32, 9_u32);
+        let len = (width * height * 4) as usize;
+        let mut still = SrtStill::default();
+        let mut draws = Vec::new();
+        let latest = |shared: &Arc<StdMutex<PreviewCameraShared>>| {
+            let guard = shared.lock().unwrap();
+            let frame = guard.frame_store.latest().expect("a published still");
+            (
+                frame.sequence,
+                frame.bytes.clone(),
+                guard.frame_store.stats(),
+            )
+        };
+
+        for _ in 0..30 {
+            still.publish(
+                &shared,
+                (width, height),
+                "Waiting",
+                false,
+                |text, mirrored| {
+                    draws.push((text.to_string(), mirrored));
+                    vec![0x11; len]
+                },
+            );
+        }
+        let (sequence, bytes, stats) = latest(&shared);
+        assert_eq!(draws, [("Waiting".to_string(), false)]);
+        assert_eq!(
+            sequence, 30,
+            "every tick publishes, so the camera stays live"
+        );
+        assert_eq!(bytes, vec![0x11; len]);
+        // The one on air and the one being filled: the rest are recycled.
+        assert_eq!(stats.buffer_allocations, 2);
+
+        // A new text or mirroring draws once more, and the frame shows it.
+        for _ in 0..3 {
+            still.publish(
+                &shared,
+                (width, height),
+                "Waiting",
+                true,
+                |text, mirrored| {
+                    draws.push((text.to_string(), mirrored));
+                    vec![0x22; len]
+                },
+            );
+        }
+        still.publish(
+            &shared,
+            (width, height),
+            "No signal",
+            true,
+            |text, mirrored| {
+                draws.push((text.to_string(), mirrored));
+                vec![0x33; len]
+            },
+        );
+        let (sequence, bytes, stats) = latest(&shared);
+        assert_eq!(draws.len(), 3);
+        assert_eq!(sequence, 34);
+        assert_eq!(bytes, vec![0x33; len]);
+        assert_eq!(stats.buffer_allocations, 2);
+    }
 
     #[test]
     fn capture_drop_reason_counts_preserve_every_bucket() {

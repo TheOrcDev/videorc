@@ -3688,6 +3688,39 @@ fn refuse_legacy_start_with_camera_effect(
     Ok(())
 }
 
+/// Plan 255: what a session refused for the SRT Camera says.
+pub const SRT_CAMERA_UNAVAILABLE_LEGACY: &str =
+    "The SRT Camera can't run with this recording setting. Choose another camera or 30 fps.";
+
+/// What a refused legacy start says after the exact copy.
+pub const SRT_CAMERA_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens cameras itself and can't receive SRT.";
+
+/// Plan 255: the legacy FFmpeg graph opens a camera device itself, and the
+/// SRT Camera is no device: it would record a test pattern in its place.
+fn refuse_legacy_start_with_srt_camera(
+    use_encoder_bridge: bool,
+    params: &StartSessionParams,
+) -> Result<()> {
+    let srt_camera = params
+        .sources
+        .camera_id
+        .as_deref()
+        .is_some_and(crate::srt_camera::is_srt_camera_id);
+    // The legacy graph's screen-only scenes open no camera.
+    let screen_only = matches!(
+        params.layout.layout_preset,
+        LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+    );
+    if !use_encoder_bridge && srt_camera && !screen_only {
+        bail!(
+            "{} {}",
+            SRT_CAMERA_UNAVAILABLE_LEGACY,
+            SRT_CAMERA_LEGACY_START_DETAIL
+        );
+    }
+    Ok(())
+}
+
 /// `Some(session_id)` while a session that reads the display directly runs:
 /// `screen.hide` refuses with [`crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY`]
 /// and `screen.privacy.get` says why.
@@ -5213,6 +5246,7 @@ async fn start_session_with_timeline(
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
@@ -16422,6 +16456,17 @@ async fn await_recording_camera_cadence_ready(
     // evidence; wiping it here (the pre-instant-record behaviour) forced every
     // Record click to wait for the 250 ms diagnostics ticker to refill it.
     let mut started_at = Instant::now();
+    // Plan 255 D7: the SRT Camera is never restarted for its cadence; a
+    // restart would close the port under a sender. D6: its sender picks the
+    // rate, so a rate that differs from the session's is no mismatch to warn of.
+    let srt_camera = camera_restart.as_ref().is_some_and(|params| {
+        params
+            .sources
+            .camera_id
+            .as_deref()
+            .is_some_and(crate::srt_camera::is_srt_camera_id)
+    });
+    let camera_restart = camera_restart.filter(|_| !srt_camera);
     let mut restarted = false;
     // What the forced restart answered: the dead-end check below reads it.
     let mut restart_status: Option<crate::protocol::PreviewCameraStatus> = None;
@@ -16485,7 +16530,10 @@ async fn await_recording_camera_cadence_ready(
             // A settled cadence can still be the WRONG cadence (camera feeding 24p
             // into a 30fps session). Warn — loudly enough to toast — but never block:
             // the recording is still usable, just not smooth.
-            if let Some(warning) = camera_cadence_mismatch_warning(camera_source_fps, target_fps) {
+            if !srt_camera
+                && let Some(warning) =
+                    camera_cadence_mismatch_warning(camera_source_fps, target_fps)
+            {
                 let _ = emit_health_event(
                     state,
                     Some(session_id),
@@ -33954,6 +34002,35 @@ mod tests {
         layout
     }
 
+    /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT
+    /// Camera's place, so it is refused; the bridge and other cameras start.
+    #[test]
+    fn a_legacy_start_with_the_srt_camera_is_refused() {
+        let mut params = base_params(true, false);
+        assert!(refuse_legacy_start_with_srt_camera(false, &params).is_ok());
+
+        params.sources.camera_id = Some(crate::srt_camera::SRT_CAMERA_ID.to_string());
+        let error = refuse_legacy_start_with_srt_camera(false, &params)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("{SRT_CAMERA_UNAVAILABLE_LEGACY} {SRT_CAMERA_LEGACY_START_DETAIL}")
+        );
+        assert!(
+            refuse_legacy_start_with_srt_camera(true, &params).is_ok(),
+            "the bridge reads the SRT Camera's frames"
+        );
+        for preset in [LayoutPreset::ScreenOnly, LayoutPreset::VerticalScreenOnly] {
+            params.layout.layout_preset = preset;
+            assert!(
+                refuse_legacy_start_with_srt_camera(false, &params).is_ok(),
+                "{:?} opens no camera",
+                params.layout.layout_preset
+            );
+        }
+    }
+
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the
     /// camera itself) is refused while the camera's background is an effect,
     /// on the program or the vertical layout; the bridge, a screen key, Off
@@ -47503,6 +47580,138 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .iter()
                 .any(|event| event.code == "recording-camera-cadence-degraded"),
             "proceeding on a jittery camera must leave a warning in the session record"
+        );
+    }
+
+    /// The barrier's health event codes for an SRT Camera session whose
+    /// diagnostics stay pinned at these values.
+    async fn srt_camera_cadence_codes(
+        sample_pts_gap_p95_ms: f64,
+        capture_gap_p95_ms: f64,
+        frame_age_ms: u64,
+        source_fps: f64,
+    ) -> Vec<String> {
+        let state = test_state();
+        // Background samplers recompute camera diagnostics from the (absent)
+        // session; pin the snapshot for the whole run.
+        let pin_state = state.clone();
+        let pin = tokio::spawn(async move {
+            loop {
+                {
+                    let mut diagnostics = pin_state.diagnostics.lock().await;
+                    diagnostics.preview_camera_sample_pts_gap_p95_ms = Some(sample_pts_gap_p95_ms);
+                    diagnostics.preview_camera_capture_gap_p95_ms = Some(capture_gap_p95_ms);
+                    diagnostics.preview_camera_frame_age_ms = Some(frame_age_ms);
+                    diagnostics.preview_camera_source_fps = Some(source_fps);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let requirements = CompositorStartupSourceRequirements {
+            require_real_source: true,
+            require_camera_source: true,
+            require_screen_source: false,
+        };
+        let sources = crate::protocol::SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: Some(crate::srt_camera::SRT_CAMERA_ID.to_string()),
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let restart = crate::protocol::PreviewCameraStartParams {
+            sources: sources.clone(),
+            layout: crate::protocol::default_layout_settings(),
+            video: default_video_settings(),
+            ffmpeg_path: None,
+        };
+        state
+            .database
+            .create_completed_session(
+                &crate::storage::NewSession {
+                    id: "session-srt".to_string(),
+                    title: "session-srt".to_string(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".to_string(),
+                    output_path: None,
+                    container: None,
+                    stream_preset: None,
+                    sources,
+                    layout: crate::protocol::default_layout_settings(),
+                    output: OutputSettings {
+                        keep_original_mkv: false,
+                        separate_source_recordings: None,
+                        record_enabled: true,
+                        stream_enabled: false,
+                        output_directory: None,
+                        ffmpeg_path: None,
+                        video: default_video_settings(),
+                        rtmp: RtmpSettings {
+                            preset: RtmpPreset::YouTube,
+                            server_url: "rtmp://a.rtmp.youtube.com/live2".to_string(),
+                            stream_key: "abc123".to_string(),
+                        },
+                    },
+                },
+                &chrono::Utc::now().to_rfc3339(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let result = await_recording_camera_cadence_ready(
+            &state,
+            "session-srt",
+            30,
+            requirements,
+            Some(restart),
+        )
+        .await;
+        pin.abort();
+        assert!(result.is_ok(), "{result:?}");
+        state
+            .database
+            .list_health_events("session-srt")
+            .unwrap()
+            .into_iter()
+            .map(|event| event.code)
+            .collect()
+    }
+
+    // Plan 255 D6: a 60 fps sender into a 30 fps session is the lowest delay
+    // setup, not a mismatch.
+    #[tokio::test(start_paused = true)]
+    async fn cadence_barrier_never_warns_of_a_mismatch_for_the_srt_camera() {
+        let codes = srt_camera_cadence_codes(17.0, 17.0, 10, 60.0).await;
+        assert!(
+            codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-ready"),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.iter().any(|code| code == "camera-cadence-mismatch"),
+            "{codes:?}"
+        );
+    }
+
+    // Plan 255 D7: a jittery SRT Camera records with a warning, and is never
+    // restarted: a restart would close the port under its sender.
+    #[tokio::test(start_paused = true)]
+    async fn cadence_barrier_never_restarts_the_srt_camera() {
+        let codes = srt_camera_cadence_codes(192.4, 193.8, 123, 23.96).await;
+        assert!(
+            codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-degraded"),
+            "{codes:?}"
+        );
+        assert!(
+            !codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-restart"),
+            "{codes:?}"
         );
     }
 

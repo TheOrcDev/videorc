@@ -122,6 +122,8 @@ test('the layout is where the app looks', () => {
     assert.ok(to[folder]?.required, folder)
   }
   assert.equal(to['Resources/ffmpeg'].required, false)
+  assert.equal(to['Resources/libsrt'].from, '/repo/vendor/libsrt/current')
+  assert.equal(to['Resources/libsrt'].required, false)
   // Every required source exists in this checkout.
   for (const copy of bundleCopies({
     root,
@@ -151,4 +153,11 @@ test('the bundled names match the app core', () => {
     const folder = match[1].split('/bin/')[0]
     assert.ok(tos.includes(`Resources/${folder}`), `${constant} (${match[1]}) is not in the bundle`)
   }
+  const libsrt = bundled.match(/LIBSRT_IN_RESOURCES: &str = "([^"]+)"/)
+  assert.ok(libsrt, 'LIBSRT_IN_RESOURCES')
+  const copy = bundleCopies({ root, binaries: '/b', bridge: '/b/m', ffmpeg: '/f' }).find(
+    (entry) => entry.to === `Resources/${libsrt[1].split('/')[0]}`
+  )
+  assert.ok(copy, `LIBSRT_IN_RESOURCES (${libsrt[1]}) is not in the bundle`)
+  assert.ok(matchesFilter(libsrt[1].split('/').slice(1).join('/'), copy.files))
 })

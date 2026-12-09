@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use videorc_protocol::{
-    ArrangementMode, LayoutPreset, RecordingState, ReplayBufferState, ReplayParams,
+    ArrangementMode, LayoutPreset, RecordingState, ReplayBufferState, ReplayParams, SRT_CAMERA_ID,
     StartSessionParams,
 };
 
@@ -459,8 +459,10 @@ pub fn waits_for_grant(
         && needs_grant(
             source_text(sources, "screenId").or_else(|| source_text(sources, "windowId")),
         );
+    // The SRT Camera opens no camera device, so macOS never asks for its grant.
+    let camera = source_text(sources, "cameraId").filter(|id| *id != SRT_CAMERA_ID);
     let uses_camera = !flag(sources, "cameraOff")
-        && needs_grant(source_text(sources, "cameraId"))
+        && needs_grant(camera)
         && *layout_preset != LayoutPreset::ScreenOnly;
     let uses_microphone =
         !flag(sources, "microphoneOff") && needs_grant(source_text(sources, "microphoneId"));

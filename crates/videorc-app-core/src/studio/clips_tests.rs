@@ -315,6 +315,15 @@ fn the_ring_waits_for_grants() {
     );
     assert_eq!(
         waits_for_grant(
+            Some(&snapshot(MediaAccessStatus::NotDetermined)),
+            &json!({"cameraId": videorc_protocol::SRT_CAMERA_ID}),
+            &LayoutPreset::CameraOnly
+        ),
+        None,
+        "the SRT Camera opens no device, so no grant is asked for"
+    );
+    assert_eq!(
+        waits_for_grant(
             None,
             &json!({"cameraId": "camera:1", "captureOff": true}),
             &LayoutPreset::ScreenOnly

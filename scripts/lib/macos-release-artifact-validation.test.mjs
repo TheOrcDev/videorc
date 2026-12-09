@@ -8,6 +8,7 @@ import {
   CAMERA_EXTENSION_RELATIVE_PATH,
   CAMERA_EXTENSION_REQUIRED_ENTITLEMENTS,
   INHERIT_ENTITLEMENT_KEYS,
+  LIBSRT_RELATIVE_PATH,
   RESTRICTED_CAMERA_ENTITLEMENTS,
   artifactKindFromPath,
   bareBinaryCheckTargets,
@@ -70,6 +71,8 @@ describe('buildMacosReleaseArtifactChecks', () => {
         'capture entitlements (ffmpeg)',
         'capture entitlements (ffprobe)',
         'native preview addon signature',
+        'libsrt signature',
+        "libsrt signed by the app's team",
         'Videorc Camera extension Info.plist bundle identifier',
         'Videorc Camera extension package type (SYSX)',
         'Videorc Camera extension CMIOExtensionMachServiceName',
@@ -136,6 +139,40 @@ describe('buildMacosReleaseArtifactChecks', () => {
     )
     assert.equal(
       labels.some((label) => label.startsWith('capture entitlements')),
+      false
+    )
+  })
+
+  // Plan 255: a release without the SRT Camera's library, or with one another
+  // team signed (the hardened backend's library validation refuses it), fails.
+  it('requires the bundled libsrt, strictly signed by the app team', () => {
+    const checks = buildMacosReleaseArtifactChecks('/release/Videorc.app')
+    const dylib = '/release/Videorc.app/Contents/Resources/libsrt/lib/libsrt.dylib'
+
+    assert.equal(LIBSRT_RELATIVE_PATH, 'Contents/Resources/libsrt/lib/libsrt.dylib')
+    assert.deepEqual(
+      checks.filter((check) => check.id.startsWith('libsrt-')),
+      [
+        {
+          id: 'libsrt-signature',
+          label: 'libsrt signature',
+          command: 'codesign',
+          args: ['--verify', '--strict', '--verbose=2', dylib]
+        },
+        {
+          id: 'libsrt-team',
+          label: "libsrt signed by the app's team",
+          command: 'codesign',
+          args: ['-dv', '--verbose=4', dylib],
+          expectOutputIncludes: ['TeamIdentifier=C2PA37RB58']
+        }
+      ]
+    )
+    // A DMG has no bundle to look into.
+    assert.equal(
+      buildMacosReleaseArtifactChecks('/release/Videorc.dmg').some((check) =>
+        check.id.startsWith('libsrt-')
+      ),
       false
     )
   })

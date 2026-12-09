@@ -63,6 +63,7 @@ protected-main source checks on the merge commit.
 
 On the owner's release Mac, keep `vendor/ffmpeg/current`,
 `vendor/ffmpeg/_src`, and `target/` between releases. They are gitignored.
+Keep `vendor/libsrt/current` and `vendor/libsrt/_src` too, so `pnpm libsrt:build:macos` reuses them.
 
 ```sh
 pnpm ffmpeg:status:macos
