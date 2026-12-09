@@ -24,6 +24,19 @@ pub fn rereads_contrast(message: u32) -> bool {
     matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE)
 }
 
+/// `ERROR_CLASS_ALREADY_EXISTS`: `RegisterClassExW`'s answer when this
+/// process registered the class before (a class lives until the process
+/// ends; the listener never unregisters it).
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+
+/// Whether the listener's window class can be used after `RegisterClassExW`
+/// answered `atom` (0 is a refusal) with `last_error` (`GetLastError`, read
+/// only on a refusal): registered now, or registered already by this
+/// process. Any other refusal leaves contrast read at start only.
+pub fn class_is_usable(atom: u16, last_error: u32) -> bool {
+    atom != 0 || last_error == ERROR_CLASS_ALREADY_EXISTS
+}
+
 /// The last contrast passed on, so only a change is sent.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ContrastFollower {
@@ -68,6 +81,19 @@ mod tests {
             "the colour change that follows it"
         );
         assert_eq!(follower.observe(false), Some(false), "and off again");
+    }
+
+    #[test]
+    fn a_class_this_process_registered_before_is_usable() {
+        assert!(class_is_usable(0xC1A5, 0), "registered now");
+        assert!(
+            class_is_usable(0, ERROR_CLASS_ALREADY_EXISTS),
+            "a second watch() in the same process"
+        );
+        // ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, no error read.
+        for refused in [87, 8, 0] {
+            assert!(!class_is_usable(0, refused), "{refused}");
+        }
     }
 
     #[test]

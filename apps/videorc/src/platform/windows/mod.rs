@@ -135,24 +135,14 @@ pub fn enforce_windows_floor() -> bool {
             false
         }
         WindowsFloor::Unsupported { release } => {
-            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SetWindowsHookExW,
-                UnhookWindowsHookEx, WH_CBT,
+                MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
             };
             let text = wide(&format!("{DIALOG_MESSAGE}\n\n{}", dialog_detail(&release)));
             let title = wide(DIALOG_TITLE);
-            // SAFETY: a hook on this thread only (no module handle) with a
-            // `'static` procedure; removed below once the modal box returns.
-            let hook = unsafe {
-                SetWindowsHookExW(
-                    WH_CBT,
-                    Some(floor_button_hook),
-                    std::ptr::null_mut(),
-                    GetCurrentThreadId(),
-                )
-            };
-            if hook.is_null() {
+            // Removed when it drops, once the modal box has returned.
+            let hook = FloorButtonHook::install();
+            if hook.is_none() {
                 eprintln!(
                     "[videorc-app] the Windows 11 dialog's Quit label hook failed; it shows OK"
                 );
@@ -166,12 +156,40 @@ pub fn enforce_windows_floor() -> bool {
                     MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
                 )
             };
-            if !hook.is_null() {
-                // SAFETY: `hook` is the live hook installed above.
-                unsafe { UnhookWindowsHookEx(hook) };
-            }
+            drop(hook);
             true
         }
+    }
+}
+
+/// The Windows 11 dialog's CBT hook on this thread ([`floor_button_hook`]),
+/// removed when this guard drops.
+struct FloorButtonHook(windows_sys::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl FloorButtonHook {
+    /// Installs the hook on this thread, or `None` when Windows refuses it.
+    fn install() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_CBT};
+        // SAFETY: a hook on this thread only (no module handle) with a
+        // `'static` procedure; `Drop` removes it.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_CBT,
+                Some(floor_button_hook),
+                std::ptr::null_mut(),
+                GetCurrentThreadId(),
+            )
+        };
+        (!hook.is_null()).then_some(Self(hook))
+    }
+}
+
+impl Drop for FloorButtonHook {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+        // SAFETY: the live hook `install` put in, removed once.
+        unsafe { UnhookWindowsHookEx(self.0) };
     }
 }
 
