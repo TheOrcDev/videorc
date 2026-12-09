@@ -238,34 +238,43 @@ P1560–P1566. The proof is the same as the first sweep's: words and accessible 
 light and Increase Contrast, and for a control a `focus` action, a Tab stop in the walk and Shift-Tab retracing it.
 Behaviour is not part of this proof.
 
-Left unticked on Windows (all are ticked on macOS and Linux):
+A targeted rerun after fixes (the same day, the debug build of this PR) ticked 14 more: P090, P094, P100, P102, P258,
+P262, P311, P497, P530, P576, P577, P580, P586 and P1537.
 
-- **Background effects are off on Windows** (`platform_reason`, D13, as in Electron), so the blur and image tiles are
-  disabled: P258, P576, P577 and P586 have no `focus` action, P089 (the palette's blur command) and P261 (the blur
-  caveat) aren't shown, and P580 expects the macOS reason. P262 expects "Done on this Mac"; Windows says "this PC". The
-  disabled tiles also don't mark themselves disabled in the tree, so the proof calls them FAIL, not DISABLED. Whether
-  these lines pass as "disabled, as in Electron" or wait for the effects is still to decide.
-- **Palette rows** P090, P094, P100 and P102: the `list-box-option` has no `focus` action on Windows; the button inside
-  it does.
-- **Scene picker states built for app cards** (P310, P311, P489, P497) wait for macOS labels ("Search apps and
-  displays"); they need the fixture-device seeding the first sweep used. P488 is the macOS Screen Recording permission
-  alert.
-- **Scene canvas**: P516, P518 and P534 passed in dark, then "Select Screen capture" wasn't found in light and contrast.
-  P530 is the docked-Preview note, which Windows doesn't host (like P540).
+- **Background effects are off on Windows and Linux** (`platform_reason`, plan 258 D13, as in Electron), so the blur and
+  image tiles are disabled and say "Background effects come to Windows in a later update." The tiles now mark themselves
+  disabled in the accessibility tree too, as the palette's rows already did. P258, P576, P577, P580 and P586 are ticked
+  on what Electron does on Windows: Windows rows prove each tile is disabled and says why (the macOS rows prove the
+  enabled tiles). P262's lock line says "this PC" on Windows.
+- **Palette rows** (P088, P090, P094, P100, P102) now match the palette's own button inside each option. The option is
+  what a screen reader reads, and focus stays in the search field, so the option itself has no `focus` action. P088
+  had been matching the Studio's own "Hide screen" button.
+- **Picker**: P311 and P497 pick the display card off macOS. P310 and P489 need the search field and P488 the Screen
+  Recording grant, neither of which Windows has, so they are `n/a` there, as on Linux.
+- **P530**: Windows has no "Show preview here" (P540), so the docked state docks the Preview in the Studio panel first.
+- **P1537**: the armed recorder takes every key, Tab included, so its Tab column is UNPROVEN by design.
+
+Still unticked on Windows (all ticked on macOS and Linux):
+
+- **Background effects**: P089 (the palette's blur command, hidden while effects are off) and P261 (the blur caveat,
+  shown only with blur on) wait for the Windows stage (plan 258 S10).
+- **Scene canvas** (P516, P518, P534): the state passes in dark, then "Select Screen capture" isn't found in the light
+  and contrast looks.
 - **Arrow walks** never highlighted the item in the Images row menu (P612), the narrow Stream Manager menu (P1021) or
   the text context menu (P1510, which also has no spelling items on Windows). P1369 passed without its arrow walk.
-- **States not reached**: the Destinations category search (P753–P757), the Sidekick tab for the co-host triage (P1260,
-  P1263–P1266), the avatar identity (P1275) and the shortcut recorder (P1537). The Upcoming event buttons (P846,
-  P851–P855) are in the tree but the Tab walk never reached them.
+- **States not reached**: the Destinations category search (P753–P757; the category button is inside the Twitch
+  details row, which starts closed), the Sidekick tab for the co-host triage (P1260, P1263–P1266) and the avatar
+  identity (P1275). The Upcoming event buttons (P846, P851–P855) are in the tree, but Tab only moves between the
+  Upcoming tab and Refresh.
 - **Not run**: the Library player (P1354, P1356, P1357, P1359) plays sound and waits for an attended run. P1078 was
-  disabled in its state. `mac-last-lines` (P686, P803) didn't start: the app never reached its engine with that file's
+  disabled in its state. `mac-last-lines` (P686, P803) doesn't start: the app never reaches its engine with that file's
   launch override.
 
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,442 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,439 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -399,19 +408,19 @@ until the runtime, visual and accessibility checks above can run.
 | P087 | Group "Session": "Start recording" / "Go live…" / "Stop recording" / "End livestream" | Starts, or stops (End livestream asks first) | `renderer/components/command-palette.tsx:287` | [x] | [ ] | [x] |
 | P088 | Session: "Hide screen" / "Show screen" | Toggles screen privacy (default Ctrl+Alt+H) | `renderer/components/command-palette.tsx:324` | [x] | [x] | [x] |
 | P089 | Session: camera background command | Cycles camera background effect | `renderer/components/command-palette.tsx:332` | [x] | [ ] | [x] |
-| P090 | Session: green screen command | Toggles chroma key | `renderer/components/command-palette.tsx:343` | [x] | [ ] | [x] |
+| P090 | Session: green screen command | Toggles chroma key | `renderer/components/command-palette.tsx:343` | [x] | [x] | [x] |
 | P091 | Session: "Turn Videorc Camera on/off" | Toggles the virtual camera *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/command-palette.tsx:360` | [x] | n/a | [x] |
 | P092 | Session: "Mute microphone" / "Unmute microphone" | Toggles mic mute | `renderer/components/command-palette.tsx:383` | [x] | [ ] | [x] |
 | P093 | Session: "Save a 30-second clip" / "Save a 1-minute clip" | Saves a clip; shown while live or replay is on | `renderer/components/command-palette.tsx:397` | [x] | [ ] | [x] |
-| P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [x] | [ ] | [x] |
+| P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [x] | [x] | [x] |
 | P095 | Group "Pages": every sidebar page + "Health" | Opens the page; shows its key *(Guests only with talk shows)* | `renderer/components/command-palette.tsx:441` | [x] | [ ] | [x] |
 | P096 | Pages: "Edit scene", "Background settings" | Scene editor; Scene background panel | `renderer/components/command-palette.tsx:462` | [x] | [ ] | [x] |
 | P097 | Pages: "Upcoming events", "Discord announcements" | Opens those Destinations views | `renderer/components/command-palette.tsx:493` | [x] | [ ] | [x] |
 | P098 | Pages: "Open notifications" | Opens the bell's list | `renderer/components/command-palette.tsx:513` | [x] | [ ] | [x] |
 | P099 | Group "Windows": "Open/Close Preview", "Notes", "Stream Manager", "Captions reader" | Toggles each window | `renderer/components/command-palette.tsx:527` | [x] | [ ] | [x] |
-| P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [x] | [ ] | [x] |
+| P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [x] | [x] | [x] |
 | P101 | Group "Scenes": "Add scene…", "Switch to {name}" | Adds a scene / applies a saved scene | `renderer/components/command-palette.tsx:617` | [x] | [ ] | [x] |
-| P102 | Group "Banners": "Show/Hide banner: {name}", "Hide all banners" | Toggles banners | `renderer/components/command-palette.tsx:654` | [x] | [ ] | [x] |
+| P102 | Group "Banners": "Show/Hide banner: {name}", "Hide all banners" | Toggles banners | `renderer/components/command-palette.tsx:654` | [x] | [x] | [x] |
 | P103 | Group "Sounds": "Play sound: {name}", "Stop all sounds" | Plays a soundboard pad / stops all | `renderer/components/command-palette.tsx:690` | [x] | [ ] | [x] |
 | P104 | Group "Avatar": "Profile", "Greetings" | Opens Avatar tabs | `renderer/components/command-palette.tsx:723` | [x] | [ ] | [x] |
 | P105 | Group "Sidekick": "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Opens Sidekick tabs | `renderer/components/command-palette.tsx:742` | [x] | [ ] | [x] |
@@ -596,11 +605,11 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P257 | "What viewers see" live viewer | Live camera picture with effect | `renderer/components/camera-background/camera-background-picker.tsx:43` | [x] | [x] | [x] |
-| P258 | Tiles "Off", "Slight blur", "Strong blur" | Choose blur *(macOS only enabled (camera-background-view.ts:108))* | `renderer/lib/camera-background-view.ts:212` | [x] | [ ] | [x] |
+| P258 | Tiles "Off", "Slight blur", "Strong blur" | Choose blur *(macOS only enabled (camera-background-view.ts:108))* | `renderer/lib/camera-background-view.ts:212` | [x] | [x] | [x] |
 | P259 | Image tiles + "Choose…" | Pick background image; opens "Choose an image" dialog *(macOS only enabled)* | `renderer/components/camera-background/camera-background-tiles.tsx:109` | [x] | [x] | [x] |
 | P260 | "Green screen", "Blue screen" | Screen-colour backgrounds *(macOS only enabled)* | `renderer/lib/camera-background-view.ts:224` | [x] | [x] | [x] |
 | P261 | Blur caveat line | Blur limitations note | `renderer/components/camera-background/camera-background-picker.tsx:61` | [x] | [ ] | [x] |
-| P262 | Lock line + "Settings" | Opens Scene page Background section | `renderer/components/camera-background/camera-background-picker.tsx:69` | [x] | [ ] | [x] |
+| P262 | Lock line + "Settings" | Opens Scene page Background section | `renderer/components/camera-background/camera-background-picker.tsx:69` | [x] | [x] | [x] |
 | P263 | Dialog "Choose an image" | Grid of background images | `renderer/components/camera-background/camera-background-image-dialog.tsx:43` | [x] | [x] | [x] |
 
 ### Source switch status (source-switch-status.tsx)
@@ -678,8 +687,8 @@ until the runtime, visual and accessibility checks above can run.
 | P307 | "Displays" group | Display stills; "No displays found" *(all; stills macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:280` | [x] | [x] | [x] |
 | P308 | "Camera" group | "Camera only" / "No screen" pick | `renderer/components/scene/scene-picker-dialog.tsx:301` | [x] | [x] | [x] |
 | P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [x] | n/a | n/a |
-| P310 | No-match empty | "Nothing matches “…”." *(Linux: n/a, it needs a typed query, and the search field is macOS-only (scene-picker-dialog.tsx:183-211))* | `renderer/components/scene/scene-picker-dialog.tsx:230` | [x] | [ ] | n/a |
-| P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [x] | [ ] | [x] |
+| P310 | No-match empty | "Nothing matches “…”." *(Linux and Windows: n/a, it needs a typed query, and the search field is macOS-only (scene-picker-dialog.tsx:183-211))* | `renderer/components/scene/scene-picker-dialog.tsx:230` | [x] | n/a | n/a |
+| P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [x] | [x] | [x] |
 | P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [ ] | [x] |
 | P313 | Dialog "Set key" | Records global scene key; "Done" *(all; Wayland warning (scene-dialogs.tsx:648))* | `renderer/components/scene/scene-dialogs.tsx:643` | [x] | [x] | [x] |
 | P314 | Dialog "Guests in the room" | Over/below/side placement; "Save"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:482` | [x] | [x] | [x] |
@@ -932,8 +941,8 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P486 | Title "Add scene" / "Change screen" + description | Explains what the pick does | `renderer/components/scene/scene-picker-dialog.tsx:207-210, 349-357` | [x] | [x] | [x] |
 | P487 | Search "Search apps and displays…" / "Search apps, windows and displays…" | Filters the picks *(macOS only (:120))* | `renderer/components/scene/scene-picker-dialog.tsx:211-225` | [x] | n/a | n/a |
-| P488 | Screen Recording permission alert | Shown when capture permission is missing *(Linux: n/a, no Screen Recording row there (system-access.ts:254))* | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [x] | [ ] | n/a |
-| P489 | Empty "Nothing matches “{q}”." | No search results *(Linux: n/a, it needs a typed query, and the search field is macOS-only (scene-picker-dialog.tsx:183-211))* | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [x] | [ ] | n/a |
+| P488 | Screen Recording permission alert | Shown when capture permission is missing *(Linux: n/a, no Screen Recording row there (system-access.ts:254). Windows: n/a, screen capture needs no grant there, so the row never asks and the alert never shows)* | `renderer/components/scene/scene-picker-dialog.tsx:227-229` | [x] | n/a | n/a |
+| P489 | Empty "Nothing matches “{q}”." | No search results *(Linux and Windows: n/a, it needs a typed query, and the search field is macOS-only (scene-picker-dialog.tsx:183-211))* | `renderer/components/scene/scene-picker-dialog.tsx:230-234` | [x] | n/a | n/a |
 | P490 | "Apps" group (app cards, multi-select) | Picks an app to follow *(macOS only (:119-120))* | `renderer/components/scene/scene-picker-dialog.tsx:235-268` | [x] | n/a | n/a |
 | P491 | Apps loading "Finding your open apps…" | Shown while apps load *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:237-241` | [x] | n/a | n/a |
 | P492 | Empty "No app windows found" + "Refresh" | No apps; Refresh asks again *(macOS only)* | `renderer/components/scene/scene-picker-dialog.tsx:242-253` | [x] | n/a | n/a |
@@ -941,7 +950,7 @@ until the runtime, visual and accessibility checks above can run.
 | P494 | "Displays" group (display cards with stills) | Picks a display | `renderer/components/scene/scene-picker-dialog.tsx:279-299` | [x] | [x] | [x] |
 | P495 | Empty "No displays found" | Says to connect a display or check Sources | `renderer/components/scene/scene-picker-dialog.tsx:281-285` | [x] | [x] | [x] |
 | P496 | "Camera" group card "Camera only" / "No screen" | Scene with no screen | `renderer/components/scene/scene-picker-dialog.tsx:300-321` | [x] | [x] | [x] |
-| P497 | Layout note "…uses {layout}, which shows no screen…" | Warns that the layout hides the chosen screen | `renderer/components/scene/scene-picker-dialog.tsx:323-330, 363-369` | [x] | [ ] | [x] |
+| P497 | Layout note "…uses {layout}, which shows no screen…" | Warns that the layout hides the chosen screen | `renderer/components/scene/scene-picker-dialog.tsx:323-330, 363-369` | [x] | [x] | [x] |
 | P498 | "Cancel"; "Add scene" / "Add N scenes" / "Change screen" | Commits the picks; the disabled reason says what's missing | `renderer/components/scene/scene-picker-dialog.tsx:331-345` | [x] | [x] | [x] |
 
 ### Scene ⌘3: Layout section (components/tabs/layout-tab.tsx)
@@ -984,7 +993,7 @@ until the runtime, visual and accessibility checks above can run.
 | P527 | Window blur, scroll or resize | Cancels the gesture | `renderer/components/scene/scene-stage.tsx:583-590` | [x] | [ ] | [x] |
 | P528 | Drag an overlay item or banner | Moves it or resizes it (banners keep aspect) | `renderer/components/scene/scene-stage.tsx:804-859, 1292-1419` | [x] | [ ] | [x] |
 | P529 | Empty "No sources in the scene yet…" + "Open Sources" | Empty-stage state | `renderer/components/scene/scene-stage.tsx:1470-1483` | [x] | [x] | [x] |
-| P530 | Layout-only note + "Open Preview" / "Show Preview" / "Pop out Preview" | Says where the picture is when the canvas is a diagram *(Windows; also macOS/Linux when the native surface is off (layout-tab.tsx:723-725, 745-746))* | `renderer/components/scene/scene-stage.tsx:204-219, 1484-1502` | [x] | [ ] | [x] |
+| P530 | Layout-only note + "Open Preview" / "Show Preview" / "Pop out Preview" | Says where the picture is when the canvas is a diagram *(Windows; also macOS/Linux when the native surface is off (layout-tab.tsx:723-725, 745-746))* | `renderer/components/scene/scene-stage.tsx:204-219, 1484-1502` | [x] | [x] | [x] |
 | P531 | Live canvas (native preview docked in the stage) | The real picture under the hit-only SVG *(macOS and Linux only (:725))* | `renderer/components/tabs/layout-tab.tsx:723-742` | [x] | n/a | [x] |
 | P532 | Auto-open docked preview on page entry | Opens the closed preview docked into the canvas *(macOS and Linux only)* | `renderer/components/tabs/layout-tab.tsx:766-789` | [x] | n/a | [x] |
 | P533 | Live hint (why the docked preview is hidden) | One footer line with the reason *(macOS and Linux only)* | `renderer/components/scene/scene-stage.tsx:1513-1516; layout-tab.tsx:738-742` | [x] | n/a | [x] |
@@ -1045,17 +1054,17 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P574 | "Background" section + description | Blur or replace what's behind you | `renderer/components/camera-background/camera-background-section.tsx:76-82; renderer/lib/camera-background-view.ts:76, 82-83` | [x] | [x] | [x] |
 | P575 | Focus from ⌘K / "Background settings" | Scrolls to the section and focuses the pick | `renderer/components/tabs/layout-tab.tsx:552-572; camera-background-section.tsx:56-64` | [x] | [x] | [x] |
-| P576 | Tiles "Off" / "Slight blur" / "Strong blur" | Background blur choices (radio, arrow keys move) *(blur tiles disabled on Windows and Linux (lib/camera-background-view.ts:108-111))* | `renderer/lib/camera-background-view.ts:212-214; renderer/components/camera-background/camera-background-tiles.tsx:54-105` | [x] | [ ] | [x] |
-| P577 | Image tiles (2 shown) | Replace the background with a picture *(disabled on Windows and Linux)* | `renderer/components/camera-background/camera-background-section.tsx:83-92` | [x] | [ ] | [x] |
+| P576 | Tiles "Off" / "Slight blur" / "Strong blur" | Background blur choices (radio, arrow keys move) *(blur tiles disabled on Windows and Linux (lib/camera-background-view.ts:108-111))* | `renderer/lib/camera-background-view.ts:212-214; renderer/components/camera-background/camera-background-tiles.tsx:54-105` | [x] | [x] | [x] |
+| P577 | Image tiles (2 shown) | Replace the background with a picture *(disabled on Windows and Linux)* | `renderer/components/camera-background/camera-background-section.tsx:83-92` | [x] | [x] | [x] |
 | P578 | "Choose image…" tile | Opens the Choose an image dialog | `renderer/components/camera-background/camera-background-tiles.tsx:107-130` | [x] | [x] | [x] |
 | P579 | "Green screen" / "Blue screen" tiles | Chroma key | `renderer/lib/camera-background-view.ts:224-225` | [x] | [x] | [x] |
-| P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [x] | [ ] | [x] |
+| P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [x] | [x] | [x] |
 | P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [ ] | [x] |
 | P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [ ] | [x] |
 | P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [ ] | [x] |
 | P584 | "Show all edges" | Clears the edge masks | `renderer/components/scene/camera-key-edges-fields.tsx:86-97` | [x] | [x] | [x] |
 | P585 | Hint line (blur caveat, screen hint) | Lighting or privacy advice | `renderer/components/camera-background/camera-background-section.tsx:69-74, 149-153` | [x] | [x] | [x] |
-| P586 | Dialog "Choose an image": tiles, "Open Images", "Done" | Pick a picture; empty "No images yet. Add one in Images." | `renderer/components/camera-background/camera-background-image-dialog.tsx:40-78` | [x] | [ ] | [x] |
+| P586 | Dialog "Choose an image": tiles, "Open Images", "Done" | Pick a picture; empty "No images yet. Add one in Images." | `renderer/components/camera-background/camera-background-image-dialog.tsx:40-78` | [x] | [x] | [x] |
 | P587 | Studio "Background" row popover (viewer, grouped tiles "Blur" / "Images" / "Screen behind you", "Choose…", lock line, "Settings") | Quick background picker from Studio | `renderer/components/camera-background/camera-background-popover.tsx:71-125; camera-background-picker.tsx:30-76` | [x] | [x] | [x] |
 | P588 | Dialog "Replace which background?" (10 slot tiles, "Cancel", "Replace {name}") | Replace a full background slot (used from Images) | `renderer/components/background-replace-dialog.tsx:104-167` | [x] | [x] | [x] |
 
@@ -2477,7 +2486,7 @@ are in `briefs/gpui-remaining-gaps.md`.
 | P1534 | Per-scene keys `scene:<id>` | Switches to that saved scene *(all except Wayland)* | `shared/global-shortcuts.ts:62` | [x] | [ ] | [x] |
 | P1535 | Wayland unavailable reason | "Global shortcuts can't work in this Wayland session…" *(Linux Wayland)* | `main/global-shortcut-lifecycle.ts:29` | n/a | [ ] | [x] |
 | P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register") | Reports keys that failed or are taken | `renderer/lib/global-shortcuts.ts:235` | [x] | [x] | [x] |
-| P1537 | Shortcut recorder arm | Suspends global keys while Settings records a key; 30 s idle disarms | `main/index.ts:963` | [x] | [ ] | [x] |
+| P1537 | Shortcut recorder arm | Suspends global keys while Settings records a key; 30 s idle disarms | `main/index.ts:963` | [x] | [x] | [x] |
 
 ### OS integration: permissions, camera, power, protection, windows, updates, notifications
 
