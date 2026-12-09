@@ -31,9 +31,9 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,7 +86,34 @@ struct CaptureShared {
     rejected_buffers: AtomicU64,
     failure: SystemAudioFailureSlot,
     stopping: AtomicBool,
+    // Orders deliberate stop against terminal failure publication. Packet
+    // admission reads the atomic flag without taking this lock.
+    stop_gate: Mutex<bool>,
     accept_packets: AtomicBool,
+}
+
+impl CaptureShared {
+    fn request_stop(&self) {
+        let mut gate = self
+            .stop_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *gate = true;
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    fn record_failure_unless_stopping(&self, failure: SystemAudioFailure) -> bool {
+        let gate = self
+            .stop_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *gate {
+            return false;
+        }
+        self.accept_packets.store(false, Ordering::Release);
+        self.failure.record(failure);
+        true
+    }
 }
 
 type Startup = mpsc::Sender<Result<SystemAudioCaptureInfo, SystemAudioFailure>>;
@@ -132,7 +159,7 @@ impl SystemAudioCapture {
             Err(error) => {
                 // The thread observes cancellation even if it reaches its loop
                 // after the caller has given up on startup.
-                shared.stopping.store(true, Ordering::Release);
+                shared.request_stop();
                 let detail = match error {
                     mpsc::RecvTimeoutError::Timeout => "PipeWire capture did not start in time",
                     mpsc::RecvTimeoutError::Disconnected => "PipeWire capture thread exited",
@@ -178,7 +205,7 @@ impl SystemAudioCapture {
         let Some(owner) = self.owner.take() else {
             return true;
         };
-        self.shared.stopping.store(true, Ordering::Release);
+        self.shared.request_stop();
         // The owner signals after all PipeWire resources have been released.
         // If teardown stalls, dropping the handle detaches the owner thread.
         match self.done.recv_timeout(SYSTEM_AUDIO_STOP_BUDGET) {
@@ -249,12 +276,11 @@ impl StreamLifecycle {
     }
 
     fn fail(&self, failure: SystemAudioFailure) {
-        self.shared.accept_packets.store(false, Ordering::Release);
         self.connected.set(false);
         self.format_ready.set(false);
-        if !self.shared.stopping.load(Ordering::Acquire) {
-            self.shared.failure.record(failure);
-        }
+        // Packet admission stops even when a deliberate stop wins the failure race.
+        self.shared.accept_packets.store(false, Ordering::Release);
+        self.shared.record_failure_unless_stopping(failure);
         self.mainloop.quit();
     }
 }
@@ -308,13 +334,10 @@ impl CapturePackets {
 
     fn reject(&mut self, reason: &str, captured_at: Instant, shared: &CaptureShared) {
         shared.rejected_buffers.fetch_add(1, Ordering::Relaxed);
-        if self.bad_buffers.bad(captured_at) && !shared.stopping.load(Ordering::Acquire) {
-            shared.accept_packets.store(false, Ordering::Release);
-            shared
-                .failure
-                .record(SystemAudioFailure::StreamStopped(format!(
-                    "PipeWire capture buffers: {reason}"
-                )));
+        if self.bad_buffers.bad(captured_at) {
+            shared.record_failure_unless_stopping(SystemAudioFailure::StreamStopped(format!(
+                "PipeWire capture buffers: {reason}"
+            )));
         }
     }
 }
@@ -527,6 +550,7 @@ struct AudioPort {
     output: bool,
     index: Option<u32>,
     channel: Option<String>,
+    generation: u64,
 }
 
 impl AudioPort {
@@ -543,6 +567,7 @@ impl AudioPort {
             },
             index: props.get("port.id").and_then(|id| id.parse().ok()),
             channel: props.get("audio.channel").map(str::to_owned),
+            generation: 0,
         })
     }
 
@@ -556,10 +581,9 @@ impl AudioPort {
 
     /// Which capture inputs this playback port feeds, in left/right order.
     fn output_sides(&self, single_port: bool) -> [bool; 2] {
-        if single_port {
-            return [true, true];
-        }
         match self.channel.as_deref() {
+            Some("LFE" | "LFE2") => [false, false],
+            _ if single_port => [true, true],
             Some("FL" | "RL" | "SL" | "FLC" | "RLC" | "FLW") => [true, false],
             Some("FR" | "RR" | "SR" | "FRC" | "RRC" | "FRW") => [false, true],
             Some("MONO" | "FC" | "RC" | "BC") => [true, true],
@@ -575,6 +599,7 @@ struct CaptureGraph {
     playback: HashMap<u32, Option<u32>>,
     other_clients: HashSet<u32>,
     ports: HashMap<u32, AudioPort>,
+    next_port_gen: u64,
     dirty: bool,
 }
 
@@ -584,6 +609,14 @@ impl CaptureGraph {
             self.capture = Some(id);
             self.dirty = true;
         }
+    }
+
+    fn upsert_port(&mut self, id: u32, mut port: AudioPort) {
+        // A global ID can be reused before the next reconcile pass.
+        port.generation = self.next_port_gen;
+        self.next_port_gen += 1;
+        self.ports.insert(id, port);
+        self.dirty = true;
     }
 
     fn update_playback(
@@ -635,7 +668,7 @@ impl CaptureGraph {
             .filter(move |(_, p)| !p.output && Some(p.node) == self.capture)
     }
 
-    fn desired_links(&self) -> HashSet<LinkPair> {
+    fn desired_links(&self) -> HashSet<LinkKey> {
         let mut links = HashSet::new();
         let inputs: Vec<_> = self.inputs().collect();
         for (&node, &client) in &self.playback {
@@ -656,7 +689,16 @@ impl CaptureGraph {
                     if let Some(side) = input.stereo_side()
                         && sides[side as usize]
                     {
-                        links.insert((src, dst));
+                        links.insert((
+                            LinkEndpoint {
+                                id: src,
+                                generation: output.generation,
+                            },
+                            LinkEndpoint {
+                                id: dst,
+                                generation: input.generation,
+                            },
+                        ));
                     }
                 }
             }
@@ -669,19 +711,58 @@ const LINK_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const LINK_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 const LINK_RETRY_MAX_ATTEMPTS: u32 = 5;
 
-type LinkPair = (u32, u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LinkEndpoint {
+    id: u32,
+    generation: u64,
+}
 
-#[derive(Clone, Copy)]
-enum LinkProxyState {
-    Pending,
-    Bound,
+type LinkKey = (LinkEndpoint, LinkEndpoint);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkTerminal {
     Removed,
     Errored,
 }
 
-impl LinkProxyState {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinkProxyStatus {
+    bound: bool,
+    terminal: Option<LinkTerminal>,
+}
+
+impl LinkProxyStatus {
+    const PENDING: Self = Self {
+        bound: false,
+        terminal: None,
+    };
+
+    fn mark_bound(mut self) -> Self {
+        self.bound = true;
+        self
+    }
+
+    /// Removal before bind is a failed creation. After bind, removal is
+    /// ordinary teardown unless an error already explained the proxy. A later
+    /// `.removed` must not hide that error before the next reconcile tick.
+    fn mark_removed(mut self) -> Self {
+        self.terminal = Some(
+            if self.bound && self.terminal != Some(LinkTerminal::Errored) {
+                LinkTerminal::Removed
+            } else {
+                LinkTerminal::Errored
+            },
+        );
+        self
+    }
+
+    fn mark_error(mut self) -> Self {
+        self.terminal = Some(LinkTerminal::Errored);
+        self
+    }
+
     fn needs_replacement(self) -> bool {
-        matches!(self, Self::Removed | Self::Errored)
+        self.terminal.is_some()
     }
 }
 
@@ -703,12 +784,12 @@ impl FailedLink {
 /// the reconcile pass does not retry it on every timer tick.
 #[derive(Default)]
 struct LinkRetryState {
-    failed: HashMap<LinkPair, FailedLink>,
+    failed: HashMap<LinkKey, FailedLink>,
 }
 
 impl LinkRetryState {
-    fn begin_attempt(&mut self, pair: LinkPair, now: Instant) -> bool {
-        let Some(failure) = self.failed.get_mut(&pair) else {
+    fn begin_attempt(&mut self, key: LinkKey, now: Instant) -> bool {
+        let Some(failure) = self.failed.get_mut(&key) else {
             return true;
         };
         if !failure.due(now) {
@@ -721,8 +802,8 @@ impl LinkRetryState {
 
     /// Counts one failed creation (or a created proxy that reported an async
     /// error). Returns true only when this failure first exhausts the budget.
-    fn record_failure(&mut self, pair: LinkPair, now: Instant) -> bool {
-        let failure = self.failed.entry(pair).or_default();
+    fn record_failure(&mut self, key: LinkKey, now: Instant) -> bool {
+        let failure = self.failed.entry(key).or_default();
         if failure.attempts == LINK_RETRY_MAX_ATTEMPTS {
             return false;
         }
@@ -737,19 +818,20 @@ impl LinkRetryState {
         false
     }
 
-    fn observe_proxy(&mut self, pair: LinkPair, state: LinkProxyState, now: Instant) -> bool {
-        match state {
-            LinkProxyState::Errored => self.record_failure(pair, now),
-            LinkProxyState::Bound | LinkProxyState::Removed => {
-                self.failed.remove(&pair);
-                false
-            }
-            LinkProxyState::Pending => false,
+    fn observe_proxy(&mut self, key: LinkKey, status: LinkProxyStatus, now: Instant) -> bool {
+        // Binding ends the prior failure run even if this proxy already failed.
+        if status.bound {
+            self.failed.remove(&key);
+        }
+        if status.terminal == Some(LinkTerminal::Errored) {
+            self.record_failure(key, now)
+        } else {
+            false
         }
     }
 
-    fn retain_desired(&mut self, desired: &HashSet<LinkPair>) {
-        self.failed.retain(|pair, _| desired.contains(pair));
+    fn retain_desired(&mut self, desired: &HashSet<LinkKey>) {
+        self.failed.retain(|key, _| desired.contains(key));
     }
 
     fn retry_due(&self, now: Instant) -> bool {
@@ -757,11 +839,11 @@ impl LinkRetryState {
     }
 }
 
-fn warn_if_link_exhausted(pair: LinkPair, exhausted: bool) {
+fn warn_if_link_exhausted(key: LinkKey, exhausted: bool) {
     if exhausted {
         tracing::warn!(
-            src = pair.0,
-            dst = pair.1,
+            src = key.0.id,
+            dst = key.1.id,
             attempts = LINK_RETRY_MAX_ATTEMPTS,
             "PipeWire capture link is still desired but exhausted its retry budget; leaving it unlinked"
         );
@@ -772,35 +854,37 @@ fn warn_if_link_exhausted(pair: LinkPair, exhausted: bool) {
 struct CaptureLink {
     _listener: pw::proxy::ProxyListener,
     _link: pw::link::Link,
-    state: Rc<Cell<LinkProxyState>>,
+    state: Rc<Cell<LinkProxyStatus>>,
 }
 
 fn reconcile_links(
     core: &pw::core::Core,
     graph: &Rc<RefCell<CaptureGraph>>,
-    links: &mut HashMap<LinkPair, CaptureLink>,
+    links: &mut HashMap<LinkKey, CaptureLink>,
     retry: &mut LinkRetryState,
     now: Instant,
 ) {
     let desired = graph.borrow().desired_links();
     retry.retain_desired(&desired);
 
-    links.retain(|&pair, link| {
-        if !desired.contains(&pair) {
+    links.retain(|&key, link| {
+        if !desired.contains(&key) {
             return false;
         }
-        let state = link.state.get();
-        warn_if_link_exhausted(pair, retry.observe_proxy(pair, state, now));
-        !state.needs_replacement()
+        let status = link.state.get();
+        warn_if_link_exhausted(key, retry.observe_proxy(key, status, now));
+        !status.needs_replacement()
     });
 
-    for pair @ (src, dst) in desired {
-        let std::collections::hash_map::Entry::Vacant(entry) = links.entry(pair) else {
+    for key @ (src_endpoint, dst_endpoint) in desired {
+        let std::collections::hash_map::Entry::Vacant(entry) = links.entry(key) else {
             continue;
         };
-        if !retry.begin_attempt(pair, now) {
+        if !retry.begin_attempt(key, now) {
             continue;
         }
+        let src = src_endpoint.id;
+        let dst = dst_endpoint.id;
         let props = pw::properties::properties! {
             *pw::keys::LINK_OUTPUT_PORT => src.to_string(),
             *pw::keys::LINK_INPUT_PORT => dst.to_string(),
@@ -809,7 +893,7 @@ fn reconcile_links(
         };
         match core.create_object::<pw::link::Link>("link-factory", &props) {
             Ok(link) => {
-                let state = Rc::new(Cell::new(LinkProxyState::Pending));
+                let state = Rc::new(Cell::new(LinkProxyStatus::PENDING));
                 let bound_state = Rc::clone(&state);
                 let bound_graph = Rc::clone(graph);
                 let removed_state = Rc::clone(&state);
@@ -819,24 +903,14 @@ fn reconcile_links(
                     .upcast_ref()
                     .add_listener_local()
                     .bound(move |_| {
-                        if matches!(bound_state.get(), LinkProxyState::Pending) {
-                            bound_state.set(LinkProxyState::Bound);
-                            bound_graph.borrow_mut().dirty = true;
-                        }
+                        bound_state.set(bound_state.get().mark_bound());
+                        bound_graph.borrow_mut().dirty = true;
                     })
                     .removed(move || {
-                        // A proxy removed before binding failed to create.
-                        removed_state.set(match removed_state.get() {
-                            LinkProxyState::Pending | LinkProxyState::Errored => {
-                                LinkProxyState::Errored
-                            }
-                            LinkProxyState::Bound | LinkProxyState::Removed => {
-                                LinkProxyState::Removed
-                            }
-                        });
+                        removed_state.set(removed_state.get().mark_removed());
                     })
                     .error(move |_, _, error| {
-                        error_state.set(LinkProxyState::Errored);
+                        error_state.set(error_state.get().mark_error());
                         error_graph.borrow_mut().dirty = true;
                         tracing::warn!(src, dst, error, "PipeWire capture link failed")
                     })
@@ -849,7 +923,7 @@ fn reconcile_links(
             }
             Err(error) => {
                 tracing::warn!(src, dst, %error, "PipeWire capture link creation failed");
-                warn_if_link_exhausted(pair, retry.record_failure(pair, now));
+                warn_if_link_exhausted(key, retry.record_failure(key, now));
             }
         }
     }
@@ -926,9 +1000,7 @@ fn watch_playback(
                     }
                     ObjectType::Port => {
                         if let Some(port) = global.props.and_then(AudioPort::from_props) {
-                            let mut graph = graph.borrow_mut();
-                            graph.ports.insert(id, port);
-                            graph.dirty = true;
+                            graph.borrow_mut().upsert_port(id, port);
                         }
                     }
                     _ => {}
@@ -1079,7 +1151,7 @@ fn run_capture(
     let timer = mainloop.loop_().add_timer({
         let lifecycle = Rc::clone(&lifecycle);
         let core = core.clone();
-        let links = RefCell::new(HashMap::<LinkPair, CaptureLink>::new());
+        let links = RefCell::new(HashMap::<LinkKey, CaptureLink>::new());
         let retry = RefCell::new(LinkRetryState::default());
         move |_| {
             if lifecycle.shared.stopping.load(Ordering::Acquire)
@@ -1219,21 +1291,58 @@ mod tests {
             output,
             index: Some(index),
             channel: Some(channel.to_owned()),
+            generation: 0,
         }
+    }
+
+    fn insert_ports(graph: &mut CaptureGraph, ports: impl IntoIterator<Item = (u32, AudioPort)>) {
+        for (id, port) in ports {
+            graph.upsert_port(id, port);
+        }
+    }
+
+    fn graph_link(graph: &CaptureGraph, src: u32, dst: u32) -> LinkKey {
+        let endpoint = |id| {
+            let port = graph.ports.get(&id).unwrap();
+            LinkEndpoint {
+                id,
+                generation: port.generation,
+            }
+        };
+        (endpoint(src), endpoint(dst))
+    }
+
+    fn graph_links(graph: &CaptureGraph, pairs: &[(u32, u32)]) -> HashSet<LinkKey> {
+        pairs
+            .iter()
+            .map(|&(src, dst)| graph_link(graph, src, dst))
+            .collect()
+    }
+
+    fn test_link(src: u32, dst: u32) -> LinkKey {
+        let endpoint = |id| LinkEndpoint { id, generation: 0 };
+        (endpoint(src), endpoint(dst))
+    }
+
+    fn proxy_status(bound: bool, terminal: Option<LinkTerminal>) -> LinkProxyStatus {
+        LinkProxyStatus { bound, terminal }
     }
 
     #[test]
     fn links_follow_playback_identity_channels_and_removals() {
         let mut graph = CaptureGraph::default();
-        graph.ports.extend([
-            (10, port(1, false, 0, "FR")),
-            (11, port(1, false, 1, "FL")),
-            (20, port(2, true, 0, "FL")),
-            (21, port(2, true, 1, "FR")),
-            (22, port(2, false, 0, "MONO")),
-            (30, port(3, true, 0, "MONO")),
-            (40, port(4, false, 0, "FL")),
-        ]);
+        insert_ports(
+            &mut graph,
+            [
+                (10, port(1, false, 0, "FR")),
+                (11, port(1, false, 1, "FL")),
+                (20, port(2, true, 0, "FL")),
+                (21, port(2, true, 1, "FR")),
+                (22, port(2, false, 0, "MONO")),
+                (30, port(3, true, 0, "MONO")),
+                (40, port(4, false, 0, "FL")),
+            ],
+        );
         graph.set_capture(1);
         assert!(graph.desired_links().is_empty());
         graph.playback.insert(2, Some(50));
@@ -1249,11 +1358,14 @@ mod tests {
         graph.playback.insert(3, None);
         assert_eq!(
             graph.desired_links(),
-            HashSet::from([(20, 11), (21, 10), (30, 10), (30, 11)])
+            graph_links(&graph, &[(20, 11), (21, 10), (30, 10), (30, 11)])
         );
         graph.remove(3);
         graph.remove(21);
-        assert_eq!(graph.desired_links(), HashSet::from([(20, 10), (20, 11)]));
+        assert_eq!(
+            graph.desired_links(),
+            graph_links(&graph, &[(20, 10), (20, 11)])
+        );
         graph.remove(50);
         assert!(graph.desired_links().is_empty());
         graph.remove(2);
@@ -1262,9 +1374,9 @@ mod tests {
             graph.desired_links().is_empty(),
             "reused node ID has no old ports"
         );
-        graph.ports.insert(23, port(2, true, 0, "FC"));
+        graph.upsert_port(23, port(2, true, 0, "FC"));
         graph.remove(11);
-        assert_eq!(graph.desired_links(), HashSet::from([(23, 10)]));
+        assert_eq!(graph.desired_links(), graph_links(&graph, &[(23, 10)]));
         graph.remove(1);
         assert!(graph.desired_links().is_empty());
     }
@@ -1274,17 +1386,23 @@ mod tests {
         let mut graph = CaptureGraph::default();
         graph.set_capture(1);
         graph.playback.insert(2, None);
-        graph.ports.extend([
-            (10, port(1, false, 0, "")),
-            (11, port(1, false, 1, "")),
-            (20, port(2, true, 1, "UNKNOWN")),
-            (21, port(2, true, 0, "")),
-            (22, port(2, true, 2, "FC")),
-            (23, port(2, true, 3, "MONO")),
-        ]);
+        insert_ports(
+            &mut graph,
+            [
+                (10, port(1, false, 0, "")),
+                (11, port(1, false, 1, "")),
+                (20, port(2, true, 1, "UNKNOWN")),
+                (21, port(2, true, 0, "")),
+                (22, port(2, true, 2, "FC")),
+                (23, port(2, true, 3, "MONO")),
+            ],
+        );
         assert_eq!(
             graph.desired_links(),
-            HashSet::from([(20, 11), (21, 10), (22, 10), (22, 11), (23, 10), (23, 11)])
+            graph_links(
+                &graph,
+                &[(20, 11), (21, 10), (22, 10), (22, 11), (23, 10), (23, 11)]
+            )
         );
     }
 
@@ -1293,25 +1411,29 @@ mod tests {
         let mut graph = CaptureGraph::default();
         graph.set_capture(1);
         graph.playback.insert(2, None);
-        graph.ports.extend([
-            (10, port(1, false, 0, "FL")),
-            (11, port(1, false, 1, "FR")),
-            (20, port(2, true, 0, "FL")),
-            (21, port(2, true, 1, "FR")),
-            (22, port(2, true, 2, "FC")),
-            (23, port(2, true, 3, "LFE")),
-            (24, port(2, true, 4, "RL")),
-            (25, port(2, true, 5, "RR")),
-        ]);
-        let five_one = HashSet::from([(20, 10), (21, 11), (22, 10), (22, 11), (24, 10), (25, 11)]);
-        assert_eq!(graph.desired_links(), five_one);
+        insert_ports(
+            &mut graph,
+            [
+                (10, port(1, false, 0, "FL")),
+                (11, port(1, false, 1, "FR")),
+                (20, port(2, true, 0, "FL")),
+                (21, port(2, true, 1, "FR")),
+                (22, port(2, true, 2, "FC")),
+                (23, port(2, true, 3, "LFE")),
+                (24, port(2, true, 4, "RL")),
+                (25, port(2, true, 5, "RR")),
+            ],
+        );
+        let five_one = [(20, 10), (21, 11), (22, 10), (22, 11), (24, 10), (25, 11)];
+        assert_eq!(graph.desired_links(), graph_links(&graph, &five_one));
 
-        graph
-            .ports
-            .extend([(26, port(2, true, 6, "SL")), (27, port(2, true, 7, "SR"))]);
-        let mut seven_one = five_one;
+        insert_ports(
+            &mut graph,
+            [(26, port(2, true, 6, "SL")), (27, port(2, true, 7, "SR"))],
+        );
+        let mut seven_one = five_one.to_vec();
         seven_one.extend([(26, 10), (27, 11)]);
-        assert_eq!(graph.desired_links(), seven_one);
+        assert_eq!(graph.desired_links(), graph_links(&graph, &seven_one));
     }
 
     #[test]
@@ -1333,9 +1455,36 @@ mod tests {
     }
 
     #[test]
+    fn lfe_is_excluded_even_at_index_zero_or_when_it_is_the_single_port() {
+        for channel in ["LFE", "LFE2"] {
+            let lfe = port(2, true, 0, channel);
+            assert_eq!(lfe.output_sides(false), [false, false], "{channel}");
+            assert_eq!(lfe.output_sides(true), [false, false], "{channel}");
+        }
+
+        let mut graph = CaptureGraph::default();
+        graph.set_capture(1);
+        graph.playback.insert(2, None);
+        insert_ports(
+            &mut graph,
+            [
+                (10, port(1, false, 0, "FL")),
+                (11, port(1, false, 1, "FR")),
+                (20, port(2, true, 0, "LFE")),
+                (21, port(2, true, 1, "FL")),
+                (22, port(2, true, 2, "FR")),
+            ],
+        );
+        assert_eq!(
+            graph.desired_links(),
+            graph_links(&graph, &[(21, 10), (22, 11)])
+        );
+    }
+
+    #[test]
     fn link_creation_failures_back_off_from_250_ms_to_two_seconds() {
         let mut retry = LinkRetryState::default();
-        let pair = (20, 10);
+        let pair = test_link(20, 10);
         let mut now = Instant::now();
         assert!(retry.begin_attempt(pair, now));
 
@@ -1356,13 +1505,13 @@ mod tests {
     #[test]
     fn consecutive_async_link_errors_exhaust_only_the_affected_pair() {
         let mut retry = LinkRetryState::default();
-        let pair = (20, 10);
+        let pair = test_link(20, 10);
         let mut now = Instant::now();
         for attempt in 1..=5 {
             assert!(retry.begin_attempt(pair, now));
-            assert!(!retry.observe_proxy(pair, LinkProxyState::Pending, now));
+            assert!(!retry.observe_proxy(pair, LinkProxyStatus::PENDING, now));
             assert_eq!(
-                retry.observe_proxy(pair, LinkProxyState::Errored, now),
+                retry.observe_proxy(pair, proxy_status(false, Some(LinkTerminal::Errored)), now),
                 attempt == 5
             );
             assert!(!retry.begin_attempt(pair, now));
@@ -1371,53 +1520,218 @@ mod tests {
         }
         assert!(!retry.begin_attempt(pair, now));
         assert!(!retry.record_failure(pair, now), "warn only on exhaustion");
-        assert!(retry.begin_attempt((21, 11), now));
+        assert!(retry.begin_attempt(test_link(21, 11), now));
     }
 
     #[test]
     fn link_retry_recovers_once_the_server_binds_the_proxy() {
         let mut retry = LinkRetryState::default();
-        let pair = (20, 10);
+        let pair = test_link(20, 10);
         let now = Instant::now();
         assert!(retry.begin_attempt(pair, now));
-        assert!(!retry.observe_proxy(pair, LinkProxyState::Errored, now));
+        assert!(!retry.observe_proxy(pair, proxy_status(false, Some(LinkTerminal::Errored)), now));
         let due = now + Duration::from_millis(250);
         assert!(!retry.begin_attempt(pair, now));
         assert!(retry.begin_attempt(pair, due));
-        assert!(!retry.observe_proxy(pair, LinkProxyState::Pending, due));
+        assert!(!retry.observe_proxy(pair, LinkProxyStatus::PENDING, due));
         assert!(!retry.begin_attempt(pair, due));
-        assert!(!retry.observe_proxy(pair, LinkProxyState::Bound, due));
+        assert!(!retry.observe_proxy(pair, proxy_status(true, None), due));
         assert!(!retry.failed.contains_key(&pair));
         assert!(!retry.retry_due(due));
 
-        assert!(!retry.observe_proxy(pair, LinkProxyState::Errored, due));
+        assert!(!retry.observe_proxy(pair, proxy_status(false, Some(LinkTerminal::Errored)), due));
         assert!(retry.retry_due(due + Duration::from_millis(250)));
     }
 
     #[test]
-    fn link_retry_forgets_a_pair_when_its_port_is_removed() {
+    fn a_bound_confirmation_before_a_same_tick_error_starts_a_new_failure_history() {
+        let bound_key = test_link(20, 10);
+        let unbound_key = test_link(21, 11);
+        let mut retry = LinkRetryState::default();
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            assert!(retry.begin_attempt(bound_key, now));
+            assert!(retry.begin_attempt(unbound_key, now));
+            assert!(!retry.record_failure(bound_key, now));
+            assert!(!retry.record_failure(unbound_key, now));
+            now += LINK_RETRY_MAX_DELAY;
+        }
+
+        assert!(retry.begin_attempt(bound_key, now));
+        assert!(!retry.observe_proxy(
+            bound_key,
+            proxy_status(true, Some(LinkTerminal::Errored)),
+            now
+        ));
+        assert_eq!(
+            retry.failed.get(&bound_key).map(|failure| failure.attempts),
+            Some(1),
+            "the bound confirmation clears the four earlier failures first"
+        );
+        assert!(retry.begin_attempt(unbound_key, now));
+        assert!(retry.observe_proxy(
+            unbound_key,
+            proxy_status(false, Some(LinkTerminal::Errored)),
+            now
+        ));
+        assert_eq!(
+            retry
+                .failed
+                .get(&unbound_key)
+                .map(|failure| failure.attempts),
+            Some(LINK_RETRY_MAX_ATTEMPTS)
+        );
+        assert!(retry.begin_attempt(bound_key, now + LINK_RETRY_INITIAL_DELAY));
+        assert!(!retry.begin_attempt(unbound_key, now + LINK_RETRY_MAX_DELAY));
+    }
+
+    #[test]
+    fn link_proxy_transitions_keep_an_error_when_removal_follows_it() {
+        assert_eq!(
+            LinkProxyStatus::PENDING
+                .mark_bound()
+                .mark_error()
+                .mark_removed(),
+            proxy_status(true, Some(LinkTerminal::Errored))
+        );
+        assert_eq!(
+            LinkProxyStatus::PENDING
+                .mark_bound()
+                .mark_removed()
+                .mark_error(),
+            proxy_status(true, Some(LinkTerminal::Errored))
+        );
+        assert_eq!(
+            LinkProxyStatus::PENDING.mark_removed(),
+            proxy_status(false, Some(LinkTerminal::Errored))
+        );
+        assert_eq!(
+            LinkProxyStatus::PENDING.mark_bound().mark_removed(),
+            proxy_status(true, Some(LinkTerminal::Removed))
+        );
+    }
+
+    #[test]
+    fn bound_error_then_removed_resets_prior_failures_and_records_attempt_one() {
+        let mut retry = LinkRetryState::default();
+        let pair = test_link(20, 10);
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            assert!(retry.begin_attempt(pair, now));
+            assert!(!retry.record_failure(pair, now));
+            now += LINK_RETRY_MAX_DELAY;
+        }
+        assert!(retry.begin_attempt(pair, now));
+        let status = LinkProxyStatus::PENDING
+            .mark_bound()
+            .mark_error()
+            .mark_removed();
+        assert!(!retry.observe_proxy(pair, status, now));
+        assert_eq!(
+            retry.failed.get(&pair).map(|failure| failure.attempts),
+            Some(1),
+            "bound confirmation clears the four earlier failures before the error is counted"
+        );
+
+        let removed_only = test_link(21, 11);
+        assert!(retry.begin_attempt(removed_only, now));
+        assert!(!retry.record_failure(removed_only, now));
+        assert!(!retry.observe_proxy(
+            removed_only,
+            LinkProxyStatus::PENDING.mark_bound().mark_removed(),
+            now
+        ));
+        assert!(
+            !retry.failed.contains_key(&removed_only),
+            "a bound removal without an error ends the failure run"
+        );
+
+        let removed_then_error = test_link(22, 12);
+        for _ in 0..4 {
+            assert!(retry.begin_attempt(removed_then_error, now));
+            assert!(!retry.record_failure(removed_then_error, now));
+            now += LINK_RETRY_MAX_DELAY;
+        }
+        assert!(retry.begin_attempt(removed_then_error, now));
+        assert!(
+            !retry.observe_proxy(
+                removed_then_error,
+                LinkProxyStatus::PENDING
+                    .mark_bound()
+                    .mark_removed()
+                    .mark_error(),
+                now
+            )
+        );
+        assert_eq!(
+            retry
+                .failed
+                .get(&removed_then_error)
+                .map(|failure| failure.attempts),
+            Some(1)
+        );
+
+        let unbound_removed = test_link(23, 13);
+        for _ in 0..4 {
+            assert!(retry.begin_attempt(unbound_removed, now));
+            assert!(!retry.record_failure(unbound_removed, now));
+            now += LINK_RETRY_MAX_DELAY;
+        }
+        assert!(retry.begin_attempt(unbound_removed, now));
+        assert!(retry.observe_proxy(
+            unbound_removed,
+            LinkProxyStatus::PENDING.mark_removed(),
+            now
+        ));
+        assert_eq!(
+            retry
+                .failed
+                .get(&unbound_removed)
+                .map(|failure| failure.attempts),
+            Some(LINK_RETRY_MAX_ATTEMPTS)
+        );
+    }
+
+    #[test]
+    fn a_reused_port_id_gets_a_fresh_retry_budget_without_touching_live_links() {
         let mut graph = CaptureGraph::default();
         graph.set_capture(1);
         graph.playback.insert(2, None);
-        graph.ports.extend([
-            (10, port(1, false, 0, "FL")),
-            (11, port(1, false, 1, "FR")),
-            (20, port(2, true, 0, "FL")),
-            (21, port(2, true, 1, "FR")),
-        ]);
+        insert_ports(
+            &mut graph,
+            [
+                (10, port(1, false, 0, "FL")),
+                (11, port(1, false, 1, "FR")),
+                (20, port(2, true, 0, "FL")),
+                (21, port(2, true, 1, "FR")),
+            ],
+        );
+        let old_key = graph_link(&graph, 20, 10);
+        let live_key = graph_link(&graph, 21, 11);
         let mut retry = LinkRetryState::default();
         let now = Instant::now();
-        assert!(!retry.record_failure((20, 10), now));
-        assert!(!retry.record_failure((21, 11), now));
+        assert!(!retry.record_failure(old_key, now));
+        assert!(!retry.record_failure(live_key, now));
 
+        // Remove and recreate global port 20 before the next reconcile pass can
+        // retain the desired set. The replacement must not inherit attempt state.
         graph.remove(20);
-        retry.retain_desired(&graph.desired_links());
-        assert!(!retry.failed.contains_key(&(20, 10)));
-        assert!(!retry.begin_attempt((21, 11), now));
+        graph.upsert_port(20, port(2, true, 0, "FL"));
+        let replacement_key = graph_link(&graph, 20, 10);
+        assert_ne!(old_key, replacement_key);
+        let desired = graph.desired_links();
+        assert_eq!(desired, HashSet::from([replacement_key, live_key]));
+        retry.retain_desired(&desired);
 
-        graph.ports.insert(20, port(2, true, 0, "FL"));
-        assert!(graph.desired_links().contains(&(20, 10)));
-        assert!(retry.begin_attempt((20, 10), now));
+        assert!(!retry.failed.contains_key(&old_key));
+        assert!(!retry.failed.contains_key(&replacement_key));
+        assert!(retry.begin_attempt(replacement_key, now));
+        assert_eq!(
+            retry.failed.get(&live_key).map(|failure| failure.attempts),
+            Some(1),
+            "an endpoint that stayed live keeps its retry history"
+        );
+        assert!(!retry.begin_attempt(live_key, now));
     }
 
     #[test]
@@ -1521,7 +1835,9 @@ mod tests {
             assert_eq!(shared.failure.get(), None);
 
             // Simulate a buffer already in flight when shutdown is requested.
-            shared.stopping.store(stopping, Ordering::Release);
+            if stopping {
+                shared.request_stop();
+            }
             packets.reject("invalid buffer", now, &shared);
             let expected = (!stopping).then(|| {
                 SystemAudioFailure::StreamStopped("PipeWire capture buffers: invalid buffer".into())
@@ -1533,6 +1849,48 @@ mod tests {
                 u64::from(BAD_BUFFER_LOSS_COUNT)
             );
         }
+    }
+
+    #[test]
+    fn stop_and_failure_publication_are_serialized_by_one_transition() {
+        use crate::system_audio_capture::BAD_BUFFER_LOSS_COUNT;
+        use std::sync::Barrier;
+
+        for _ in 0..32 {
+            let shared = CaptureShared::default();
+            shared.accept_packets.store(true, Ordering::Release);
+            let barrier = Barrier::new(3);
+            let failure = SystemAudioFailure::StreamStopped("capture lost".into());
+            thread::scope(|scope| {
+                let publisher = scope.spawn(|| {
+                    barrier.wait();
+                    shared.record_failure_unless_stopping(failure.clone())
+                });
+                let stopper = scope.spawn(|| {
+                    barrier.wait();
+                    shared.request_stop();
+                });
+                barrier.wait();
+                let published = publisher.join().unwrap();
+                stopper.join().unwrap();
+                assert!(shared.stopping.load(Ordering::Acquire));
+                assert_eq!(shared.failure.get(), published.then(|| failure.clone()));
+                assert_eq!(shared.accept_packets.load(Ordering::Acquire), !published);
+            });
+        }
+
+        let shared = CaptureShared::default();
+        shared.accept_packets.store(true, Ordering::Release);
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let mut packets = CapturePackets::new(sender);
+        let now = Instant::now();
+        for _ in 1..BAD_BUFFER_LOSS_COUNT {
+            packets.reject("invalid buffer", now, &shared);
+        }
+        shared.request_stop();
+        packets.reject("invalid buffer", now, &shared);
+        assert_eq!(shared.failure.get(), None);
+        assert!(shared.accept_packets.load(Ordering::Acquire));
     }
 
     #[test]
