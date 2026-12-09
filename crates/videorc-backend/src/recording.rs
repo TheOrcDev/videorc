@@ -24111,7 +24111,16 @@ fn bridge_recording_video_filter_for_encoder(
         }
         _ => "",
     };
-    format!("[{video_input_index}:v]setpts=PTS-STARTPTS,fps={fps}{tail}[v_main]")
+    // Linux raw-YUV preserves arrival VFR timestamps instead of CFR-filling
+    // with `fps=`. Under CPU/GPU load, `fps=` fills late FIFO read gaps with
+    // duplicate frames that each cost an encode, driving a feedback loop past
+    // RAW_VIDEO_FIFO_WRITE_STALL_TOLERANCE (issue #984).
+    match encoder.platform {
+        FfmpegH264Platform::LinuxVaapi | FfmpegH264Platform::LinuxSoftware => {
+            format!("[{video_input_index}:v]setpts=PTS-STARTPTS{tail}[v_main]")
+        }
+        _ => format!("[{video_input_index}:v]setpts=PTS-STARTPTS,fps={fps}{tail}[v_main]"),
+    }
 }
 
 #[cfg(test)]
@@ -44754,11 +44763,17 @@ mod tests {
             "-re"
         ));
         // The software arms (libopenh264) stamp frames with setparams; the
-        // hardware arms do not. The expectation follows the platform's real
-        // encoder table, which is Macos here, OpenH264 on Windows and on the
-        // Linux CI job.
+        // hardware arms do not. Linux raw-YUV omits `fps=` (issue #984). The
+        // expectation follows the platform's real encoder table, which is
+        // Macos here, OpenH264 on Windows and on the Linux CI job.
         let expected_filter = match current_ffmpeg_h264_platform().expect("platform encoder") {
-            FfmpegH264Platform::LinuxSoftware | FfmpegH264Platform::WindowsSoftware => {
+            FfmpegH264Platform::LinuxSoftware => {
+                "[0:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_main]"
+            }
+            FfmpegH264Platform::LinuxVaapi => {
+                "[0:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=nv12,hwupload[v_main]"
+            }
+            FfmpegH264Platform::WindowsSoftware => {
                 "[0:v]setpts=PTS-STARTPTS,fps=30,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_main]"
             }
             _ => "[0:v]setpts=PTS-STARTPTS,fps=30[v_main]",
@@ -44796,15 +44811,14 @@ mod tests {
         };
         const STAMP: &str =
             "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
-        for platform in [
-            FfmpegH264Platform::LinuxSoftware,
-            FfmpegH264Platform::WindowsSoftware,
-        ] {
-            assert_eq!(
-                filter_for(platform),
-                format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP}[v_main]")
-            );
-        }
+        assert_eq!(
+            filter_for(FfmpegH264Platform::LinuxSoftware),
+            format!("[0:v]setpts=PTS-STARTPTS,{STAMP}[v_main]")
+        );
+        assert_eq!(
+            filter_for(FfmpegH264Platform::WindowsSoftware),
+            format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP}[v_main]")
+        );
         for platform in [
             FfmpegH264Platform::Macos,
             FfmpegH264Platform::WindowsHardware,
@@ -44817,8 +44831,59 @@ mod tests {
         // The VAAPI arm stamps BEFORE the upload (Plan 0002).
         assert_eq!(
             filter_for(FfmpegH264Platform::LinuxVaapi),
-            format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP},format=nv12,hwupload[v_main]")
+            format!("[0:v]setpts=PTS-STARTPTS,{STAMP},format=nv12,hwupload[v_main]")
         );
+    }
+
+    #[test]
+    fn linux_raw_yuv_bridge_filter_omits_fps_fill_and_splits_for_replay() {
+        let video = VideoSettings {
+            preset: VideoPreset::Tutorial1080p30,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_kbps: 8000,
+        };
+        const STAMP: &str =
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        let cases = [
+            (
+                FfmpegH264Platform::LinuxSoftware,
+                format!("[0:v]setpts=PTS-STARTPTS,{STAMP}[v_main]"),
+            ),
+            (
+                FfmpegH264Platform::LinuxVaapi,
+                format!("[0:v]setpts=PTS-STARTPTS,{STAMP},format=nv12,hwupload[v_main]"),
+            ),
+        ];
+        for (platform, expected) in cases {
+            let filter = bridge_recording_video_filter_for_encoder(
+                0,
+                &video,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            );
+            assert_eq!(filter, expected);
+            assert!(filter.contains("setpts=PTS-STARTPTS"));
+            assert!(!filter.contains("fps="));
+            assert!(filter.contains(STAMP));
+            if platform == FfmpegH264Platform::LinuxVaapi {
+                assert!(filter.contains("format=nv12,hwupload"));
+            }
+            let split = crate::replay_buffer::split_video_filter_for_replay(&filter)
+                .expect("Linux raw-YUV filter must stay compatible with the replay split");
+            assert_eq!(
+                split,
+                format!(
+                    "{};[v_replay_src]split=2[v_main][v_replay]",
+                    filter.replacen("[v_main]", "[v_replay_src]", 1)
+                )
+            );
+            assert!(split.contains("setpts=PTS-STARTPTS"));
+            assert!(!split.contains("fps="));
+            assert!(split.contains(STAMP));
+            assert!(split.contains("[v_main]"));
+            assert!(split.contains("[v_replay]"));
+        }
     }
 
     #[test]
