@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use crate::app::a11y_disabled::A11yDisabledExt as _;
+
 use gpui::{
     AnyElement, App, Div, FontWeight, Image, ImageFormat, ImageSource, KeyDownEvent, ObjectFit,
     RenderImage, SharedString, Window, div, img, prelude::*, px,
@@ -270,7 +272,9 @@ impl RenderOnce for BackgroundTile {
                     }
                 });
         }
-        face
+        // A tile that can't be picked reads as disabled, with why as its
+        // description (the Scene tile does the same).
+        face.a11y_disabled(disabled)
     }
 }
 

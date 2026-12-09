@@ -6,6 +6,8 @@
 
 use std::rc::Rc;
 
+use crate::app::a11y_disabled::A11yDisabledExt as _;
+
 use gpui::{
     AnyElement, Context, KeyDownEvent, Role, SharedString, Toggled, Window, div, point, prelude::*,
     px,
@@ -451,7 +453,9 @@ impl ScenePage {
                     }
                 }));
         }
-        tile.into_any_element()
+        // A tile that can't be picked (no camera, a room open, or no effects
+        // on this platform yet) reads as disabled, with why as its description.
+        tile.a11y_disabled(disabled).into_any_element()
     }
 
     /// Moves the active background choice by `step` across enabled choices
