@@ -355,8 +355,13 @@ jobs:
           VIDEORC_NATIVE_PREVIEW_MEASUREMENT_ATTEMPTS: '3'
 
       - name: 'Smoke: record start/stop latency (report only)'
-        # Report-only: Windows GPUI budgets are not calibrated for WARP yet,
-        # so --enforce is not passed. Correctness gates still fail the step.
+        # Report-only means the latency budgets: Windows GPUI budgets are not
+        # calibrated for WARP yet, so --enforce is not passed. Correctness
+        # gates (every take's file, size and length) still fail the step, so
+        # it has no continue-on-error. On this runner's software encoder the
+        # backend keeps the clip buffer off by design (plan 181): the smoke
+        # logs a SKIP for the buffer-only handover and runs bare Records, and
+        # judges each take at the 1280x720 the backend announces.
         if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
         run: pnpm smoke:record-latency
         env:
