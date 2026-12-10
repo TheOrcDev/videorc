@@ -146,8 +146,15 @@ impl ConnectAgentDialog {
             .map(|bridge| bridge.0.clone())
     }
 
-    /// Opens on the first step; `enabled` is whether Agents is on.
-    pub fn open(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens on the first step; `enabled` is whether Agents is on, `bridge`
+    /// the Settings screen's [`read_bridge`] (one answer for both).
+    pub fn open(
+        &mut self,
+        enabled: bool,
+        bridge: Option<BridgeInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.epoch += 1;
         self.step = Step::Choose;
         self.app = AGENT_APPS[0].0;
@@ -162,8 +169,7 @@ impl ConnectAgentDialog {
         self.name.update(cx, |input, cx| {
             input.set_value(default_agent_name(app), window, cx)
         });
-        // Settings reads the path; nothing is written until Connect.
-        self.bridge = Self::location(cx).map(|location| agent_bridge::resolve(&location, false));
+        self.bridge = bridge;
         self.handle.open(window, cx);
         cx.notify();
     }
@@ -195,7 +201,7 @@ impl ConnectAgentDialog {
     }
 
     fn bridge_missing(&self) -> bool {
-        self.bridge.as_ref().is_some_and(|bridge| !bridge.exists)
+        bridge_missing(self.bridge.as_ref())
     }
 
     /// Review #19: a path that moves never gets a token or a line.
@@ -616,6 +622,17 @@ impl Render for ConnectAgentDialog {
             })
             .into_any_element()
     }
+}
+
+/// `getAgentBridge(false)`: Settings reads the path; nothing is written until
+/// Connect. `None` before the app set where the bridge lives.
+pub fn read_bridge(cx: &App) -> Option<BridgeInfo> {
+    ConnectAgentDialog::location(cx).map(|location| agent_bridge::resolve(&location, false))
+}
+
+/// `bridgeMissing`: known, and not there. Unknown is not missing.
+pub fn bridge_missing(bridge: Option<&BridgeInfo>) -> bool {
+    bridge.is_some_and(|bridge| !bridge.exists)
 }
 
 /// The Settings screen's door: one dialog for the screen.
