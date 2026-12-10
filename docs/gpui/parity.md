@@ -550,6 +550,26 @@ is exported, and the warning's fix (Open Windows Settings…) is never pressed.
 - **Proof change**: a click whose target is outside the window now scrolls toward it and tries again (`outsideWindowScroll`,
   with a test), as the live service driver already does.
 
+## Windows Captions page (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-captions.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 23/23 rows over five
+states, and `scripts/lib/parity-proof-captions-locked.mjs` 2/2 (the plan lock, signed out). 18 lines are ticked on
+Windows: P626–P632, P635–P645. A Premium account is a launch override (the page reads the plan once per connection);
+the caption runtime never starts (`captions.start`, `captions.stop`, the style and the room's overlay are mitm answers),
+so no microphone is transcribed and nothing reaches a caption service. The statuses and lines are pushed
+`captions.status` and `captions.update` events, the room is the debug synthetic room, and the host transcript is a mitm
+answer. The page off and on (Ready, the month's allowance), listening with a line in the strip, a room open (Host
+microphone only, a failed start's Retry, the transcript) and a transcript that can't load. View Premium and the reader
+are never pressed.
+
+- **App change**: the preview's caption and info line, the switch's line (the off hint, or the status detail), and the
+  host transcript's note and rows are text nodes.
+- **Left open**: P634 (the livestream blocker needs capture settings that block captions on a stream; no state for it
+  yet).
+- **Proof note**: the window's centre is over the pinned preview, which doesn't scroll the controls; a scroll in the
+  controls' column wheels over one of its own nodes (`label`, not `name`, in a `scroll` step). The Spoken language select
+  takes the wheel itself.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1409,26 +1429,26 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P626 | "Caption preview" panel + "Sample" / "Latest caption" badge | Renders the chosen style at the canvas aspect | `renderer/components/captions/caption-preview.tsx:52-82` | [x] | [ ] | [x] |
-| P627 | Preview info line (resolution · "Top"/"Bottom") | Shows size and position | `renderer/components/captions/caption-preview.tsx:84-91` | [x] | [ ] | [x] |
-| P628 | "Preview background" "Dark" / "Light" / "Mixed" | Preview backdrop only | `renderer/components/captions/caption-preview.tsx:92-108` | [x] | [ ] | [x] |
-| P629 | Upload lock alert (entitlement) + unlock action | Captions locked by plan | `renderer/components/captions/captions-controls.tsx:213-215` | [x] | [ ] | [x] |
-| P630 | "Live captions" switch + status dot / off hint | Turns captions on or off *(disabled on Linux (lib/captions-preflight.ts:141-143))* | `renderer/components/captions/captions-controls.tsx:219-254` | [x] | [ ] | [x] |
-| P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [ ] | [x] |
-| P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [ ] | [x] |
+| P626 | "Caption preview" panel + "Sample" / "Latest caption" badge | Renders the chosen style at the canvas aspect | `renderer/components/captions/caption-preview.tsx:52-82` | [x] | [x] | [x] |
+| P627 | Preview info line (resolution · "Top"/"Bottom") | Shows size and position | `renderer/components/captions/caption-preview.tsx:84-91` | [x] | [x] | [x] |
+| P628 | "Preview background" "Dark" / "Light" / "Mixed" | Preview backdrop only | `renderer/components/captions/caption-preview.tsx:92-108` | [x] | [x] | [x] |
+| P629 | Upload lock alert (entitlement) + unlock action | Captions locked by plan | `renderer/components/captions/captions-controls.tsx:213-215` | [x] | [x] | [x] |
+| P630 | "Live captions" switch + status dot / off hint | Turns captions on or off *(disabled on Linux (lib/captions-preflight.ts:141-143))* | `renderer/components/captions/captions-controls.tsx:219-254` | [x] | [x] | [x] |
+| P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [x] | [x] |
+| P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [x] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
 | P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | n/a |
-| P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [ ] | [x] |
-| P636 | "Microphone" row → Sources | Shows the mic captions hear | `renderer/components/captions/captions-controls.tsx:301-306` | [x] | [ ] | [x] |
-| P637 | "Placement" row → Scene | Shows the bar position, opens Scene | `renderer/components/captions/captions-controls.tsx:307-315` | [x] | [ ] | [x] |
-| P638 | "Allowance" row | Remaining caption minutes | `renderer/components/captions/captions-controls.tsx:316-318` | [x] | [ ] | [x] |
-| P639 | "Style" "Classic" / "Glass" / "Lower third" / "High contrast" | Caption look, applied live | `renderer/components/captions/captions-controls.tsx:320-359; renderer/lib/caption-overlay.ts:78-128` | [x] | [ ] | [x] |
-| P640 | "Text size" "Small" / "Medium" / "Large" | Caption size | `renderer/components/captions/captions-controls.tsx:365-375` | [x] | [ ] | [x] |
-| P641 | "Spoken language" select | Language or Auto-detect; locked during a session | `renderer/components/captions/captions-controls.tsx:378-408` | [x] | [ ] | [x] |
-| P642 | Live strip ("Listening…" / lines) | Recent partial and final captions | `renderer/components/captions/captions-controls.tsx:410-431` | [x] | [ ] | [x] |
-| P643 | "Open/Close Captions reader" (⌘⇧C / Ctrl+Shift+C) | Toggles the reader window | `renderer/components/captions/captions-controls.tsx:438-452; renderer/lib/shortcuts.ts:96-99` | [x] | [ ] | [x] |
-| P644 | "Host transcript" + "Refresh transcript" + list | Loads the saved host transcript | `renderer/components/captions/host-transcript.tsx:8-61` | [x] | [ ] | [x] |
-| P645 | Alert "The host transcript is unavailable for this room." | Transcript load failed | `renderer/components/captions/host-transcript.tsx:44-48` | [x] | [ ] | [x] |
+| P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [x] | [x] |
+| P636 | "Microphone" row → Sources | Shows the mic captions hear | `renderer/components/captions/captions-controls.tsx:301-306` | [x] | [x] | [x] |
+| P637 | "Placement" row → Scene | Shows the bar position, opens Scene | `renderer/components/captions/captions-controls.tsx:307-315` | [x] | [x] | [x] |
+| P638 | "Allowance" row | Remaining caption minutes | `renderer/components/captions/captions-controls.tsx:316-318` | [x] | [x] | [x] |
+| P639 | "Style" "Classic" / "Glass" / "Lower third" / "High contrast" | Caption look, applied live | `renderer/components/captions/captions-controls.tsx:320-359; renderer/lib/caption-overlay.ts:78-128` | [x] | [x] | [x] |
+| P640 | "Text size" "Small" / "Medium" / "Large" | Caption size | `renderer/components/captions/captions-controls.tsx:365-375` | [x] | [x] | [x] |
+| P641 | "Spoken language" select | Language or Auto-detect; locked during a session | `renderer/components/captions/captions-controls.tsx:378-408` | [x] | [x] | [x] |
+| P642 | Live strip ("Listening…" / lines) | Recent partial and final captions | `renderer/components/captions/captions-controls.tsx:410-431` | [x] | [x] | [x] |
+| P643 | "Open/Close Captions reader" (⌘⇧C / Ctrl+Shift+C) | Toggles the reader window | `renderer/components/captions/captions-controls.tsx:438-452; renderer/lib/shortcuts.ts:96-99` | [x] | [x] | [x] |
+| P644 | "Host transcript" + "Refresh transcript" + list | Loads the saved host transcript | `renderer/components/captions/host-transcript.tsx:8-61` | [x] | [x] | [x] |
+| P645 | Alert "The host transcript is unavailable for this room." | Transcript load failed | `renderer/components/captions/host-transcript.tsx:44-48` | [x] | [x] | [x] |
 
 ### Captions reader window (components/captions-reader.tsx)
 
