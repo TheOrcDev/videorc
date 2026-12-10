@@ -522,6 +522,8 @@ struct Writer {
     /// A Windows D3D11 session's Preview, read back (the Preview's ring).
     readback: Option<Arc<CpuPreviewReadback>>,
     last_readback: Option<FramePublication>,
+    #[cfg(test)]
+    fail_replace: bool,
 }
 
 /// Retains the evidence of a held frame when it moves to a new ring.
@@ -649,6 +651,8 @@ impl Writer {
             generation: 0,
             readback,
             last_readback: None,
+            #[cfg(test)]
+            fail_replace: false,
         }
     }
 
@@ -924,18 +928,24 @@ impl Writer {
             .store(frame.sequence, Ordering::Relaxed);
     }
 
-    /// Keep publishing at the active size while the viewport is changing.
+    /// Keep publishing at the active size while the viewport is changing, or
+    /// when a scalable replacement allocation fails so the retained ring does
+    /// not freeze while subsequent ticks retry replacement.
     fn ensure_ring(&mut self, (width, height): (u32, u32), can_scale: bool) -> bool {
         let keep_ring = self.ring.as_ref().is_some_and(|ring| {
             (ring.info().width, ring.info().height) == (width, height)
                 || (can_scale && self.resize_settle_at.is_some())
         });
-        keep_ring || self.replace_ring(width, height)
+        keep_ring || self.replace_ring(width, height) || (can_scale && self.ring.is_some())
     }
 
     /// A new ring for a new frame size; the old one retires (its reader
     /// wakes and asks for the new handle).
     fn replace_ring(&mut self, width: u32, height: u32) -> bool {
+        #[cfg(test)]
+        if self.fail_replace {
+            return false;
+        }
         self.generation += 1;
         match RingWriter::create(self.generation, width, height, PREVIEW_RING_SLOTS) {
             Ok(ring) => {
@@ -1840,6 +1850,8 @@ mod tests {
         };
 
         assert!(!writer.replace_ring(0, 8));
+        assert!(writer.ensure_ring((0, 8), true));
+        assert!(!writer.ensure_ring((0, 8), false));
         assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
         assert!(writer.retired.is_empty());
         assert_eq!(
@@ -1847,6 +1859,13 @@ mod tests {
             Some(active.generation)
         );
 
+        // Simulate EMFILE on a real viewport resize: tick() must keep
+        // publishing scalable frames into the retained ring rather than
+        // freezing, then replace the ring once allocation recovers.
+        writer.fail_replace = true;
+        shared
+            .target_size
+            .store((8_u64 << 32) | 4_u64, Ordering::Relaxed);
         publish_i420(&store, 2, 16, 8);
         writer.tick(started);
         assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
@@ -1855,6 +1874,13 @@ mod tests {
             videorc_preview_ring::Wait::NewFrame(_)
         ));
         assert_eq!(reader.lease_latest().unwrap().source_sequence, 2);
+
+        writer.fail_replace = false;
+        publish_i420(&store, 3, 16, 8);
+        writer.tick(started);
+        let resized = shared.ring.lock().unwrap().clone().unwrap();
+        assert_ne!(resized.generation, active.generation);
+        assert_eq!((resized.width, resized.height), (8, 4));
     }
 
     #[test]

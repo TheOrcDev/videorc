@@ -547,6 +547,16 @@ impl ProbeQuarantine {
     ) -> std::io::Result<ArmedProbe<'_>> {
         std::fs::create_dir_all(&self.directory)?;
         let _guard = self.lock_directory()?;
+        if let Some(pending) = self.read_sentinel()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "probe sentinel is already armed for {} (active={})",
+                    pending.node,
+                    pending.is_active()
+                ),
+            ));
+        }
         let probe_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
         let sentinel = ProbeSentinel {
             pid: Some(std::process::id()),
@@ -992,21 +1002,50 @@ mod tests {
     }
 
     #[test]
-    fn finishing_or_dropping_an_older_probe_preserves_the_current_owner() {
+    fn begin_probe_refuses_to_overwrite_an_unresolved_sentinel() {
         let directory = fixture_directory("overlapping");
         let quarantine = ProbeQuarantine::new(directory.clone());
         let node = candidate("renderD128", Some("i915"));
+
+        // An active probe blocks any second probe from overwriting its sentinel.
         let first = quarantine.begin_probe(&node, "gles").unwrap();
-        let second = quarantine.begin_probe(&node, "gles").unwrap();
-        let current = quarantine.begin_probe(&node, "gles").unwrap();
-        first.finish().unwrap();
-        drop(second);
+        let Err(err) = quarantine.begin_probe(&node, "gles") else {
+            panic!("active probe must block a second begin_probe");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(
             quarantine.read_sentinel().unwrap().as_ref(),
-            Some(&current.sentinel)
+            Some(&first.sentinel)
         );
         assert_eq!(quarantine.adopt_stale_sentinel().unwrap(), None);
-        drop(current);
+
+        // Defense in depth: a mismatched owner never removes the live sentinel.
+        let mut wrong_owner = first.sentinel.clone();
+        wrong_owner.probe_id = wrong_owner.probe_id.map(|id| id.wrapping_add(1));
+        quarantine.remove_sentinel(&wrong_owner).unwrap();
+        assert_eq!(
+            quarantine.read_sentinel().unwrap().as_ref(),
+            Some(&first.sentinel)
+        );
+
+        // Finishing or dropping releases the sentinel so a later probe succeeds.
+        first.finish().unwrap();
+        assert!(!quarantine.sentinel_path().exists());
+
+        let second = quarantine.begin_probe(&node, "gles").unwrap();
+        let stale_bytes = std::fs::read(quarantine.sentinel_path()).unwrap();
+        drop(second);
+        assert!(!quarantine.sentinel_path().exists());
+
+        // An unadopted abandoned sentinel also blocks arming until adopted.
+        std::fs::write(quarantine.sentinel_path(), stale_bytes).unwrap();
+        let Err(err) = quarantine.begin_probe(&node, "gles") else {
+            panic!("unadopted sentinel must block begin_probe");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(quarantine.adopt_stale_sentinel().unwrap().is_some());
+        let third = quarantine.begin_probe(&node, "gles").unwrap();
+        drop(third);
         assert!(!quarantine.sentinel_path().exists());
         std::fs::remove_dir_all(directory).unwrap();
     }

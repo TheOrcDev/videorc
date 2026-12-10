@@ -2,7 +2,7 @@
 //! one thread. Row zero in every texture represents the top of the picture,
 //! including in clip space (logical top maps to GL's bottom at every pass).
 use std::collections::VecDeque;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,25 @@ pub(crate) enum GpuFallbackReason {
     SoftwareRenderer,
     ContextLost,
     InvalidInput,
+}
+
+impl GpuFallbackReason {
+    /// Non-`None` only when an eligible hardware GLES path failed unexpectedly
+    /// (reported as `CpuFallback`); disabled, unavailable, or ineligible paths
+    /// stay on the expected `Cpu` backend.
+    pub(crate) fn fallback_message(self) -> Option<&'static str> {
+        match self {
+            Self::ContextLost => Some("Linux GLES compositor lost its context"),
+            Self::InvalidInput => Some("Linux GLES compositor rejected an eligible scene"),
+            Self::Disabled
+            | Self::ZeroCanvas
+            | Self::ChromaKey
+            | Self::EditorChrome
+            | Self::NoHardware
+            | Self::Quarantined
+            | Self::SoftwareRenderer => None,
+        }
+    }
 }
 
 /// Pass the worker's startup/health result here so scene selection requires no
@@ -168,9 +187,107 @@ pub(crate) struct GpuCompositeOutput {
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
-pub(crate) static HARDWARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HARDWARE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Explicit opt-in gate for tests that touch live Linux GLES hardware: requires
+/// a known-safe device pin (`VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE`) and an
+/// isolated writable quarantine profile (never the developer's real profile).
+#[cfg(test)]
+pub(crate) fn hardware_test_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    use crate::linux_vaapi::{ProbeQuarantine, parse_device_pin};
+    use crate::live_background::gl::COMPOSITOR_DEVICE_PIN;
+
+    let pin = std::env::var(COMPOSITOR_DEVICE_PIN).ok();
+    let Ok(Some(_)) = parse_device_pin(pin.as_deref()) else {
+        eprintln!(
+            "SKIP Linux GLES hardware test (set {COMPOSITOR_DEVICE_PIN}=/dev/dri/renderD* to opt in)"
+        );
+        return None;
+    };
+    let profile_dir = ProbeQuarantine::default_directory();
+    let machine_db = crate::storage::platform_default_database_path();
+    if profile_dir.parent().is_some() && profile_dir.parent() == machine_db.parent() {
+        eprintln!(
+            "SKIP Linux GLES hardware test (refusing to use the real profile directory {})",
+            profile_dir.display()
+        );
+        return None;
+    }
+    let guard = HARDWARE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let quarantine_dir = profile_dir.with_file_name("linux-gpu-compositor");
+    let write_check = quarantine_dir.join(".write-check");
+    if let Err(error) = std::fs::create_dir_all(&quarantine_dir)
+        .and_then(|_| std::fs::write(&write_check, b""))
+        .and_then(|_| std::fs::remove_file(&write_check))
+    {
+        eprintln!(
+            "SKIP Linux GLES hardware test (isolated profile {} is not writable: {error})",
+            quarantine_dir.display()
+        );
+        return None;
+    }
+    Some(guard)
+}
+
+/// Tracks in-flight worker teardown independently of the render thread so
+/// normal stop stays bounded and a stalled driver teardown cannot be bypassed
+/// by a replacement worker reopening EGL.
+#[derive(Debug, Default)]
+struct CleanupTracker {
+    in_flight: Mutex<usize>,
+    finished: Condvar,
+}
+
+impl CleanupTracker {
+    fn acquire(self: &Arc<Self>, timeout: Duration) -> Option<WorkerLease> {
+        let deadline = Instant::now() + timeout;
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *in_flight > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, result) = self
+                .finished
+                .wait_timeout(in_flight, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight = guard;
+            if result.timed_out() && *in_flight > 0 {
+                return None;
+            }
+        }
+        *in_flight += 1;
+        Some(WorkerLease {
+            tracker: Arc::clone(self),
+        })
+    }
+}
+
+struct WorkerLease {
+    tracker: Arc<CleanupTracker>,
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .tracker
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        self.tracker.finished.notify_all();
+    }
+}
+
+static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default::default);
 
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
@@ -181,8 +298,10 @@ enum Command {
 
 #[derive(Debug)]
 pub(crate) struct LinuxGlCompositor {
-    commands: mpsc::SyncSender<Command>,
+    commands: Option<mpsc::SyncSender<Command>>,
+    done: Option<mpsc::Receiver<()>>,
     worker: Option<JoinHandle<()>>,
+    teardown_timeout: Duration,
     max_texture_size: u32,
     healthy: bool,
 }
@@ -196,25 +315,38 @@ impl LinuxGlCompositor {
     }
 
     fn start() -> Result<Self, GpuFallbackReason> {
+        let Some(lease) = COMPOSITOR_CLEANUP.acquire(TEARDOWN_TIMEOUT) else {
+            tracing::warn!("Previous Linux GLES worker is still tearing down; refusing reopen");
+            return Err(GpuFallbackReason::ContextLost);
+        };
         let (commands, rx) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("linux-gpu-compositor".into())
             .spawn(move || {
-                if let Err(reason) = run_worker(&ready, rx) {
-                    // The EGL context and probe guard have both been dropped.
+                let outcome = run_worker(&ready, rx);
+                // Release the cleanup lease only after Renderer, EGL context,
+                // and ArmedProbe have all finished dropping, and before telling
+                // Drop/startup callers that teardown is done.
+                drop(lease);
+                let _ = done_tx.send(());
+                if let Err(reason) = outcome {
                     let _ = ready.send(Err(reason));
                 }
             })
             .map_err(|_| GpuFallbackReason::ContextLost)?;
         // Until startup succeeds the handle is detached on error. EGL setup or
-        // cleanup may still be inside the driver when the deadline expires.
+        // cleanup may still be inside the driver when the deadline expires;
+        // `lease` stays held by the worker until it exits.
         let max_texture_size = startup
             .recv_timeout(STARTUP_TIMEOUT)
             .map_err(|_| GpuFallbackReason::ContextLost)??;
         Ok(Self {
-            commands,
+            commands: Some(commands),
+            done: Some(done_rx),
             worker: Some(worker),
+            teardown_timeout: TEARDOWN_TIMEOUT,
             max_texture_size,
             healthy: true,
         })
@@ -230,8 +362,10 @@ impl LinuxGlCompositor {
         reply: mpsc::Receiver<T>,
     ) -> Result<T, Option<Vec<u8>>> {
         let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let unsent = if self.healthy {
-            match self.commands.try_send(command) {
+        let unsent = if self.healthy
+            && let Some(commands) = self.commands.as_ref()
+        {
+            match commands.try_send(command) {
                 Ok(()) => {
                     return reply
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -331,11 +465,19 @@ fn run_worker(
 
 impl Drop for LinuxGlCompositor {
     fn drop(&mut self) {
+        let commands = self.commands.take();
         if !self.healthy {
-            return; // Drop the sender and detach the potentially wedged worker.
+            drop(commands);
+            return; // Detach immediately; the worker's lease still tracks cleanup.
         }
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
+        if let Some(commands) = commands {
+            let _ = commands.try_send(Command::Stop);
+            drop(commands);
+        }
+        if let Some(done) = self.done.take()
+            && done.recv_timeout(self.teardown_timeout).is_ok()
+            && let Some(worker) = self.worker.take()
+        {
             let _ = worker.join();
         }
     }
@@ -1150,8 +1292,10 @@ mod tests {
                 assert!(commands.try_send(Command::Stop).is_ok());
             }
             let mut compositor = LinuxGlCompositor {
-                commands,
+                commands: Some(commands),
+                done: None,
                 worker: None,
+                teardown_timeout: TEARDOWN_TIMEOUT,
                 max_texture_size: 8,
                 healthy: true,
             };
@@ -1182,8 +1326,10 @@ mod tests {
             drop(command);
         });
         let mut compositor = LinuxGlCompositor {
-            commands,
+            commands: Some(commands),
+            done: None,
             worker: Some(worker),
+            teardown_timeout: TEARDOWN_TIMEOUT,
             max_texture_size: 8,
             healthy: true,
         };
@@ -1197,6 +1343,46 @@ mod tests {
         release
             .send(())
             .expect("render thread waited for the stalled worker");
+    }
+
+    #[test]
+    fn healthy_stop_bounds_stalled_teardown_and_blocks_reopen_until_release() {
+        let tracker = Arc::new(CleanupTracker::default());
+        let lease = tracker.acquire(Duration::from_millis(50)).unwrap();
+        let (commands, rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _lease = lease;
+            let _ = rx.recv();
+            let _ = stalled.recv_timeout(Duration::from_secs(5));
+            drop(_lease);
+            let _ = done_tx.send(());
+        });
+        let compositor = LinuxGlCompositor {
+            commands: Some(commands),
+            done: Some(done_rx),
+            worker: Some(worker),
+            teardown_timeout: Duration::from_millis(40),
+            max_texture_size: 8,
+            healthy: true,
+        };
+        let started = Instant::now();
+        drop(compositor);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "normal stop must detach when teardown stalls"
+        );
+        // While teardown is still stalled, reopening must be refused.
+        assert!(tracker.acquire(Duration::from_millis(20)).is_none());
+        release
+            .send(())
+            .expect("drop waited for the stalled teardown");
+        // Once teardown returns, a replacement worker can acquire the lease.
+        let replacement = tracker
+            .acquire(Duration::from_secs(1))
+            .expect("reopen should succeed after teardown finishes");
+        drop(replacement);
     }
 
     fn parity(worker: &mut LinuxGlCompositor, size: Size) {
@@ -1357,9 +1543,9 @@ mod tests {
 
     #[test]
     fn hardware_compositor_pixels_and_privacy() {
-        let _probe = HARDWARE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(_probe) = hardware_test_guard() else {
+            return;
+        };
         let mut worker = match LinuxGlCompositor::start() {
             Ok(worker) => worker,
             Err(

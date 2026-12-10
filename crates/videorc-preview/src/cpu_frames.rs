@@ -194,6 +194,28 @@ impl Control {
         has_sink: bool,
         frame_poll: Duration,
     ) -> Wait {
+        self.wait_for_frame_with_hook(
+            reader,
+            last_id,
+            ring_order,
+            sinks_order,
+            has_sink,
+            frame_poll,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_frame_with_hook(
+        &self,
+        reader: &RingReader,
+        last_id: u64,
+        ring_order: u64,
+        sinks_order: u64,
+        has_sink: bool,
+        frame_poll: Duration,
+        mut before_wait: impl FnMut(),
+    ) -> Wait {
         let mut orders = self.orders();
         loop {
             if orders.stop || orders.ring.order != ring_order || orders.sinks.order != sinks_order {
@@ -207,6 +229,10 @@ impl Control {
                 orders.kick = false;
                 return Wait::NewFrame(latest);
             }
+            // Invoked while holding `orders` right before the condvar wait so
+            // tests can prove a subsequent `kick()` acquires the lock only
+            // after this thread enters `wait_timeout`.
+            before_wait();
             orders = if has_sink {
                 self.changed
                     .wait_timeout(orders, frame_poll)
@@ -998,20 +1024,27 @@ mod tests {
         let handle = writer.handle().clone();
         let control = Arc::new(Control::default());
         let reader_control = control.clone();
-        let (waiting, ready) = std::sync::mpsc::sync_channel(0);
+        let (waiting, ready) = std::sync::mpsc::channel();
         let (answer, replayed) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let reader = RingReader::open(&handle).unwrap();
-            waiting.send(()).unwrap();
-            // A long poll interval makes this fail if kick only sets the
-            // flag and the waiter has to time out to see it.
-            let result = reader_control.wait_for_frame(
+            let mut waiting = Some(waiting);
+            // A 5 s poll interval ensures this fails if kick only sets the
+            // flag without waking `changed.notify_one()`. Signaling from the
+            // hook while holding `orders` guarantees `kick()` runs only after
+            // `wait_timeout` atomically releases the lock and sleeps.
+            let result = reader_control.wait_for_frame_with_hook(
                 &reader,
                 frame_id,
                 0,
                 0,
                 true,
-                Duration::from_secs(1),
+                Duration::from_secs(5),
+                || {
+                    if let Some(tx) = waiting.take() {
+                        let _ = tx.send(());
+                    }
+                },
             );
             answer.send(result).unwrap();
         });
@@ -1019,11 +1052,10 @@ mod tests {
             control,
             thread: Some(thread),
         };
-        ready.recv_timeout(Duration::from_secs(1)).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
         source.kick();
         assert_eq!(
-            replayed.recv_timeout(Duration::from_millis(75)).unwrap(),
+            replayed.recv_timeout(Duration::from_millis(500)).unwrap(),
             Wait::NewFrame(frame_id)
         );
     }

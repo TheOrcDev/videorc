@@ -64,7 +64,7 @@ use videorc_app_core::client::methods::{
     CompositorStatusGet, PreviewSurfaceCreate, PreviewSurfaceDestroy, PreviewSurfaceUpdateBounds,
     SceneLoadFromCaptureConfig,
 };
-use videorc_app_core::client::{BackendSocket, RpcError};
+use videorc_app_core::client::{BackendSocket, RpcError, codes};
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::scene_switch::{
     is_scene_reload_superseded, scene_reload_retry_delay,
@@ -2095,11 +2095,12 @@ fn start_cpu_route(
 
 /// S4.1d: `preview.cpu.open` on the lease socket (the ring closes with it);
 /// the ring, when the backend has one, goes to the reader thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RingOpen {
     Ready,
     Waiting,
     Failed,
+    Disconnected(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2148,6 +2149,19 @@ impl SurfaceStartup {
             .then(|| tokio::time::Instant::now() + retry_delay);
     }
 
+    fn complete_scene_if_current(
+        &mut self,
+        committed: &SceneConfigParams,
+        current: Option<&SceneConfigParams>,
+    ) -> bool {
+        if self.scene_due.is_some() && current == Some(committed) {
+            self.scene_result(StartupScene::Ready, Duration::ZERO);
+            true
+        } else {
+            false
+        }
+    }
+
     fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
         // A session holding the scene can supply its live program while
         // the Studio's scene waits to be committed.
@@ -2165,13 +2179,17 @@ impl SurfaceStartup {
     fn ring_result(&mut self, result: RingOpen) {
         let now = tokio::time::Instant::now();
         self.ring = match result {
-            RingOpen::Ready => None,
+            RingOpen::Ready | RingOpen::Disconnected(_) => None,
             RingOpen::Waiting => Some((RingRequest::Status, now + FIRST_CPU_RING_POLL)),
             RingOpen::Failed => self
                 .ring
                 .map(|(request, _)| (request, now + SURFACE_RETRY_DELAY)),
         };
     }
+}
+
+fn classify_ring_rpc_failure(error: &RpcError, closed_reason: Option<String>) -> Option<String> {
+    closed_reason.or_else(|| (error.code == codes::NOT_CONNECTED).then(|| error.to_string()))
 }
 
 async fn open_cpu_ring(
@@ -2199,7 +2217,19 @@ async fn open_cpu_ring(
             }
             Err(error) => format!("unreadable ring status: {error}"),
         },
-        Err(error) => error.to_string(),
+        Err(error) => {
+            if let Some(reason) = classify_ring_rpc_failure(&error, lease.socket.closed_reason()) {
+                config.logger.log(
+                    Level::Warn,
+                    &format!("[preview] {method}: lease socket closed ({reason}); reconnecting"),
+                );
+                if let Ok(mut t) = telemetry.lock() {
+                    t.last_error = Some(format!("{method}: {reason}"));
+                }
+                return RingOpen::Disconnected(reason);
+            }
+            error.to_string()
+        }
     };
     config.logger.log(
         Level::Warn,
@@ -2398,8 +2428,10 @@ async fn session_body(
             _ = tokio::time::sleep_until(ring_startup.map(|(_, due)| due).unwrap_or_else(tokio::time::Instant::now)), if surface_up && ring_startup.is_some() && cpu.is_some() => {
                 let (request, _) = ring_startup.expect("checked");
                 let cpu = cpu.as_ref().expect("checked");
-                let result = open_cpu_ring(lease, cpu, config, telemetry, request.method()).await;
-                startup.ring_result(result);
+                match open_cpu_ring(lease, cpu, config, telemetry, request.method()).await {
+                    RingOpen::Disconnected(reason) => return Ok(Exit::Disconnected(reason)),
+                    result => startup.ring_result(result),
+                }
             }
             _ = std::future::ready(()), if pending.is_some() && can_present => {
                 let ready = pending.take().expect("checked");
@@ -2493,7 +2525,17 @@ async fn session_body(
                 Some(FeedCommand::ResyncScene) => {
                     let request = scene_rx.borrow().clone();
                     let outcome = match request {
-                        Some(params) => commit_scene(control, &params, config, telemetry, "resync-scene").await.map(|_| policy.committed(params)),
+                        Some(params) => commit_scene(control, &params, config, telemetry, "resync-scene").await.map(|_| {
+                            let current = scene_rx.borrow().clone();
+                            let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
+                            policy.committed(params);
+                            if startup_resolved {
+                                policy.due = None;
+                                if config.frame_source == FrameSource::NativeLease {
+                                    pending = frames.borrow().clone();
+                                }
+                            }
+                        }),
                         None => adopt_compositor_scene(control, config, telemetry).await.map(|_| ()),
                     };
                     if let Err(error) = outcome {
@@ -2505,7 +2547,15 @@ async fn session_body(
                     let answer = match request {
                         Some(params) => match commit_scene(control, &params, config, telemetry, "asked to commit again").await {
                             Ok(revision) => {
+                                let current = scene_rx.borrow().clone();
+                                let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
                                 policy.committed(params);
+                                if startup_resolved {
+                                    policy.due = None;
+                                    if config.frame_source == FrameSource::NativeLease {
+                                        pending = frames.borrow().clone();
+                                    }
+                                }
                                 Ok(revision)
                             }
                             Err(error) => Err(format!("{error:#}")),
@@ -2631,6 +2681,9 @@ async fn session_body(
                 }
             }
             reason = control.wait_closed() => {
+                return Ok(Exit::Disconnected(reason));
+            }
+            reason = lease.socket.wait_closed() => {
                 return Ok(Exit::Disconnected(reason));
             }
         }
@@ -3415,6 +3468,45 @@ mod tests {
 
         startup.scene_result(StartupScene::Ready, Duration::ZERO);
         assert!(startup.scene_due.is_none());
+    }
+
+    #[test]
+    fn explicit_scene_retry_resolves_startup_only_for_current_request() {
+        use videorc_protocol::LayoutPreset::{ScreenCamera, ScreenOnly};
+
+        let first = scene(ScreenOnly);
+        let newer = scene(ScreenCamera);
+
+        let mut startup = SurfaceStartup::start(true, true);
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.is_some());
+
+        // If the Studio changed the scene while CommitScene was in flight,
+        // startup stays pending for the newer scene.
+        assert!(!startup.complete_scene_if_current(&first, Some(&newer)));
+        assert!(startup.scene_due.is_some());
+        assert!(startup.ring_request().is_none());
+
+        // When the explicit retry commits the still-current scene, startup
+        // completes immediately and unblocks both native present and ring open.
+        assert!(startup.complete_scene_if_current(&newer, Some(&newer)));
+        assert!(startup.scene_due.is_none());
+        assert!(!startup.session_owns_scene);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
+
+        // Closed lease sockets disconnect instead of scheduling a timed retry;
+        // live-socket RPC errors keep retrying.
+        let closed_err = RpcError::not_connected("preview.cpu.open");
+        assert!(
+            classify_ring_rpc_failure(&closed_err, Some("lease socket closed".into())).as_deref()
+                == Some("lease socket closed")
+        );
+        assert!(classify_ring_rpc_failure(&closed_err, None).is_some());
+        let live_err = RpcError::new("preview.cpu.open", "internal", "temporary");
+        assert_eq!(classify_ring_rpc_failure(&live_err, None), None);
     }
 
     /// #1639, as the renderer's reload effect: a session stops and the

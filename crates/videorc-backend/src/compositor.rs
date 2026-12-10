@@ -11122,32 +11122,40 @@ fn publish_compositor_frame(
                         ..inputs
                     };
                     #[cfg(target_os = "linux")]
-                    if let Some(output) = try_linux_gl_compose(
+                    match try_linux_gl_compose(
                         &mut live_sources.linux_gl,
                         inputs,
                         &editor_chrome,
                         &mut bytes,
                     ) {
-                        compositor_backend = CompositorBackend::Gles;
-                        bytes = output.i420;
-                        let gpu_timings = GpuCompositorTimings {
-                            source_texture_ms: output.upload_us as f64 / 1000.0,
-                            command_wait_ms: output.readback_us as f64 / 1000.0,
-                            gpu_ms: output.render_us as f64 / 1000.0,
-                            total_ms: (output.upload_us + output.render_us + output.readback_us)
-                                as f64
-                                / 1000.0,
-                            immutable_texture_uploads: output.cache_misses as u64,
-                            immutable_texture_reuses: output.cache_hits as u64,
-                            gpu_readbacks: 1,
-                            yuv_frames_converted: 1,
-                            ..Default::default()
-                        };
-                        timings.gpu_source_texture_ms = gpu_timings.source_texture_ms;
-                        timings.gpu_command_wait_ms = gpu_timings.command_wait_ms;
-                        timings.gpu_total_ms = gpu_timings.total_ms;
-                        timings.merge_gpu(gpu_timings);
-                        primary_gpu_timings = Some(gpu_timings);
+                        LinuxGlComposeOutcome::Composed(output) => {
+                            compositor_backend = CompositorBackend::Gles;
+                            compositor_fallback_reason = None;
+                            bytes = output.i420;
+                            let gpu_timings = GpuCompositorTimings {
+                                source_texture_ms: output.upload_us as f64 / 1000.0,
+                                command_wait_ms: output.readback_us as f64 / 1000.0,
+                                gpu_ms: output.render_us as f64 / 1000.0,
+                                total_ms: (output.upload_us + output.render_us + output.readback_us)
+                                    as f64
+                                    / 1000.0,
+                                immutable_texture_uploads: output.cache_misses as u64,
+                                immutable_texture_reuses: output.cache_hits as u64,
+                                gpu_readbacks: 1,
+                                yuv_frames_converted: 1,
+                                ..Default::default()
+                            };
+                            timings.gpu_source_texture_ms = gpu_timings.source_texture_ms;
+                            timings.gpu_command_wait_ms = gpu_timings.command_wait_ms;
+                            timings.gpu_total_ms = gpu_timings.total_ms;
+                            timings.merge_gpu(gpu_timings);
+                            primary_gpu_timings = Some(gpu_timings);
+                        }
+                        LinuxGlComposeOutcome::Fallback(reason) => {
+                            compositor_backend = CompositorBackend::CpuFallback;
+                            compositor_fallback_reason = Some(reason.to_string());
+                        }
+                        LinuxGlComposeOutcome::UseCpu => {}
                     }
                     if primary_gpu_timings.is_none() {
                         render_compositor_yuv420p_frame_with_chrome(
@@ -12416,39 +12424,51 @@ fn linux_scene_layers(
 }
 
 #[cfg(target_os = "linux")]
+enum LinuxGlComposeOutcome {
+    Composed(GpuCompositeOutput),
+    UseCpu,
+    Fallback(&'static str),
+}
+
+#[cfg(target_os = "linux")]
 fn try_linux_gl_compose(
     slot: &mut LinuxGlCompositorSlot,
     inputs: CompositorRenderInputs<'_>,
     editor_chrome: &[ChromeQuad],
     bytes: &mut Vec<u8>,
-) -> Option<GpuCompositeOutput> {
-    if matches!(slot.worker, Some(Err(_))) {
-        return None;
-    }
-    let layers = linux_scene_layers(inputs, editor_chrome)?;
-    let worker = slot
-        .worker
-        .get_or_insert_with(|| {
-            let worker = LinuxGlCompositor::open();
-            match &worker {
-                Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
-                Err(reason) => {
-                    tracing::info!(?reason, "Linux compositor using multicore CPU fallback")
-                }
+) -> LinuxGlComposeOutcome {
+    let Some(layers) = linux_scene_layers(inputs, editor_chrome) else {
+        return LinuxGlComposeOutcome::UseCpu;
+    };
+    let worker = match slot.worker.get_or_insert_with(|| {
+        let worker = LinuxGlCompositor::open();
+        match &worker {
+            Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
+            Err(reason) => {
+                tracing::info!(?reason, "Linux compositor using multicore CPU fallback")
             }
-            worker
-        })
-        .as_mut()
-        .ok()?;
-    let request = GpuCompositeRequest::scene(
+        }
+        worker
+    }) {
+        Ok(worker) => worker,
+        Err(reason) => {
+            return reason.fallback_message().map_or(
+                LinuxGlComposeOutcome::UseCpu,
+                LinuxGlComposeOutcome::Fallback,
+            );
+        }
+    };
+    let Some(request) = GpuCompositeRequest::scene(
         (inputs.width, inputs.height),
         layers,
         slot.privacy_generation,
         worker.max_texture_size(),
         bytes,
-    )?;
+    ) else {
+        return LinuxGlComposeOutcome::UseCpu;
+    };
     match worker.composite(request) {
-        Ok(output) => Some(output),
+        Ok(output) => LinuxGlComposeOutcome::Composed(output),
         Err((reason, recycled)) => {
             if let Some(buffer) = recycled {
                 *bytes = buffer;
@@ -12457,7 +12477,10 @@ fn try_linux_gl_compose(
                 slot.disable(reason);
             }
             bytes.resize(raw_yuv420p_len(inputs.width, inputs.height), 0);
-            None
+            reason.fallback_message().map_or(
+                LinuxGlComposeOutcome::UseCpu,
+                LinuxGlComposeOutcome::Fallback,
+            )
         }
     }
 }
@@ -18910,19 +18933,72 @@ mod tests {
             inputs: CompositorRenderInputs<'_>,
             bytes: &mut Vec<u8>,
         ) -> Option<GpuCompositeOutput> {
-            let output = try_linux_gl_compose(slot, inputs, &[], bytes);
-            if output.is_none() {
-                match slot.worker {
-                    Some(Err(
-                        reason @ (GpuFallbackReason::NoHardware
-                        | GpuFallbackReason::SoftwareRenderer
-                        | GpuFallbackReason::Quarantined
-                        | GpuFallbackReason::Disabled),
-                    )) => eprintln!("SKIP Linux scene parity: {reason:?}"),
-                    _ => panic!("eligible GLES scene failed: {:?}", slot.worker),
+            match try_linux_gl_compose(slot, inputs, &[], bytes) {
+                LinuxGlComposeOutcome::Composed(output) => Some(output),
+                LinuxGlComposeOutcome::UseCpu => {
+                    match slot.worker {
+                        Some(Err(
+                            reason @ (GpuFallbackReason::NoHardware
+                            | GpuFallbackReason::SoftwareRenderer
+                            | GpuFallbackReason::Quarantined
+                            | GpuFallbackReason::Disabled),
+                        )) => eprintln!("SKIP Linux scene parity: {reason:?}"),
+                        _ => panic!("eligible GLES scene failed: {:?}", slot.worker),
+                    }
+                    None
+                }
+                LinuxGlComposeOutcome::Fallback(reason) => {
+                    panic!(
+                        "eligible GLES scene fell back: {reason} ({:?})",
+                        slot.worker
+                    )
                 }
             }
-            output
+        }
+
+        #[test]
+        fn gles_context_loss_reports_cpu_fallback_only_for_eligible_scenes() {
+            let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            let screen = screen_frame(Instant::now());
+            let eligible = screen_crop_inputs(&scene, &screen, 16, 8);
+            let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
+
+            let mut lost = LinuxGlCompositorSlot::default();
+            lost.disable(GpuFallbackReason::ContextLost);
+            assert!(matches!(
+                try_linux_gl_compose(&mut lost, eligible, &[], &mut bytes),
+                LinuxGlComposeOutcome::Fallback(reason) if reason.contains("GLES")
+            ));
+
+            // Ineligible scenes (e.g. editor chrome) stay on the expected CPU path.
+            let chrome = [ChromeQuad {
+                rect: crate::editor_chrome::ChromeRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                tone: crate::editor_chrome::ChromeTone::Light,
+            }];
+            assert!(matches!(
+                try_linux_gl_compose(&mut lost, eligible, &chrome, &mut bytes),
+                LinuxGlComposeOutcome::UseCpu
+            ));
+
+            // Intentionally disabled or unavailable hardware stays on expected CPU.
+            for expected_cpu in [
+                GpuFallbackReason::Disabled,
+                GpuFallbackReason::NoHardware,
+                GpuFallbackReason::SoftwareRenderer,
+                GpuFallbackReason::Quarantined,
+            ] {
+                let mut slot = LinuxGlCompositorSlot::default();
+                slot.disable(expected_cpu);
+                assert!(matches!(
+                    try_linux_gl_compose(&mut slot, eligible, &[], &mut bytes),
+                    LinuxGlComposeOutcome::UseCpu
+                ));
+            }
         }
 
         #[test]
@@ -18948,13 +19024,17 @@ mod tests {
             render_compositor_yuv420p_frame(inputs, &mut bytes);
             let first = bytes[0];
             assert_eq!(first, rgb_to_y(255, 0, 0));
-            let _probe = crate::linux_gl_compositor::HARDWARE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(output) =
-                hardware_output(&mut LinuxGlCompositorSlot::default(), inputs, &mut bytes)
-            {
+            let Some(_probe) = crate::linux_gl_compositor::hardware_test_guard() else {
+                return;
+            };
+            let mut gpu_bytes = vec![0; bytes.len()];
+            if let Some(output) = hardware_output(
+                &mut LinuxGlCompositorSlot::default(),
+                inputs,
+                &mut gpu_bytes,
+            ) {
                 assert_eq!(output.i420[0], first);
+                assert_eq!(output.i420[1], bytes[1]);
             }
         }
 
@@ -19041,7 +19121,10 @@ mod tests {
             let mut slot = LinuxGlCompositorSlot::default();
             let mut bytes = vec![0xee; 37];
             let mut rejected = |inputs, chrome: &[ChromeQuad]| {
-                assert!(try_linux_gl_compose(&mut slot, inputs, chrome, &mut bytes).is_none());
+                assert!(matches!(
+                    try_linux_gl_compose(&mut slot, inputs, chrome, &mut bytes),
+                    LinuxGlComposeOutcome::UseCpu
+                ));
                 assert!(slot.worker.is_none());
                 assert_eq!(bytes, [0xee; 37]);
             };
@@ -19158,9 +19241,6 @@ mod tests {
 
         #[test]
         fn screen_camera_and_background_match_cpu_i420() {
-            let _probe = crate::linux_gl_compositor::HARDWARE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut scene = test_scene_snapshot(
                 LayoutPreset::ScreenCamera,
                 Some("screen-1"),
@@ -19192,6 +19272,7 @@ mod tests {
             let screen = screen_frame(Instant::now());
             let camera = camera_frame(sustained_camera_fixture_time());
             let picture = image();
+            let hardware_guard = crate::linux_gl_compositor::hardware_test_guard();
             for fit in [BackgroundFit::Fit, BackgroundFit::Fill] {
                 let bg = scene.scene.as_mut().unwrap().background.as_mut().unwrap();
                 bg.fit = fit;
@@ -19213,6 +19294,9 @@ mod tests {
                 assert!(layers[2].mirror_x && layers[2].camera_look.is_some());
                 let mut reference = vec![0xee; raw_yuv420p_len(inputs.width, inputs.height)];
                 render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                if hardware_guard.is_none() {
+                    continue;
+                }
                 let mut bytes = vec![0; reference.len()];
                 let allocation = bytes.as_ptr();
                 let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
@@ -19227,6 +19311,8 @@ mod tests {
                     );
                 }
             }
+            drop(slot);
+            drop(hardware_guard);
         }
     }
 

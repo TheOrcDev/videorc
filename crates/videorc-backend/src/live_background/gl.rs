@@ -509,7 +509,7 @@ pub(crate) fn choose_compositor_node(
 }
 
 #[cfg(target_os = "linux")]
-const COMPOSITOR_DEVICE_PIN: &str = "VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE";
+pub(crate) const COMPOSITOR_DEVICE_PIN: &str = "VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE";
 
 #[cfg(target_os = "linux")]
 fn compositor_quarantine_warning(node: &str) -> String {
@@ -553,11 +553,30 @@ pub(crate) fn pick_compositor_node() -> Result<RenderNodeCandidate, LiveBackgrou
             .map_err(|_| LiveBackgroundStillReason::NoGpu)
     };
     let compositor_pin = pin(COMPOSITOR_DEVICE_PIN)?;
+    // Unit tests never probe a render node without an explicit opt-in pin and
+    // never read or write the developer's real machine quarantine (#1027).
+    #[cfg(test)]
+    if compositor_pin.is_none() {
+        return Err(LiveBackgroundStillReason::NoGpu);
+    }
     let vaapi_pin = if compositor_pin.is_none() {
         pin(DEVICE_PIN_ENV)?
     } else {
         None
     };
+    let profile_dir = ProbeQuarantine::default_directory();
+    #[cfg(test)]
+    let machine_parent: Option<PathBuf> = {
+        let machine = crate::storage::platform_default_database_path();
+        if profile_dir.parent().is_some() && profile_dir.parent() == machine.parent() {
+            return Err(LiveBackgroundStillReason::NoGpu);
+        }
+        None
+    };
+    #[cfg(not(test))]
+    let machine_parent = crate::storage::platform_default_database_path()
+        .parent()
+        .map(Path::to_path_buf);
     let compositor = compositor_quarantine();
     match compositor.adopt_stale_sentinel() {
         Ok(Some(entry)) => tracing::warn!("{}", compositor_quarantine_warning(&entry.node)),
@@ -567,10 +586,7 @@ pub(crate) fn pick_compositor_node() -> Result<RenderNodeCandidate, LiveBackgrou
             return Err(LiveBackgroundStillReason::NoGpu);
         }
     }
-    let quarantined = compositor_quarantine_entries(
-        &ProbeQuarantine::default_directory(),
-        crate::storage::platform_default_database_path().parent(),
-    );
+    let quarantined = compositor_quarantine_entries(&profile_dir, machine_parent.as_deref());
     choose_compositor_node(
         &render_node_candidates(Path::new("/dev/dri"), Path::new("/sys/class/drm")),
         compositor_pin.as_deref(),
