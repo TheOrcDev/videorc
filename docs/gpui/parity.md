@@ -624,6 +624,26 @@ Title field), and Discard changes? after an edit. Open event on YouTube and Open
 - **Proof note**: Ctrl+Enter is handled by the form, so a field must hold the focus (the dialog itself has it when it
   opens). A locked control is a text row with `disabled: true` (a disabled control row never passes).
 
+## Windows Studio Scenes list (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-scenes-list.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 24/24 rows over 7 states,
+and `scripts/lib/parity-proof-scenes-read-only.mjs` (a version-3 library stored at launch, a launch override): PASS
+2/2. 14 of the 16 lines are ticked on Windows: P452–P457, P459, P461–P467. The proof profile's own scenes; a click on a
+card puts its scene on the debug app's preview (nothing records or goes live), and every reorder and pick is checked by
+what it did (the card at each place, the pressed card), then put back. Talking head goes on with the fixture camera
+(`select-camera-device`, off again after). Nothing plays a sound.
+
+- **App change**: the Scenes line, the card metas, the camera reason, the pending label and the library error are words
+  in the tree. Each card says whether it is the scene on stream (pressed, as Electron's `aria-current` row), and a card
+  that can't go on is disabled with its reason as its description, as Electron's disabled name button with its tooltip
+  (P463). Add scene… in a read-only library carries the reason as its description (P454).
+- **Platform difference**: the Studio's scenes are cards in a row, so ⌥← and ⌥→ (Alt+Left and Alt+Right) move the
+  focused card (P282); Electron's rows use ⌥↑ and ⌥↓ (P465).
+- **Harness**: a `drag` step (pointer down on one node, moved in steps, released on another) proves the drag to reorder
+  (P464).
+- **Left open**: P458 (the picture is hidden from the tree in Electron too; the shots show it, no node to judge) and
+  P460 (Follows is the macOS Follow the app in front, P278).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1249,22 +1269,22 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P452 | "Edit scene" button | Turns the stage editor on and selects the camera | `renderer/components/scene/scene-list.tsx:66-74` | [x] | [ ] | [x] |
-| P453 | "Add scene…" button | Opens the Add scene picker dialog | `renderer/components/scene/scene-list.tsx:76-85` | [x] | [ ] | [x] |
-| P454 | Disabled reason "Update Videorc to change your scenes." | Shown when the scene library is read-only | `renderer/components/scene/scene-entries.tsx:44` | [x] | [ ] | [x] |
-| P455 | Scenes line (description) | Says "Each scene shows its own screen. ⌃⌥1 to ⌃⌥9 switch them…" | `renderer/components/scene/scene-entries.tsx:51-69` | [x] | [ ] | [x] |
-| P456 | Scene library error line | Shows a status message when the library fails | `renderer/components/scene/scene-list.tsx:92-96` | [x] | [ ] | [x] |
-| P457 | Scene row (name button) | Click puts the scene on stream, or opens Resolve if sources are missing | `renderer/components/scene/scene-list.tsx:186-194; scene-dialogs.tsx:168-171` | [x] | [ ] | [x] |
+| P452 | "Edit scene" button | Turns the stage editor on and selects the camera | `renderer/components/scene/scene-list.tsx:66-74` | [x] | [x] | [x] |
+| P453 | "Add scene…" button | Opens the Add scene picker dialog | `renderer/components/scene/scene-list.tsx:76-85` | [x] | [x] | [x] |
+| P454 | Disabled reason "Update Videorc to change your scenes." | Shown when the scene library is read-only | `renderer/components/scene/scene-entries.tsx:44` | [x] | [x] | [x] |
+| P455 | Scenes line (description) | Says "Each scene shows its own screen. ⌃⌥1 to ⌃⌥9 switch them…" | `renderer/components/scene/scene-entries.tsx:51-69` | [x] | [x] | [x] |
+| P456 | Scene library error line | Shows a status message when the library fails | `renderer/components/scene/scene-list.tsx:92-96` | [x] | [x] | [x] |
+| P457 | Scene row (name button) | Click puts the scene on stream, or opens Resolve if sources are missing | `renderer/components/scene/scene-list.tsx:186-194; scene-dialogs.tsx:168-171` | [x] | [x] | [x] |
 | P458 | Row thumbnail | Small layout picture with the screen still | `renderer/components/scene/scene-list.tsx:220-249` | [x] | [ ] | [x] |
-| P459 | Row meta text | "Applying…", why it's blocked, "Resolve sources", or what it shows | `renderer/components/scene/scene-entries.tsx:157-165` | [x] | [ ] | [x] |
+| P459 | Row meta text | "Applying…", why it's blocked, "Resolve sources", or what it shows | `renderer/components/scene/scene-entries.tsx:157-165` | [x] | [x] | [x] |
 | P460 | "Follows" badge | Shown when the scene follows its app | `renderer/components/scene/scene-list.tsx:201` | [x] | [ ] | [x] |
-| P461 | Shortcut key chips | Show the position key and custom key, or a conflict reason | `renderer/components/scene/scene-shortcut-keys.tsx:10-45` | [x] | [ ] | [x] |
-| P462 | On-stream check ("On stream") | Marks the scene that is live | `renderer/components/scene/scene-list.tsx:203` | [x] | [ ] | [x] |
-| P463 | Disabled-row tooltip | Explains why a scene can't go on (e.g. app not open) | `renderer/components/scene/scene-list.tsx:185` | [x] | [ ] | [x] |
-| P464 | Drag to reorder | Drag a row to move the scene; shows a drop line | `renderer/components/scene/scene-entries.tsx:258-281` | [x] | [ ] | [x] |
-| P465 | ⌥↑ / ⌥↓ on a row | Moves the focused scene up or down one place | `renderer/components/scene/scene-entries.tsx:282-296; renderer/lib/scene-list.ts:24-25` | [x] | [ ] | [x] |
-| P466 | ⋯ kebab "Actions for {name}" | Opens the scene's actions menu (shows on hover) | `renderer/components/scene/scene-list.tsx:204-209` | [x] | [ ] | [x] |
-| P467 | Camera-gap reason + "Open Sources" | Explains once why camera scenes are off, links to Sources | `renderer/components/scene/scene-list.tsx:125-132` | [x] | [ ] | [x] |
+| P461 | Shortcut key chips | Show the position key and custom key, or a conflict reason | `renderer/components/scene/scene-shortcut-keys.tsx:10-45` | [x] | [x] | [x] |
+| P462 | On-stream check ("On stream") | Marks the scene that is live | `renderer/components/scene/scene-list.tsx:203` | [x] | [x] | [x] |
+| P463 | Disabled-row tooltip | Explains why a scene can't go on (e.g. app not open) | `renderer/components/scene/scene-list.tsx:185` | [x] | [x] | [x] |
+| P464 | Drag to reorder | Drag a row to move the scene; shows a drop line | `renderer/components/scene/scene-entries.tsx:258-281` | [x] | [x] | [x] |
+| P465 | ⌥↑ / ⌥↓ on a row | Moves the focused scene up or down one place | `renderer/components/scene/scene-entries.tsx:282-296; renderer/lib/scene-list.ts:24-25` | [x] | [x] | [x] |
+| P466 | ⋯ kebab "Actions for {name}" | Opens the scene's actions menu (shows on hover) | `renderer/components/scene/scene-list.tsx:204-209` | [x] | [x] | [x] |
+| P467 | Camera-gap reason + "Open Sources" | Explains once why camera scenes are off, links to Sources | `renderer/components/scene/scene-list.tsx:125-132` | [x] | [x] | [x] |
 
 ### Scene ⌘3: Scene ⋯ menu and dialogs (components/scene/scene-dialogs.tsx)
 

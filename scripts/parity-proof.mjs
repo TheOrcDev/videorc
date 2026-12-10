@@ -804,6 +804,18 @@ try {
         } catch (error) {
           if (!step.opt) throw error
         }
+      } else if (step.drag) {
+        // `drag: { from, to, steps? }`: a press on the centre of the `from` node, moved to the centre of `to` and let go
+        // there (a row dragged onto another's place).
+        const where = windowName ? { window: windowName } : {}
+        const centre = async (selector) => {
+          const { element } = await command('ui-find', { ...gpuiSelector(selector), ...where })
+          const { x, y, width, height } = element.bounds
+          return [Math.round(x + width / 2), Math.round(y + height / 2)]
+        }
+        const [fromX, fromY] = await centre(step.drag.from)
+        const [toX, toY] = await centre(step.drag.to)
+        await command('ui-drag', { fromX, fromY, toX, toY, steps: step.drag.steps ?? 12, ...where })
       } else if (step.shot)
         await shoot(
           recordPath(currentId, `${currentId}-${step.shot}.png`),
