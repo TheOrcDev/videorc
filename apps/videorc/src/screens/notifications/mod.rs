@@ -55,6 +55,20 @@ pub enum Navigate {
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
 
+/// The backend's own events the notices read (the rest come typed).
+fn hub_reads(event: &str) -> bool {
+    matches!(
+        event,
+        "cloud.state"
+            | "stream.targets"
+            | "replay.saved"
+            | "replay.saveFailed"
+            | "replay.state"
+            | sources::app::AGENTS_ACTIVITY_EVENT
+            | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
+    )
+}
+
 pub struct Hub {
     store: Store,
     studio: Arc<Studio<BackendClient>>,
@@ -69,6 +83,13 @@ pub struct Hub {
     watchdog: Vec<sources::watchdog::WatchdogAlert>,
     cloud_status: Option<CloudStatus>,
     cloud_cap_warned: BTreeSet<String>,
+    /// A "cut is ready" entry's Review (`openCleanCut({ review: true })`),
+    /// by the entry's key, while the entry is there.
+    clean_cut_reviews: HashMap<String, NoticeAction>,
+    /// Cut revisions announced in this window (`announcedInWindow`), in the
+    /// order they were said, newest last; every write stores them merged
+    /// with what was stored.
+    clean_cut_announced: Vec<String>,
 }
 
 impl Hub {
@@ -99,7 +120,7 @@ impl Hub {
                 if let Incoming::Event(event) = &incoming {
                     let relevant = match event {
                         BackendEvent::HealthEvent(_) | BackendEvent::RecordingFinalization(_) | BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged {..} => true,
-                        BackendEvent::Untyped {event, ..} => matches!(event.as_str(), "cloud.state" | "stream.targets" | "replay.saved" | "replay.saveFailed" | "replay.state" | sources::app::AGENTS_ACTIVITY_EVENT),
+                        BackendEvent::Untyped {event, ..} => hub_reads(event),
                         _ => false,
                     };
                     if !relevant { continue; }
@@ -135,6 +156,8 @@ impl Hub {
             watchdog: Vec::new(),
             cloud_status: None,
             cloud_cap_warned: BTreeSet::new(),
+            clean_cut_reviews: HashMap::new(),
+            clean_cut_announced: Vec::new(),
         };
         this.backend(initial_backend);
         this.refresh();
@@ -191,6 +214,7 @@ impl Hub {
             .map(|e| e.key.clone())
             .collect();
         self.legacy_actions.retain(|(key, _), _| keys.contains(key));
+        self.clean_cut_reviews.retain(|key, _| keys.contains(key));
         if self.shown != self.store.snapshot() {
             self.shown = self.store.snapshot().to_vec();
             cx.notify();
@@ -375,6 +399,12 @@ impl Hub {
         if let Some(action) = self.legacy_actions.get(&(key.to_owned(), id.to_owned())) {
             return Some(action.clone());
         }
+        // Clean cut's doors: Open Clean cut, and a ready cut's Review.
+        if let Some(action) =
+            sources::work::clean_cut_action(key, id, self.clean_cut_reviews.get(key))
+        {
+            return Some(action);
+        }
         use videorc_app_core::nav::PageId;
         match id.strip_prefix("fix:").unwrap_or(id) {
             "open-health" => Some(NoticeAction::OpenHealth),
@@ -406,6 +436,8 @@ impl Hub {
                 | NoticeAction::OpenHealth
                 | NoticeAction::ResumeSystemAudio
                 | NoticeAction::OpenUrl { .. }
+                | NoticeAction::OpenCleanCut { .. }
+                | NoticeAction::ReviewCleanCut(_)
                 | NoticeAction::OpenPage(
                     PageId::Studio
                         | PageId::Live
@@ -832,5 +864,28 @@ mod tests {
             Some(CloudPress::OpenCloud)
         );
         assert_eq!(cloud_press("stream-target:tw", "open-destinations"), None);
+    }
+}
+
+#[cfg(test)]
+mod clean_cut_door_tests {
+    use super::{Hub, hub_reads};
+    use videorc_app_core::notices::{CleanCutReviewAsk, NoticeAction};
+
+    /// W185: a finished cut reaches the notices, and both of Clean cut's
+    /// doors run (the shell opens Sidekick, then Clean cut or the review).
+    #[test]
+    fn clean_cut_status_is_read_and_its_doors_run() {
+        assert!(hub_reads(videorc_app_core::library::CLEAN_CUT_STATUS_EVENT));
+        assert!(Hub::supported(&NoticeAction::OpenCleanCut {
+            session_id: "take-1".into()
+        }));
+        assert!(Hub::supported(&NoticeAction::ReviewCleanCut(Box::new(
+            CleanCutReviewAsk {
+                session_id: "take-1".into(),
+                job_id: "job-1".into(),
+                condensed: false,
+            }
+        ))));
     }
 }

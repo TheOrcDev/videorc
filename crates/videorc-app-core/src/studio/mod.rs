@@ -3577,9 +3577,18 @@ impl<B: StudioBackend> Studio<B> {
     /// is in ([`SETTINGS_NOT_HYDRATED`]) or past the store's limits
     /// ([`SETTINGS_REFUSED`]).
     pub async fn write_settings(&self, writes: Vec<SettingWrite>) -> Result<(), RpcError> {
-        self.lock().stage_writes(&writes, &self.config.logger)?;
-        self.publish();
+        self.stage_settings(&writes)?;
         self.flush_settings().await
+    }
+
+    /// [`Self::write_settings`]'s first half, at once: the writes are in the
+    /// cache and the snapshot before this returns, so writes staged one
+    /// after another land in that order whatever task sends them. Send them
+    /// with [`Self::flush_settings`]. Refused as `write_settings` refuses.
+    pub fn stage_settings(&self, writes: &[SettingWrite]) -> Result<(), RpcError> {
+        self.lock().stage_writes(writes, &self.config.logger)?;
+        self.publish();
+        Ok(())
     }
 
     /// `flush()`: sends what is pending now and resolves when the store

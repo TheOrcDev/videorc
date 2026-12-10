@@ -533,6 +533,35 @@ impl Shell {
                 }
                 NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => cx.open_url(url),
                 NoticeNavigate::Action(NoticeAction::SignIn) => super::accounts::sign_in(cx),
+                // Clean cut's doors (`openCleanCut` with no Library origin):
+                // the page first, which drops any Library ask, then Clean
+                // cut on the recording or the ready cut's review.
+                NoticeNavigate::Action(NoticeAction::OpenCleanCut { session_id }) => {
+                    let session_id = session_id.clone();
+                    this.open_page(PageId::Ai, window, cx);
+                    this.sidekick.update(cx, |sidekick, cx| {
+                        sidekick.open_clean_cut_from_notice(session_id, None, window, cx)
+                    });
+                    window.activate_window();
+                }
+                NoticeNavigate::Action(NoticeAction::ReviewCleanCut(ask)) => {
+                    let mode = if ask.condensed {
+                        videorc_app_core::protocol::CleanCutMode::Condensed
+                    } else {
+                        videorc_app_core::protocol::CleanCutMode::Clean
+                    };
+                    let (session_id, job_id) = (ask.session_id.clone(), ask.job_id.clone());
+                    this.open_page(PageId::Ai, window, cx);
+                    this.sidekick.update(cx, |sidekick, cx| {
+                        sidekick.open_clean_cut_from_notice(
+                            session_id,
+                            Some((mode, job_id)),
+                            window,
+                            cx,
+                        )
+                    });
+                    window.activate_window();
+                }
                 _ => {}
             },
         )

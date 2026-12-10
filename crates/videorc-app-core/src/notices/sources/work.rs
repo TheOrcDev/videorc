@@ -8,7 +8,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use videorc_protocol::{CleanCutJob, CleanCutJobState, CleanCutMode};
+
 use super::{Door, HealthPage, Transport, reveal_label};
+use crate::notices::toasts::{CleanCutReviewAsk, NoticeAction};
 use crate::notices::types::{Action, ActionKind, Input, ProgressState, Resolution};
 
 /// The MP4 export's running words.
@@ -123,6 +126,86 @@ pub fn clean_cut_auto_failed(session_id: &str, reason: &str) -> Input {
         actions: vec![action("open-clean-cut", "Open Clean cut", ActionKind::Door)],
         once: true,
         ..Input::default()
+    }
+}
+
+/// `cleanCutAnnouncementKey`: one announcement per job and cut-list
+/// revision, so a cut rendered again after edits is news again.
+pub fn clean_cut_announcement_key(job: &CleanCutJob) -> String {
+    format!("{}:{}", job.id, job.edl_revision)
+}
+
+/// What `announceCleanCutReady` says for a finished cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanCutReady {
+    /// `publishCleanCutReady`: "Your clean cut is ready (42:10 → 31:05)".
+    pub input: Input,
+    /// What its Review opens: `openCleanCut({ sessionId, jobId, mode,
+    /// review: true })`, which the entry's key alone does not name.
+    pub review: NoticeAction,
+    /// The revision to remember ([`clean_cut_announcement_key`]).
+    pub announced: String,
+}
+
+/// `announceCleanCutReady`: a completed job whose revision is not in
+/// `announced` (the stored list and this window's) is said once, with
+/// Review. Anything else says nothing.
+pub fn clean_cut_ready_announcement(
+    job: &CleanCutJob,
+    announced: &[String],
+) -> Option<CleanCutReady> {
+    if job.state != CleanCutJobState::Completed {
+        return None;
+    }
+    let key = clean_cut_announcement_key(job);
+    if announced.contains(&key) {
+        return None;
+    }
+    Some(CleanCutReady {
+        input: clean_cut_ready(&job.id, &crate::buddy::clean_cut_view::ready_title(job)),
+        review: NoticeAction::ReviewCleanCut(Box::new(CleanCutReviewAsk {
+            session_id: job.source_session_id.clone(),
+            job_id: job.id.clone(),
+            condensed: job.mode == CleanCutMode::Condensed,
+        })),
+        announced: key,
+    })
+}
+
+/// A Clean cut entry's button as the app's action: the door
+/// [`run_action`] opens, as `openCleanCut` without a Library origin.
+/// "Open Clean cut" names its recording in the key; Review's ask comes from
+/// [`CleanCutReady::review`], kept while the entry is there, and only for
+/// the job the key names. `None` for any other entry or button.
+pub fn clean_cut_action(
+    key: &str,
+    action_id: &str,
+    review: Option<&NoticeAction>,
+) -> Option<NoticeAction> {
+    #[derive(Default)]
+    struct Opened(Option<Door>);
+    impl HealthPage for Opened {
+        fn open(&mut self, door: Door) {
+            self.0 = Some(door);
+        }
+    }
+    impl Transport for Opened {
+        fn reveal_session(&mut self, _: &str) {}
+        fn retry_mp4_export(&mut self, _: &str) {}
+        fn reveal_cloud_download(&mut self, _: &str) {}
+        fn use_returned_source(&mut self, _: &str) {}
+        fn resume_system_audio(&mut self) {}
+    }
+    let mut pages = Opened::default();
+    run_action(key, action_id, None, &mut Opened::default(), &mut pages);
+    match pages.0? {
+        Door::CleanCut { session_id } => Some(NoticeAction::OpenCleanCut { session_id }),
+        Door::CleanCutReview { job_id } => review
+            .filter(|action| {
+                matches!(action, NoticeAction::ReviewCleanCut(ask) if ask.job_id == job_id)
+            })
+            .cloned(),
+        _ => None,
     }
 }
 
@@ -447,6 +530,70 @@ mod tests {
                 "OutputClips"
             ]
         );
+    }
+
+    fn cut(state: &str, mode: &str, revision: u32) -> CleanCutJob {
+        serde_json::from_value(serde_json::json!({
+            "id": "job-1", "sourceSessionId": "take-1", "mode": mode, "state": state,
+            "progress": 1.0, "edlRevision": revision,
+            "createdAt": "2026-12-10T10:00:00Z", "updatedAt": "2026-12-10T10:05:00Z"
+        }))
+        .unwrap()
+    }
+
+    /// W185 (`clean-cut-notify.ts`): a finished cut is said once per job and
+    /// cut-list revision, with Review on that job's recording and kind.
+    #[test]
+    fn a_finished_cut_is_announced_once_per_revision_with_its_review() {
+        assert!(clean_cut_ready_announcement(&cut("rendering", "clean", 0), &[]).is_none());
+        let ready = clean_cut_ready_announcement(&cut("completed", "condensed", 2), &[]).unwrap();
+        assert_eq!(ready.announced, "job-1:2");
+        assert_eq!(ready.input.key, "clean-cut:job-1");
+        assert_eq!(ready.input.title, "Your condensed cut is ready");
+        assert_eq!(ready.input.actions[0].id, "review");
+        assert!(ready.input.once);
+        assert_eq!(
+            ready.review,
+            NoticeAction::ReviewCleanCut(Box::new(CleanCutReviewAsk {
+                session_id: "take-1".into(),
+                job_id: "job-1".into(),
+                condensed: true,
+            }))
+        );
+        // Said already (stored or in this window): nothing.
+        let said = ["job-1:2".to_string()];
+        assert!(clean_cut_ready_announcement(&cut("completed", "condensed", 2), &said).is_none());
+        // Rendered again after edits: news again.
+        assert!(clean_cut_ready_announcement(&cut("completed", "condensed", 3), &said).is_some());
+    }
+
+    /// W185: the entries' doors as the app's actions (`openCleanCut` with no
+    /// Library origin): Open Clean cut names its recording; Review opens
+    /// only the ask kept for the job its key names.
+    #[test]
+    fn clean_cut_doors_become_the_apps_actions() {
+        assert_eq!(
+            clean_cut_action("clean-cut-auto:take-1", "open-clean-cut", None),
+            Some(NoticeAction::OpenCleanCut {
+                session_id: "take-1".into()
+            })
+        );
+        let review = clean_cut_ready_announcement(&cut("completed", "clean", 0), &[])
+            .unwrap()
+            .review;
+        assert_eq!(
+            clean_cut_action("clean-cut:job-1", "review", Some(&review)),
+            Some(review.clone())
+        );
+        // Without its ask, or with another job's, Review opens nothing.
+        assert_eq!(clean_cut_action("clean-cut:job-1", "review", None), None);
+        assert_eq!(
+            clean_cut_action("clean-cut:job-2", "review", Some(&review)),
+            None
+        );
+        // Not a Clean cut door.
+        assert_eq!(clean_cut_action("mp4:take-1", "reveal", None), None);
+        assert_eq!(clean_cut_action(CLIPS_KEY, "open-output", None), None);
     }
 
     /// The words are Electron's.

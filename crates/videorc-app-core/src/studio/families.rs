@@ -304,6 +304,25 @@ pub fn write_clean_cut_attempted(attempted: &[String], session_id: &str) -> Sett
     )
 }
 
+/// The announced list to store: what is stored, then this window's
+/// announcements in the order they were said (each moved to the newest end,
+/// as `announceCleanCutReady` appends), the oldest dropped past
+/// [`CLEAN_CUT_LEDGER_MAX`]. Writing the whole merge every time means a
+/// write can never drop a key this window said before.
+pub fn merge_clean_cut_announced(stored: &[String], window: &[String]) -> Vec<String> {
+    window
+        .iter()
+        .fold(stored.to_vec(), |list, key| with_newest(&list, key))
+}
+
+/// [`merge_clean_cut_announced`], as the write.
+pub fn write_clean_cut_announced_merged(stored: &[String], window: &[String]) -> SettingWrite {
+    SettingWrite::json(
+        keys::CLEAN_CUT_ANNOUNCED,
+        &json!(merge_clean_cut_announced(stored, window)),
+    )
+}
+
 /// `announceCleanCutReady`'s write: the revision key appended to what was
 /// stored.
 pub fn write_clean_cut_announced(stored: &[String], key: &str) -> SettingWrite {
@@ -976,5 +995,89 @@ impl UiFamilies {
 impl Default for UiFamilies {
     fn default() -> Self {
         Self::read(&UiSettingsCache::new())
+    }
+}
+
+#[cfg(test)]
+mod clean_cut_announced_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::studio::test_support::Silent;
+    use crate::studio::{SETTINGS_NOT_HYDRATED, Studio, StudioConfig};
+
+    fn keys_of(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    /// W185 review: the stored list, then this window's announcements in
+    /// the order said, each once at the newest end, capped as Electron's
+    /// `ANNOUNCED_MAX` (50) caps it.
+    #[test]
+    fn the_announced_merge_keeps_every_key_in_order_under_the_cap() {
+        let stored = keys_of(&["a:0", "b:0"]);
+        assert_eq!(
+            merge_clean_cut_announced(&stored, &keys_of(&["c:0", "d:1"])),
+            keys_of(&["a:0", "b:0", "c:0", "d:1"])
+        );
+        // A key both hold moves to its newest place, never twice.
+        assert_eq!(
+            merge_clean_cut_announced(&stored, &keys_of(&["a:0", "c:0"])),
+            keys_of(&["b:0", "a:0", "c:0"])
+        );
+        // The second cut's write still holds the first cut's key, even when
+        // `stored` has not caught up with the first write (the lost update).
+        let window = keys_of(&["job-1:0", "job-2:0"]);
+        let merged = merge_clean_cut_announced(&stored, &window);
+        assert!(merged.ends_with(&window));
+        // Past 50, the oldest go.
+        let many: Vec<String> = (0..60).map(|n| format!("job-{n}:0")).collect();
+        let capped = merge_clean_cut_announced(&stored, &many);
+        assert_eq!(capped.len(), CLEAN_CUT_LEDGER_MAX);
+        assert_eq!(capped.first().map(String::as_str), Some("job-10:0"));
+        assert_eq!(capped.last().map(String::as_str), Some("job-59:0"));
+    }
+
+    /// W185 review: staging is refused before the store's snapshot is in
+    /// (a write then would replace what is stored), and once in, each
+    /// staged write is in the snapshot before `stage_settings` returns, so
+    /// two writes land in the order they were made.
+    #[test]
+    fn staged_announcements_land_at_once_in_order_and_never_before_hydration() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        let early = write_clean_cut_announced_merged(&[], &keys_of(&["job-1:0"]));
+        assert_eq!(
+            studio.stage_settings(&[early]).unwrap_err().code,
+            SETTINGS_NOT_HYDRATED
+        );
+        assert!(!studio.snapshot().settings.hydrated);
+
+        studio
+            .lock()
+            .settings
+            .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                entries: BTreeMap::from([(
+                    keys::CLEAN_CUT_ANNOUNCED.to_string(),
+                    Value::String(json!(["old:0"]).to_string()),
+                )]),
+                revision: 1,
+                local_storage_migrated: true,
+            });
+        studio.publish();
+        let stored = studio.snapshot().settings.families.clean_cut_announced;
+        assert_eq!(stored, keys_of(&["old:0"]));
+
+        let mut window = keys_of(&["job-1:0"]);
+        studio
+            .stage_settings(&[write_clean_cut_announced_merged(&stored, &window)])
+            .unwrap();
+        window.push("job-2:0".into());
+        studio
+            .stage_settings(&[write_clean_cut_announced_merged(&stored, &window)])
+            .unwrap();
+        assert_eq!(
+            studio.snapshot().settings.families.clean_cut_announced,
+            keys_of(&["old:0", "job-1:0", "job-2:0"])
+        );
     }
 }

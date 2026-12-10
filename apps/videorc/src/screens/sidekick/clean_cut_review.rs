@@ -575,6 +575,35 @@ impl SidekickScreen {
         cx.notify();
     }
 
+    /// A notice's door into Clean cut: Electron's `openCleanCut` with no
+    /// Library origin. The ready entry's Review opens that job's review
+    /// (`review: Some((mode, job))`); "Open Clean cut" on an automatic cut
+    /// that didn't start picks its recording in the card, closing an open
+    /// review (its draft kept). Either way a review goes back to Clean cut.
+    pub(crate) fn open_clean_cut_from_notice(
+        &mut self,
+        session_id: String,
+        review: Option<(CleanCutMode, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_clean_cut(window, cx);
+        self.select_tab(Tab::CleanCut.index(), cx);
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.library_focus.forget();
+            if review.is_none() {
+                clean.picked = Some(session_id.clone());
+            }
+        }
+        match review {
+            Some((mode, job_id)) => {
+                self.open_review(session_id, mode, Some(job_id), false, window, cx)
+            }
+            None => self.close_clean_cut_review(cx),
+        }
+        cx.notify();
+    }
+
     fn open_review(
         &mut self,
         session_id: String,
