@@ -40,7 +40,7 @@ function participant(identity, name, role, extra = {}) {
     ...extra
   }
 }
-function room({
+export function room({
   onStage = [HOST, 'g_ada'],
   requests = [],
   message = null,
@@ -108,7 +108,7 @@ const request = (n, name) => ({
   device: 'laptop'
 })
 // The backend's own `cloud.state` may land after the push, so it is pushed twice.
-const push = (payload) => [
+export const push = (payload) => [
   { event: 'cloud.state', payload, wait: 900 },
   { event: 'cloud.state', payload, wait: 900 }
 ]

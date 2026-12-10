@@ -1238,6 +1238,9 @@ impl Render for StudioPage {
         // carries the probe, the section being another lane's.
         let inspector = div()
             .id("studio-session-inspector")
+            // Electron's `<aside aria-label="Session inspector">`.
+            .role(Role::Complementary)
+            .aria_label("Session inspector")
             .flex()
             .flex_col()
             .min_w_0()

@@ -762,6 +762,27 @@ goes live or plays a sound.
 - **Proof note**: the sliders below Placement sit under the 800 px window, so each state scrolls the inspector first
   (`ui-focus` refuses a node outside the window).
 
+## Windows Studio page shell (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-studio-page.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 19/19 rows over 13 states,
+and `scripts/lib/parity-proof-health-recorder.mjs` (FFmpeg missing at launch) now also judges the Studio's blocked
+Record: PASS 3/3. 11 lines are ticked on Windows: P111–P114, P116–P120, P122 and P123. Space's Record runs against a
+refused `session.start` and its Stop against a refused `session.stop` held 6 s (so "Stopping…" shows), the recording is
+a `recording.status` event, the live session the debug `os-integration-parity-seed`, the degraded Preview a pushed
+`diagnostics.stats`, and the room the debug gallery room with a pushed `cloud.state`. The three destinations switched
+off for the blocked Go Live go on again. Nothing records, goes live or plays a sound; no digit is typed on the page.
+
+- **App changes**: the inspector column is the "Session inspector" landmark (Electron's `<aside>`, P114), and the
+  degraded Preview alert's words are a text node (P117).
+- **Harness**: a mitm reply override can now come late (`{ ok, delayMs }`: the proxy's own answer, held; the backend
+  never sees the request).
+- **P113**: the narrow arrangement can't be reached on Windows: at the window's narrowest (960) the page is 752 wide,
+  over the 720 breakpoint, as in Electron (`studio-layout.test.ts`). The proof checks the wide one at 1280 and at 960.
+- **Proof note**: Space needs the page itself focused, so each Space state opens another page and the Studio again
+  first. On Destinations each switch is pressed from the top of the page: a click that scrolled the page down for
+  Custom RTMP made the next presses miss.
+- **Left open**: P121 (the GPUI app loads no chunks, so there is no skeleton state to hold).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -929,18 +950,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P111 | Space key | Records when idle; stops a recording; asks to end a livestream | `renderer/components/tabs/studio-tab.tsx:137` | [x] | [ ] | [x] |
-| P112 | Space yields | Ignored while a dialog, menu, focused control or repeat owns it | `renderer/lib/studio-space-shortcut.ts:1` | [x] | [ ] | [x] |
-| P113 | Responsive layout | Inspector sits beside preview from 720 px; narrower, transport leads | `renderer/components/tabs/studio-tab.tsx:185` | [x] | [ ] | [x] |
-| P114 | "Session inspector" aside | Holds cloud notice, Session, Chat, Audio, Sources, Takeover | `renderer/components/tabs/studio-tab.tsx:225` | [x] | [ ] | [x] |
-| P116 | "Preview" section | Holds the preview stage; untitled when docked | `renderer/components/tabs/studio-tab.tsx:480` | [x] | [ ] | [x] |
-| P117 | Preview health alert + "Retry preview" | Degraded preview error, with retry | `renderer/components/tabs/studio-tab.tsx:437` | [x] | [ ] | [x] |
-| P118 | "Open Health" (preview alert) | Opens Health page | `renderer/components/tabs/studio-tab.tsx:449` | [x] | [ ] | [x] |
-| P119 | Blocked jump "Open Destinations" | Go Live blocked: entitlement or destination not set up | `renderer/components/tabs/studio-tab.tsx:516` | [x] | [ ] | [x] |
-| P120 | Blocked jump "Open Health" | Recorder (ffmpeg) unavailable blocks Record | `renderer/components/tabs/studio-tab.tsx:506` | [x] | [ ] | [x] |
+| P111 | Space key | Records when idle; stops a recording; asks to end a livestream | `renderer/components/tabs/studio-tab.tsx:137` | [x] | [x] | [x] |
+| P112 | Space yields | Ignored while a dialog, menu, focused control or repeat owns it | `renderer/lib/studio-space-shortcut.ts:1` | [x] | [x] | [x] |
+| P113 | Responsive layout | Inspector sits beside preview from 720 px; narrower, transport leads | `renderer/components/tabs/studio-tab.tsx:185` | [x] | [x] | [x] |
+| P114 | "Session inspector" aside | Holds cloud notice, Session, Chat, Audio, Sources, Takeover | `renderer/components/tabs/studio-tab.tsx:225` | [x] | [x] | [x] |
+| P116 | "Preview" section | Holds the preview stage; untitled when docked | `renderer/components/tabs/studio-tab.tsx:480` | [x] | [x] | [x] |
+| P117 | Preview health alert + "Retry preview" | Degraded preview error, with retry | `renderer/components/tabs/studio-tab.tsx:437` | [x] | [x] | [x] |
+| P118 | "Open Health" (preview alert) | Opens Health page | `renderer/components/tabs/studio-tab.tsx:449` | [x] | [x] | [x] |
+| P119 | Blocked jump "Open Destinations" | Go Live blocked: entitlement or destination not set up | `renderer/components/tabs/studio-tab.tsx:516` | [x] | [x] | [x] |
+| P120 | Blocked jump "Open Health" | Recorder (ffmpeg) unavailable blocks Record | `renderer/components/tabs/studio-tab.tsx:506` | [x] | [x] | [x] |
 | P121 | Loading skeletons | Scenes, Chat, Audio placeholders while chunks load | `renderer/components/tabs/studio-tab.tsx:352` | [x] | [ ] | [x] |
-| P122 | Show stage swap | Show stage replaces Preview while talk-show room is open | `renderer/components/tabs/studio-tab.tsx:402` | [x] | [ ] | [x] |
-| P123 | Talk-show outputs on transport | Room open: Record/Go Live drive cloud recording/live | `renderer/components/tabs/studio-tab.tsx:278` | [x] | [ ] | [x] |
+| P122 | Show stage swap | Show stage replaces Preview while talk-show room is open | `renderer/components/tabs/studio-tab.tsx:402` | [x] | [x] | [x] |
+| P123 | Talk-show outputs on transport | Room open: Record/Go Live drive cloud recording/live | `renderer/components/tabs/studio-tab.tsx:278` | [x] | [x] | [x] |
 
 ### Preview stage (docked / detached), preview-stage.tsx
 
