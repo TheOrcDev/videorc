@@ -1132,31 +1132,46 @@ impl SourcesPanel {
         }
     }
 
+    /// Runs `go` on the shell once this panel's own update is over. A page
+    /// change tells this panel it left (`set_active`), which would update it
+    /// again while the click that asked is still updating it (a panic).
+    fn with_shell(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) {
+        let Some(shell) = self.shell.clone() else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| go(shell, window, cx));
+        });
+    }
+
     fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_page(page, window, cx));
-        }
+        self.with_shell(window, cx, move |shell, window, cx| {
+            shell.open_page(page, window, cx)
+        });
     }
 
     /// The System audio issue's "Open Permissions": Settings on its
     /// Permissions tab, as the Studio's row opens it.
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::Permissions),
-                    window,
-                    cx,
-                );
-            });
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_settings(
+                Some(videorc_app_core::settings_page::SettingsTab::Permissions),
+                window,
+                cx,
+            );
+        });
     }
 
     /// P283: Open Scenes brings the Studio's Scenes section into view.
     fn open_studio_scenes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_studio_scenes(window, cx));
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_studio_scenes(window, cx)
+        });
     }
 
     fn toggle_more(&mut self, key: &'static str, cx: &mut Context<Self>) {

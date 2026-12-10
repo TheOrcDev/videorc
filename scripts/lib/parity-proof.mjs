@@ -27,7 +27,15 @@ export async function runWithCleanup(body, cleanup) {
 
 // One `cmd` step. `optional` (a restore step in a scenario's `finally`) skips a failure: finding
 // nothing to restore, such as a window already closed, is not a failure. Any other step still throws.
+// `detach` sends the command and goes on without its answer (a press whose work is held on purpose,
+// so the state can show it in progress); its answer, or failure, is dropped.
 export async function runCommandStep(step, run) {
+  if (step.detach) {
+    Promise.resolve()
+      .then(() => run(step.cmd[0], step.cmd[1] ?? {}))
+      .catch(() => {})
+    return
+  }
   try {
     await run(step.cmd[0], step.cmd[1] ?? {})
   } catch (error) {

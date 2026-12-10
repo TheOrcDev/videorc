@@ -755,6 +755,17 @@ test('an optional command step that throws is skipped, a plain one still fails, 
   await assert.rejects(runCommandStep({ cmd: ['x'] }, boom), /not open/)
   await runCommandStep({ cmd: ['set', { enabled: true }], optional: true }, ok)
   assert.deepEqual(calls, [['set', { enabled: true }]])
+  // `detach`: sent without waiting for its answer; a failure is dropped.
+  let release
+  const held = (name, params) =>
+    new Promise((resolve, reject) => {
+      calls.push([name, params])
+      release = () => reject(new Error('held then refused'))
+    })
+  await runCommandStep({ cmd: ['press', { label: 'Demo' }], detach: true }, held)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(calls.at(-1), ['press', { label: 'Demo' }])
+  release()
 
   // The scenario shape: a non-optional step in finally that throws is a cleanupError;
   // an optional one is not.

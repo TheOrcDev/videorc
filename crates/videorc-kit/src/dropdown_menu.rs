@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use crate::{
+    a11y_disabled::A11yDisabledExt,
     icon::{IconName, icon},
     motion::{floating, presence},
     popover::popup_glass,
@@ -704,7 +705,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
-                        .when_some(reason, |row, reason| row.tooltip(tooltip(reason)))
+                        .when_some(reason, |row, reason| {
+                            row.aria_description(reason.clone())
+                                .tooltip(tooltip(reason))
+                        })
                         .children(item.icon.as_ref().map(|icon| icon(text)))
                         .child(item.label.clone())
                         .children(item.end.as_ref().map(|end| {
@@ -723,6 +727,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 .text_color(hsla(shortcut_color))
                                 .child(shortcut.keys())
                         }))
+                        // Radix's `aria-disabled` on a disabled item.
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }
@@ -772,6 +778,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .child(icon(IconName::Check, 16.0, text)),
                             )
                         })
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }

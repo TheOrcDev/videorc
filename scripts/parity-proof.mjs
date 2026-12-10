@@ -144,6 +144,11 @@ const privateStates = new Set([
 ])
 const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
+// `LAUNCH.before`: an async function run once before the proof launch (not the seeding one), answering a function that
+// undoes it; the undo runs on every exit path. A state the app only reads at start that only another process can make
+// (a global key another app holds).
+const launchBefore = scenarioModule.LAUNCH?.before ?? null
+let undoBefore = null
 if (launchOverrides && !values.mitm) {
   throw new Error(
     'The scenarios file has launch overrides (LAUNCH.initOverrides): run it with --mitm.'
@@ -422,6 +427,13 @@ const cleanup = async () => {
     await killRecorded(owned)
     launched.delete(owned)
   }
+  if (undoBefore) {
+    const undo = undoBefore
+    undoBefore = null
+    await Promise.resolve()
+      .then(undo)
+      .catch((error) => log(`LAUNCH.before's undo failed: ${error.message}`))
+  }
   rmSync(scratch, { recursive: true, force: true })
   rmSync(stateDir, { recursive: true, force: true })
   lock.release()
@@ -526,6 +538,7 @@ try {
   } finally {
     await seeding.stop()
   }
+  if (launchBefore) undoBefore = await launchBefore()
   const app = await launch(values.mitm ? await mitmLaunch() : null)
   const smoke = app.connections['preview-motion-ready']
   const command = async (name, params = {}, timeoutMs = 30_000) => {
@@ -816,6 +829,13 @@ try {
         const [fromX, fromY] = await centre(step.drag.from)
         const [toX, toY] = await centre(step.drag.to)
         await command('ui-drag', { fromX, fromY, toX, toY, steps: step.drag.steps ?? 12, ...where })
+      } else if (step.hover) {
+        // `hover: selector`: the pointer left over the node's centre, where it stays for the state's shots and tree (a
+        // tooltip).
+        await command('ui-hover', {
+          ...gpuiSelector(step.hover),
+          ...(windowName ? { window: windowName } : {})
+        })
       } else if (step.shot)
         await shoot(
           recordPath(currentId, `${currentId}-${step.shot}.png`),

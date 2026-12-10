@@ -1,4 +1,4 @@
-// Windows parity proof of the Scenes list with a library from a newer Videorc (P454, P456, #2786).
+// Windows parity proof of the Scenes list with a library from a newer Videorc (P279, P454, P456, #2786).
 //
 // The Studio reads `videorc.scenes.v2` once, at launch, so the library is a launch override
 // (`LAUNCH.initOverrides`, a mitm patch storing a version-3 library): the run's own file, apart from
@@ -41,6 +41,14 @@ export const ROWS = [
   {
     row: 'P456',
     title: 'Scene library error line',
+    kind: 'text',
+    states: RO,
+    label: '^Update Videorc to open these scenes\\. Your saved data is preserved\\.$',
+    role: 'label'
+  },
+  {
+    row: 'P279',
+    title: 'Library error line (the Studio Scenes section)',
     kind: 'text',
     states: RO,
     label: '^Update Videorc to open these scenes\\. Your saved data is preserved\\.$',

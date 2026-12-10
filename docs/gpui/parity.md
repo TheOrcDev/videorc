@@ -713,6 +713,55 @@ P1558 and P1559.
   republishes replaced it mid-check.
 - **Not judged here**: P1557 (the Windows feed states) and the real Settings panes.
 
+## Windows Studio Scenes section and scene cards (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-scene-cards.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 42/42 rows over 21
+states, and the read-only library proof (`parity-proof-scenes-read-only.mjs`) now also judges the library error line:
+PASS 3/3. 23 lines are ticked on Windows: P274–P277, P279–P285, P289–P296 and P298–P301. The proof profile's own scenes, Demo on stream; every
+press is checked by what it did and put back. A duplicate ("Demo 2", and one renamed to a long name) is deleted again,
+the key a held Ctrl+Alt+Shift+4 conflicts with is held by a helper process of the proof's own (`RegisterHotKey`, freed
+when the proof ends), a slow switch is a held `compositor.status` and `scene.layout.apply_*` answer, and the recording
+that locks the orientation is a `recording.status` event (nothing records or goes live). Nothing plays a sound.
+
+- **App changes**:
+  - Pressing Sources' "Open Scenes" crashed the app ("cannot update SourcesPanel while it is already being updated"):
+    the Sources panel now opens a page, Permissions and the Studio's Scenes on the next frame (`window.defer`), since
+    opening a page updates the panel again.
+  - A disabled segment of a kit segmented control (the locked orientation, P277) no longer shows its own tooltip, so
+    the lock reason shows on hover, as Electron's pointer-events-none segment; the reason is a word in the tree and the
+    track's description.
+  - A disabled kit menu item (Save audio to scene once the scene keeps the working audio, P298) is disabled in the tree,
+    as Radix's `aria-disabled`, with its reason as its description.
+- **Harness**: a `hover` step (`ui-hover`), a detached `cmd` (sent while the next step runs, for a click a held switch
+  keeps waiting) and `LAUNCH.before` (a helper started before the proof launch and stopped by its cleanup).
+- **Proof note**: states fixed after the first sweep were run again alone (`--only`), and each area's summary judges
+  every state's latest records together (`--summarize`); the same holds for the Layout and Camera inspector proofs.
+- **Left open**: P287 (the gallery's loading fallback has no state the profile can hold) and P288 (the thumbnail is a
+  picture; the shots show it, no node to judge). P278, P286 and P297 are n/a on Windows.
+
+## Windows Scene page Layout section (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-scene-layout.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 31/31 rows over 10
+states. All 13 lines are ticked on Windows: P499–P511. The orientation goes to 9:16 and back, every preset and Freeform
+is pressed and put back to Screen only, framing goes to Fill and back to Fit, and Animate scene changes on and off. The
+proof scenes all show the test pattern, so P504 adds a scene that shows no screen (Add scene, Camera only) and deletes
+it again, and P508 turns the test pattern off (`studio-capture-configure`) and on again. The locking recording is a
+`recording.status` event and the held switch a held mitm answer; nothing records, goes live or plays a sound.
+
+- **App change**: the section's hint and the framing control's line are words in the tree.
+
+## Windows Camera inspector (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-camera-inspector.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 36/36 rows over 14
+states. 13 lines are ticked on Windows: P556, P559–P565, P567–P570 and P572. The fixture camera in Screen + camera;
+every choice is pressed and checked, then put back (Bottom right, Medium, Rectangle, Original, Fill crop), Reset
+camera settings is confirmed from Top left, and each slider moves one step with the arrow key and back. Nothing records,
+goes live or plays a sound.
+
+- **No app change**: every line was already in the tree.
+- **Proof note**: the sliders below Placement sit under the 800 px window, so each state scrolls the inspector first
+  (`ui-focus` refuses a node outside the window).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1084,18 +1133,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P274 | "Scenes" header description | Scene keys range "⌘1 to ⌘9 switch them from any app" | `renderer/components/scene/scene-entries.tsx:51` | [x] | [ ] | [x] |
-| P275 | "Edit scene" | Opens Scene editor page | `renderer/components/scene-presets.tsx:125` | [x] | [ ] | [x] |
-| P276 | "Add scene…" | Opens Add scene picker dialog | `renderer/components/scene-presets.tsx:129` | [x] | [ ] | [x] |
-| P277 | "Studio orientation" segmented (16:9 / 9:16) | Switches canvas orientation; locked while recording/live | `renderer/components/scene-presets.tsx:148` | [x] | [ ] | [x] |
+| P274 | "Scenes" header description | Scene keys range "⌘1 to ⌘9 switch them from any app" | `renderer/components/scene/scene-entries.tsx:51` | [x] | [x] | [x] |
+| P275 | "Edit scene" | Opens Scene editor page | `renderer/components/scene-presets.tsx:125` | [x] | [x] | [x] |
+| P276 | "Add scene…" | Opens Add scene picker dialog | `renderer/components/scene-presets.tsx:129` | [x] | [x] | [x] |
+| P277 | "Studio orientation" segmented (16:9 / 9:16) | Switches canvas orientation; locked while recording/live | `renderer/components/scene-presets.tsx:148` | [x] | [x] | [x] |
 | P278 | "Follow the app in front" switch | Auto-switch to app's scene *(macOS only (scene-presets.tsx:166))* | `renderer/components/scene/follow-front-app-switch.tsx:19` | [x] | n/a | n/a |
-| P279 | Library error line | Scene library read error | `renderer/components/scene-presets.tsx:168` | [x] | [ ] | [x] |
-| P280 | Scene card click | Puts scene on stream; repair dialog if sources missing | `renderer/components/scene-presets.tsx:239` | [x] | [ ] | [x] |
-| P281 | Drag to reorder | Moves card; position keys follow | `renderer/components/scene-presets.tsx:195` | [x] | [ ] | [x] |
-| P282 | ⌥← / ⌥→ | Moves focused card left/right | `renderer/components/scene-presets.tsx:197` | [x] | [ ] | [x] |
-| P283 | ⌘K "Add scene…" / Sources "Open Scenes" | Opens picker / scrolls Scenes into view | `renderer/components/scene-presets.tsx:98` | [x] | [ ] | [x] |
-| P284 | Scene switch status line | Slow switch: what it waits for | `renderer/components/scene/scene-switch-status.tsx:32` | [x] | [ ] | [x] |
-| P285 | Gallery reason + "Open Sources" | Why some scenes can't go on | `renderer/components/scene-presets.tsx:248` | [x] | [ ] | [x] |
+| P279 | Library error line | Scene library read error | `renderer/components/scene-presets.tsx:168` | [x] | [x] | [x] |
+| P280 | Scene card click | Puts scene on stream; repair dialog if sources missing | `renderer/components/scene-presets.tsx:239` | [x] | [x] | [x] |
+| P281 | Drag to reorder | Moves card; position keys follow | `renderer/components/scene-presets.tsx:195` | [x] | [x] | [x] |
+| P282 | ⌥← / ⌥→ | Moves focused card left/right | `renderer/components/scene-presets.tsx:197` | [x] | [x] | [x] |
+| P283 | ⌘K "Add scene…" / Sources "Open Scenes" | Opens picker / scrolls Scenes into view | `renderer/components/scene-presets.tsx:98` | [x] | [x] | [x] |
+| P284 | Scene switch status line | Slow switch: what it waits for | `renderer/components/scene/scene-switch-status.tsx:32` | [x] | [x] | [x] |
+| P285 | Gallery reason + "Open Sources" | Why some scenes can't go on | `renderer/components/scene-presets.tsx:248` | [x] | [x] | [x] |
 | P286 | Scene still pictures | Card thumbnails show screen still *(macOS only; not while recording/live)* | `renderer/components/scene-presets.tsx:67` | [x] | n/a | n/a |
 | P287 | Loading fallback | "Scenes" skeleton | `renderer/components/studio/scenes-gallery.tsx:53` | [x] | [ ] | [x] |
 
@@ -1104,19 +1153,19 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P288 | Thumbnail (layout diagram + still/glyph) | Layout geometry; never live program | `renderer/components/studio/scenes-gallery.tsx:174` | [x] | [ ] | [x] |
-| P289 | Name row + check | Name truncates; check marks on-stream scene | `renderer/components/studio/scene-card.tsx:160` | [x] | [ ] | [x] |
-| P290 | Meta line + key chips | What it shows / reason / "Applying…"; shortcut keys | `renderer/components/studio/scene-card.tsx:191` | [x] | [ ] | [x] |
-| P291 | Key conflict text | Shows conflict instead of key | `renderer/components/scene/scene-shortcut-keys.tsx:35` | [x] | [ ] | [x] |
-| P292 | Truncation tooltip | Full name/meta on hover when cut | `renderer/components/studio/scene-card.tsx:218` | [x] | [ ] | [x] |
-| P293 | Disabled reason tooltip | Card's own reason on hover/focus | `renderer/components/studio/scene-card.tsx:211` | [x] | [ ] | [x] |
-| P294 | ⋯ menu "Rename…" | Opens Rename scene dialog | `renderer/components/scene/scene-dialogs.tsx:288` | [x] | [ ] | [x] |
-| P295 | ⋯ "Change screen…" | Opens Change screen picker | `renderer/components/scene/scene-dialogs.tsx:295` | [x] | [ ] | [x] |
-| P296 | ⋯ "Set key…" | Opens Set key dialog | `renderer/components/scene/scene-dialogs.tsx:303` | [x] | [ ] | [x] |
+| P289 | Name row + check | Name truncates; check marks on-stream scene | `renderer/components/studio/scene-card.tsx:160` | [x] | [x] | [x] |
+| P290 | Meta line + key chips | What it shows / reason / "Applying…"; shortcut keys | `renderer/components/studio/scene-card.tsx:191` | [x] | [x] | [x] |
+| P291 | Key conflict text | Shows conflict instead of key | `renderer/components/scene/scene-shortcut-keys.tsx:35` | [x] | [x] | [x] |
+| P292 | Truncation tooltip | Full name/meta on hover when cut | `renderer/components/studio/scene-card.tsx:218` | [x] | [x] | [x] |
+| P293 | Disabled reason tooltip | Card's own reason on hover/focus | `renderer/components/studio/scene-card.tsx:211` | [x] | [x] | [x] |
+| P294 | ⋯ menu "Rename…" | Opens Rename scene dialog | `renderer/components/scene/scene-dialogs.tsx:288` | [x] | [x] | [x] |
+| P295 | ⋯ "Change screen…" | Opens Change screen picker | `renderer/components/scene/scene-dialogs.tsx:295` | [x] | [x] | [x] |
+| P296 | ⋯ "Set key…" | Opens Set key dialog | `renderer/components/scene/scene-dialogs.tsx:303` | [x] | [x] | [x] |
 | P297 | ⋯ "Follow the app"/"Stop following" | App-scene follow toggle *(macOS (app scenes only exist on macOS))* | `renderer/components/scene/scene-dialogs.tsx:311` | [x] | n/a | n/a |
-| P298 | ⋯ "Save audio to scene" | Saves mic + system audio into scene | `renderer/components/scene/scene-dialogs.tsx:321` | [x] | [ ] | [x] |
-| P299 | ⋯ "Guests in the room…" | Opens guest placement dialog | `renderer/components/scene/scene-dialogs.tsx:338` | [x] | [ ] | [x] |
-| P300 | ⋯ "Duplicate" | Copies scene at end | `renderer/components/scene/scene-dialogs.tsx:345` | [x] | [ ] | [x] |
-| P301 | ⋯ "Delete" | Opens delete confirmation (last/on-air protected) | `renderer/components/scene/scene-dialogs.tsx:358` | [x] | [ ] | [x] |
+| P298 | ⋯ "Save audio to scene" | Saves mic + system audio into scene | `renderer/components/scene/scene-dialogs.tsx:321` | [x] | [x] | [x] |
+| P299 | ⋯ "Guests in the room…" | Opens guest placement dialog | `renderer/components/scene/scene-dialogs.tsx:338` | [x] | [x] | [x] |
+| P300 | ⋯ "Duplicate" | Copies scene at end | `renderer/components/scene/scene-dialogs.tsx:345` | [x] | [x] | [x] |
+| P301 | ⋯ "Delete" | Opens delete confirmation (last/on-air protected) | `renderer/components/scene/scene-dialogs.tsx:358` | [x] | [x] | [x] |
 
 ### Scene dialogs (scene-dialogs.tsx, scene-picker-dialog.tsx)
 
@@ -1400,19 +1449,19 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P499 | Orientation segmented control "Horizontal (16:9)" / "Vertical (9:16)" | Switches the studio canvas orientation; locked while live | `renderer/components/tabs/layout-tab.tsx:244-257, 840-851` | [x] | [ ] | [x] |
-| P500 | Lock reason "The canvas is fixed while you're recording or live…" | Explains the orientation lock | `renderer/components/tabs/layout-tab.tsx:210-211` | [x] | [ ] | [x] |
-| P501 | Layout presets (horizontal) "Screen + camera", "Screen only", "Camera only", "Side by side" | Applies a layout to the scene on stream | `renderer/components/tabs/layout-tab.tsx:216-221, 862-900; renderer/lib/layout-labels.ts:10-21` | [x] | [ ] | [x] |
-| P502 | Layout presets (vertical) "Camera top", "Camera bottom", "Split", "Screen + camera", "Screen only", "Camera only" | Vertical layouts | `renderer/components/tabs/layout-tab.tsx:223-242` | [x] | [ ] | [x] |
-| P503 | Pending spinner on a preset | Shows while that switch is applying | `renderer/components/tabs/layout-tab.tsx:875-877` | [x] | [ ] | [x] |
-| P504 | Layout that needs a screen | Opens Change screen when the scene shows none | `renderer/components/tabs/layout-tab.tsx:805-818` | [x] | [ ] | [x] |
-| P505 | "Freeform" toggle | Enters freeform mode and restores the remembered arrangement | `renderer/components/tabs/layout-tab.tsx:904-916, 651-673` | [x] | [ ] | [x] |
-| P506 | Scene switch status line | Says what a slow switch is waiting for | `renderer/components/scene/scene-switch-status.tsx:32-69` | [x] | [ ] | [x] |
-| P507 | Hint "Switching applies live…" | Shown during a session | `renderer/components/tabs/layout-tab.tsx:923-926` | [x] | [ ] | [x] |
-| P508 | Hint "Choose a screen or window in Sources…" + "Open Sources" | Shown when no screen is chosen | `renderer/components/tabs/layout-tab.tsx:927-931` | [x] | [ ] | [x] |
-| P509 | Hint "Choose a camera in Sources…" + "Open Sources" | Shown when no camera is chosen | `renderer/components/tabs/layout-tab.tsx:932-938` | [x] | [ ] | [x] |
-| P510 | "Screen" framing control "Fill" / "Fit" (aria "Screen framing") | Sets whether the screen fills or fits (vertical, or landscape screen layouts) | `renderer/components/tabs/layout-tab.tsx:940-956; renderer/components/studio/scenes-gallery.tsx:36-39, 68-112` | [x] | [ ] | [x] |
-| P511 | "Animate scene changes" switch | Glides layout switches instead of cutting | `renderer/components/tabs/layout-tab.tsx:959-970` | [x] | [ ] | [x] |
+| P499 | Orientation segmented control "Horizontal (16:9)" / "Vertical (9:16)" | Switches the studio canvas orientation; locked while live | `renderer/components/tabs/layout-tab.tsx:244-257, 840-851` | [x] | [x] | [x] |
+| P500 | Lock reason "The canvas is fixed while you're recording or live…" | Explains the orientation lock | `renderer/components/tabs/layout-tab.tsx:210-211` | [x] | [x] | [x] |
+| P501 | Layout presets (horizontal) "Screen + camera", "Screen only", "Camera only", "Side by side" | Applies a layout to the scene on stream | `renderer/components/tabs/layout-tab.tsx:216-221, 862-900; renderer/lib/layout-labels.ts:10-21` | [x] | [x] | [x] |
+| P502 | Layout presets (vertical) "Camera top", "Camera bottom", "Split", "Screen + camera", "Screen only", "Camera only" | Vertical layouts | `renderer/components/tabs/layout-tab.tsx:223-242` | [x] | [x] | [x] |
+| P503 | Pending spinner on a preset | Shows while that switch is applying | `renderer/components/tabs/layout-tab.tsx:875-877` | [x] | [x] | [x] |
+| P504 | Layout that needs a screen | Opens Change screen when the scene shows none | `renderer/components/tabs/layout-tab.tsx:805-818` | [x] | [x] | [x] |
+| P505 | "Freeform" toggle | Enters freeform mode and restores the remembered arrangement | `renderer/components/tabs/layout-tab.tsx:904-916, 651-673` | [x] | [x] | [x] |
+| P506 | Scene switch status line | Says what a slow switch is waiting for | `renderer/components/scene/scene-switch-status.tsx:32-69` | [x] | [x] | [x] |
+| P507 | Hint "Switching applies live…" | Shown during a session | `renderer/components/tabs/layout-tab.tsx:923-926` | [x] | [x] | [x] |
+| P508 | Hint "Choose a screen or window in Sources…" + "Open Sources" | Shown when no screen is chosen | `renderer/components/tabs/layout-tab.tsx:927-931` | [x] | [x] | [x] |
+| P509 | Hint "Choose a camera in Sources…" + "Open Sources" | Shown when no camera is chosen | `renderer/components/tabs/layout-tab.tsx:932-938` | [x] | [x] | [x] |
+| P510 | "Screen" framing control "Fill" / "Fit" (aria "Screen framing") | Sets whether the screen fills or fits (vertical, or landscape screen layouts) | `renderer/components/tabs/layout-tab.tsx:940-956; renderer/components/studio/scenes-gallery.tsx:36-39, 68-112` | [x] | [x] | [x] |
+| P511 | "Animate scene changes" switch | Glides layout switches instead of cutting | `renderer/components/tabs/layout-tab.tsx:959-970` | [x] | [x] | [x] |
 
 ### Scene ⌘3: Canvas / freeform stage editor (components/scene/scene-stage.tsx)
 
@@ -1472,23 +1521,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P556 | "Reset camera settings" + confirm "Reset camera settings?" | Restores the camera placement, frame and lens defaults | `renderer/components/scene/camera-reset-button.tsx:34-60` | [x] | [ ] | [x] |
+| P556 | "Reset camera settings" + confirm "Reset camera settings?" | Restores the camera placement, frame and lens defaults | `renderer/components/scene/camera-reset-button.tsx:34-60` | [x] | [x] | [x] |
 | P557 | "Split" "50/50" / "60/40" / "70/30" | Side-by-side split ratio | `renderer/components/tabs/layout-tab.tsx:264-268, 1546-1556` | [x] | [x] | [x] |
 | P558 | "Camera side" "Camera left" / "Camera right" | Which side the camera sits on (side by side) | `renderer/components/tabs/layout-tab.tsx:270-273, 1557-1565` | [x] | [x] | [x] |
-| P559 | "Corner" "Top left" / "Top right" / "Bottom left" / "Bottom right" | Camera corner in inset layouts | `renderer/components/tabs/layout-tab.tsx:276-281, 1568-1580` | [x] | [ ] | [x] |
-| P560 | "Size" "Small" / "Medium" / "Large" | Camera bubble size (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:283-287, 1584-1594` | [x] | [ ] | [x] |
-| P561 | "Shape" "Rectangle" / "Rounded" / "Circle" | Camera mask shape (circle mask) | `renderer/components/tabs/layout-tab.tsx:289-293, 1595-1604` | [x] | [ ] | [x] |
-| P562 | "Corner radius" slider 0–50% | Rounded-mask radius | `renderer/components/tabs/layout-tab.tsx:1607-1619` | [x] | [ ] | [x] |
-| P563 | "Aspect" "Original" / "Square" / "Portrait" + crop note | Camera crop aspect (not with Circle) | `renderer/components/tabs/layout-tab.tsx:297-301, 1621-1637` | [x] | [ ] | [x] |
-| P564 | "Margin" slider 0–96 px | Inset margin from the edge (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:1639-1652` | [x] | [ ] | [x] |
-| P565 | Camera X / Y / W / H fields | Exact camera box | `renderer/components/tabs/layout-tab.tsx:1654-1670` | [x] | [ ] | [x] |
+| P559 | "Corner" "Top left" / "Top right" / "Bottom left" / "Bottom right" | Camera corner in inset layouts | `renderer/components/tabs/layout-tab.tsx:276-281, 1568-1580` | [x] | [x] | [x] |
+| P560 | "Size" "Small" / "Medium" / "Large" | Camera bubble size (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:283-287, 1584-1594` | [x] | [x] | [x] |
+| P561 | "Shape" "Rectangle" / "Rounded" / "Circle" | Camera mask shape (circle mask) | `renderer/components/tabs/layout-tab.tsx:289-293, 1595-1604` | [x] | [x] | [x] |
+| P562 | "Corner radius" slider 0–50% | Rounded-mask radius | `renderer/components/tabs/layout-tab.tsx:1607-1619` | [x] | [x] | [x] |
+| P563 | "Aspect" "Original" / "Square" / "Portrait" + crop note | Camera crop aspect (not with Circle) | `renderer/components/tabs/layout-tab.tsx:297-301, 1621-1637` | [x] | [x] | [x] |
+| P564 | "Margin" slider 0–96 px | Inset margin from the edge (not in Freeform) | `renderer/components/tabs/layout-tab.tsx:1639-1652` | [x] | [x] | [x] |
+| P565 | Camera X / Y / W / H fields | Exact camera box | `renderer/components/tabs/layout-tab.tsx:1654-1670` | [x] | [x] | [x] |
 | P566 | Placement copy for Camera only, vertical camera, stacked layouts | Explains why corner, size and shape don't apply | `renderer/components/tabs/layout-tab.tsx:1524-1535` | [x] | [x] | [x] |
-| P567 | Lens "Fit" "Fill crop" / "Fit frame" | Camera fit; hidden in vertical bands | `renderer/components/tabs/layout-tab.tsx:303-306, 1703-1716` | [x] | [ ] | [x] |
-| P568 | "Mirror camera" switch | Mirrors the camera | `renderer/components/tabs/layout-tab.tsx:1717-1729` | [x] | [ ] | [x] |
-| P569 | "Zoom" slider 100–200% | Camera zoom | `renderer/components/tabs/layout-tab.tsx:1730-1740` | [x] | [ ] | [x] |
-| P570 | "Pan X" / "Pan Y" sliders −100 to 100 | Pans the camera crop | `renderer/components/tabs/layout-tab.tsx:1741-1762` | [x] | [ ] | [x] |
+| P567 | Lens "Fit" "Fill crop" / "Fit frame" | Camera fit; hidden in vertical bands | `renderer/components/tabs/layout-tab.tsx:303-306, 1703-1716` | [x] | [x] | [x] |
+| P568 | "Mirror camera" switch | Mirrors the camera | `renderer/components/tabs/layout-tab.tsx:1717-1729` | [x] | [x] | [x] |
+| P569 | "Zoom" slider 100–200% | Camera zoom | `renderer/components/tabs/layout-tab.tsx:1730-1740` | [x] | [x] | [x] |
+| P570 | "Pan X" / "Pan Y" sliders −100 to 100 | Pans the camera crop | `renderer/components/tabs/layout-tab.tsx:1741-1762` | [x] | [x] | [x] |
 | P571 | "Camera look" "Reset" | Resets brightness, contrast and saturation | `renderer/components/scene/camera-look-controls.tsx:20-34` | [x] | [x] | [x] |
-| P572 | "Brightness" / "Contrast" / "Saturation" sliders | Camera colour look, saved per camera | `renderer/components/scene/camera-look-controls.tsx:37-75` | [x] | [ ] | [x] |
+| P572 | "Brightness" / "Contrast" / "Saturation" sliders | Camera colour look, saved per camera | `renderer/components/scene/camera-look-controls.tsx:37-75` | [x] | [x] | [x] |
 | P573 | Camera look disabled reasons | "Videorc is reconnecting." / "Choose a camera in Sources." | `renderer/components/tabs/layout-tab.tsx:1226-1232` | [x] | [x] | [x] |
 
 ### Scene ⌘3: Camera Background (components/camera-background/*)
