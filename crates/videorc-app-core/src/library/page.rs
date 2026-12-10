@@ -335,6 +335,10 @@ pub struct RowView {
     pub poster: PosterView,
     pub selected: bool,
     pub selectable: bool,
+    /// Why this row can't be picked, in the ⋯ menu's words (Clean cut,
+    /// then noise cleanup, then the capture): the hover on its checkbox.
+    /// `None` when it can be picked, or when nothing here names the hold.
+    pub hold: Option<&'static str>,
     /// The row that holds the list's one Tab stop.
     pub active: bool,
     pub revealed: bool,
@@ -943,6 +947,20 @@ fn row_view(
         input.data.online,
     );
     let locked = active_cut.is_some() || cleanup.busy;
+    let selectable = !protected && !live && !locked;
+    // The row's own reason, in `row_menu`'s order, not the selection bar's
+    // (`bulk_hold` speaks only for the picked rows).
+    let hold = if selectable {
+        None
+    } else if active_cut.is_some() {
+        Some(copy::CLEAN_CUT_HOLD_REASON)
+    } else if cleanup.busy || cleanup.conflicts_with_file_actions {
+        Some(copy::NOISE_CLEANUP_HOLD_REASON)
+    } else if protected {
+        Some(copy::CAPTURE_HOLD_REASON)
+    } else {
+        None
+    };
     let review = clean_cut_reviews(input.clean_cuts, input.data.sessions).remove(&session.id);
     let (menu, can_rename, can_delete) = row_menu(
         session,
@@ -974,7 +992,8 @@ fn row_view(
         file,
         poster,
         selected: selected.contains(&session.id),
-        selectable: !protected && !live && !locked,
+        selectable,
+        hold,
         active: active == Some(session.id.as_str()),
         revealed: input.ui.revealed.as_deref() == Some(session.id.as_str()),
         play_reason: if live {

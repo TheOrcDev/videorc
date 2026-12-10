@@ -1343,6 +1343,113 @@ fn noise_cleanup_holds_file_actions_and_locks_the_row() {
     assert_eq!(MenuId::parse("noise-cleanup"), Some(MenuId::NoiseCleanup));
 }
 
+/// The page with nothing picked: these Clean cut and noise cleanup jobs,
+/// under this capture status.
+fn hold_page(
+    sessions: &[SessionListItem],
+    clean_cuts: &[videorc_protocol::CleanCutJob],
+    noise_jobs: &[videorc_protocol::NoiseCleanupJob],
+    capture: RecordingStatus,
+) -> LibraryView {
+    let logs = BTreeMap::new();
+    let ui = LibraryUi::default();
+    let session_view = IdleStudio(capture);
+    library_view(&ViewInput {
+        data: DataFacts {
+            sessions,
+            has_more: false,
+            loading_more: false,
+            loaded: true,
+            online: true,
+            totals: None,
+            logs: &logs,
+        },
+        session: &session_view,
+        clean_cut: &crate::buddy::clean_cut_view::Rules,
+        ui: &ui,
+        free_bytes: None,
+        now: chrono::Utc::now(),
+        clean_cuts,
+        noise_jobs,
+        noise_premium_locked: None,
+    })
+}
+
+/// W190: a held row's checkbox says the row's own hold, the ⋯ menu's
+/// words, with nothing picked (the selection bar's `bulk_hold` is `None`
+/// then): noise cleanup, Clean cut, the capture; a free row has none.
+#[test]
+fn a_held_row_names_its_own_hold_with_nothing_picked() {
+    let sessions = vec![
+        session(json!({"id": "a", "startedAt": "2026-11-01T10:00:00Z",
+            "mp4Path": "/r/a.mp4", "durationMs": 60_000})),
+        session(json!({"id": "b", "startedAt": "2026-11-02T10:00:00Z",
+            "mp4Path": "/r/b.mp4", "durationMs": 60_000})),
+        session(json!({"id": "c", "startedAt": "2026-11-03T10:00:00Z",
+            "mp4Path": "/r/c.mp4", "durationMs": 60_000})),
+    ];
+    let idle = || status(RecordingState::Idle, None);
+    let hold = |page: &LibraryView, id: &str| {
+        let row = page.rows.iter().find(|row| row.id == id).unwrap();
+        (row.selectable, row.hold)
+    };
+
+    // Noise cleanup on `a`, Clean cut on `b`, `c` free.
+    let page = hold_page(
+        &sessions,
+        &[clean_cut_job("job-b", "b", "clean", "transcribing")],
+        &[noise_job("a", "processing")],
+        idle(),
+    );
+    assert_eq!(page.selected_count, 0);
+    assert_eq!(page.bulk_hold, None);
+    assert_eq!(
+        hold(&page, "a"),
+        (false, Some(copy::NOISE_CLEANUP_HOLD_REASON))
+    );
+    assert_eq!(hold(&page, "b"), (false, Some(copy::CLEAN_CUT_HOLD_REASON)));
+    assert_eq!(hold(&page, "c"), (true, None));
+    // The ⋯ menu says the same.
+    for id in ["a", "b"] {
+        assert_eq!(
+            menu_item(&page, id, MenuId::Delete)
+                .unwrap()
+                .reason
+                .as_deref(),
+            hold(&page, id).1,
+            "{id}"
+        );
+    }
+
+    // A capture runs (another take): every row waits for it.
+    let page = hold_page(
+        &sessions,
+        &[],
+        &[],
+        status(RecordingState::Recording, Some("live-take")),
+    );
+    for id in ["a", "b", "c"] {
+        assert_eq!(
+            hold(&page, id),
+            (false, Some(copy::CAPTURE_HOLD_REASON)),
+            "{id}"
+        );
+    }
+
+    // During a capture, a row's own work still names itself first, as
+    // its ⋯ menu does.
+    let page = hold_page(
+        &sessions,
+        &[],
+        &[noise_job("a", "processing")],
+        status(RecordingState::Recording, Some("live-take")),
+    );
+    assert_eq!(
+        hold(&page, "a"),
+        (false, Some(copy::NOISE_CLEANUP_HOLD_REASON))
+    );
+}
+
 // ── W184: the ⋯ menu's Clean cut and noise cleanup (P1341, P1344) ────────
 
 fn clean_cut_job(id: &str, source: &str, mode: &str, state: &str) -> videorc_protocol::CleanCutJob {
