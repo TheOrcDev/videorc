@@ -52,7 +52,6 @@ use videorc_app_core::studio::preview_startup::{
     OPEN_SOURCES_LABEL, PREVIEW_STARTUP_STEPS, PreviewStartupAction, PreviewStartupInputs,
     StallClock, preview_startup_segment_state, step_words,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use videorc_app_core::studio::screen_views::KEEP_ON_TOP_LABEL;
 use videorc_app_core::studio::screen_views::{
     BRING_TO_FRONT_LABEL, ButtonLook, CLOSE_PREVIEW_LABEL, PREVIEW_RUNS_ON_CPU_DETAIL,
@@ -903,13 +902,13 @@ impl StudioPage {
                             .line_height(px(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(theme.foreground))
-                            .child(copy.title),
+                            .child(videorc_kit::label::static_text(copy.title)),
                     )
                     .child(
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(theme.muted_foreground))
-                            .child(copy.detail),
+                            .child(videorc_kit::label::static_text(copy.detail)),
                     ),
             )
             .children(buttons)
@@ -951,7 +950,6 @@ impl StudioPage {
                 .variant(ButtonVariant::Default),
         };
         let floating = preview.mode() == WindowMode::Floating;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let keep_on_top = preview.keep_on_top();
         let muted = hsla(theme.muted_foreground);
         // P138: while the performance check runs the docked Preview keeps
@@ -1034,11 +1032,11 @@ impl StudioPage {
         let row = if floating {
             // `preview-stage.tsx`'s floating card: Show here, Bring to front
             // (P130), Close Preview (P131), the fix; then "Keep on top of
-            // other apps" (P132), macOS and Linux. On Wayland, where no app
-            // can keep a window on top, it stays off and says why.
+            // other apps" (P132), on every platform as in Electron. On
+            // Wayland, where no app can keep a window on top, it stays off
+            // and says why.
             let front = self.preview.clone();
             let shut = self.preview.clone();
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let pin_row = {
                 let pin = self.preview.clone();
                 let unavailable = crate::platform::current().keep_on_top_unavailable();
@@ -1080,8 +1078,6 @@ impl StudioPage {
                         })),
                 )
             };
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let pin_row: Option<gpui::Div> = None;
             row.child(button)
                 .child(
                     Button::new("preview-bring-to-front")

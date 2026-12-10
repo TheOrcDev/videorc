@@ -455,6 +455,24 @@ its state only with the digit key 2.
 - **Left open**: P1108 (key I opens the folder picker, which the proof never opens) and P1120 (the moves are list-row
   buttons that wear on click, not Electron's radio group with arrow keys).
 
+## Windows Preview stage (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-preview-stage.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 15/15 rows over 6
+states. 12 lines are ticked on Windows: P124–P132, P139, P140, P147. The proof launch keeps the Preview closed; each
+state shows it here, opens it with the Preview shortcut or in its own window, or opens a synthetic room (the debug
+`gallery-seed-show-stage`), then closes it again. Bring to front and Keep on top are never pressed.
+
+- **App change**: the floating card's "Keep on top of other apps" switch (P132) shows on Windows too, as in Electron
+  (`preview-stage.tsx:605` has no platform check); the Windows `set_keep_on_top` was already there. The closed card's
+  words and the Show stage's "The Show stage replaces the Preview while the room is open." are text nodes.
+- **Shortcut finding (P127)**: with nothing focused in the main window, Ctrl+P (and the other shell keys) don't reach
+  the app; after one Tab they do. The proof presses Tab first. Electron listens on the document, so this is worth a
+  look in the GPUI shell.
+- **Left open**: P133, P135–P138, P141, P145 and P146 are states the proof can't reach yet (a grant the Preview waits
+  for, the startup card, hidden reasons, the first-frame wait, a performance check, the supervisor's states, no native
+  surface, a failed Preview): they need a debug seed. P134 (the docked surface) has no node of its own in the tree.
+  P142 and P144 are macOS-and-Windows warnings the Windows proof surface never shows.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -639,30 +657,30 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P124 | "Preview is closed" empty state | Says Preview can open here or in its own window | `renderer/components/preview-stage.tsx:224` | [x] | [ ] | [x] |
-| P125 | "Show here" (closed) | Opens Preview docked in Studio; shows ⌘P when docked mode | `renderer/components/preview-stage.tsx:619` | [x] | [ ] | [x] |
-| P126 | "Open in its own window" | Opens floating Preview window; shows ⌘P when floating mode | `renderer/components/preview-stage.tsx:629` | [x] | [ ] | [x] |
-| P127 | ⌘P / Ctrl+P | Opens Preview in remembered mode | `renderer/lib/shortcuts.ts:70` | [x] | [ ] | [x] |
-| P128 | "Preview is open in its own window" | Floating-state status with detail and fallback path label | `renderer/components/preview-stage.tsx:218` | [x] | [ ] | [x] |
-| P129 | "Show here" (floating) | Moves floating Preview into Studio (dock) | `renderer/components/preview-stage.tsx:589` | [x] | [ ] | [x] |
-| P130 | "Bring to front" | Raises the floating Preview window | `renderer/components/preview-stage.tsx:593` | [x] | [ ] | [x] |
-| P131 | "Close Preview" | Closes the floating Preview window | `renderer/components/preview-stage.tsx:596` | [x] | [ ] | [x] |
-| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [ ] | [x] |
+| P124 | "Preview is closed" empty state | Says Preview can open here or in its own window | `renderer/components/preview-stage.tsx:224` | [x] | [x] | [x] |
+| P125 | "Show here" (closed) | Opens Preview docked in Studio; shows ⌘P when docked mode | `renderer/components/preview-stage.tsx:619` | [x] | [x] | [x] |
+| P126 | "Open in its own window" | Opens floating Preview window; shows ⌘P when floating mode | `renderer/components/preview-stage.tsx:629` | [x] | [x] | [x] |
+| P127 | ⌘P / Ctrl+P | Opens Preview in remembered mode | `renderer/lib/shortcuts.ts:70` | [x] | [x] | [x] |
+| P128 | "Preview is open in its own window" | Floating-state status with detail and fallback path label | `renderer/components/preview-stage.tsx:218` | [x] | [x] | [x] |
+| P129 | "Show here" (floating) | Moves floating Preview into Studio (dock) | `renderer/components/preview-stage.tsx:589` | [x] | [x] | [x] |
+| P130 | "Bring to front" | Raises the floating Preview window | `renderer/components/preview-stage.tsx:593` | [x] | [x] | [x] |
+| P131 | "Close Preview" | Closes the floating Preview window | `renderer/components/preview-stage.tsx:596` | [x] | [x] | [x] |
+| P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [x] | [x] |
 | P133 | Permission fix button ("Allow…"/"Reopen Videorc"/"Open System Settings…"/"Open Permissions") | Fixes missing camera/screen grant blocking preview *(wording per OS (apps/desktop/src/renderer/src/lib/system-access-view.ts))* | `renderer/components/preview-stage.tsx:599` | [x] | [ ] | [x] |
 | P134 | Docked surface slot | Native preview glued over slot, true canvas aspect *(macOS CAMetalLayer in-window; child window elsewhere (preview-stage.tsx:287))* | `renderer/components/preview-stage.tsx:362` | [x] | [ ] | [x] |
 | P135 | Docked startup card ("Step n of N", "Open Sources") | Shows startup step until first frame; opens Sources | `renderer/components/preview-startup-card.tsx:22` | [x] | [ ] | [x] |
 | P136 | Docked hidden-reason text | "Placing preview…", hidden under window/scrolled/fullscreen messages | `renderer/components/preview-stage.tsx:449` | [x] | [ ] | [x] |
 | P137 | "Waiting for the first frame…" | Docked slot text before frame | `renderer/components/preview-stage.tsx:444` | [x] | [ ] | [x] |
 | P138 | Checking spinner label | Preview holds picture while performance check runs | `renderer/components/preview-stage.tsx:397` | [x] | [ ] | [x] |
-| P139 | "Pop out" | Moves docked Preview to its own window | `renderer/components/preview-stage.tsx:412` | [x] | [ ] | [x] |
-| P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [ ] | [x] |
+| P139 | "Pop out" | Moves docked Preview to its own window | `renderer/components/preview-stage.tsx:412` | [x] | [x] | [x] |
+| P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [x] | [x] |
 | P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [x] |
 | P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* | `renderer/components/preview-stage.tsx:818` | [x] | [ ] | n/a |
 | P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
 | P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* | `renderer/components/preview-stage.tsx:253` | [x] | [ ] | n/a |
 | P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [ ] | [x] |
 | P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [x] |
-| P147 | Room-open card + "Close the room" | Preview replaced by Show stage; closes room | `renderer/components/preview-stage.tsx:188` | [x] | [ ] | [x] |
+| P147 | Room-open card + "Close the room" | Preview replaced by Show stage; closes room | `renderer/components/preview-stage.tsx:188` | [x] | [x] | [x] |
 
 ### Session transport (session-panel.tsx SessionTransport)
 

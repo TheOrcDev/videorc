@@ -1905,7 +1905,9 @@ impl Render for ShowStage {
                     .id("preview-replaced-by-show-stage")
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(PREVIEW_REPLACED_BY_SHOW_STAGE),
+                    .child(videorc_kit::label::static_text(
+                        PREVIEW_REPLACED_BY_SHOW_STAGE,
+                    )),
             )
             .action(close_btn)
             .child(self.well(t, cx));
