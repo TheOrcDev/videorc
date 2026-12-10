@@ -387,27 +387,23 @@ export function flatTree(tree) {
   )
 }
 
+// Roles whose siblings make one Tab stop with arrows inside: a radio group, and a tab list (WAI-ARIA tabs: Tab reaches
+// the selected tab, arrows move between tabs).
+const ROVING_ROLES = new Set(['radio-button', 'tab'])
+
 /**
- * The labels of the radio buttons in the same group as `nodes[index]` (a run of sibling radio-buttons). A radio group is one
- * Tab stop (the selected radio; arrow keys move inside it), so a walk that reached any of them reached the group.
+ * The labels of the radio buttons (or tabs) in the same group as `nodes[index]` (a run of sibling radio-buttons, or of
+ * sibling tabs). A radio group, like a tab list, is one Tab stop (the selected one; arrow keys move inside it), so a walk
+ * that reached any of them reached the group.
  */
 export function radioGroupLabels(nodes, index) {
   const me = nodes[index]
-  if (me?.role !== 'radio-button') return [me?.label]
+  if (!ROVING_ROLES.has(me?.role)) return [me?.label]
+  const sibling = (node) => node.role === me.role && node.depth === me.depth
   let start = index
-  while (
-    start > 0 &&
-    nodes[start - 1].role === 'radio-button' &&
-    nodes[start - 1].depth === me.depth
-  )
-    start--
+  while (start > 0 && sibling(nodes[start - 1])) start--
   let end = index
-  while (
-    end + 1 < nodes.length &&
-    nodes[end + 1].role === 'radio-button' &&
-    nodes[end + 1].depth === me.depth
-  )
-    end++
+  while (end + 1 < nodes.length && sibling(nodes[end + 1])) end++
   return nodes.slice(start, end + 1).map((node) => node.label)
 }
 

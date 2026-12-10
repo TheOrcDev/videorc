@@ -317,6 +317,24 @@ running state and YouTube's API pause are pushed by the proxy, and every questio
 - **P693** (still unticked): the row's context ("Stream key", "9:16 · account") is inside the kit row's button, whose
   name is the title alone, so it isn't in the tree. P698 (the chevron) is an icon with no node; P715 is dev only.
 
+## Windows Library Local (2026-12-09, #2786)
+
+`scripts/lib/parity-proof-library-local.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 47/49 rows. 30 lines
+are ticked on Windows: P1319–P1331, P1333–P1340, P1342, P1343 and P1345–P1351. The recordings are fake
+(`sessions.list` and `sessions.storage` answered by the proxy, their paths nonexistent), a pushed capture start and end
+makes the Library read them, and Rename and Delete are cancelled.
+
+- **Words in the tree**: the column headers, the selection count ("1 selected"), the storage footer and each row's
+  meta, duration and size were bare strings; each is now a text node.
+- **Tabs**: the checker counts a tab list as one Tab stop, as a radio group (WAI-ARIA tabs: arrows move between tabs),
+  so "Cloud" is reached when Tab reaches "Local".
+- **P1334**: the list holds focus and names its active row (`aria-activedescendant`), so the row is judged by its name,
+  not a focus action of its own. The menu items (P1339–P1350) are judged by the arrow walk from "Session actions".
+- **Still unticked**: P1341 (the Library's Clean cut controller isn't installed: `PendingCleanCut` never offers "Make a
+  clean cut…"), P1344 (noise cleanup is always "Reduce noise · Premium", disabled: the Library passes a fixed
+  Premium lock instead of the plan's entitlement) and P1332 (the poster is decorative, `alt=""` in Electron too, so it
+  has no node; screenshots only).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2175,39 +2193,39 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1319 | Page key ⌘0 | Opens Library | `shared/sidebar-pages.ts:107` | [x] | [ ] | [x] |
-| P1320 | Tabs "Local" / "Cloud" | Switches between local and cloud recordings | `renderer/components/tabs/library-tab.tsx:167` | [x] | [ ] | [x] |
-| P1321 | Header "Library" | Page header | `renderer/components/tabs/library-tab.tsx:523` | [x] | [ ] | [x] |
-| P1322 | "Filter" select (All recordings / Recorded / Livestreamed) | Filters rows | `renderer/components/tabs/library-tab.tsx:537` | [x] | [ ] | [x] |
-| P1323 | "Sort" select (Newest first / Oldest first) | Sorts rows | `renderer/components/tabs/library-tab.tsx:557` | [x] | [ ] | [x] |
-| P1324 | "Search recordings…" | Text filter | `renderer/components/tabs/library-tab.tsx:572` | [x] | [ ] | [x] |
-| P1325 | "Import…" | Imports a video file | `renderer/components/tabs/library-tab.tsx:580` | [x] | [ ] | [x] |
-| P1326 | "Open Studio" | Goes to Studio | `renderer/components/tabs/library-tab.tsx:584` | [x] | [ ] | [x] |
-| P1327 | Selection bar "Delete" / "Clear selection" | Bulk delete | `renderer/components/tabs/library-tab.tsx:594` | [x] | [ ] | [x] |
-| P1328 | Partial notice + "Load all" | Loads every session | `renderer/components/tabs/library-tab.tsx:618` | [x] | [ ] | [x] |
-| P1329 | Empty "No recordings yet" / "No recordings match" + clear button / loading | Empty states | `renderer/components/tabs/library-tab.tsx:635` | [x] | [ ] | [x] |
-| P1330 | Grid header "Select all recordings in view" checkbox + Name/Scene/Duration/Size/File/Actions | Table header | `renderer/components/tabs/library-tab.tsx:676` | [x] | [ ] | [x] |
-| P1331 | Row checkbox "Select {title}" | Selects one row | `renderer/components/tabs/library-tab.tsx:1011` | [x] | [ ] | [x] |
+| P1319 | Page key ⌘0 | Opens Library | `shared/sidebar-pages.ts:107` | [x] | [x] | [x] |
+| P1320 | Tabs "Local" / "Cloud" | Switches between local and cloud recordings | `renderer/components/tabs/library-tab.tsx:167` | [x] | [x] | [x] |
+| P1321 | Header "Library" | Page header | `renderer/components/tabs/library-tab.tsx:523` | [x] | [x] | [x] |
+| P1322 | "Filter" select (All recordings / Recorded / Livestreamed) | Filters rows | `renderer/components/tabs/library-tab.tsx:537` | [x] | [x] | [x] |
+| P1323 | "Sort" select (Newest first / Oldest first) | Sorts rows | `renderer/components/tabs/library-tab.tsx:557` | [x] | [x] | [x] |
+| P1324 | "Search recordings…" | Text filter | `renderer/components/tabs/library-tab.tsx:572` | [x] | [x] | [x] |
+| P1325 | "Import…" | Imports a video file | `renderer/components/tabs/library-tab.tsx:580` | [x] | [x] | [x] |
+| P1326 | "Open Studio" | Goes to Studio | `renderer/components/tabs/library-tab.tsx:584` | [x] | [x] | [x] |
+| P1327 | Selection bar "Delete" / "Clear selection" | Bulk delete | `renderer/components/tabs/library-tab.tsx:594` | [x] | [x] | [x] |
+| P1328 | Partial notice + "Load all" | Loads every session | `renderer/components/tabs/library-tab.tsx:618` | [x] | [x] | [x] |
+| P1329 | Empty "No recordings yet" / "No recordings match" + clear button / loading | Empty states | `renderer/components/tabs/library-tab.tsx:635` | [x] | [x] | [x] |
+| P1330 | Grid header "Select all recordings in view" checkbox + Name/Scene/Duration/Size/File/Actions | Table header | `renderer/components/tabs/library-tab.tsx:676` | [x] | [x] | [x] |
+| P1331 | Row checkbox "Select {title}" | Selects one row | `renderer/components/tabs/library-tab.tsx:1011` | [x] | [x] | [x] |
 | P1332 | Row poster | Thumbnail, backfilled lazily | `renderer/components/session-poster.tsx:18` | [x] | [ ] | [x] |
-| P1333 | Row badges: clean-cut chip, quality warning, role, "Noise cleaned", status | Row status info with tooltips | `renderer/components/tabs/library-tab.tsx:1030` | [x] | [ ] | [x] |
-| P1334 | Row click / ⌘- or Shift-click / double-click plays | Selects rows; double-click opens the file externally | `renderer/components/tabs/library-tab.tsx:999` | [x] | [ ] | [x] |
-| P1335 | Keys ↑/↓/Home/End (+Shift), Space, Esc, Enter rename, ⌘/Ctrl+Backspace or Delete delete, ⌘/Ctrl+A select all | Grid keyboard control | `renderer/lib/library-view.ts:299` | [x] | [ ] | [x] |
-| P1336 | "Play recording" (tooltip "Play in the default player") | Opens the file in the OS player | `renderer/components/tabs/library-tab.tsx:1180` | [x] | [ ] | [x] |
-| P1337 | Footer "{n} recordings loaded"/storage + "Load more" | Pagination | `renderer/components/tabs/library-tab.tsx:761` | [x] | [ ] | [x] |
-| P1338 | "Session actions" menu (also right-click context menu) | Row actions | `renderer/components/tabs/library-tab.tsx:1215` | [x] | [ ] | [x] |
-| P1339 | Menu "Play" | Plays the recording | `renderer/components/tabs/library-tab.tsx:1466` | [x] | [ ] | [x] |
-| P1340 | Menu "Sidekick report" | Opens Sidekick → Reports | `renderer/components/tabs/library-tab.tsx:1477` | [x] | [ ] | [x] |
+| P1333 | Row badges: clean-cut chip, quality warning, role, "Noise cleaned", status | Row status info with tooltips | `renderer/components/tabs/library-tab.tsx:1030` | [x] | [x] | [x] |
+| P1334 | Row click / ⌘- or Shift-click / double-click plays | Selects rows; double-click opens the file externally | `renderer/components/tabs/library-tab.tsx:999` | [x] | [x] | [x] |
+| P1335 | Keys ↑/↓/Home/End (+Shift), Space, Esc, Enter rename, ⌘/Ctrl+Backspace or Delete delete, ⌘/Ctrl+A select all | Grid keyboard control | `renderer/lib/library-view.ts:299` | [x] | [x] | [x] |
+| P1336 | "Play recording" (tooltip "Play in the default player") | Opens the file in the OS player | `renderer/components/tabs/library-tab.tsx:1180` | [x] | [x] | [x] |
+| P1337 | Footer "{n} recordings loaded"/storage + "Load more" | Pagination | `renderer/components/tabs/library-tab.tsx:761` | [x] | [x] | [x] |
+| P1338 | "Session actions" menu (also right-click context menu) | Row actions | `renderer/components/tabs/library-tab.tsx:1215` | [x] | [x] | [x] |
+| P1339 | Menu "Play" | Plays the recording | `renderer/components/tabs/library-tab.tsx:1466` | [x] | [x] | [x] |
+| P1340 | Menu "Sidekick report" | Opens Sidekick → Reports | `renderer/components/tabs/library-tab.tsx:1477` | [x] | [x] | [x] |
 | P1341 | Menu "Make a clean cut…" / "Review clean cut" | Opens Clean cut | `renderer/components/tabs/library-tab.tsx:1491` | [x] | [ ] | [x] |
-| P1342 | Menu "Markers" | Opens the markers dialog | `renderer/components/tabs/library-tab.tsx:1514` | [x] | [ ] | [x] |
-| P1343 | Menu "Show in Finder"/"Show in Explorer" (or "Show original · MP4 is saving") | Reveals the file *(Label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/library-tab.tsx:1520` | [x] | [ ] | [x] |
+| P1342 | Menu "Markers" | Opens the markers dialog | `renderer/components/tabs/library-tab.tsx:1514` | [x] | [x] | [x] |
+| P1343 | Menu "Show in Finder"/"Show in Explorer" (or "Show original · MP4 is saving") | Reveals the file *(Label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/library-tab.tsx:1520` | [x] | [x] | [x] |
 | P1344 | Menu noise cleanup | Cleans the audio | `renderer/components/tabs/library-tab.tsx:1530` | [x] | [ ] | [x] |
-| P1345 | Menu "Export MP4" / "Retry MP4 export" | Finalizes the MP4 | `renderer/components/tabs/library-tab.tsx:1540` | [x] | [ ] | [x] |
-| P1346 | Menu "Open in Stream Manager" | Opens the session's chat window | `renderer/components/tabs/library-tab.tsx:1556` | [x] | [ ] | [x] |
-| P1347 | Menu "Rename…" (Enter) + dialog "Rename recording" ("Cancel" / "Rename") | Renames a session | `renderer/components/tabs/library-tab.tsx:1564` | [x] | [ ] | [x] |
-| P1348 | Menu "Duplicate" | Copies the recording | `renderer/components/tabs/library-tab.tsx:1575` | [x] | [ ] | [x] |
-| P1349 | Menu "Check quality" / "Repair & fix" / "Restore original" | Quality check and repair | `renderer/components/tabs/library-tab.tsx:1585` | [x] | [ ] | [x] |
-| P1350 | Menu "Delete" (⌘/Ctrl+Backspace) | Asks before deleting | `renderer/components/tabs/library-tab.tsx:1617` | [x] | [ ] | [x] |
-| P1351 | Confirm "Move this recording to the Trash/Recycle Bin?" | Moves the file to the OS trash *(Windows says "Recycle Bin", others "Trash" (lib/platform.ts:129))* | `renderer/components/tabs/library-tab.tsx:845` | [x] | [ ] | [x] |
+| P1345 | Menu "Export MP4" / "Retry MP4 export" | Finalizes the MP4 | `renderer/components/tabs/library-tab.tsx:1540` | [x] | [x] | [x] |
+| P1346 | Menu "Open in Stream Manager" | Opens the session's chat window | `renderer/components/tabs/library-tab.tsx:1556` | [x] | [x] | [x] |
+| P1347 | Menu "Rename…" (Enter) + dialog "Rename recording" ("Cancel" / "Rename") | Renames a session | `renderer/components/tabs/library-tab.tsx:1564` | [x] | [x] | [x] |
+| P1348 | Menu "Duplicate" | Copies the recording | `renderer/components/tabs/library-tab.tsx:1575` | [x] | [x] | [x] |
+| P1349 | Menu "Check quality" / "Repair & fix" / "Restore original" | Quality check and repair | `renderer/components/tabs/library-tab.tsx:1585` | [x] | [x] | [x] |
+| P1350 | Menu "Delete" (⌘/Ctrl+Backspace) | Asks before deleting | `renderer/components/tabs/library-tab.tsx:1617` | [x] | [x] | [x] |
+| P1351 | Confirm "Move this recording to the Trash/Recycle Bin?" | Moves the file to the OS trash *(Windows says "Recycle Bin", others "Trash" (lib/platform.ts:129))* | `renderer/components/tabs/library-tab.tsx:845` | [x] | [x] | [x] |
 
 ### Library: player, markers and cloud markers (media/*, session-markers-dialog.tsx, cloud-markers-dialog.tsx)
 

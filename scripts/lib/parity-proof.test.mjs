@@ -465,6 +465,16 @@ test('a radio group is one Tab stop: reaching any radio of the group counts for 
   assert.deepEqual(radioGroupLabels(nodes, 2), ['Fill', 'Fit'])
   assert.deepEqual(radioGroupLabels(nodes, 3), ['Other'])
   assert.deepEqual(radioGroupLabels(nodes, 4), ['Alone'])
+  // A tab list is one Tab stop too; tabs and radios never join one group.
+  const tab = (label) => ({ role: 'tab', label, focus: true, focused: false, depth: 2 })
+  const tabs = [
+    { role: 'tab-list', label: '', focus: false, focused: false, depth: 1 },
+    tab('Local'),
+    tab('Cloud'),
+    { ...radio('Near'), depth: 2 }
+  ]
+  assert.deepEqual(radioGroupLabels(tabs, 2), ['Local', 'Cloud'])
+  assert.deepEqual(radioGroupLabels(tabs, 3), ['Near'])
   const spec = {
     row: 'P327',
     title: 'Fill / Fit',
