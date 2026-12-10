@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import {
   MANIFEST_FILE,
   binaryEmbeds,
+  checkManifest,
   findCrateDir,
   restoreShaders,
   shaderFiles,
@@ -69,6 +70,72 @@ test('shaderFiles keeps the HLSL files and needs the entry shader', () => {
   assert.throws(() => shaderFiles(['alpha_correction.hlsl']), /no shaders\.hlsl/)
 })
 
+test('checkManifest only accepts the crate folder and bare .hlsl names (#3031 review)', () => {
+  const good = {
+    crate: 'gpui-pre-windows',
+    version: '0.3.14',
+    dir: 'C:\\Users\\runneradmin\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\gpui-pre-windows-0.3.14',
+    files: ['alpha_correction.hlsl', 'shaders.hlsl']
+  }
+  assert.equal(checkManifest(good), good)
+  assert.ok(
+    checkManifest({ ...good, dir: '/home/u/.cargo/registry/src/x/gpui-pre-windows-0.3.14' })
+  )
+  const refuses = (change, pattern) =>
+    assert.throws(() => checkManifest({ ...good, ...change }), pattern)
+  // A short or empty dir is inside any binary, so the binary check can't catch it.
+  refuses({ dir: '' }, /not an absolute path/)
+  refuses({ dir: 'C:\\' }, /not a gpui-pre-windows-0\.3\.14 folder/)
+  refuses({ dir: 'C:\\Windows' }, /not a gpui-pre-windows-0\.3\.14 folder/)
+  refuses({ dir: 'gpui-pre-windows-0.3.14' }, /not an absolute path/)
+  refuses({ dir: 'C:\\a\\..\\gpui-pre-windows-0.3.14' }, /\.\. segment/)
+  refuses({ dir: 'C:\\x\\gpui-pre-windows-0.3.15' }, /not a gpui-pre-windows-0\.3\.14 folder/)
+  refuses({ dir: 42 }, /not an absolute path/)
+  refuses({ crate: 'gpui-pre' }, /manifest crate/)
+  refuses({ crate: undefined }, /manifest crate/)
+  refuses({ version: '../x' }, /not a crate version/)
+  // Files must be bare names: no traversal, no folders, nothing but .hlsl.
+  refuses(
+    { files: ['../../evil.hlsl', 'shaders.hlsl'] },
+    /not bare \.hlsl names: \.\.\/\.\.\/evil\.hlsl/
+  )
+  refuses({ files: ['..\\..\\evil.hlsl', 'shaders.hlsl'] }, /not bare/)
+  refuses({ files: ['sub/shaders.hlsl'] }, /not bare/)
+  refuses({ files: ['.hlsl', 'shaders.hlsl'] }, /not bare/)
+  refuses({ files: ['shaders.hlsl', 'lib.rs'] }, /not bare/)
+  refuses({ files: ['alpha_correction.hlsl'] }, /no shaders\.hlsl/)
+  refuses({ files: [] }, /lists no files/)
+  refuses({ files: 'shaders.hlsl' }, /lists no files/)
+  assert.throws(() => checkManifest(null), /manifest crate/)
+})
+
+test('restore refuses a manifest pointing outside the crate folder before writing anything', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gpui-debug-shaders-'))
+  try {
+    const binary = join(root, 'Videorc.exe')
+    writeFileSync(binary, `MZ ${root} `)
+    const staged = join(root, 'staged')
+    mkdirSync(join(staged, 'src'), { recursive: true })
+    writeFileSync(join(staged, 'src', 'shaders.hlsl'), '')
+    writeFileSync(
+      join(staged, MANIFEST_FILE),
+      JSON.stringify({
+        crate: 'gpui-pre-windows',
+        version: '0.3.14',
+        dir: root,
+        files: ['shaders.hlsl']
+      })
+    )
+    assert.throws(
+      () => restoreShaders({ from: staged, binary }),
+      /not a gpui-pre-windows-0\.3\.14 folder/
+    )
+    assert.equal(existsSync(join(root, 'src')), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('stage then restore puts the shaders back at the folder the binary opens', () => {
   const root = mkdtempSync(join(tmpdir(), 'gpui-debug-shaders-'))
   try {
@@ -129,7 +196,12 @@ test('stage and restore refuse a binary that does not name the folder', () => {
     mkdirSync(join(staged, 'src'), { recursive: true })
     writeFileSync(
       join(staged, MANIFEST_FILE),
-      JSON.stringify({ dir: crateDir, files: ['shaders.hlsl'] })
+      JSON.stringify({
+        crate: 'gpui-pre-windows',
+        version: '0.3.14',
+        dir: crateDir,
+        files: ['shaders.hlsl']
+      })
     )
     assert.throws(() => restoreShaders({ from: staged, binary }), /for another build/)
   } finally {

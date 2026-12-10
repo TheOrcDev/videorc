@@ -9,8 +9,8 @@
 // puts them back at exactly that path. Release builds embed compiled shaders
 // and need none of this.
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { join, posix, win32 } from 'node:path'
 
 export const GPUI_WINDOWS_CRATE = 'gpui-pre-windows'
 export const MANIFEST_FILE = 'manifest.json'
@@ -45,6 +45,39 @@ export function shaderFiles(names) {
   return files
 }
 
+const BARE_SHADER = /^[A-Za-z0-9_-][A-Za-z0-9._-]*\.hlsl$/i
+
+/**
+ * A manifest names a folder the restore step creates and writes into, so it
+ * must be the crate's own folder: an absolute path with no `..` whose last
+ * part is `gpui-pre-windows-<version>`, and files that are bare `.hlsl` names.
+ * The binary check alone is not enough (a short or empty `dir` is inside any
+ * binary). Returns the manifest or throws.
+ */
+export function checkManifest(manifest) {
+  const { crate, version, dir, files } = manifest ?? {}
+  if (crate !== GPUI_WINDOWS_CRATE)
+    throw new Error(`manifest crate is ${crate}, not ${GPUI_WINDOWS_CRATE}`)
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+[A-Za-z0-9.+-]*$/.test(version)) {
+    throw new Error(`manifest version ${version} is not a crate version`)
+  }
+  if (typeof dir !== 'string' || !(win32.isAbsolute(dir) || posix.isAbsolute(dir))) {
+    throw new Error(`manifest dir ${JSON.stringify(dir)} is not an absolute path`)
+  }
+  const parts = dir.split(/[\\/]+/)
+  if (parts.includes('..') || parts.includes('.')) {
+    throw new Error(`manifest dir ${dir} has a . or .. segment`)
+  }
+  if (parts.at(-1) !== `${crate}-${version}`) {
+    throw new Error(`manifest dir ${dir} is not a ${crate}-${version} folder`)
+  }
+  if (!Array.isArray(files) || files.length === 0) throw new Error('manifest lists no files')
+  const bad = files.filter((file) => typeof file !== 'string' || !BARE_SHADER.test(file))
+  if (bad.length > 0) throw new Error(`manifest files are not bare .hlsl names: ${bad.join(', ')}`)
+  shaderFiles(files)
+  return manifest
+}
+
 /**
  * Build job: copy the crate's HLSL files to `out/src/` and record where they
  * came from. Refuses unless the binary embeds that folder, so a staged set
@@ -58,8 +91,7 @@ export function stageShaders({ binary, out, metadata, read = readFileSync }) {
   const files = shaderFiles(readdirSync(join(crate.dir, 'src')))
   mkdirSync(join(out, 'src'), { recursive: true })
   for (const file of files) copyFileSync(join(crate.dir, 'src', file), join(out, 'src', file))
-  const manifest = { crate: crate.name, version: crate.version, dir: crate.dir, files }
-  return manifest
+  return checkManifest({ crate: crate.name, version: crate.version, dir: crate.dir, files })
 }
 
 /**
@@ -68,18 +100,22 @@ export function stageShaders({ binary, out, metadata, read = readFileSync }) {
  * returns what it wrote.
  */
 export function restoreShaders({ from, binary, read = readFileSync }) {
-  const manifest = JSON.parse(read(join(from, MANIFEST_FILE), 'utf8'))
+  const manifest = checkManifest(JSON.parse(read(join(from, MANIFEST_FILE), 'utf8')))
   if (!binaryEmbeds(read(binary), manifest.dir)) {
     throw new Error(`${binary} does not embed ${manifest.dir}: these shaders are for another build`)
   }
-  const files = shaderFiles(manifest.files ?? [])
+  const files = shaderFiles(manifest.files)
   const target = join(manifest.dir, 'src')
   mkdirSync(target, { recursive: true })
   const written = []
   for (const file of files) {
     const to = join(target, file)
-    if (existsSync(to)) continue
-    copyFileSync(join(from, 'src', file), to)
+    try {
+      copyFileSync(join(from, 'src', file), to, constants.COPYFILE_EXCL)
+    } catch (error) {
+      if (error?.code === 'EEXIST') continue
+      throw error
+    }
     written.push(to)
   }
   if (!existsSync(join(target, ENTRY_SHADER))) {
