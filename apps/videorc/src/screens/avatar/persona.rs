@@ -349,7 +349,7 @@ impl AvatarScreen {
                         if let Some(command) =
                             toast_user_error(failure, START_OVER, "buddy-start-over")
                         {
-                            studio.post_notices(vec![command]);
+                            studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}

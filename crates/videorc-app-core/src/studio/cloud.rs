@@ -694,7 +694,8 @@ impl<B: StudioBackend> Studio<B> {
             STOP_THE_CLOUD_RECORDING,
             CLOUD_TOAST_ID,
         ) {
-            self.post(vec![command]);
+            // Only Record's Stop (a press) asks: its answer pops (W189).
+            self.post_press_answers(vec![command]);
         }
     }
 
@@ -719,7 +720,8 @@ impl<B: StudioBackend> Studio<B> {
                 object: "the room",
             };
             if let Some(command) = toast_user_error(failure, context, CLOUD_TOAST_ID) {
-                self.post(vec![command]);
+                // Only Guests' Open room (a press) asks (W189).
+                self.post_press_answers(vec![command]);
             }
             return;
         }

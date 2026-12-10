@@ -1385,7 +1385,7 @@ impl ChatPane {
                             REMOVE_THE_MESSAGE,
                             &toast_id,
                         ) {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -2343,7 +2343,7 @@ impl ChatPane {
                                 },
                                 "community-bot",
                             ) {
-                                pane.studio.post_notices(vec![cmd]);
+                                pane.studio.post_press_answers(vec![cmd]);
                             }
                         });
                     }

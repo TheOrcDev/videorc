@@ -1317,7 +1317,7 @@ impl SidekickScreen {
                             "buddy-live-off"
                         };
                         if let Some(command) = toast_user_error(Failure::Rpc(&error), context, id) {
-                            studio.post_notices(vec![command]);
+                            studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -1392,7 +1392,7 @@ impl SidekickScreen {
                             SAVE_VOICE_SETTING,
                             "buddy-voice-setting",
                         ) {
-                            studio.post_notices(vec![command]);
+                            studio.post_press_answers(vec![command]);
                         }
                     }
                     (Ok(Err(error)), Some(section)) => {

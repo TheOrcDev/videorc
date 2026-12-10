@@ -4012,6 +4012,20 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
     }
 
+    /// W189: toasts that answer a press, posted by that press's own handler
+    /// (a click, a key, a shortcut, a drop): each pops up as the press's
+    /// toast ([`Notice::answering_press`](crate::notices::Notice::answering_press)).
+    /// Never for what Videorc does on its own; that is [`Self::post_notices`]
+    /// and waits behind the bell.
+    pub fn post_press_answers(&self, commands: Vec<NoticeCommand>) {
+        self.post(
+            commands
+                .into_iter()
+                .map(NoticeCommand::answering_press)
+                .collect(),
+        );
+    }
+
     /// S3.0f: the toasts, in order.
     fn post(&self, commands: Vec<NoticeCommand>) {
         for command in commands {

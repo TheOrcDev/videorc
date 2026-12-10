@@ -326,7 +326,7 @@ impl LibraryScreen {
                     move |this, result, _| match result {
                         // `noiseCleanupCancellationNotice`: canceled only
                         // once the backend says so.
-                        Ok(Ok(job)) => this.studio.post_notices(vec![NoticeCommand::Show(
+                        Ok(Ok(job)) => this.studio.post_press_answers(vec![NoticeCommand::Show(
                             noise::cancellation_toast(&session_id, &job),
                         )]),
                         Ok(Err(error)) => {
@@ -356,7 +356,7 @@ impl LibraryScreen {
             error.method, error.code, error.message
         );
         if let Some(command) = noise::press_failed_toast(session_id, press, &error) {
-            self.studio.post_notices(vec![command]);
+            self.studio.post_press_answers(vec![command]);
         }
     }
 

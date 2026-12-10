@@ -150,7 +150,7 @@ impl ShortcutActions for StudioActions {
                     let (status, shown) = videorc_app_core::studio::remote::system_audio(&snapshot);
                     match audio_mixer::system_audio_target("toggle", status.as_ref(), shown) {
                         Some(target) => studio.set_system_audio_enabled(target).await,
-                        None => studio.post_notices(vec![NoticeCommand::Show(
+                        None => studio.post_press_answers(vec![NoticeCommand::Show(
                             audio_mixer::system_audio_key_refusal(status.as_ref()),
                         )]),
                     }

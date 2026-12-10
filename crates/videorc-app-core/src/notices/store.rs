@@ -111,6 +111,11 @@ impl Store {
         self.pressed = true;
     }
 
+    /// Whether the streamer has pressed something in this run.
+    pub fn pressed(&self) -> bool {
+        self.pressed
+    }
+
     /// The list is on screen in a window (`who`): nothing pops up while it
     /// is open anywhere. The main window and the Stream Manager each say
     /// their own.

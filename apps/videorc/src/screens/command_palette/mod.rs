@@ -1300,7 +1300,7 @@ impl CommandPalette {
                                     context,
                                     CAMERA_SWITCH_TOAST_ID,
                                 ) {
-                                    studio.post_notices(vec![command]);
+                                    studio.post_press_answers(vec![command]);
                                 }
                             }
                         }
@@ -1327,7 +1327,7 @@ impl CommandPalette {
                                 if let Some(command) =
                                     backend_error_toast(&error, studio.is_connected(), context)
                                 {
-                                    studio.post_notices(vec![command]);
+                                    studio.post_press_answers(vec![command]);
                                 }
                             }
                         }

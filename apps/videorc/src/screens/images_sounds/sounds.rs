@@ -318,7 +318,7 @@ impl SoundsPanel {
                     None
                 };
                 if let Some(notice) = notice {
-                    panel.studio.post_notices(vec![notice]);
+                    panel.studio.post_press_answers(vec![notice]);
                 }
                 panel.refresh(cx);
                 cx.notify();
@@ -538,7 +538,7 @@ impl SoundsPanel {
                 context,
                 videorc_app_core::soundboard::copy::DROP_REFUSED_ID,
             ) {
-                self.studio.post_notices(vec![notice]);
+                self.studio.post_press_answers(vec![notice]);
             }
             return;
         }

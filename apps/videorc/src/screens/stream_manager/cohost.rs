@@ -751,7 +751,7 @@ impl SidekickPane {
                         if let Some(command) =
                             toast_user_error(Failure::Rpc(&error), UPDATE_SIDEKICK, "cohost-action")
                         {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -798,7 +798,7 @@ impl SidekickPane {
             if let Err(error) = studio.backend().request(method, params).await
                 && let Some(command) = toast_user_error(Failure::Rpc(&error), context, toast_id)
             {
-                studio.post_notices(vec![command]);
+                studio.post_press_answers(vec![command]);
             }
         });
         cx.notify();
@@ -837,7 +837,7 @@ impl SidekickPane {
                 if let Ok(Err(error)) = answer
                     && let Some(command) = toast_user_error(Failure::Rpc(&error), SAY, "buddy-say")
                 {
-                    pane.studio.post_notices(vec![command]);
+                    pane.studio.post_press_answers(vec![command]);
                 }
                 cx.notify();
             });
@@ -869,7 +869,7 @@ impl SidekickPane {
                         if let Some(command) =
                             toast_user_error(Failure::Rpc(&error), SHOW_AVATAR, "buddy-on-stream")
                         {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     // A refused save already said so (`overlays.layout.set`).
@@ -910,7 +910,7 @@ impl SidekickPane {
                             TURN_ON_LISTENING,
                             "cohost-enable",
                         ) {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}

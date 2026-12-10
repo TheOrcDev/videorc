@@ -161,7 +161,7 @@ fn toast_failure(studio: &Studio<BackendClient>, message: &str, action: &'static
         warning: false,
     };
     if let Some(command) = toast_user_error(failure, context, SIGN_IN_TOAST_ID) {
-        studio.post_notices(vec![command]);
+        studio.post_press_answers(vec![command]);
     }
 }
 

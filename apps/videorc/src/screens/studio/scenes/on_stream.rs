@@ -379,7 +379,7 @@ impl ScenesSection {
             this.update(cx, |section, cx| {
                 let outcome = screen_privacy_outcome(!hidden, answer);
                 if let Some(notice) = outcome.notice {
-                    section.studio.post_notices(vec![notice]);
+                    section.studio.post_press_answers(vec![notice]);
                 }
                 if let Some(privacy) = outcome.privacy {
                     section.privacy_changed(privacy, cx);

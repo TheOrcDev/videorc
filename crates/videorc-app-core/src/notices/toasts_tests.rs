@@ -1738,3 +1738,33 @@ fn x_playback_says_each_state_once_on_one_toast() {
         )
     );
 }
+
+/// W189: a toast is the answer to a press only when the press's own handler
+/// says so; every builder leaves it unmarked, and a dismissal stays one.
+#[test]
+fn only_the_press_handler_marks_a_toast_as_its_answer() {
+    let built = ToastRequest::error("Couldn't turn on Sidekick Live")
+        .id("buddy-live-on")
+        .finish();
+    assert!(
+        !built.answers_press,
+        "a built toast is not a press's answer"
+    );
+    let marked = NoticeCommand::Show(built.clone()).answering_press();
+    let NoticeCommand::Show(marked) = marked else {
+        panic!("a shown toast stays shown");
+    };
+    assert!(marked.answers_press);
+    assert_eq!(
+        Notice {
+            answers_press: false,
+            ..marked
+        },
+        built,
+        "the mark changes nothing else"
+    );
+    assert_eq!(
+        NoticeCommand::Dismiss("buddy-live-on".into()).answering_press(),
+        NoticeCommand::Dismiss("buddy-live-on".into())
+    );
+}
