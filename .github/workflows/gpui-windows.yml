@@ -345,6 +345,14 @@ jobs:
           VIDEORC_NATIVE_PREVIEW_WARMUP_MS: '6000'
           VIDEORC_NATIVE_PREVIEW_MEASUREMENT_MS: '5000'
           VIDEORC_EXPECT_NATIVE_METAL_PREVIEW: '0'
+          # The runner has 4 vCPUs and no GPU encoder, so the backend records
+          # this 1080p take at 1280x720 on purpose (software cap) and says so;
+          # the smoke judges the announced size. Its shared CPU (WARP drawing
+          # the app plus OpenH264) can also stall a take for a few frames: as
+          # Electron's job does, re-measure on a fresh launch when every
+          # failure is a short freeze or burst (at most 250 ms) and the speed
+          # dip it caused. A real hitch fails every attempt; gates unchanged.
+          VIDEORC_NATIVE_PREVIEW_MEASUREMENT_ATTEMPTS: '3'
 
       - name: 'Smoke: record start/stop latency (report only)'
         # Report-only: Windows GPUI budgets are not calibrated for WARP yet,

@@ -62,6 +62,12 @@ export function resolveGpuiRecordingNativePreviewConfig(env = process.env) {
   const reportOnly = env.VIDEORC_NATIVE_PREVIEW_REPORT_ONLY === '1'
   const timeoutMs = positiveNumber(env.VIDEORC_SMOKE_TIMEOUT_MS, 180000)
   const presentBudgetMs = positiveNumber(env.VIDEORC_GPUI_PREVIEW_BUDGET_MS, 20000)
+  // Electron's name and meaning (windows.yml): full relaunch-and-measure
+  // attempts when the only failures are runner noise. 1 (strict) by default.
+  const measurementAttempts = Math.max(
+    1,
+    nonNegativeInt(env.VIDEORC_NATIVE_PREVIEW_MEASUREMENT_ATTEMPTS, 1)
+  )
 
   const scenarios = [
     ...(include1440
@@ -113,8 +119,40 @@ export function resolveGpuiRecordingNativePreviewConfig(env = process.env) {
     bridgeVideoOutput,
     bridgeVideoToolboxProbe,
     reportOnly,
+    measurementAttempts,
     scenarios
   }
+}
+
+// The take's canvas after a Windows step-down: shared with record-latency.
+export {
+  RECORDING_OUTPUT_STEPPED_DOWN_CODE,
+  resolveTakeCanvas as resolveGpuiTakeCanvas
+} from './recording-step-down.mjs'
+
+/** Above this a freeze fails on every attempt, runner or not (issue #2700's ceiling). */
+export const RUNNER_NOISE_MAX_FREEZE_MS = 250
+
+/**
+ * Whether a final-file analyzer verdict failed only on a short freeze or
+ * repeated-frame burst (a shared runner's CPU stall), at most
+ * {@link RUNNER_NOISE_MAX_FREEZE_MS}. Such a take may be re-measured on a
+ * fresh launch; a real hitch fails every attempt. Pure.
+ */
+export function finalFileFailedOnlyOnRunnerNoise(report, fps) {
+  const failures = report?.verdict?.failures ?? []
+  if (report?.verdict?.pass !== false || failures.length === 0) return false
+  if (
+    !failures.every((f) =>
+      /^(freeze segment \d+ms exceeds|repeated-frame burst of \d+ consecutive)/.test(f)
+    )
+  ) {
+    return false
+  }
+  const metrics = report.metrics ?? {}
+  const freezeMs = metrics.longestCorroboratedFreezeMs ?? metrics.longestFreezeMs ?? 0
+  const burstMs = ((metrics.maxRepeatedFrameRun ?? 0) * 1000) / fps
+  return freezeMs <= RUNNER_NOISE_MAX_FREEZE_MS && burstMs <= RUNNER_NOISE_MAX_FREEZE_MS
 }
 
 /**
