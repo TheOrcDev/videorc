@@ -5,7 +5,8 @@
 //! Nothing toasts: the card and the look are the confirmation.
 
 use gpui::{
-    AnyElement, Context, ImageSource, ObjectFit, SharedString, Window, div, img, prelude::*, px,
+    AnyElement, Context, Focusable, ImageSource, ObjectFit, SharedString, Window, div, img,
+    prelude::*, px,
 };
 use videorc_app_core::buddy::copy as words;
 use videorc_app_core::buddy::library::{
@@ -589,7 +590,14 @@ pub fn edit_dialog(
     } else {
         words::LIBRARY_EDIT_PERSONALITY
     };
+    // The first field takes focus as it opens, as Electron's `autoFocus`.
+    let first_field = if rename {
+        edit.name.focus_handle(cx)
+    } else {
+        edit.personality.focus_handle(cx)
+    };
     Dialog::new("avatar-library-edit", &screen.edit_handle, title)
+        .initial_focus(first_field)
         .size(if rename {
             DialogSize::Sm
         } else {
@@ -668,4 +676,109 @@ pub fn delete_dialog(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, Render, TestAppContext, VisualTestContext, div, prelude::*};
+    use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
+    use videorc_app_core::smoke::ui_tree::UiNode;
+    use videorc_kit::dialog::{Dialog, DialogHandle};
+    use videorc_kit::input::{Input, InputState};
+
+    /// A page with a "Name" field and a dialog over it with a "Name" field of
+    /// its own, as Avatar's Profile under My avatars → Rename.
+    struct PageWithDialog {
+        page_name: Entity<InputState>,
+        dialog_name: Entity<InputState>,
+        handle: DialogHandle,
+    }
+
+    impl Render for PageWithDialog {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .id("page")
+                .size_full()
+                .child(Input::new("avatar-name", &self.page_name).accessibility_label("Name"))
+                .child(
+                    Dialog::new("rename", &self.handle, "Rename").child(
+                        Input::new("avatar-library-name", &self.dialog_name)
+                            .accessibility_label("Name"),
+                    ),
+                )
+        }
+    }
+
+    /// Every node with this name, hidden or not (what a screen reader's
+    /// virtual cursor walks), and whether it sits in a dialog. Both fields
+    /// carry gpui-base's one element id (`input-state`), so where they sit is
+    /// what tells them apart.
+    fn named<'a>(
+        node: &'a UiNode,
+        label: &str,
+        in_dialog: bool,
+        out: &mut Vec<(&'a UiNode, bool)>,
+    ) {
+        if node.label == label {
+            out.push((node, in_dialog));
+        }
+        let in_dialog = in_dialog || node.role == "dialog";
+        for child in &node.children {
+            named(child, label, in_dialog, out);
+        }
+    }
+
+    fn tree(window: &mut VisualTestContext) -> UiNode {
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        parse_gpui_tree(&dump).unwrap()
+    }
+
+    /// Where each "Name" field is: `true` for the dialog's, `false` for the
+    /// page's.
+    fn names(window: &mut VisualTestContext) -> Vec<bool> {
+        let tree = tree(window);
+        let mut found = Vec::new();
+        named(&tree, "Name", false, &mut found);
+        found.into_iter().map(|(_, in_dialog)| in_dialog).collect()
+    }
+
+    /// W193: an open dialog leaves the page behind it out of the
+    /// accessibility tree (Radix's `aria-hidden` on the rest of the page), so
+    /// a screen reader finds one "Name" field, the dialog's; closed, the
+    /// page's is back.
+    #[gpui::test]
+    fn an_open_dialog_hides_the_page_behind_it_from_assistive_technology(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|window, cx| PageWithDialog {
+            page_name: cx.new(|cx| InputState::new(window, cx)),
+            dialog_name: cx.new(|cx| InputState::new(window, cx)),
+            handle: DialogHandle::new(false),
+        });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+
+        assert_eq!(names(window), vec![false], "closed: only the page's field");
+
+        let handle = view.read_with(window, |view, _| view.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        assert_eq!(names(window), vec![true], "open: only the dialog's field");
+        let open = tree(window);
+        let mut dialogs = Vec::new();
+        named(&open, "Rename", false, &mut dialogs);
+        assert!(
+            dialogs.iter().any(|(node, _)| node.role == "dialog"),
+            "the dialog itself stays, named"
+        );
+
+        window.update(|window, cx| handle.close(window, cx));
+        assert!(
+            names(window).contains(&false),
+            "closed again: the page's field is back"
+        );
+    }
 }

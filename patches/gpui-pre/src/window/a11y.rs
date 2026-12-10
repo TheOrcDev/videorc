@@ -409,8 +409,23 @@ pub(crate) struct A11yNodeBuilder {
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
     active_descendant: Option<NodeId>,
+    /// Modal scopes opened and not yet closed this frame (Videorc patch,
+    /// plan 260 W193).
+    open_modals: SmallVec<[ModalScope; 2]>,
+    /// The modal scope that hides the rest of the tree: of those closed this
+    /// frame, the one opened last (the topmost dialog).
+    modal: Option<ModalScope>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+}
+
+/// An element marked `aria_modal` (Videorc patch, plan 260 W193): the nodes
+/// on the stack when it began (its ancestors in the tree) and the range of
+/// [`A11yNodeBuilder::all_nodes`] its descendants were finalized into.
+struct ModalScope {
+    path: SmallVec<[NodeId; 4]>,
+    start: usize,
+    end: usize,
 }
 
 impl A11yNodeBuilder {
@@ -422,8 +437,82 @@ impl A11yNodeBuilder {
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
+            open_modals: SmallVec::new(),
+            modal: None,
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
+        }
+    }
+
+    /// Begins a modal scope: until the matching [`Self::end_modal`], every
+    /// node pushed is inside it. While a scope is in the frame, assistive
+    /// technology sees only its nodes and their ancestors; the rest of the
+    /// window is left out of the tree, as the web's `aria-modal` dialog
+    /// leaves the page behind it inert (Videorc patch, plan 260 W193).
+    pub(crate) fn begin_modal(&mut self) {
+        self.open_modals.push(ModalScope {
+            path: self.ids_stack.iter().copied().collect(),
+            start: self.all_nodes.len(),
+            end: self.all_nodes.len(),
+        });
+    }
+
+    /// Ends the modal scope [`Self::begin_modal`] opened last.
+    pub(crate) fn end_modal(&mut self) {
+        let Some(mut scope) = self.open_modals.pop() else {
+            debug_assert!(false, "end_modal without begin_modal");
+            return;
+        };
+        scope.end = self.all_nodes.len();
+        // Layered dialogs prepaint in layer order, so the later one is on top;
+        // a scope nested in another began later too, and is the inner one.
+        if self
+            .modal
+            .as_ref()
+            .is_none_or(|current| scope.start >= current.start)
+        {
+            self.modal = Some(scope);
+        }
+    }
+
+    /// Leaves out of `nodes` everything a modal scope hides: only the scope's
+    /// nodes and its ancestors stay, each ancestor keeping only the child on
+    /// the way to the scope (and the scope's own top nodes).
+    fn hide_behind_modal(&mut self) {
+        let Some(scope) = self.modal.take() else {
+            return;
+        };
+        let mut keep: FxHashSet<NodeId> = scope.path.iter().copied().collect();
+        keep.extend(
+            self.all_nodes[scope.start..scope.end.min(self.all_nodes.len())]
+                .iter()
+                .map(|(id, _)| *id),
+        );
+        let path: FxHashSet<NodeId> = scope.path.iter().copied().collect();
+        self.all_nodes.retain_mut(|(id, node)| {
+            if !keep.contains(id) {
+                return false;
+            }
+            if path.contains(id) {
+                let children: Vec<NodeId> = node
+                    .children()
+                    .iter()
+                    .copied()
+                    .filter(|child| keep.contains(child))
+                    .collect();
+                node.set_children(children);
+            }
+            true
+        });
+        self.seen_ids.retain(|id| keep.contains(id));
+        // Focus or an active descendant behind the dialog (its first frame,
+        // before focus moves in) is reported on the dialog's own node.
+        let fallback = scope.path.last().copied().unwrap_or(ROOT_NODE_ID);
+        if self.focus.is_some_and(|id| !keep.contains(&id)) {
+            self.focus = Some(fallback);
+        }
+        if self.active_descendant.is_some_and(|id| !keep.contains(&id)) {
+            self.active_descendant = None;
         }
     }
 
@@ -513,6 +602,8 @@ impl A11yNodeBuilder {
         self.nodes_stack.push(root_node);
         self.focus = None;
         self.active_descendant = None;
+        self.open_modals.clear();
+        self.modal = None;
     }
 
     /// Returns whether a node with the given ID has been pushed in this frame.
@@ -586,6 +677,9 @@ impl A11yNodeBuilder {
                 self.all_nodes.push((id, node));
             }
         }
+        debug_assert!(self.open_modals.is_empty(), "begin_modal without end_modal");
+        self.open_modals.clear();
+        self.hide_behind_modal();
 
         let focus = match self.active_descendant {
             Some(id) if self.has_node(id) => id,

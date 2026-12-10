@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, six Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, seven Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1), and its disabled and read-only states (#2704).
@@ -23,6 +23,11 @@
 #    prove a control's default action (the gpui test window has no adapter).
 #    Only to a node that supports the action, as assistive technology only
 #    offers those: it returns false and sends nothing otherwise.
+# 7. aria_modal(): while an element marked modal is drawn, the accessibility
+#    tree holds only its nodes and their ancestors, as the web's aria-modal
+#    dialog leaves the page behind it inert; the page comes back when it is
+#    gone. Two dialogs with a Name field each (a page's and a Rename's) were
+#    both in the tree, indistinguishable to a screen reader (W193).
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -96,14 +101,10 @@
      pub(crate) fn is_enabled(&self) -> bool {
          !self.force_disabled
      }
-@@ -267,8 +274,27 @@
-             return;
+@@ -271,6 +278,25 @@
          }
-         if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
-+            self.nodes.set_active_descendant(node_id);
-+        }
-+    }
-+
+     }
+ 
 +    /// [`set_active_descendant`][Self::set_active_descendant] for a node
 +    /// whose owner (the focused element) is not one of its ancestors: the
 +    /// caller checked that the owner is focused (Videorc patch, plan 260).
@@ -112,8 +113,8 @@
 +            return;
 +        }
 +        if self.nodes.has_node(node_id) && self.nodes.focus.is_some() {
-             self.nodes.set_active_descendant(node_id);
-         }
++            self.nodes.set_active_descendant(node_id);
++        }
 +    }
 +
 +    /// The last frame's node with this accessible name that offers `action`
@@ -121,9 +122,142 @@
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
 +        self.debug.node_labelled(label, action)
++    }
++
+     /// Clear per-frame state and push the root node to start a new frame.
+     pub(crate) fn begin_frame(&mut self) {
+         self.focus_ids.clear();
+@@ -383,10 +409,25 @@
+     /// pattern, which allows a focused container to act as if a descendant is
+     /// focused.
+     active_descendant: Option<NodeId>,
++    /// Modal scopes opened and not yet closed this frame (Videorc patch,
++    /// plan 260 W193).
++    open_modals: SmallVec<[ModalScope; 2]>,
++    /// The modal scope that hides the rest of the tree: of those closed this
++    /// frame, the one opened last (the topmost dialog).
++    modal: Option<ModalScope>,
+     #[cfg(debug_assertions)]
+     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+ }
+ 
++/// An element marked `aria_modal` (Videorc patch, plan 260 W193): the nodes
++/// on the stack when it began (its ancestors in the tree) and the range of
++/// [`A11yNodeBuilder::all_nodes`] its descendants were finalized into.
++struct ModalScope {
++    path: SmallVec<[NodeId; 4]>,
++    start: usize,
++    end: usize,
++}
++
+ impl A11yNodeBuilder {
+     fn new() -> Self {
+         Self {
+@@ -396,11 +437,85 @@
+             seen_ids: FxHashSet::default(),
+             focus: None,
+             active_descendant: None,
++            open_modals: SmallVec::new(),
++            modal: None,
+             #[cfg(debug_assertions)]
+             node_info: FxHashMap::default(),
+         }
      }
  
-     /// Clear per-frame state and push the root node to start a new frame.
++    /// Begins a modal scope: until the matching [`Self::end_modal`], every
++    /// node pushed is inside it. While a scope is in the frame, assistive
++    /// technology sees only its nodes and their ancestors; the rest of the
++    /// window is left out of the tree, as the web's `aria-modal` dialog
++    /// leaves the page behind it inert (Videorc patch, plan 260 W193).
++    pub(crate) fn begin_modal(&mut self) {
++        self.open_modals.push(ModalScope {
++            path: self.ids_stack.iter().copied().collect(),
++            start: self.all_nodes.len(),
++            end: self.all_nodes.len(),
++        });
++    }
++
++    /// Ends the modal scope [`Self::begin_modal`] opened last.
++    pub(crate) fn end_modal(&mut self) {
++        let Some(mut scope) = self.open_modals.pop() else {
++            debug_assert!(false, "end_modal without begin_modal");
++            return;
++        };
++        scope.end = self.all_nodes.len();
++        // Layered dialogs prepaint in layer order, so the later one is on top;
++        // a scope nested in another began later too, and is the inner one.
++        if self
++            .modal
++            .as_ref()
++            .is_none_or(|current| scope.start >= current.start)
++        {
++            self.modal = Some(scope);
++        }
++    }
++
++    /// Leaves out of `nodes` everything a modal scope hides: only the scope's
++    /// nodes and its ancestors stay, each ancestor keeping only the child on
++    /// the way to the scope (and the scope's own top nodes).
++    fn hide_behind_modal(&mut self) {
++        let Some(scope) = self.modal.take() else {
++            return;
++        };
++        let mut keep: FxHashSet<NodeId> = scope.path.iter().copied().collect();
++        keep.extend(
++            self.all_nodes[scope.start..scope.end.min(self.all_nodes.len())]
++                .iter()
++                .map(|(id, _)| *id),
++        );
++        let path: FxHashSet<NodeId> = scope.path.iter().copied().collect();
++        self.all_nodes.retain_mut(|(id, node)| {
++            if !keep.contains(id) {
++                return false;
++            }
++            if path.contains(id) {
++                let children: Vec<NodeId> = node
++                    .children()
++                    .iter()
++                    .copied()
++                    .filter(|child| keep.contains(child))
++                    .collect();
++                node.set_children(children);
++            }
++            true
++        });
++        self.seen_ids.retain(|id| keep.contains(id));
++        // Focus or an active descendant behind the dialog (its first frame,
++        // before focus moves in) is reported on the dialog's own node.
++        let fallback = scope.path.last().copied().unwrap_or(ROOT_NODE_ID);
++        if self.focus.is_some_and(|id| !keep.contains(&id)) {
++            self.focus = Some(fallback);
++        }
++        if self.active_descendant.is_some_and(|id| !keep.contains(&id)) {
++            self.active_descendant = None;
++        }
++    }
++
+     /// Records provenance for a node already pushed this frame. Debug builds only.
+     #[cfg(debug_assertions)]
+     pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
+@@ -487,6 +602,8 @@
+         self.nodes_stack.push(root_node);
+         self.focus = None;
+         self.active_descendant = None;
++        self.open_modals.clear();
++        self.modal = None;
+     }
+ 
+     /// Returns whether a node with the given ID has been pushed in this frame.
+@@ -560,6 +677,9 @@
+                 self.all_nodes.push((id, node));
+             }
+         }
++        debug_assert!(self.open_modals.is_empty(), "begin_modal without end_modal");
++        self.open_modals.clear();
++        self.hide_behind_modal();
+ 
+         let focus = match self.active_descendant {
+             Some(id) if self.has_node(id) => id,
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -7547,6 +7547,18 @@
@@ -337,13 +471,10 @@
  #[cfg(test)]
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
-@@ -1417,6 +1417,22 @@
-     /// focused, the claim is ignored.
-     fn aria_active_descendant(mut self) -> Self {
-         self.interactivity().report_active_descendant_focus = true;
-+        self
-+    }
-+
+@@ -1420,6 +1420,35 @@
+         self
+     }
+ 
 +    /// Mark this element as the active descendant of `owner` while `owner`
 +    /// holds focus, wherever `owner` sits in the tree: the web's
 +    /// `aria-activedescendant` set on a combobox's text input that points
@@ -357,22 +488,70 @@
 +    /// (Videorc patch: the command palette's results, plan 260.)
 +    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
 +        self.interactivity().active_descendant_of = Some(owner.clone());
-         self
-     }
++        self
++    }
++
++    /// Make this element modal for assistive technology, as the web's
++    /// `aria-modal` dialog with the page behind it inert: while it is drawn,
++    /// the accessibility tree holds only the nodes inside it and its
++    /// ancestors, and the rest of the window comes back when it is gone.
++    /// Two modal elements in one frame: the one drawn last (the topmost
++    /// dialog layer) wins. With a [`role`][Self::role] its own node also
++    /// reports `modal`. (Videorc patch: dialogs over a page with same-named
++    /// controls, plan 260 W193.)
++    fn aria_modal(mut self) -> Self {
++        self.interactivity().a11y_modal = true;
++        self
++    }
++
+     /// Contribute synthetic accessibility nodes — nodes that don't correspond
+     /// to any element — as children of this element's a11y node. For example,
+     /// text runs describing an editor's text content.
+@@ -2114,6 +2143,7 @@
+             (child_max - child_min).into()
+         };
  
-@@ -2285,6 +2301,7 @@
++        let a11y_modal = self.interactivity.a11y_modal;
+         self.interactivity.prepaint(
+             global_id,
+             inspector_id,
+@@ -2127,6 +2157,13 @@
+                     return hitbox;
+                 }
+ 
++                // Videorc patch (plan 260 W193): an `aria_modal` element's
++                // children are the only part of the window assistive
++                // technology sees while it is drawn.
++                let modal = a11y_modal && window.a11y.is_active();
++                if modal {
++                    window.a11y.nodes.begin_modal();
++                }
+                 window.with_image_cache(image_cache, |window| {
+                     window.with_element_offset(scroll_offset, |window| {
+                         if let Some(order_fn) = &self.prepaint_order_fn {
+@@ -2147,6 +2184,9 @@
+                         listener(children_bounds, window, cx);
+                     }
+                 });
++                if modal {
++                    window.a11y.nodes.end_modal();
++                }
+ 
+                 hitbox
+             },
+@@ -2285,6 +2325,8 @@
          Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
      pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
      pub(crate) report_active_descendant_focus: bool,
 +    pub(crate) active_descendant_of: Option<FocusHandle>,
++    pub(crate) a11y_modal: bool,
      pub(crate) override_role: Option<accesskit::Role>,
      pub(crate) aria: AriaProperties,
  
-@@ -2441,6 +2458,15 @@
-                     .a11y
+@@ -2442,6 +2484,15 @@
                      .set_active_descendant(global_id.accesskit_node_id());
              }
-+        }
+         }
 +        if let Some(owner) = self.active_descendant_of.as_ref()
 +            && owner.is_focused(window)
 +            && window.a11y.is_active()
@@ -381,6 +560,17 @@
 +            window
 +                .a11y
 +                .set_active_descendant_of_focused(global_id.accesskit_node_id());
-         }
++        }
          window.with_optional_element_state::<InteractiveElementState, _>(
              global_id,
+             |element_state, window| {
+@@ -3700,6 +3751,9 @@
+         if let Some(count) = self.aria.column_count {
+             node.set_column_count(count);
+         }
++        if self.a11y_modal {
++            node.set_modal();
++        }
+         if !self.click_listeners.is_empty() {
+             node.add_action(accesskit::Action::Click);
+         }
