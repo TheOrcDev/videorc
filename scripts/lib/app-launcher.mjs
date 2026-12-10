@@ -1560,7 +1560,7 @@ export async function stopProcess(child, beforeStopOrOptions, maybeOptions) {
     pid,
     state: 'stopping',
     childExited: isChildExited(child),
-    processGroupExited: !options.processGroupExists(pid),
+    processGroupExited: !treeExists(pid, child, options),
     escalated: false,
     forced: false,
     signals: []
@@ -1585,7 +1585,7 @@ export async function stopProcess(child, beforeStopOrOptions, maybeOptions) {
   await finishForcedStop({ child, pid, result, options })
 
   result.childExited = isChildExited(child)
-  result.processGroupExited = !options.processGroupExists(pid)
+  result.processGroupExited = !treeExists(pid, child, options)
   result.state =
     result.childExited && result.processGroupExited
       ? result.forced
@@ -1618,13 +1618,30 @@ function normalizeStopProcessOptions(beforeStopOrOptions, maybeOptions) {
     signalProcessGroup: options.signalProcessGroup ?? signalProcessGroup,
     waitForChildExit: options.waitForChildExit ?? waitForChildExit,
     waitForProcessGroupExit: options.waitForProcessGroupExit ?? waitForProcessGroupExit,
-    processGroupExists: options.processGroupExists ?? processGroupExists
+    processGroupExists: options.processGroupExists ?? processGroupExists,
+    platform: options.platform ?? process.platform
   }
+}
+
+/**
+ * Whether the stopped child's tree may still be signalled by its pid. On
+ * Windows the pid stands in for the tree, but once Node has seen the child
+ * exit it no longer holds the process handle and Windows hands the number to
+ * the next process it starts. A `kill(pid, 0)` then answers for a stranger,
+ * and `taskkill /PID <pid> /T /F` kills that stranger and everything under
+ * it (W198: a sweep that stopped its long-dead seeding app again at cleanup).
+ * Its orphans cannot be named by that pid either, so an exited child is a gone
+ * tree there. POSIX keeps the group check: the group id is not reused while
+ * any member lives.
+ */
+function treeExists(pid, child, options) {
+  if (options.platform === 'win32' && isChildExited(child)) return false
+  return options.processGroupExists(pid)
 }
 
 async function finishGracefulStop({ child, pid, result, options }) {
   result.childExited = isChildExited(child)
-  result.processGroupExited = !options.processGroupExists(pid)
+  result.processGroupExited = !treeExists(pid, child, options)
   if (result.childExited && result.processGroupExited) {
     return
   }
@@ -1637,14 +1654,16 @@ async function finishGracefulStop({ child, pid, result, options }) {
     signalProcessGroup: options.signalProcessGroup
   })
   await options.waitForChildExit(child, options.terminateGraceMs)
-  if (options.processGroupExists(pid)) {
-    await options.waitForProcessGroupExit(pid, options.terminateGraceMs, options.processGroupExists)
+  if (treeExists(pid, child, options)) {
+    await options.waitForProcessGroupExit(pid, options.terminateGraceMs, (target) =>
+      treeExists(target, child, options)
+    )
   }
 }
 
 async function finishForcedStop({ child, pid, result, options }) {
   result.childExited = isChildExited(child)
-  result.processGroupExited = !options.processGroupExists(pid)
+  result.processGroupExited = !treeExists(pid, child, options)
   if (result.childExited && result.processGroupExited) {
     return
   }
@@ -1658,8 +1677,10 @@ async function finishForcedStop({ child, pid, result, options }) {
     signalProcessGroup: options.signalProcessGroup
   })
   await options.waitForChildExit(child, options.killGraceMs)
-  if (options.processGroupExists(pid)) {
-    await options.waitForProcessGroupExit(pid, options.killGraceMs, options.processGroupExists)
+  if (treeExists(pid, child, options)) {
+    await options.waitForProcessGroupExit(pid, options.killGraceMs, (target) =>
+      treeExists(target, child, options)
+    )
   }
 }
 

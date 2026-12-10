@@ -62,8 +62,10 @@ import {
   focusedKey,
   isInside,
   lookParams,
+  ownedProcessTree,
   platformModifiers,
   parseHidIdleTime,
+  parseProcessTable,
   renderSummary,
   rowSpecProblem,
   runCommandStep,
@@ -72,6 +74,7 @@ import {
   shiftTabExpectation,
   stopName,
   waitForQuiet,
+  WINDOWS_PROCESS_TABLE_COMMAND,
   withPreservedClipboard
 } from './lib/parity-proof.mjs'
 import { onPlatform, PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
@@ -333,51 +336,53 @@ const launchRaw = (behindMitm = null) =>
 
 // Every exit path stops the apps this run launched, by recorded pid and its descendants (a SIGINT or an error thrown
 // inside an event handler skips `finally`, and once left an app and its backend running under launchd). Nothing here
-// matches processes by name.
+// matches processes by name. W198: an app is forgotten once it is stopped, and the pid walk only takes processes that
+// the app (or one of its children) can have started (`ownedProcessTree`): on Windows a bare parent-pid walk from a
+// dead app's number reached processes that were never ours, on a hosted runner the runner's own.
+const isWindows = process.platform === 'win32'
 const launched = new Set()
 const launch = async (behindMitm = null) => {
+  const notBefore = Date.now()
   const started = await launchRaw(behindMitm)
-  launched.add(started)
-  return started
-}
-const descendants = (root) => {
-  let table = []
-  try {
-    // Windows has no ps: the same pid/parent table from Win32_Process.
-    const listing =
-      process.platform === 'win32'
-        ? execFileSync(
-            'pwsh',
-            [
-              '-NoProfile',
-              '-Command',
-              'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'
-            ],
-            { encoding: 'utf8' }
-          )
-        : execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
-    table = listing
-      .trim()
-      .split('\n')
-      .map((line) => line.trim().split(/\s+/).map(Number))
-  } catch {
-    /* No table: the app's own stop() is all there is. */
-  }
-  const out = []
-  const walk = (pid) => {
-    for (const [child, parent] of table) {
-      if (parent === pid) {
-        out.push(child)
-        walk(child)
-      }
+  const owned = { started, notBefore, exitedAt: null }
+  started.process?.once('exit', () => {
+    owned.exitedAt = Date.now()
+  })
+  launched.add(owned)
+  return {
+    ...started,
+    stop: async () => {
+      const result = await started.stop()
+      launched.delete(owned)
+      return result
     }
   }
-  walk(root)
-  return out
 }
-const killRecorded = async (pid) => {
-  if (!pid) return
-  const pids = [pid, ...descendants(pid)]
+const processTable = () => {
+  try {
+    // Windows has no ps: the same pid/parent table from Win32_Process, with each process's creation time.
+    const listing = isWindows
+      ? execFileSync('pwsh', ['-NoProfile', '-Command', WINDOWS_PROCESS_TABLE_COMMAND], {
+          encoding: 'utf8'
+        })
+      : execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+    return parseProcessTable(listing)
+  } catch {
+    return null // No table: the app's own stop() is all there is.
+  }
+}
+const childAlive = (child) => child && child.exitCode == null && child.signalCode == null
+const killRecorded = async ({ started, notBefore, exitedAt }) => {
+  const root = started.process?.pid
+  const table = processTable()
+  if (!root || !table) return
+  const pids = ownedProcessTree(table, root, {
+    rootAlive: childAlive(started.process),
+    notBefore,
+    exitedAt,
+    requireTimes: isWindows
+  })
+  if (pids.length > 0) log(`reaping recorded pid(s) ${pids.join(', ')}`)
   for (const target of pids) {
     try {
       process.kill(target, 'SIGTERM')
@@ -385,6 +390,8 @@ const killRecorded = async (pid) => {
       /* Already gone. */
     }
   }
+  // Windows' SIGTERM is TerminateProcess already, and a second pass by number could hit a pid reused in between.
+  if (isWindows) return
   await sleep(3000)
   for (const target of pids) {
     try {
@@ -396,9 +403,10 @@ const killRecorded = async (pid) => {
   }
 }
 const cleanup = async () => {
-  for (const started of launched) {
-    await Promise.race([started.stop().catch(() => {}), sleep(15_000)])
-    await killRecorded(started.process?.pid)
+  for (const owned of [...launched]) {
+    await Promise.race([owned.started.stop().catch(() => {}), sleep(15_000)])
+    await killRecorded(owned)
+    launched.delete(owned)
   }
   rmSync(scratch, { recursive: true, force: true })
   rmSync(stateDir, { recursive: true, force: true })

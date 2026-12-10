@@ -49,6 +49,80 @@ export async function withPreservedClipboard({ enabled, read, write, body }) {
   }
 }
 
+// -- reaping the apps a sweep launched (W198) ------------------------------------------------------------------------
+//
+// The sweep stops every app it launched by recorded pid and the pids below it. A pid-and-parent table alone is not
+// enough on Windows: a process keeps its parent's pid after the parent dies, and Windows reuses pids at once. So a
+// bare "parent == root" walk from a dead (or even a live) app's pid can reach processes that were never its
+// children: whatever got the dead app's number, and old processes whose long-dead parent once had it. On the hosted
+// runner that is the runner's own processes or the services under them. The walk below therefore takes a child only
+// when it was created inside the window in which its parent held that pid.
+
+/** The Windows table command: `<pid> <parent pid> <creation ms since epoch>` per line. */
+export const WINDOWS_PROCESS_TABLE_COMMAND =
+  'Get-CimInstance Win32_Process | ForEach-Object { $t = if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { \'\' }; "$($_.ProcessId) $($_.ParentProcessId) $t" }'
+
+/** Rows of `{ pid, ppid, created }` from `ps -axo pid=,ppid=` (created null) or the Windows command above. */
+export function parseProcessTable(text) {
+  const rows = []
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const [pid, ppid, created] = line.trim().split(/\s+/)
+    if (!/^\d+$/.test(pid ?? '') || !/^\d+$/.test(ppid ?? '')) continue
+    rows.push({
+      pid: Number(pid),
+      ppid: Number(ppid),
+      created: /^\d+$/.test(created ?? '') ? Number(created) : null
+    })
+  }
+  return rows
+}
+
+/**
+ * The pids that are this run's to stop for one launched app: the app itself while Node still holds it, and the
+ * processes it (and they) started. Pure.
+ *
+ * - `rootAlive`: Node has not seen the app exit, so the pid is still the app's (Node holds its handle).
+ * - `notBefore`: a time taken before the app was spawned; nothing created earlier was started by it.
+ * - `exitedAt`: when Node saw the app exit (only when `rootAlive` is false).
+ * - `requireTimes` (Windows): a child counts only with a creation time inside its parent's window. A row without a
+ *   time is never taken there.
+ *
+ * Off Windows an exited app's orphans were handed to init (their parent is no longer its pid), so nothing can be named
+ * by its pid any more and the walk returns nothing rather than reach whatever reused the number.
+ */
+export function ownedProcessTree(
+  table,
+  root,
+  { rootAlive, notBefore, exitedAt = null, requireTimes }
+) {
+  if (!Number.isInteger(root) || root <= 0) return []
+  if (!rootAlive && !requireTimes) return []
+  if (requireTimes && !rootAlive && !(Number.isFinite(notBefore) && Number.isFinite(exitedAt)))
+    return []
+  const rootRow = table.find((row) => row.pid === root)
+  const rootWindow = rootAlive
+    ? { from: requireTimes ? (rootRow?.created ?? notBefore) : null, to: null }
+    : { from: notBefore, to: exitedAt }
+  if (requireTimes && !Number.isFinite(rootWindow.from)) return []
+  const out = []
+  const seen = new Set([root])
+  const walk = (pid, window) => {
+    for (const row of table) {
+      if (row.ppid !== pid || seen.has(row.pid)) continue
+      if (requireTimes) {
+        if (row.created == null || row.created < window.from) continue
+        if (window.to != null && row.created > window.to) continue
+      }
+      seen.add(row.pid)
+      out.push(row.pid)
+      // A child in the table is alive, so its pid is still its own: its children are the ones created after it.
+      walk(row.pid, { from: row.created, to: null })
+    }
+  }
+  walk(root, rootWindow)
+  return rootAlive ? [root, ...out] : out
+}
+
 /**
  * A scenario's modifiers on this platform: the scenarios are written with macOS's ⌘ (`Meta`), which is
  * Ctrl on Windows and Linux (GPUI's `secondary`, as the app binds ⌘K/Ctrl+K). Anything else stays.

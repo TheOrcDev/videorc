@@ -1120,6 +1120,75 @@ test('stopProcess reports leaked children when SIGKILL cannot finish teardown', 
   )
 })
 
+// W198: Windows reuses a pid as soon as Node lets go of an exited child's
+// handle. A second stop of a long-dead app (the parity sweep's cleanup) asked
+// `kill(pid, 0)`, got the stranger now holding that number, and ran
+// `taskkill /PID <pid> /T /F` on it and its whole tree.
+test('stopProcess never signals an exited Windows child by its (reusable) pid', async () => {
+  const child = fakeChild(4321)
+  child.exitCode = 0
+  const result = await stopProcess(child, {
+    platform: 'win32',
+    beforeStop: () => {
+      throw new Error('beforeStop must not run for an exited Windows child')
+    },
+    signalProcessGroup: () => {
+      throw new Error('taskkill must never reach a pid Windows may have reused')
+    },
+    waitForChildExit: async () => {
+      throw new Error('an exited child must not be awaited')
+    },
+    waitForProcessGroupExit: async () => {
+      throw new Error('an exited child must not be awaited')
+    },
+    // The number is alive again: some other process holds it now.
+    processGroupExists: () => true
+  })
+  assert.equal(result.state, 'skipped')
+  assert.equal(result.processGroupExited, true)
+  assert.deepEqual(result.signals, [])
+})
+
+test('stopProcess stops signalling a Windows child once it has exited, even if its pid answers', async () => {
+  const child = fakeChild(4322)
+  const signals = []
+  const result = await stopProcess(child, {
+    platform: 'win32',
+    signalProcessGroup: (_pid, _child, signal) => {
+      signals.push(signal)
+      return false
+    },
+    waitForChildExit: async () => {
+      child.exitCode = 1
+    },
+    waitForProcessGroupExit: async () => {
+      throw new Error('no group wait after the child exited on Windows')
+    },
+    processGroupExists: () => true
+  })
+  assert.equal(result.state, 'terminated')
+  assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('stopProcess keeps the POSIX group check after the child exits', async () => {
+  const child = fakeChild(4323)
+  child.exitCode = 0
+  const signals = []
+  let groupAlive = true
+  const result = await stopProcess(child, {
+    platform: 'linux',
+    signalProcessGroup: (_pid, _child, signal) => {
+      signals.push(signal)
+      if (signal === 'SIGKILL') groupAlive = false
+    },
+    waitForChildExit: async () => {},
+    waitForProcessGroupExit: async () => {},
+    processGroupExists: () => groupAlive
+  })
+  assert.equal(result.state, 'killed')
+  assert.deepEqual(signals, ['SIGTERM', 'SIGTERM', 'SIGKILL'])
+})
+
 function fakeChild(pid) {
   return { pid, exitCode: null, signalCode: null }
 }
