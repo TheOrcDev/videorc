@@ -191,6 +191,9 @@ pub struct SettingsScreen {
     account: Option<videorc_app_core::protocol::VideorcAccountSnapshot>,
     /// Connect an agent… (P1424, P1425), made on first use.
     connect_agent: Option<gpui::Entity<connect_agent::ConnectAgentDialog>>,
+    /// The agent bridge as Settings last read it: the Agents section and the
+    /// Connect dialog share this one answer (P1420).
+    agent_bridge: Option<videorc_app_core::desktop::agent_bridge::BridgeInfo>,
 }
 
 impl SettingsScreen {
@@ -411,6 +414,7 @@ impl SettingsScreen {
             setup: Default::default(),
             account: None,
             connect_agent: None,
+            agent_bridge: None,
         };
         this.apply_theme(cx);
         this.apply_shortcuts();
@@ -434,6 +438,8 @@ impl SettingsScreen {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.permissions.recheck();
+        // Electron reads the bridge when the store starts, connected or not.
+        self.agent_bridge = connect_agent::read_bridge(cx);
         // Nothing to read before the engine is connected (Electron reads
         // once its socket is up); the connection's own change reads then.
         if !self.studio.is_connected() {
