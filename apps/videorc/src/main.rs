@@ -22,6 +22,15 @@
 //! Without `--profile` (or `VIDEORC_USER_DATA_DIR` / `VIDEORC_APP_DATA_DIR`)
 //! the app uses the owner's real Videorc data directory, as the shipped app
 //! will.
+//!
+//! On Windows a release build is a GUI-subsystem binary (W199): a console
+//! binary opened an empty console window and a second taskbar button beside
+//! the app. A parent that hands it pipes (the smokes, `Start-Process
+//! -RedirectStandardOutput`) still reads its stdout and stderr; started from
+//! Explorer it has none, and writes to them are dropped. Its console children
+//! start with `CREATE_NO_WINDOW` (`videorc_app_core::process`). Debug builds
+//! keep the console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 /// `secondary-` for a static key binding: ⌘ on macOS, Ctrl elsewhere.
 /// gpui-pre 0.3.14's `KeyBinding::new` parses only explicit modifiers (its

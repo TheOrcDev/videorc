@@ -98,6 +98,43 @@ test('the GPUI installer is signed with the same Trusted Signing profile and che
   )
 })
 
+test('the uninstaller is generated, signed and checked before makensis packs it into the installer (W199)', () => {
+  const signStep = sign.jobs['gpui-sign'].steps.find((step) => /^Sign staged GPUI/.test(step.name))
+  const run = signStep.run
+  const order = [
+    /mode: 'generate', outFile: uninstaller/,
+    /mode: 'prebuilt', file: uninstaller/,
+    /& \$env:MAKENSIS \/V3 \(Join-Path \$packageRoot 'uninstaller-generator\.nsi'\)/,
+    /Start-Process -FilePath \(Join-Path \$packageRoot 'uninstaller-generator\.exe'\) -Wait -PassThru/,
+    /\$uninstallerParams\.Files = \$uninstaller/,
+    /Assert-VideorcSignature \$uninstaller/,
+    /& \$env:MAKENSIS \/V3 \(Join-Path \$packageRoot 'installer\.nsi'\)/,
+    /\$installerParams\.Files = \$installer/
+  ].map((pattern) => {
+    const match = pattern.exec(run)
+    assert.ok(match, `missing ${pattern}`)
+    return match.index
+  })
+  assert.deepEqual(
+    [...order].sort((a, b) => a - b),
+    order,
+    'steps out of order'
+  )
+  // The same Trusted Signing parameters as every other file it signs.
+  assert.match(run, /\$uninstallerParams = \$credentialParams\.Clone\(\)/)
+})
+
+test('W199: the GPUI build job takes the static CRT from .cargo/config.toml and stages through the PE check', () => {
+  const build = sign.jobs['gpui-build']
+  assert.doesNotMatch(JSON.stringify(build), /RUSTFLAGS/)
+  const step = build.steps.find((candidate) =>
+    /^Build unsigned GPUI staging payload/.test(candidate.name)
+  )
+  assert.match(step.run, /pnpm package:backend/)
+  assert.match(step.run, /cargo build --release --locked -p videorc-app --bin Videorc/)
+  assert.match(step.run, /pnpm package:gpui:windows -- --stage-only/)
+})
+
 test('the workflow check script matches the updater source', async () => {
   const rust = await read('crates/videorc-updater/src/windows_signature.rs')
   const constant = rust.match(/pub const SIGNATURE_CHECK_SCRIPT: &str = "\\\n([\s\S]*?)";/)[1]

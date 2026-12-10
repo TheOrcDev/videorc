@@ -346,6 +346,35 @@ pub fn remote_display(id: u64) -> Option<videorc_app_core::studio::remote_screen
     })
 }
 
+/// What GPUI adds around a window's bounds on Windows: a standard window's
+/// title bar and resize borders (`WS_OVERLAPPEDWINDOW`), measured at 96 DPI
+/// so they are in the logical pixels GPUI's display bounds use, split as
+/// GPUI splits them ([`FrameInsets::split_evenly`]). W199: the first window
+/// opened under the screen's top edge and behind the taskbar on 1280×800.
+///
+/// [`FrameInsets::split_evenly`]: videorc_app_core::desktop::window_frames::FrameInsets::split_evenly
+pub fn window_frame_insets() -> videorc_app_core::desktop::window_frames::FrameInsets {
+    use videorc_app_core::desktop::window_frames::FrameInsets;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `rect` is a valid, writable RECT for the call's duration.
+    if unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, 96) } == 0 {
+        // Windows 10 and 11's frame at 96 DPI.
+        return FrameInsets::split_evenly(16.0, 39.0);
+    }
+    FrameInsets::split_evenly(
+        f64::from(rect.right - rect.left),
+        f64::from(rect.bottom - rect.top),
+    )
+}
+
 pub struct WindowsOs;
 
 impl Platform for WindowsOs {

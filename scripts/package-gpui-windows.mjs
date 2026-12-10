@@ -16,6 +16,13 @@
 // --ffmpeg           bundled FFmpeg folder (default vendor/ffmpeg/windows-x64)
 // --makensis         path to `makensis.exe` (auto-detected on PATH or Program Files)
 // --stage-only       assemble `win-unpacked/` and `installer.nsi` without running makensis
+//
+// Every staged .exe/.dll is checked first (`lib/windows-pe-imports.mjs`, W199):
+// no Visual C++ runtime import, our Rust binaries built with the static CRT, and
+// Videorc.exe a GUI-subsystem binary. On Windows the uninstaller is built in two
+// passes, as the signing job does: a generator writes `uninstaller/Uninstall
+// Videorc.exe`, and the installer carries that file (elsewhere the installer
+// writes its own, since the generator only runs on Windows).
 // --write-latest-yml emit a canonical `latest.yml` beside the built installer for
 //                    local updater rehearsals
 
@@ -30,7 +37,12 @@ import {
   BACKEND,
   BRIDGE,
   EXECUTABLE,
+  OWN_BINARIES,
   STAGE_DIR,
+  UNINSTALLER_DIR,
+  UNINSTALLER_EXE,
+  UNINSTALLER_GENERATOR_EXE,
+  UNINSTALLER_GENERATOR_NSI,
   VERSION_FILE,
   WER_HELPER,
   bundleCopies,
@@ -41,6 +53,7 @@ import {
   renderNsisScript,
   windowsInstallerFilename
 } from './lib/gpui-windows-bundle.mjs'
+import { checkStagedPeFiles, gpuiWindowsPeRules } from './lib/windows-pe-imports.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -118,7 +131,10 @@ function findMakensis(explicit) {
     process.platform === 'win32'
       ? [
           'makensis.exe',
-          path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'NSIS\\makensis.exe'),
+          path.join(
+            process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+            'NSIS\\makensis.exe'
+          ),
           path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'NSIS\\makensis.exe')
         ]
       : ['makensis']
@@ -153,7 +169,9 @@ function main() {
   }
 
   const binaries = path.resolve(expandHome(options.binaries ?? path.join(root, 'target/release')))
-  const out = path.resolve(expandHome(options.out ?? path.join(root, 'target/gpui-package/windows')))
+  const out = path.resolve(
+    expandHome(options.out ?? path.join(root, 'target/gpui-package/windows'))
+  )
   const version =
     options.version ??
     JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/package.json'), 'utf8')).version
@@ -222,6 +240,25 @@ function main() {
     }
   }
 
+  // W199: every shipped binary must start on a clean Windows 11. Our Rust
+  // binaries link the CRT statically (.cargo/config.toml) and the app is a
+  // GUI binary (no console window); no PE may import the Visual C++ runtime.
+  const peCheck = checkStagedPeFiles(
+    partial,
+    gpuiWindowsPeRules({ executable: EXECUTABLE, ownBinaries: OWN_BINARIES }),
+    [EXECUTABLE, BACKEND]
+  )
+  for (const entry of peCheck.checked) {
+    console.log(
+      `[package-gpui-windows] ${entry.path}: ${entry.subsystem}, ${entry.imports.length} imported DLLs`
+    )
+  }
+  if (peCheck.problems.length > 0) {
+    throw new Error(
+      `the staged binaries would not start on a clean Windows 11:\n  ${peCheck.problems.join('\n  ')}`
+    )
+  }
+
   const versionFile = path.join(partial, ...VERSION_FILE.split('/'))
   fs.mkdirSync(path.dirname(versionFile), { recursive: true })
   fs.writeFileSync(versionFile, `${version}\n`, 'utf8')
@@ -233,16 +270,9 @@ function main() {
   const installerPath = path.join(out, installerName)
   const nsiPath = path.join(out, 'installer.nsi')
   const iconPath = path.join(stageDir, 'resources', 'icon.ico')
-  fs.writeFileSync(
-    nsiPath,
-    renderNsisScript({
-      version,
-      stagingDir: stageDir,
-      outputExe: installerPath,
-      iconPath
-    }),
-    'utf8'
-  )
+  const render = (outputExe, uninstaller) =>
+    renderNsisScript({ version, stagingDir: stageDir, outputExe, iconPath, uninstaller })
+  fs.writeFileSync(nsiPath, render(installerPath, { mode: 'write' }), 'utf8')
 
   for (const warning of warnings) console.warn(`[package-gpui-windows] ${warning}`)
   console.log(`[package-gpui-windows] staged ${stageDir} (${version}, unsigned)`)
@@ -256,6 +286,32 @@ function main() {
   if (!makensis) {
     throw new Error(
       'makensis not found on PATH or in Program Files\\NSIS. Install NSIS 3.x (e.g. `winget install NSIS.NSIS`), pass --makensis, or pass --stage-only.'
+    )
+  }
+
+  if (process.platform === 'win32') {
+    // The signing job's two passes (sign-windows-alpha.yml gpui-sign), unsigned:
+    // a generator writes the uninstaller, and the installer carries that file.
+    const uninstallerDir = path.join(out, UNINSTALLER_DIR)
+    const uninstaller = path.join(uninstallerDir, UNINSTALLER_EXE)
+    const generatorNsi = path.join(out, UNINSTALLER_GENERATOR_NSI)
+    const generatorExe = path.join(out, UNINSTALLER_GENERATOR_EXE)
+    fs.rmSync(uninstallerDir, { recursive: true, force: true })
+    fs.mkdirSync(uninstallerDir, { recursive: true })
+    fs.writeFileSync(
+      generatorNsi,
+      render(generatorExe, { mode: 'generate', outFile: uninstaller }),
+      'utf8'
+    )
+    execFileSync(makensis, ['/V3', generatorNsi], { stdio: 'inherit' })
+    execFileSync(generatorExe, [], { stdio: 'inherit' })
+    if (!fs.existsSync(uninstaller)) {
+      throw new Error(`the uninstaller generator did not write ${uninstaller}`)
+    }
+    fs.writeFileSync(
+      nsiPath,
+      render(installerPath, { mode: 'prebuilt', file: uninstaller }),
+      'utf8'
     )
   }
 

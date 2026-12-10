@@ -172,3 +172,16 @@ test('both jobs list (never stop) the app processes left behind', () => {
     assert.doesNotMatch(census.run, /Stop-Process|taskkill|\.Kill\(/)
   }
 })
+
+test('W199: the release build takes the static CRT from .cargo/config.toml and packaging checks it', () => {
+  // A RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS anywhere in the job would replace
+  // the config's target rustflags and bring VCRUNTIME140.dll back.
+  assert.doesNotMatch(text, /RUSTFLAGS/)
+  const build = steps.find((step) => step.id === 'release-build')
+  assert.match(build.run, /pnpm package:backend/)
+  assert.match(build.run, /cargo build --release --locked -p videorc-app --bin Videorc/)
+  // package:gpui:windows runs scripts/lib/windows-pe-imports.mjs on the staging folder.
+  const pack = steps.find((step) => step.id === 'package')
+  assert.match(pack.run, /pnpm package:gpui:windows/)
+  assert.equal(packageJson.scripts['package:gpui:windows'], 'node scripts/package-gpui-windows.mjs')
+})
