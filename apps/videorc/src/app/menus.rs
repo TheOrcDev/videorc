@@ -361,7 +361,7 @@ pub fn window_enabled(window: WindowId) -> bool {
 /// `screens::captions::reader::install`, and the Preview's in `main.rs`).
 /// Listing one gives it its Window menu item and its chord, bound in every
 /// window: ⇧⌘C for the Captions reader (P1506, P1559).
-fn windows() -> Vec<WindowId> {
+pub(crate) fn windows() -> Vec<WindowId> {
     [
         WindowId::Preview,
         WindowId::StreamManager,
@@ -488,13 +488,9 @@ pub fn refresh_page_menu(guests_shown: bool, cx: &mut App) {
     }
 }
 
-/// The roles' handlers, and the commands that work now. Pages and windows
-/// get theirs as they are ported.
-pub fn install(cx: &mut App) {
-    // Before any window: Start Speaking reads the text fields it follows.
-    #[cfg(target_os = "macos")]
-    super::speech::install(cx);
-    cx.bind_keys([
+/// The shell's own chords, beside the menus' page and window items.
+pub(crate) fn shell_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new(secondary!("k"), ToggleSearch, Some(SHELL_GATE)),
         KeyBinding::new(secondary!("k"), ToggleSearch, Some("CommandPalette")),
         KeyBinding::new(secondary!(","), ShowSettings, Some(SHELL_GATE)),
@@ -508,7 +504,16 @@ pub fn install(cx: &mut App) {
             ToggleTheme,
             Some("!Dialog && !PopoverContent && !Select && !Menu && !Input"),
         ),
-    ]);
+    ]
+}
+
+/// The roles' handlers, and the commands that work now. Pages and windows
+/// get theirs as they are ported.
+pub fn install(cx: &mut App) {
+    // Before any window: Start Speaking reads the text fields it follows.
+    #[cfg(target_os = "macos")]
+    super::speech::install(cx);
+    cx.bind_keys(shell_bindings());
     if let Some(bar) = menu_bar(cx, &windows(), true) {
         cx.bind_keys(bar.bindings);
         refresh_page_menu(false, cx);
