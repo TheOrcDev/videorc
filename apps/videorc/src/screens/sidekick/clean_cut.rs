@@ -93,6 +93,9 @@ pub struct CleanCutState {
     /// `None` follows the newest recording, so the next one that ends takes
     /// its place.
     pub picked: Option<String>,
+    /// The recording the Library's ⋯ menu opened Clean cut on
+    /// (`CleanCutFocus` with origin Library): its review goes back there.
+    pub library_focus: Option<String>,
     pub pending: bool,
     /// What asked for cloud AI consent while the dialog is open.
     pub ask: Option<ConsentAsk>,
@@ -118,6 +121,7 @@ impl CleanCutState {
             mode: CleanCutMode::Clean,
             target_minutes: CONDENSED_DEFAULT_TARGET_MINUTES,
             picked: None,
+            library_focus: None,
             pending: false,
             ask: None,
             consent: DialogHandle::new(false),

@@ -325,12 +325,24 @@ pub struct AccountsState {
     /// `entitlements.updated`); none reads as Basic.
     pub tier: Option<EntitlementTier>,
     pub plan: Option<EntitlementPlan>,
+    /// The whole snapshot the feature gates read (`noiseCleanupGate` and
+    /// the rest); none until `entitlements.get` answers, which every gate
+    /// reads as locked.
+    pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
 }
 
 impl AccountsState {
     /// The plan badge: "Basic", "Premium", "Max" or "Developer".
     pub fn tier_label(&self) -> &'static str {
         tier_label(self.tier, self.plan)
+    }
+
+    /// Noise cleanup's Premium gate (`noiseCleanupGate`): its reason while
+    /// locked, `None` when the plan allows it.
+    pub fn noise_cleanup_locked(&self) -> Option<String> {
+        crate::account::entitlements::noise_cleanup_gate(self.entitlements.as_ref())
+            .reason()
+            .map(str::to_string)
     }
 }
 
@@ -569,11 +581,13 @@ impl<B: AccountsBackend> Accounts<B> {
     fn take_entitlements(&self, value: &Value) {
         let snapshot = crate::account::entitlements::read_snapshot(value);
         let tier = snapshot.as_ref().map(|s| s.tier);
-        let plan = snapshot.and_then(|s| s.plan);
+        let plan = snapshot.as_ref().and_then(|s| s.plan);
         self.state.send_if_modified(|state| {
-            let changed = state.tier != tier || state.plan != plan;
+            let changed =
+                state.tier != tier || state.plan != plan || state.entitlements != snapshot;
             state.tier = tier;
             state.plan = plan;
+            state.entitlements = snapshot;
             changed
         });
     }
@@ -1249,5 +1263,76 @@ mod tests {
             fake.methods()
                 .contains(&(methods::REFRESH.to_string(), true))
         );
+    }
+
+    /// `entitlements.updated` as the backend sends it, with noise cleanup on
+    /// or off.
+    fn entitlements_wire(
+        tier: videorc_protocol::EntitlementTier,
+        noise: videorc_protocol::EntitlementState,
+    ) -> Value {
+        use crate::account::entitlements::{RECORDING_LIMITS, STREAMING_LIMITS};
+        use videorc_protocol::{
+            EntitlementCapability, EntitlementLimits, EntitlementSource, EntitlementsSnapshot,
+            FeatureId,
+        };
+        serde_json::to_value(EntitlementsSnapshot {
+            schema_version: 1,
+            tier,
+            plan: None,
+            source: EntitlementSource::Creem,
+            capabilities: vec![EntitlementCapability {
+                feature_id: FeatureId::NoiseCleanup,
+                state: noise,
+                // The backend's Basic answer names Premium.
+                reason: (noise == videorc_protocol::EntitlementState::Disabled)
+                    .then(|| crate::account::entitlements::copy::NOISE_CLEANUP_REASON.to_string()),
+            }],
+            limits: EntitlementLimits {
+                recording: RECORDING_LIMITS,
+                streaming: STREAMING_LIMITS,
+            },
+            checked_at: None,
+            expires_at: None,
+        })
+        .unwrap()
+    }
+
+    /// W184 (P1344): the Library's noise cleanup lock is the account's real
+    /// gate. Before `entitlements.get` answers it is locked (fail-closed), a
+    /// Basic plan keeps it locked with Electron's words, and Premium opens it.
+    #[test]
+    fn noise_cleanup_lock_follows_the_accounts_entitlements() {
+        use videorc_protocol::{EntitlementState, EntitlementTier};
+        let accounts = accounts(Arc::new(Fake::default()));
+        let premium_words = crate::account::entitlements::copy::NOISE_CLEANUP_REASON;
+        assert_eq!(
+            accounts.now().noise_cleanup_locked().as_deref(),
+            Some(premium_words)
+        );
+        let event = |payload: Value| BackendEvent::Untyped {
+            event: crate::captions::methods::ENTITLEMENTS_EVENT.to_string(),
+            payload,
+        };
+        accounts.on_event(&event(entitlements_wire(
+            EntitlementTier::Basic,
+            EntitlementState::Disabled,
+        )));
+        assert_eq!(
+            accounts.now().noise_cleanup_locked().as_deref(),
+            Some(premium_words)
+        );
+        accounts.on_event(&event(entitlements_wire(
+            EntitlementTier::Premium,
+            EntitlementState::Enabled,
+        )));
+        assert_eq!(accounts.now().noise_cleanup_locked(), None);
+        assert_eq!(accounts.now().tier, Some(EntitlementTier::Premium));
+        // A downgrade locks it again.
+        accounts.on_event(&event(entitlements_wire(
+            EntitlementTier::Basic,
+            EntitlementState::Disabled,
+        )));
+        assert!(accounts.now().noise_cleanup_locked().is_some());
     }
 }

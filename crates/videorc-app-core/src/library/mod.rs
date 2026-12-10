@@ -56,8 +56,8 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 use videorc_protocol::repair::GateStatus;
 use videorc_protocol::{
-    NoiseCleanupJob, RecordingFinalizationState, RecordingState, SessionListItem, SessionListPage,
-    SessionLogEntry, SessionLogsPage,
+    CleanCutJob, CleanCutJobState, NoiseCleanupJob, RecordingFinalizationState, RecordingState,
+    SessionListItem, SessionListPage, SessionLogEntry, SessionLogsPage,
 };
 
 use crate::client::{BackendClient, BackendEvent, RpcError};
@@ -72,14 +72,20 @@ pub const MARKER_CREATED_EVENT: &str = "session.marker.created";
 pub const MARKER_CHANGED_EVENT: &str = "session.marker.changed";
 /// A saved clip lands in the Library.
 pub const REPLAY_SAVED_EVENT: &str = "replay.saved";
+/// A Clean cut job moved (`cleanCut.status`): the row's chip, its file
+/// holds, and Make a clean cut… / Review clean cut in its ⋯ menu.
+pub const CLEAN_CUT_STATUS_EVENT: &str = "cleanCut.status";
+/// `cleanCut.list`: every Clean cut job; it takes no parameters.
+pub const CLEAN_CUT_LIST: &str = "cleanCut.list";
 
 /// The events the Library reads beyond the Studio's (the client's include
-/// list adds them): the markers, noise cleanup's jobs and the Cloud tab's
-/// downloads.
-pub const LIBRARY_EVENTS: [&str; 4] = [
+/// list adds them): the markers, noise cleanup's and Clean cut's jobs and
+/// the Cloud tab's downloads.
+pub const LIBRARY_EVENTS: [&str; 5] = [
     MARKER_CREATED_EVENT,
     MARKER_CHANGED_EVENT,
     noise::STATUS_EVENT,
+    CLEAN_CUT_STATUS_EVENT,
     cloud::CLOUD_DOWNLOAD_EVENT,
 ];
 
@@ -155,6 +161,9 @@ pub struct LibraryData {
     pub marker_changes: BTreeMap<String, u64>,
     /// Every noise cleanup job the window has heard.
     pub noise_jobs: Vec<NoiseCleanupJob>,
+    /// Every Clean cut job the window has heard (`cleanCut.list`, then
+    /// `cleanCut.status`), newest first.
+    pub clean_cuts: Vec<CleanCutJob>,
     /// The Cloud tab's downloads, kept for the life of the window.
     pub cloud_downloads: cloud::CloudDownloads,
 }
@@ -308,6 +317,40 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
         Ok(())
     }
 
+    /// `cleanCut.list`: replaces the Clean cut jobs (on connect and after a
+    /// lag).
+    pub async fn refresh_clean_cuts(&self) -> Result<(), RpcError> {
+        let answer = self
+            .backend
+            .library_request(CLEAN_CUT_LIST, Value::Null)
+            .await?;
+        let jobs: Vec<CleanCutJob> = serde_json::from_value(answer)
+            .map_err(|error| RpcError::new(CLEAN_CUT_LIST, "invalid_result", error.to_string()))?;
+        self.data.send_if_modified(|data| {
+            let changed = data.clean_cuts != jobs;
+            data.clean_cuts = jobs;
+            changed
+        });
+        Ok(())
+    }
+
+    /// `cleanCut.status`: the job takes its place (a stale update never
+    /// replaces a newer one). A finished cut adds its copy to the list.
+    fn clean_cut_event(self: &Arc<Self>, job: CleanCutJob) {
+        let finished = job.state == CleanCutJobState::Completed;
+        let mut landed = false;
+        self.data.send_if_modified(|data| {
+            let next = crate::buddy::clean_cut_view::upsert_job(&data.clean_cuts, job);
+            let changed = data.clean_cuts != next;
+            data.clean_cuts = next;
+            landed = changed;
+            changed
+        });
+        if finished && landed {
+            self.spawn_refresh();
+        }
+    }
+
     /// "Reduce noise" or "Retry cleanup".
     pub async fn start_noise_cleanup(&self, session_id: &str) -> Result<NoiseCleanupJob, RpcError> {
         let job = noise::start_job(self.backend.as_ref(), session_id).await?;
@@ -374,6 +417,7 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
         let library = self.clone();
         tokio::spawn(async move {
             let _ = library.refresh_noise_jobs().await;
+            let _ = library.refresh_clean_cuts().await;
             library.reconcile_cloud_downloads().await;
         });
     }
@@ -790,6 +834,11 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
             }
             BackendEvent::Untyped { event, payload } => match event.as_str() {
                 REPLAY_SAVED_EVENT => self.spawn_refresh(),
+                CLEAN_CUT_STATUS_EVENT => {
+                    if let Ok(job) = serde_json::from_value::<CleanCutJob>(payload) {
+                        self.clean_cut_event(job);
+                    }
+                }
                 noise::STATUS_EVENT => {
                     let Ok(job) = serde_json::from_value::<NoiseCleanupJob>(payload) else {
                         return;

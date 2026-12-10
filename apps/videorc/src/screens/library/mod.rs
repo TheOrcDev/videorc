@@ -20,7 +20,7 @@ use videorc_app_core::{
     studio::{StudioSnapshot, transport},
 };
 use videorc_kit::{command::InputEvent, dialog::DialogHandle, input::InputState};
-use videorc_protocol::{CleanCutJob, RecordingStatus, SessionListItem};
+use videorc_protocol::{CleanCutMode, RecordingStatus};
 
 pub type Core = Library<BackendClient, files::Files>;
 /// The Library's name as a user of the app-wide poster cache.
@@ -68,11 +68,23 @@ pub struct LibraryScreen {
     /// Cloud → a row's Show markers (P1363).
     markers_dialog: DialogHandle,
     markers: Option<cloud_markers::MarkersState>,
+    /// Noise cleanup's Premium gate from the account's entitlements
+    /// (`noiseCleanupGate`): its reason while locked, `None` when allowed.
+    noise_locked: Option<String>,
 }
 impl gpui::EventEmitter<Navigate> for LibraryScreen {}
 /// A row's ⋯ → Sidekick report: Sidekick → Reports on that stream.
 pub struct OpenSidekickReport(pub String);
 impl gpui::EventEmitter<OpenSidekickReport> for LibraryScreen {}
+/// A row's ⋯ → Make a clean cut… (`review: None`, the card on that
+/// recording) or Review clean cut (its finished cut of that mode): Sidekick
+/// → Clean cut, whose review goes back to this row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSidekickCleanCut {
+    pub session_id: String,
+    pub review: Option<CleanCutMode>,
+}
+impl gpui::EventEmitter<OpenSidekickCleanCut> for LibraryScreen {}
 impl Focusable for LibraryScreen {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
         self.focus.clone()
@@ -259,6 +271,35 @@ impl LibraryScreen {
             })
             .detach();
         }
+        // The account's plan answers noise cleanup's Premium gate; with no
+        // account installed (or before it answers) the gate stays locked.
+        let accounts = cx
+            .try_global::<crate::app::accounts::Shared>()
+            .map(|shared| shared.accounts.clone());
+        let noise_locked = accounts.as_ref().map_or_else(
+            || videorc_app_core::accounts::AccountsState::default().noise_cleanup_locked(),
+            |accounts| accounts.now().noise_cleanup_locked(),
+        );
+        if let Some(accounts) = accounts {
+            let mut account = accounts.watch();
+            cx.spawn(async move |entity, cx| {
+                while account.changed().await.is_ok() {
+                    let locked = account.borrow_and_update().noise_cleanup_locked();
+                    if entity
+                        .update(cx, |this, cx| {
+                            if this.noise_locked != locked {
+                                this.noise_locked = locked;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         #[cfg(debug_assertions)]
         let initial_smoke_cloud = studio.smoke_library_cloud_now().and_then(|s| s.cloud);
         #[cfg_attr(not(debug_assertions), allow(unused_mut))]
@@ -300,6 +341,7 @@ impl LibraryScreen {
             posters,
             markers_dialog: DialogHandle::new(false),
             markers: None,
+            noise_locked,
         };
         #[cfg(debug_assertions)]
         if initial_smoke_cloud.is_some() {
@@ -313,13 +355,13 @@ impl LibraryScreen {
         p::library_view(&p::ViewInput {
             data: data.facts(),
             session: &Session(&snapshot),
-            clean_cut: &PendingCleanCut,
+            clean_cut: &videorc_app_core::buddy::clean_cut_view::Rules,
             ui: &self.ui,
             free_bytes: None,
             now: chrono::Utc::now(),
-            clean_cuts: &[],
+            clean_cuts: &data.clean_cuts,
             noise_jobs: &data.noise_jobs,
-            noise_premium_locked: Some("Noise cleanup needs Premium."),
+            noise_premium_locked: self.noise_locked.as_deref(),
         })
     }
     pub fn focus_session(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,19 +471,5 @@ impl p::LibrarySession for Session<'_> {
                 transport::StatusTone::Error => p::StatusTone::Error,
             },
         )
-    }
-}
-// Clean cut's controller is not installed in this window yet. Backend file
-// actions still enforce job locks; do not invent eligibility or entitlements.
-struct PendingCleanCut;
-impl p::CleanCutRules for PendingCleanCut {
-    fn is_active(&self, _: &CleanCutJob) -> bool {
-        true
-    }
-    fn is_eligible(&self, _: &SessionListItem) -> bool {
-        false
-    }
-    fn status_label(&self, _: &CleanCutJob, _: p::CleanCutCapture) -> String {
-        String::new()
     }
 }

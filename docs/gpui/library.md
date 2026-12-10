@@ -20,19 +20,18 @@ which decides whether anything interrupts; no direct background toast.
 
 ## Build-pass checklist (not visually verified)
 
-Implemented: P1319–P1329, P1331–P1332, P1334–P1339, P1343,
-P1345, P1347–P1351; the list/refresh portions of P1364, P1365–P1366,
+Implemented: P1319–P1329, P1331–P1332, P1334–P1339, P1341, P1343–P1345,
+P1347–P1351; the list/refresh portions of P1364, P1365–P1366,
 the download/cancel/local-navigation portions of P1368, and P1370.
 No parity checkboxes are changed by this implementation.
 
 Still incomplete:
 
 - P1330/P1333: the dense shared rows expose metadata but are not the full
-  six-column accessible grid; Clean cut controller/entitlements and complete
-  badge tooltips remain. Backend mutations still enforce active job locks.
-- P1340/P1341/P1344/P1346: Sidekick report/Clean cut, noise cleanup initiation
-  and historical Stream Manager routing need their owning GPUI controllers.
-  Uninstalled menu actions are disabled with a reason.
+  six-column accessible grid; complete badge tooltips remain. Backend
+  mutations still enforce active job locks.
+- P1340/P1346: Sidekick report and historical Stream Manager routing stay
+  listed here until their own pass checks them.
 - P1342/P1352–P1361 are implemented by the player PR below; their parity
   checkboxes remain for the visual build pass.
 - P1362/P1363/P1367/P1369/P1371–P1374: cloud markers, grid keyboard navigation,

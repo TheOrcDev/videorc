@@ -555,6 +555,19 @@ impl Shell {
             },
         )
         .detach();
+        // Library ⋯ → Make a clean cut… / Review clean cut (P1341).
+        cx.subscribe_in(
+            &library,
+            window,
+            |this, _, open: &crate::screens::library::OpenSidekickCleanCut, window, cx| {
+                let (session_id, review) = (open.session_id.clone(), open.review);
+                this.sidekick.update(cx, |sidekick, cx| {
+                    sidekick.open_clean_cut_from_library(session_id, review, window, cx)
+                });
+                this.open_page(PageId::Ai, window, cx);
+            },
+        )
+        .detach();
         cx.observe(&backend, |_, _, cx| cx.notify()).detach();
         cx.observe(&connection, |_, _, cx| cx.notify()).detach();
         // The preview notifies only when its slot's words or its window

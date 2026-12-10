@@ -25,8 +25,8 @@ use videorc_protocol::{
 use super::copy;
 use super::markers::{MarkersState, MarkersView};
 use super::noise::{
-    NoiseCleanupInput, NoiseCleanupView, active_source_ids, latest_job_for_session,
-    noise_cleanup_view, with_connection_state,
+    NoiseCleanupAction, NoiseCleanupInput, NoiseCleanupView, active_source_ids,
+    latest_job_for_session, noise_cleanup_view, with_connection_state,
 };
 use super::view::*;
 
@@ -350,6 +350,12 @@ pub struct RowView {
     /// The row's noise cleanup button (`NoiseCleanupDirectAction`), when it
     /// has words to show.
     pub noise: Option<NoiseCleanupView>,
+    /// What the ⋯ menu's noise cleanup item does (`cleanupView.menuAction`):
+    /// a cleaned copy shows its source even with no button on the row.
+    pub noise_menu: Option<NoiseCleanupAction>,
+    /// The mode of this recording's finished cut: what Review clean cut
+    /// opens (`libraryCleanCutReviews`).
+    pub clean_cut_review: Option<CleanCutMode>,
 }
 
 /// `libraryCleanCutChip`, with its hint.
@@ -984,6 +990,8 @@ fn row_view(
         can_rename,
         can_delete,
         clean_cut: active_cut.map(|job| clean_cut_chip(job, capture, input.clean_cut)),
+        noise_menu: cleanup.menu_action,
+        clean_cut_review: review,
         noise: cleanup.direct_label.is_some().then_some(cleanup),
     }
 }
