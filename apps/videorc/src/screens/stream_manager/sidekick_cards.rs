@@ -43,6 +43,7 @@ use videorc_kit::alert::Alert;
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::IconName;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::platform_glyph::PlatformMark;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::tabular_nums::TabularNums;
@@ -744,15 +745,7 @@ impl SidekickPane {
                 .flex_col()
                 .border_b_1()
                 .border_color(border)
-                .children(waiting.map(|waiting| {
-                    div()
-                        .flex_none()
-                        .px(px(12.))
-                        .pt(px(6.))
-                        .type_scale(text::META)
-                        .text_color(muted)
-                        .child(waiting)
-                }))
+                .children(waiting.map(|waiting| waiting_line(waiting, muted)))
                 .child(
                     div()
                         .id("buddy-cards-scroll")
@@ -763,16 +756,7 @@ impl SidekickPane {
                         .child(stack)
                         .children(recent),
                 )
-                .child(
-                    // The polite line for a screen reader, drawn nowhere.
-                    div()
-                        .id("buddy-cards-announcement")
-                        .absolute()
-                        .w(px(1.))
-                        .h(px(1.))
-                        .overflow_hidden()
-                        .child(self.cards.announcement.clone()),
-                )
+                .child(cards_announcement(self.cards.announcement.clone()))
                 .into_any_element(),
         )
     }
@@ -955,10 +939,8 @@ impl SidekickPane {
             );
         }
         let id = card.id.clone();
-        div()
-            .id(SharedString::from(format!("buddy-card-{}", card.id)))
+        card_group(&card.id, &card.label)
             .track_focus(&focus)
-            .aria_label(SharedString::from(card.label.clone()))
             .on_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
                 pane.card_key_down(&id, event, KeyFocus::Card, window, cx);
             }))
@@ -1296,6 +1278,54 @@ impl SidekickPane {
         }
         Some(list.into_any_element())
     }
+}
+
+/// A card's frame (`BuddyCard`: `role="group"` with `aria-label`). GPUI
+/// drops a name on an element with no role, so without the group a screen
+/// reader never heard "Which comment did you mean?", "Remove quinn_x's
+/// message from Twitch?", "Grum wants to post" or "Casey's milestone"
+/// (P994, P996, P997, P998): only the Alert's shorter title.
+fn card_group(id: &str, label: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("buddy-card-{id}")))
+        .role(gpui::Role::Group)
+        .aria_label(SharedString::from(label.to_string()))
+}
+
+/// "N waiting" over the cards (`buddy-cards-waiting`, P992), a text node.
+fn waiting_line(words: String, muted: gpui::Hsla) -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(12.))
+        .pt(px(6.))
+        .type_scale(text::META)
+        .text_color(muted)
+        .child(static_text_with_id("buddy-cards-waiting", words))
+        .into_any_element()
+}
+
+/// The polite line for a screen reader, drawn nowhere (`role="status"`
+/// `aria-live="polite"`): the new cards' names. The words are the value as
+/// well as the name: VoiceOver speaks a live region's value only, while
+/// AT-SPI and UIA read the name.
+fn cards_announcement(words: String) -> AnyElement {
+    let value = words.clone();
+    div()
+        .id("buddy-cards-announcement")
+        .role(gpui::Role::Status)
+        .aria_label(words)
+        .a11y_synthetic_children(move |builder| {
+            let node = builder.parent_node();
+            node.set_live(gpui::accesskit::Live::Polite);
+            if !value.is_empty() {
+                node.set_value(value);
+            }
+        })
+        .absolute()
+        .w(px(1.))
+        .h(px(1.))
+        .overflow_hidden()
+        .into_any_element()
 }
 
 /// A platform's mark in a card (`ChatPlatformIcon`): YouTube's keeps its
@@ -1770,6 +1800,96 @@ mod tests {
         assert_eq!(built.notices.len(), 1);
         fixture.kept.insert(cards::link_made_id(&link));
         assert!(fixture.build().cards.is_empty());
+    }
+
+    /// Each built card drawn in its frame with its Alert, the "N waiting"
+    /// line and the polite line, as `cards_area` draws them.
+    struct CardFrames {
+        cards: Vec<(String, String, String)>,
+        waiting: Option<String>,
+        announcement: String,
+    }
+
+    impl gpui::Render for CardFrames {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .children(self.waiting.clone().map(|w| waiting_line(w, gpui::black())))
+                .children(self.cards.iter().map(|(id, label, title)| {
+                    card_group(id, label)
+                        .child(Alert::new(format!("card-{id}")).title(title.clone()))
+                }))
+                .child(cards_announcement(self.announcement.clone()))
+        }
+    }
+
+    /// P992, P994, P996, P997, P998: the cards' names and "N waiting" were
+    /// drawn or set but never reached the accessibility tree.
+    #[gpui::test]
+    fn the_cards_and_their_count_are_named_nodes(cx: &mut gpui::TestAppContext) {
+        use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+        let mut fixture = Fixture::new();
+        let mut ambiguous = command("ambiguous", "highlight");
+        ambiguous.candidates = (0..2)
+            .map(|index| CohostCommandTarget {
+                message_id: format!("m{index}"),
+                author_name: format!("Viewer {index}"),
+                platform: "twitch".into(),
+                excerpt: format!("line {index}"),
+            })
+            .collect();
+        fixture.state.command = Some(ambiguous);
+        fixture.operations = vec![operation("op1", "2026-11-28T10:00:10Z")];
+        let mut welcome = proposed("w1", "2026-11-28T10:05:00Z");
+        welcome.status = "sent".into();
+        welcome.milestone = Some(CohostUtteranceMilestone {
+            message_id: "m9".into(),
+            name: "Ada".into(),
+            avatar_url: None,
+            platform: "twitch".into(),
+            label: "10th stream".into(),
+        });
+        fixture.state.utterances = vec![welcome, proposed("u1", "2026-11-28T10:00:48Z")];
+        let built = fixture.build();
+        let labels: Vec<&str> = built.cards.iter().map(|card| card.label.as_str()).collect();
+        for expected in [
+            "Which comment did you mean?",
+            "Remove Bo's message from Twitch?",
+            "Ada's milestone",
+            "Pip wants to post",
+        ] {
+            assert!(labels.contains(&expected), "{expected:?} in {labels:?}");
+        }
+
+        cx.update(videorc_kit::init);
+        let frames = CardFrames {
+            cards: built
+                .cards
+                .iter()
+                .map(|card| (card.id.clone(), card.label.clone(), card.title.clone()))
+                .collect(),
+            waiting: cards_waiting(built.notices.len()),
+            announcement: "Pip wants to post".into(),
+        };
+        let (_, window) = cx.add_window_view(|_, _| frames);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let find = |role: &str, label: &str| {
+            UiSelector {
+                label: Some(label.to_string()),
+                role: Some(role.to_string()),
+                ..UiSelector::default()
+            }
+            .find(&tree)
+            .is_some()
+        };
+        for label in labels {
+            assert!(find("group", label), "no group named {label:?}");
+        }
+        assert!(find("label", "3 waiting"), "no node says 3 waiting");
+        assert!(find("status", "Pip wants to post"), "no polite line");
     }
 
     #[test]

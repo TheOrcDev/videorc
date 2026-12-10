@@ -1401,6 +1401,16 @@ fn presence_kind(state: Option<&CohostState>, starting: bool) -> PresenceKind {
     }
 }
 
+/// The status pill's unread badge, as a screen reader names it
+/// (`unreadBadgeLabel`): "1 new question", "3 new questions".
+pub fn unread_badge_label(count: usize) -> String {
+    if count == 1 {
+        "1 new question".to_string()
+    } else {
+        format!("{count} new questions")
+    }
+}
+
 fn presence_label(kind: PresenceKind, state: Option<&CohostState>, open: usize) -> String {
     let reason = state.and_then(|state| state.reason.as_deref());
     match kind {
@@ -2485,6 +2495,13 @@ mod tests {
         assert_eq!(pane_mode(open, false, true), PaneMode::Consent);
         assert_eq!(pane_mode(open, true, false), PaneMode::Disabled);
         assert_eq!(pane_mode(open, true, true), PaneMode::Live);
+    }
+
+    #[test]
+    fn the_unread_badge_says_one_question_in_the_singular() {
+        assert_eq!(unread_badge_label(1), "1 new question");
+        assert_eq!(unread_badge_label(2), "2 new questions");
+        assert_eq!(unread_badge_label(120), "120 new questions");
     }
 
     #[test]

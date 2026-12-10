@@ -66,6 +66,7 @@ use videorc_kit::{
     empty::Empty,
     icon::{IconName, icon},
     input::{Input, InputState},
+    label::static_text_with_id,
     platform_glyph::PlatformMark,
     shortcut_keys::ShortcutKeys,
     switch::Switch,
@@ -2816,7 +2817,7 @@ impl Render for ChatPane {
             self.chat_commands.as_ref(),
         );
         let local = command.is_local();
-        let composer_mode_tag = mode_tag(&command);
+        let mode_tag_words = mode_tag(&command);
         let names: Vec<&str> = platforms.iter().map(|p| platform_label(p)).collect();
         let to_label = pick_label(
             self.picked.as_deref(),
@@ -2837,16 +2838,8 @@ impl Render for ChatPane {
             }
             _ => format!("Send message to {to_label}"),
         };
-        let leading_addon: Option<AnyElement> = if let Some(tag) = composer_mode_tag {
-            Some(
-                div()
-                    .id("chat-composer-mode-tag")
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(tag)
-                    .into_any_element(),
-            )
+        let leading_addon: Option<AnyElement> = if let Some(tag) = mode_tag_words {
+            Some(composer_mode_tag(tag, muted))
         } else if writable.len() > 1 {
             let this = cx.entity().downgrade();
             let picked = self.picked.clone();
@@ -3218,25 +3211,26 @@ impl Render for ChatPane {
                     voice.message.clone()
                 }
             })
-            .map(|text| {
-                div()
-                    .id("marker-voice-status")
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(text)
-            });
+            .map(|text| marker_voice_status(text, muted));
         let notice_line = self.notice.clone().map(|notice| {
             let has_undo = self.saved_marker.is_some();
             let pending = self.local_pending;
             let this_undo = this.clone();
             div()
                 .id("chat-composer-notice")
+                // `role="status"` in `chat-pane.tsx`; its words a node.
+                .role(gpui::Role::Status)
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(12.))
                 .text_color(muted)
-                .child(div().flex_1().min_w(px(0.)).child(notice))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(static_text_with_id("chat-composer-notice-text", notice)),
+                )
                 .when(has_undo, |row| {
                     row.child(
                         Button::new("chat-marker-undo")
@@ -3252,18 +3246,7 @@ impl Render for ChatPane {
                     )
                 })
         });
-        let sidekick_draft_hint = self.is_sidekick_draft.then(|| {
-            div()
-                .id("sidekick-draft-hint")
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(11.))
-                .text_color(muted)
-                .child("Sidekick's draft.")
-                .child(ShortcutKeys::keystrokes("enter"))
-                .child("sends it.")
-        });
+        let sidekick_draft_hint = self.is_sidekick_draft.then(|| sidekick_draft_hint(muted));
         let destructive = hsla(t.destructive);
         let foreground = hsla(t.foreground);
         let status_block = (!notes.is_empty()
@@ -3432,28 +3415,13 @@ impl Render for ChatPane {
                                         ),
                                 )
                                 .when(show_counter, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .text_size(px(11.))
-                                            .tabular_nums()
-                                            .text_color(if counter_over {
-                                                foreground
-                                            } else {
-                                                muted
-                                            })
-                                            .when(counter_over, |badge| {
-                                                badge.child(icon(
-                                                    IconName::WarningCircle,
-                                                    12.,
-                                                    destructive,
-                                                ))
-                                            })
-                                            .child(counter_text),
-                                    )
+                                    row.child(composer_counter(
+                                        counter_text,
+                                        counter_over,
+                                        foreground,
+                                        muted,
+                                        destructive,
+                                    ))
                                 })
                                 .child(ShortcutKeys::keystrokes("enter"))
                                 .child(
@@ -3509,6 +3477,75 @@ impl Render for ChatPane {
                 )
             })
     }
+}
+
+// The composer's words (`chat-pane.tsx`). Plain GPUI text has no
+// accessibility node, so each line a screen reader reads in Electron is a
+// static text node here: the mode tag (P972), the counter (P974), the
+// marker voice line (P977) and Sidekick's draft hint (P979).
+
+/// "Local · current session", "Sidekick", "All chats" or "Local".
+fn composer_mode_tag(tag: &'static str, muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("chat-composer-mode-tag")
+        .flex_none()
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id("chat-composer-mode-tag-text", tag))
+        .into_any_element()
+}
+
+/// `n/max` (or `n/120` for `/marker`, "Local" for a local command), with the
+/// warning icon once a chat draft is over the limit.
+fn composer_counter(
+    text: String,
+    over: bool,
+    foreground: gpui::Hsla,
+    muted: gpui::Hsla,
+    destructive: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .id("chat-composer-counter")
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .text_size(px(11.))
+        .tabular_nums()
+        .text_color(if over { foreground } else { muted })
+        .when(over, |badge| {
+            badge.child(icon(IconName::WarningCircle, 12., destructive))
+        })
+        .child(static_text_with_id("chat-composer-counter-text", text))
+        .into_any_element()
+}
+
+/// Sidekick still connecting to hear markers, or why it cannot.
+fn marker_voice_status(text: String, muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("marker-voice-status")
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id("marker-voice-status-text", text))
+        .into_any_element()
+}
+
+/// "Sidekick's draft. ↵ sends it." under a question's reply draft.
+fn sidekick_draft_hint(muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("sidekick-draft-hint")
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id(
+            "sidekick-draft-hint-lead",
+            "Sidekick's draft.",
+        ))
+        .child(ShortcutKeys::keystrokes("enter"))
+        .child(static_text_with_id("sidekick-draft-hint-tail", "sends it."))
+        .into_any_element()
 }
 
 fn view_from_chat(chat: &LiveChat) -> (Vec<Arc<LiveChatMessage>>, Vec<String>, Vec<String>, bool) {
@@ -3724,6 +3761,62 @@ fn cohost_act_awaits_result(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Render, TestAppContext};
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    /// The composer's words as the render draws them: a marker draft's tag
+    /// and counter, an X draft over its limit, the voice line and the hint.
+    struct ComposerWords;
+
+    impl Render for ComposerWords {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ink = gpui::black();
+            div()
+                .child(
+                    div()
+                        .id("marker-draft")
+                        .child(composer_mode_tag("Local · current session", ink))
+                        .child(composer_counter("10/120".into(), false, ink, ink, ink)),
+                )
+                .child(div().id("x-draft").child(composer_counter(
+                    "171/140".into(),
+                    true,
+                    ink,
+                    ink,
+                    ink,
+                )))
+                .child(marker_voice_status(
+                    "Sidekick is connecting to hear marker commands…".into(),
+                    ink,
+                ))
+                .child(sidekick_draft_hint(ink))
+        }
+    }
+
+    /// P972, P974, P977, P979: words GPUI draws were in no accessibility
+    /// node, so a screen reader (and the parity proof) never found them.
+    #[gpui::test]
+    fn the_composer_words_are_text_nodes(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| ComposerWords);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        for words in [
+            "Local · current session",
+            "10/120",
+            "171/140",
+            "Sidekick is connecting to hear marker commands…",
+            "Sidekick's draft.",
+            "sends it.",
+        ] {
+            let node = UiSelector::label(words)
+                .find(&tree)
+                .unwrap_or_else(|| panic!("no node carries {words:?}"));
+            assert_eq!(node.role, "label", "{words:?}");
+        }
+    }
 
     fn fake_ready(route: &str) -> Picture {
         Picture::Ready {

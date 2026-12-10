@@ -9,7 +9,8 @@ import {
   cohostNextPassLabel,
   cohostPresenceView,
   cohostQuestionIds,
-  cohostStatusLabel
+  cohostStatusLabel,
+  unreadBadgeLabel
 } from '@/lib/cohost-presence'
 
 const NOW = Date.parse('2026-08-24T12:00:00.000Z')
@@ -210,6 +211,12 @@ describe('cohostPresenceView', () => {
   it('carries the unread badge through from the collapse reducer', () => {
     expect(cohostPresenceView(listening(), NOW, { unread: 2 }).unreadBadge).toBe(2)
     expect(cohostPresenceView(listening(), NOW, { unread: 0 }).unreadBadge).toBeUndefined()
+  })
+
+  it('names one unread question in the singular', () => {
+    expect(unreadBadgeLabel(1)).toBe('1 new question')
+    expect(unreadBadgeLabel(2)).toBe('2 new questions')
+    expect(unreadBadgeLabel(120)).toBe('120 new questions')
   })
 })
 
