@@ -244,6 +244,15 @@ fn columns(actions_width: f32, cells: [gpui::AnyElement; 7]) -> gpui::Div {
         )
 }
 
+/// Electron's `fromRowControl`: a press on one of the row's own controls
+/// (its checkbox, Play, the noise cleanup button, ⋯) stays with that
+/// control, so the row's click (pick, double-click Play) never runs under
+/// it and the selection bar doesn't push the rows (W190). It stops the
+/// press, not the click, so the wrapper adds no accessible Click of its own.
+fn row_control<E: InteractiveElement>(control: E) -> E {
+    control.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 fn status_tone(tone: p::StatusTone) -> StatusTone {
     match tone {
         p::StatusTone::Neutral => StatusTone::Neutral,
@@ -695,15 +704,7 @@ impl Render for LibraryScreen {
                 .flex()
                 .flex_col();
             for (index, row) in view.rows.iter().enumerate() {
-                rows = rows.child(self.row(
-                    row,
-                    index == last,
-                    focused,
-                    view.bulk_hold,
-                    actions_width,
-                    t,
-                    cx,
-                ));
+                rows = rows.child(self.row(row, index == last, focused, actions_width, t, cx));
             }
             panel = panel.child(header).child(
                 div()
@@ -804,7 +805,6 @@ impl LibraryScreen {
         row: &p::RowView,
         last: bool,
         focused: bool,
-        hold: Option<&'static str>,
         actions_width: f32,
         t: &'static Theme,
         cx: &mut Context<Self>,
@@ -815,8 +815,12 @@ impl LibraryScreen {
         let ink = hsla(t.foreground);
         let id = row.id.clone();
         let menu = self.menu(row, cx);
+        // The row's own hold (W190): the selection bar's `bulk_hold` speaks
+        // only for the picked rows, so with none picked a row under noise
+        // cleanup read "in use". The fallback is for a row held for another
+        // reason (the live take's own row).
         let reason = if !row.selectable {
-            hold.unwrap_or("This recording is in use.")
+            row.hold.unwrap_or("This recording is in use.")
         } else {
             ""
         };
@@ -825,8 +829,7 @@ impl LibraryScreen {
         // spilled out of this narrow column under the poster, over the date
         // (W186), so the cell carries it on hover instead (`DisabledReason`:
         // a disabled control takes no hover).
-        let selection = div()
-            .id(SharedString::from(format!("pick-cell-{id}")))
+        let selection = row_control(div().id(SharedString::from(format!("pick-cell-{id}"))))
             .when(!row.selectable, |cell| cell.tooltip(tooltip(reason)))
             .child(
                 Checkbox::new(SharedString::from(format!("pick-{id}")))
@@ -998,13 +1001,15 @@ impl LibraryScreen {
             .items_center()
             .justify_end()
             .gap(px(2.))
-            .child(play)
-            .children(noise)
-            .child(
-                KebabMenu::new(SharedString::from(format!("actions-{id}")), menu.clone())
-                    .label(copy::SESSION_ACTIONS)
-                    .busy(row.menu_busy || self.busy.contains(&id)),
-            );
+            .child(row_control(div().flex().child(play)))
+            .children(noise.map(|noise| row_control(div().flex().child(noise))))
+            .child(row_control(
+                div().flex().child(
+                    KebabMenu::new(SharedString::from(format!("actions-{id}")), menu.clone())
+                        .label(copy::SESSION_ACTIONS)
+                        .busy(row.menu_busy || self.busy.contains(&id)),
+                ),
+            ));
 
         // Electron's LIBRARY_ROW_CLASS: a picked or revealed row is tinted;
         // the active row only shows the inset focus ring, and only while the
@@ -1093,4 +1098,114 @@ fn menu_icon(id: MenuId, page: &str) -> Option<IconName> {
         MenuId::Delete => IconName::Trash,
         MenuId::Repair => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
+        prelude::*, px,
+    };
+    use videorc_kit::{
+        Checkbox,
+        button::{Button, ButtonSize},
+        kebab_menu::{KebabMenu, KebabMenuItem},
+    };
+
+    use super::row_control;
+
+    /// A Library row's shape: the row picks on click; its checkbox, its
+    /// noise cleanup button and ⋯ sit in `row_control`, as `row()` puts them.
+    struct Row {
+        picks: Rc<Cell<usize>>,
+        presses: Rc<Cell<usize>>,
+        toggles: Rc<Cell<usize>>,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picks = self.picks.clone();
+            let presses = self.presses.clone();
+            let toggles = self.toggles.clone();
+            div()
+                .id("session-a")
+                .w(px(600.))
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .gap(px(40.))
+                .on_click(move |_, _, _| picks.set(picks.get() + 1))
+                .child(
+                    row_control(div().id("pick-cell-a").debug_selector(|| "pick".into())).child(
+                        Checkbox::new("pick-a")
+                            .on_change(move |_, _, _| toggles.set(toggles.get() + 1)),
+                    ),
+                )
+                .child(
+                    row_control(div().flex().debug_selector(|| "noise".into())).child(
+                        Button::new("noise-a")
+                            .size(ButtonSize::Icon)
+                            .label("Reduce noise")
+                            .on_click(move |_, _, _| presses.set(presses.get() + 1)),
+                    ),
+                )
+                .child(
+                    row_control(div().flex().debug_selector(|| "kebab".into())).child(
+                        KebabMenu::new(
+                            "actions-a",
+                            vec![KebabMenuItem::new("rename", "Rename", |_, _| {})],
+                        )
+                        .label("Session actions"),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(200.))
+                        .h(px(20.))
+                        .debug_selector(|| "name".into()),
+                )
+        }
+    }
+
+    fn click(window: &mut VisualTestContext, selector: &'static str) {
+        let bounds = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    }
+
+    /// W190, Electron's `fromRowControl`: pressing a row's own button (here
+    /// "Reduce noise"), its checkbox or ⋯ runs that control and never the
+    /// row's pick, so the selection stays as it was; the row itself still
+    /// picks on a click anywhere else.
+    #[gpui::test]
+    fn a_row_control_press_leaves_the_row_unpicked(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let picks = Rc::new(Cell::new(0));
+        let presses = Rc::new(Cell::new(0));
+        let toggles = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| Row {
+            picks: picks.clone(),
+            presses: presses.clone(),
+            toggles: toggles.clone(),
+        });
+        window.run_until_parked();
+
+        click(window, "noise");
+        assert_eq!(presses.get(), 1, "the button ran");
+        assert_eq!(picks.get(), 0, "the button's press did not pick the row");
+
+        click(window, "pick");
+        assert_eq!(toggles.get(), 1, "the checkbox toggled");
+        assert_eq!(picks.get(), 0, "the checkbox did not also pick the row");
+
+        click(window, "kebab");
+        assert_eq!(picks.get(), 0, "⋯ did not pick the row");
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+
+        click(window, "name");
+        assert_eq!(picks.get(), 1, "the row still picks on its own cells");
+    }
 }
