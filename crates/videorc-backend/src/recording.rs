@@ -4481,15 +4481,22 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
         .swap(true, std::sync::atomic::Ordering::AcqRel);
     let mut timeline = RecordingStartTimeline::start(params.requested_at_ms, cold);
     let failure_log = SessionStartFailureLog::new(state.database.clone());
-    let result =
-        start_session_with_timeline(state.clone(), params, &mut timeline, failure_log.pending())
-            .await;
+    let mut uncommitted_run = UncommittedCompositorRun::default();
+    let result = start_session_with_timeline(
+        state.clone(),
+        params,
+        &mut timeline,
+        failure_log.pending(),
+        &mut uncommitted_run,
+    )
+    .await;
     if let Err(error) = &result
         && let Some(reason) = failure_log.report(error)
     {
         state.emit_log("warn", format!("Session start refused: {reason}"));
     }
     if result.is_err() {
+        uncommitted_run.stop_after_refused_start(&state).await;
         release_cloud_show_after_failed_start(&state).await;
     }
     let outcome = if result.is_ok() { "running" } else { "refused" };
@@ -4590,6 +4597,7 @@ async fn start_session_with_timeline(
     mut params: StartSessionParams,
     timeline: &mut RecordingStartTimeline,
     start_failure: PendingStartFailure,
+    uncommitted_run: &mut UncommittedCompositorRun,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
     // Held until this start has run or failed, so a Record or Go Live that
@@ -6370,7 +6378,6 @@ async fn start_session_with_timeline(
     let mut startup_barrier_result: Option<CompositorStartupBarrierResult> = None;
     let mut recording_startup_scene: Option<RecordingStartupSceneLease> = None;
     let mut compositor_capture_lease: Option<CompositorCaptureLeaseGuard> = None;
-    let mut restarted_compositor_run_id: Option<String> = None;
     let (encoder_bridge_frame_store, encoder_bridge_stream_frame_store, source_iso_frame_stores) =
         if direct_d3d11_recording_source.is_some() {
             // The direct path owns the retained WGC source and schedules it on
@@ -6535,7 +6542,7 @@ async fn start_session_with_timeline(
                     },
                 )
                 .await;
-                restarted_compositor_run_id = started.run_id;
+                uncommitted_run.run_id = started.run_id;
             }
             if source_iso_plan.is_some() {
                 source_iso_capture_startup.batches =
@@ -8030,7 +8037,9 @@ async fn start_session_with_timeline(
         stop_intent_sender: Some(stop_intent_sender),
         stop_requested: false,
         compositor_capture_lease: compositor_capture_lease.take(),
-        restarted_compositor_run_id: restarted_compositor_run_id.take(),
+        // Handed over only at the commit below: a start refused before it
+        // stops the run (`UncommittedCompositorRun`).
+        restarted_compositor_run_id: None,
         ffmpeg_progress: ffmpeg_progress.clone(),
     };
     // The fully-constructed pipeline is now committed to becoming an active
@@ -8167,6 +8176,7 @@ async fn start_session_with_timeline(
     pending_active.source_iso =
         source_iso_runtime.map(crate::source_iso::SourceIsoStartGuard::commit);
     let watchdog_pid = pending_active.pid;
+    pending_active.restarted_compositor_run_id = uncommitted_run.run_id.take();
     *recording = Some(pending_active);
     source_iso_capture_startup.state = None;
     source_iso_capture_startup.batches = None;
@@ -28472,6 +28482,39 @@ async fn resume_cloud_stream_targets(
 /// (FFmpeg, capture, any later refusal) leaves the show live on the runner
 /// with no feed. Make it resumable again, so the Resume notice comes back
 /// instead of a show bound to a session that never ran.
+/// The compositor run a start restarted for its own legs, until the session
+/// that owns it is committed. A start refused after the restart (the camera
+/// cadence check, the encoder bridge, a source-ISO failure, ...) stops it:
+/// left running, a refused Go Live kept drawing its stream leg beside the
+/// program on every frame until the app quit, doubling the tick cost (#2786:
+/// an older laptop fell from 30 to ~22 fps and the Health page's Rendering
+/// and dropped-frame checks blinked every few seconds).
+#[derive(Debug, Default)]
+struct UncommittedCompositorRun {
+    run_id: Option<String>,
+}
+
+impl UncommittedCompositorRun {
+    /// Stops only this start's own run (a newer run, e.g. a preview that
+    /// already restarted, is never hit) and lets a live preview surface start
+    /// its own run again, as a session's normal end does.
+    async fn stop_after_refused_start(&mut self, state: &AppState) {
+        let Some(run_id) = self.run_id.take() else {
+            return;
+        };
+        if crate::compositor::stop_compositor_if_run_id(state, &run_id)
+            .await
+            .is_some()
+        {
+            state.emit_log(
+                "info",
+                format!("Stopped compositor run {run_id} after a refused session start"),
+            );
+            crate::preview_surface::reconcile_preview_after_capture_release(state).await;
+        }
+    }
+}
+
 async fn release_cloud_show_after_failed_start(state: &AppState) {
     let active = state
         .recording
@@ -48309,6 +48352,77 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             assert!(!copy.contains("({"), "{copy}");
             assert!(!copy.contains("could not"), "{copy}");
         }
+    }
+
+    fn refused_start_test_compositor_params() -> crate::compositor::CompositorStartParams {
+        crate::compositor::CompositorStartParams {
+            benchmark: false,
+            target_fps: 30,
+            width: 64,
+            height: 36,
+            frame_consumer: crate::compositor::CompositorFrameConsumer::RawYuvEncoder,
+            stream_output: None,
+            source_iso_output: None,
+            caption_overlay_on_primary: false,
+            caption_overlay_on_aux: false,
+            highlight_overlay_on_primary: false,
+            highlight_overlay_on_aux: false,
+            buddy_overlay_on_primary: false,
+            buddy_overlay_on_aux: false,
+            chat_overlay_on_primary: false,
+            chat_overlay_on_aux: false,
+            replay_only: false,
+            highlight_overlay_on_program: false,
+            buddy_overlay_on_program: false,
+            chat_overlay_on_program: false,
+        }
+    }
+
+    /// #2786: a start refused after it restarted the compositor (a Go Live
+    /// whose camera dropped out) stops that run, so its stream leg is not
+    /// drawn beside the program until the app quits. A run that is no longer
+    /// the start's own is left alone.
+    #[tokio::test]
+    async fn a_refused_start_stops_only_the_compositor_run_it_restarted() {
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new(
+            "test-token".to_string(),
+            1234,
+            events,
+            crate::storage::Database::open_in_memory_for_tests(),
+        );
+        let started = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            refused_start_test_compositor_params(),
+        )
+        .await;
+        let mut refused = UncommittedCompositorRun {
+            run_id: started.run_id.clone(),
+        };
+        assert!(refused.run_id.is_some(), "the restart has a run id");
+        refused.stop_after_refused_start(&state).await;
+        assert_eq!(
+            crate::compositor::compositor_status(&state).await.run_id,
+            None,
+            "the refused start's run is stopped"
+        );
+        assert_eq!(refused.run_id, None);
+
+        let newer = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            refused_start_test_compositor_params(),
+        )
+        .await;
+        let mut stale = UncommittedCompositorRun {
+            run_id: started.run_id,
+        };
+        stale.stop_after_refused_start(&state).await;
+        assert_eq!(
+            crate::compositor::compositor_status(&state).await.run_id,
+            newer.run_id,
+            "a newer run is never hit"
+        );
+        crate::compositor::stop_compositor(&state).await;
     }
 
     /// Plan 212 S2: a benchmark session's startup scene never reaches
