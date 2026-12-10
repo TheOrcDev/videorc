@@ -1,6 +1,7 @@
 use super::*;
-use gpui::{AnyElement, ClipboardItem};
+use gpui::{AnyElement, ClipboardItem, SharedString};
 use videorc_app_core::settings_page::{agents, remote as r};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
     alert::{Alert, AlertVariant},
@@ -133,7 +134,7 @@ impl SettingsScreen {
             div()
                 .type_scale(videorc_kit::tokens::text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(words)
+                .child(static_text(words))
         };
         let mut controls = GroupedList::new();
         if let Some(status) = &self.remote
@@ -149,7 +150,10 @@ impl SettingsScreen {
                                     .flex()
                                     .gap(px(8.))
                                     .items_center()
-                                    .child(r::token_preview(token.as_deref()))
+                                    .child(static_text_with_id(
+                                        "remote-token-preview",
+                                        r::token_preview(token.as_deref()),
+                                    ))
                                     .child(
                                         Button::new("copy-remote-token")
                                             .label(r::COPY)
@@ -171,7 +175,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(r::connected_clients_line(status.connected_clients)),
+                                .child(static_text_with_id(
+                                    "remote-connected-clients",
+                                    r::connected_clients_line(status.connected_clients),
+                                )),
                         ),
                 )
                 .item(
@@ -203,7 +210,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(r::new_token_description(platform)),
+                                .child(static_text_with_id(
+                                    "remote-new-token-description",
+                                    r::new_token_description(platform),
+                                )),
                         ),
                 );
         }
@@ -264,7 +274,7 @@ impl SettingsScreen {
                             .pb(px(8.))
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(pair_hint),
+                            .child(static_text_with_id("phone-pair-hint", pair_hint)),
                     ),
             );
             let names = r::phone_display_names(&status.devices);
@@ -287,7 +297,10 @@ impl SettingsScreen {
                                     label: "Remove phone", method: "remote.lan.devices.revoke", params: json!({"id":id})
                                 }, window, cx)))))
                         .child(div().px(px(12.)).pb(px(8.)).type_scale(text::META).text_color(hsla(t.muted_foreground))
-                            .child(r::device_activity_label(phone, chrono::Utc::now().timestamp_millis()))));
+                            .child(static_text_with_id(
+                                SharedString::from(format!("phone-{index}/activity")),
+                                r::device_activity_label(phone, chrono::Utc::now().timestamp_millis()),
+                            ))));
             }
         }
 
@@ -384,7 +397,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(agents::last_action(agent, chrono::Utc::now()).0),
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("agent-{index}/last-action")),
+                                    agents::last_action(agent, chrono::Utc::now()).0,
+                                )),
                         ),
                 );
             }
@@ -451,7 +467,10 @@ impl SettingsScreen {
                             .pb(px(8.))
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(agents::activity_detail(entry)),
+                            .child(static_text_with_id(
+                                SharedString::from(format!("activity-{index}/detail")),
+                                agents::activity_detail(entry),
+                            )),
                     );
             }
         } else {
