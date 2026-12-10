@@ -2661,7 +2661,7 @@ impl Shell {
                         .line_height(px(text::LABEL.size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(t.subtle))
-                        .child(label),
+                        .child(videorc_kit::label::static_text(label)),
                 );
             }
             for &page in pages {

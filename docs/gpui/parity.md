@@ -487,6 +487,20 @@ opened and cancelled; Use, Start, Dismiss, Save to my library and Sign in are ne
 - **Proof note**: the Rename dialog's Name field is reached with Tab: the page's own Name field sits behind the dialog
   with the same accessible name and id (`input-state`), so a selector finds that one first.
 
+## Windows shell sidebar (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-shell-sidebar.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 36/41 rows over 21
+states, and the update chip's five rows in a rerun of their states (`--only`; the updater's states are the debug
+`os-integration-2-parity-seed`'s, not the first seed's). 19 lines are ticked on Windows: P001, P002, P005–P016,
+P018, P019, P021–P023. Each page key opens its page (its heading); Guests shows, and takes Ctrl+7, while the debug
+`gallery-seed-show-stage` holds a synthetic room open; Update available opens Settings at "About & updates"; ⌘K
+reaches Health. Nothing downloads or installs, and Restart to update and the theme toggle are never pressed.
+
+- **App change**: the zone labels ("Setup", "Livestream", "Assets") are text nodes.
+- **Left open**: P017 (the key chips fade in while Ctrl is held; a held key can't be captured by the proof, and the
+  chips' words are in the tree either way, where Electron hides them from screen readers).
+- **Proof note**: as for the Preview stage, the page keys need a Tab first.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -505,29 +519,29 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P001 | Sidebar layout (zones) | Studio slab; Setup, Livestream, Assets groups; Library and Settings at foot | `shared/sidebar-pages.ts:45` | [x] | [ ] | [x] |
-| P002 | Zone label "Setup" / "Livestream" / "Assets" | Section label above each labelled group | `renderer/components/sidebar.tsx:391` | [x] | [ ] | [x] |
+| P001 | Sidebar layout (zones) | Studio slab; Setup, Livestream, Assets groups; Library and Settings at foot | `shared/sidebar-pages.ts:45` | [x] | [x] | [x] |
+| P002 | Zone label "Setup" / "Livestream" / "Assets" | Section label above each labelled group | `renderer/components/sidebar.tsx:391` | [x] | [x] | [x] |
 | P003 | Row "Studio" (⌘1) | Big chrome row, goes home; shows session clock while live | `renderer/components/sidebar.tsx:375` | [x] | [x] | [x] |
 | P004 | Studio row session clock | Live dot and elapsed time while recording or on air | `renderer/components/sidebar.tsx:382` | [x] | [x] | [x] |
-| P005 | Row "Sources" (⌘2) | Opens Sources page | `shared/sidebar-pages.ts:47` | [x] | [ ] | [x] |
-| P006 | Row "Scene" (⌘3) (id `layouts`) | Opens Scene page | `shared/sidebar-pages.ts:57` | [x] | [ ] | [x] |
-| P007 | Row "Captions" (⌘4) | Opens Captions page | `shared/sidebar-pages.ts:58` | [x] | [ ] | [x] |
-| P008 | Row "Output" (⌘5) (id `recording`) | Opens Output page | `shared/sidebar-pages.ts:59` | [x] | [ ] | [x] |
-| P009 | Row "Destinations" (⌘6) (id `live`) | Opens Destinations page | `shared/sidebar-pages.ts:60` | [x] | [ ] | [x] |
-| P010 | Row "Guests" (⌘7) | Opens Guests; shown only when cloud talk shows are available | `renderer/components/sidebar.tsx:254` | [x] | [ ] | [x] |
-| P011 | Row "Avatar" (⌘7, or ⌘8 with Guests) | Opens Avatar page | `shared/sidebar-pages.ts:62` | [x] | [ ] | [x] |
-| P012 | Row "Sidekick" (⌘8, or ⌘9 with Guests) (id `ai`) | Opens Sidekick page | `shared/sidebar-pages.ts:63` | [x] | [ ] | [x] |
-| P013 | Row "Images" (⇧⌘G) (id `assets`) | Opens Images page | `shared/sidebar-pages.ts:111` | [x] | [ ] | [x] |
-| P014 | Row "Sounds" (⇧⌘S) | Opens Sounds page | `shared/sidebar-pages.ts:112` | [x] | [ ] | [x] |
-| P015 | Row "Library" (⌘0) | Opens Library; sits in the bottom block | `shared/sidebar-pages.ts:113` | [x] | [ ] | [x] |
-| P016 | Row "Settings" (⌘,) | Opens Settings; bottom block | `shared/sidebar-pages.ts:114` | [x] | [ ] | [x] |
+| P005 | Row "Sources" (⌘2) | Opens Sources page | `shared/sidebar-pages.ts:47` | [x] | [x] | [x] |
+| P006 | Row "Scene" (⌘3) (id `layouts`) | Opens Scene page | `shared/sidebar-pages.ts:57` | [x] | [x] | [x] |
+| P007 | Row "Captions" (⌘4) | Opens Captions page | `shared/sidebar-pages.ts:58` | [x] | [x] | [x] |
+| P008 | Row "Output" (⌘5) (id `recording`) | Opens Output page | `shared/sidebar-pages.ts:59` | [x] | [x] | [x] |
+| P009 | Row "Destinations" (⌘6) (id `live`) | Opens Destinations page | `shared/sidebar-pages.ts:60` | [x] | [x] | [x] |
+| P010 | Row "Guests" (⌘7) | Opens Guests; shown only when cloud talk shows are available | `renderer/components/sidebar.tsx:254` | [x] | [x] | [x] |
+| P011 | Row "Avatar" (⌘7, or ⌘8 with Guests) | Opens Avatar page | `shared/sidebar-pages.ts:62` | [x] | [x] | [x] |
+| P012 | Row "Sidekick" (⌘8, or ⌘9 with Guests) (id `ai`) | Opens Sidekick page | `shared/sidebar-pages.ts:63` | [x] | [x] | [x] |
+| P013 | Row "Images" (⇧⌘G) (id `assets`) | Opens Images page | `shared/sidebar-pages.ts:111` | [x] | [x] | [x] |
+| P014 | Row "Sounds" (⇧⌘S) | Opens Sounds page | `shared/sidebar-pages.ts:112` | [x] | [x] | [x] |
+| P015 | Row "Library" (⌘0) | Opens Library; sits in the bottom block | `shared/sidebar-pages.ts:113` | [x] | [x] | [x] |
+| P016 | Row "Settings" (⌘,) | Opens Settings; bottom block | `shared/sidebar-pages.ts:114` | [x] | [x] | [x] |
 | P017 | Row shortcut chips | Key chips appear on rows while ⌘/Ctrl is held | `renderer/components/sidebar.tsx:298` | [x] | [ ] | [x] |
-| P018 | Page-key routing | Main catches page chords in every window, forwards `shortcut:navigate` | `main/index.ts:3141` | [x] | [ ] | [x] |
-| P019 | Sidebar "Search" icon button (⌘K) | Opens command palette | `renderer/components/sidebar.tsx:344` | [x] | [ ] | [x] |
+| P018 | Page-key routing | Main catches page chords in every window, forwards `shortcut:navigate` | `main/index.ts:3141` | [x] | [x] | [x] |
+| P019 | Sidebar "Search" icon button (⌘K) | Opens command palette | `renderer/components/sidebar.tsx:344` | [x] | [x] | [x] |
 | P020 | Traffic-light gutter (88 px) | Header leaves room for the window buttons *(macOS only (window-frame.tsx:42))* | `renderer/components/window-frame.tsx:36` | [x] | n/a | n/a |
-| P021 | Update chip "Update available" / "Downloading… N%" / "Restart to update" / "Update after stop" | Installs if downloaded and idle, otherwise opens Settings → About *("Update available" on Linux links to videorc.com (update-ui.ts:40))* | `renderer/components/sidebar.tsx:407 (labels renderer/lib/update-ui.ts:30)` | [x] | [ ] | [x] |
-| P022 | Theme toggle (D) "Toggle color theme" | Switches light/dark; tooltip "Switch to light/dark theme" | `renderer/components/theme-toggle.tsx:42` | [x] | [ ] | [x] |
-| P023 | Health page (no row) | Reachable from ⌘K, the status bar and the account menu | `renderer/components/sidebar.tsx:399` | [x] | [ ] | [x] |
+| P021 | Update chip "Update available" / "Downloading… N%" / "Restart to update" / "Update after stop" | Installs if downloaded and idle, otherwise opens Settings → About *("Update available" on Linux links to videorc.com (update-ui.ts:40))* | `renderer/components/sidebar.tsx:407 (labels renderer/lib/update-ui.ts:30)` | [x] | [x] | [x] |
+| P022 | Theme toggle (D) "Toggle color theme" | Switches light/dark; tooltip "Switch to light/dark theme" | `renderer/components/theme-toggle.tsx:42` | [x] | [x] | [x] |
+| P023 | Health page (no row) | Reachable from ⌘K, the status bar and the account menu | `renderer/components/sidebar.tsx:399` | [x] | [x] | [x] |
 
 ### Shell: account row and menu
 
