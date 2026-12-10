@@ -759,6 +759,53 @@ mod tests {
         }
     }
 
+    /// A cached view holding a button with a tooltip: drawn again from its
+    /// cache while it is not notified.
+    struct CachedRecord;
+
+    impl Render for CachedRecord {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use videorc_kit::button::Button;
+            div().size_full().child(
+                Button::new("record")
+                    .label("Record")
+                    .tooltip("Start recording"),
+            )
+        }
+    }
+
+    /// A dialog over a page whose body is the cached view.
+    struct DialogWithCachedChild {
+        page_name: Entity<InputState>,
+        handle: DialogHandle,
+        child: Entity<CachedRecord>,
+    }
+
+    impl Render for DialogWithCachedChild {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::{StyleRefinement, px};
+            div()
+                .id("page")
+                .size_full()
+                .child(Input::new("avatar-name", &self.page_name).accessibility_label("Name"))
+                .child(
+                    Dialog::new("go-live", &self.handle, "Go live").child(
+                        self.child
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(40.))),
+                    ),
+                )
+        }
+    }
+
     /// Every node with this name, hidden or not (what a screen reader's
     /// virtual cursor walks), and whether it sits in a dialog. Both fields
     /// carry gpui-base's one element id (`input-state`), so where they sit is
@@ -886,6 +933,51 @@ mod tests {
             "the tooltip over a control in the dialog is in the tree"
         );
         assert!(find(&tipped, "Name").is_empty());
+    }
+
+    /// W193 review (Neon): a cached view inside a dialog, drawn again from its
+    /// cache while the dialog redraws, still has its tooltip in the dialog:
+    /// the tooltip is prepainted fresh every frame, so it keeps the scope the
+    /// cache is replayed in.
+    #[gpui::test]
+    fn a_cached_views_tooltip_stays_in_the_dialog(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, point, px};
+
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|window, cx| DialogWithCachedChild {
+            page_name: cx.new(|cx| InputState::new(window, cx)),
+            handle: DialogHandle::new(false),
+            child: cx.new(|_| CachedRecord),
+        });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let handle = view.read_with(window, |view, _| view.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        let open = tree(window);
+        let record = find(&open, "Record")
+            .into_iter()
+            .find_map(|node| node.bounds)
+            .expect("Record has bounds");
+        let center = point(
+            px((record.x + record.width / 2.0) as f32),
+            px((record.y + record.height / 2.0) as f32),
+        );
+        window.simulate_mouse_move(center, None, Modifiers::none());
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert_eq!(find(&tree(window), "Start recording").len(), 1);
+
+        // The dialog's view redraws; the cached one is not notified, so its
+        // prepaint (and the tooltip request) comes from its cache.
+        view.update(window, |_, cx| cx.notify());
+        let redrawn = tree(window);
+        assert_eq!(
+            find(&redrawn, "Start recording").len(),
+            1,
+            "the tooltip stays in the dialog's scope"
+        );
+        assert!(find(&redrawn, "Name").is_empty(), "the page stays behind");
     }
 
     /// W193: an open dialog leaves the page behind it out of the

@@ -4463,14 +4463,17 @@ impl Window {
                 .iter()
                 .cloned(),
         );
+        // A reused tooltip is still prepainted fresh, so it takes the scope
+        // the cache is replayed in now (a scope id is this frame's; the one
+        // it was queued with names another).
+        let a11y_scope = self.current_a11y_scope();
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
                 .iter_mut()
-                // A scope id is this frame's; a reused one would name another.
                 .map(|request| {
                     request.take().map(|request| TooltipRequest {
-                        a11y_scope: None,
+                        a11y_scope,
                         ..request
                     })
                 }),

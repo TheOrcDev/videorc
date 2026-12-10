@@ -423,22 +423,29 @@
      fn paint_deferred_draws(&mut self, cx: &mut App) {
          assert_eq!(self.element_id_stack.len(), 0);
  
-@@ -4430,7 +4467,13 @@
+@@ -4426,11 +4463,20 @@
+                 .iter()
+                 .cloned(),
+         );
++        // A reused tooltip is still prepainted fresh, so it takes the scope
++        // the cache is replayed in now (a scope id is this frame's; the one
++        // it was queued with names another).
++        let a11y_scope = self.current_a11y_scope();
+         self.next_frame.tooltip_requests.extend(
              self.rendered_frame.tooltip_requests
                  [range.start.tooltips_index..range.end.tooltips_index]
                  .iter_mut()
 -                .map(|request| request.take()),
-+                // A scope id is this frame's; a reused one would name another.
 +                .map(|request| {
 +                    request.take().map(|request| TooltipRequest {
-+                        a11y_scope: None,
++                        a11y_scope,
 +                        ..request
 +                    })
 +                }),
          );
          self.next_frame.accessed_element_states.extend(
              self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
-@@ -4468,6 +4511,8 @@
+@@ -4468,6 +4514,8 @@
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -447,7 +454,7 @@
                  }),
          );
      }
-@@ -4577,9 +4622,12 @@
+@@ -4577,9 +4625,12 @@
      pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
          self.invalidator.debug_assert_prepaint();
          let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
@@ -463,7 +470,7 @@
          id
      }
  
-@@ -4951,6 +4999,7 @@
+@@ -4951,6 +5002,7 @@
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -471,7 +478,7 @@
          });
      }
  
-@@ -7547,6 +7596,18 @@
+@@ -7547,6 +7599,18 @@
          self.a11y.is_active()
      }
  
@@ -490,7 +497,7 @@
      /// Debug representation of the last frame's accessibility information.
      pub fn debug_a11y_tree_json(&self) -> Option<String> {
          self.a11y.debug_tree_json()
-@@ -7570,6 +7631,36 @@
+@@ -7570,6 +7634,36 @@
              .push((action, Box::new(listener)));
      }
  
