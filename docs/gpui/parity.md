@@ -439,6 +439,22 @@ dialog come from the debug `studio-scene-banners-parity-seed`; the takeovers' em
 - **Checker**: a control row now judges the first enabled control of its name (each takeover has a "Move earlier", and
   the first one's is disabled); a test covers it.
 
+## Windows Avatar → Look (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-avatar-look.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 44/44 rows over 16
+states. 23 of the 25 lines are ticked on Windows: P1102–P1107, P1109–P1119, P1121–P1126. The account, Premium, the
+web's allowances, the moves list, the persona's source and worn pack, and a new look's draft or job are the backend
+proxy's answers (`--mitm`); consent is the debug `studio-ai-consent`. Nothing is drawn, created, kept, deleted, removed
+or imported: the consent dialog, Delete… and Remove are cancelled; Redo, Use as my avatar, Create, the draft's Cancel
+and Import moves… are never pressed. No reaction is pressed and the preview is never clicked; the Test dialog changes
+its state only with the digit key 2.
+
+- **App change**: the Look's field labels, pose names and lines, the moves' error details, the Test dialog's notes and
+  a list row's meta ("Wearing") are text nodes; each pose tile has its own id, so its "Default" badge is not a duplicate
+  accessibility id.
+- **Left open**: P1108 (key I opens the folder picker, which the proof never opens) and P1120 (the moves are list-row
+  buttons that wear on click, not Electron's radio group with arrow keys).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2015,31 +2031,31 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1102 | Section "Look" + segmented "Still" / "Alive" (manual activation) | Chooses a still picture set or the animated pack | `renderer/components/buddy-avatar-section.tsx:221` | [x] | [ ] | [x] |
-| P1103 | Alert "A new look … under Still" + "Switch to Still" | Points to a pending look draft | `renderer/components/buddy-avatar-section.tsx:242` | [x] | [ ] | [x] |
-| P1104 | Living preview (click to react, Esc re-centers) | Animated avatar that reacts when clicked | `renderer/components/buddy-pet-preview.tsx:461` | [x] | [ ] | [x] |
-| P1105 | Preview error tooltip | Shows why the preview failed | `renderer/components/buddy-pet-preview.tsx:484` | [x] | [ ] | [x] |
-| P1106 | "Play/Pause {name}" button | Pauses the moving preview | `renderer/components/buddy-avatar-section.tsx:289` | [x] | [ ] | [x] |
-| P1107 | "Test" button (key T) | Opens the Test dialog | `renderer/components/buddy-avatar-section.tsx:301` | [x] | [ ] | [x] |
+| P1102 | Section "Look" + segmented "Still" / "Alive" (manual activation) | Chooses a still picture set or the animated pack | `renderer/components/buddy-avatar-section.tsx:221` | [x] | [x] | [x] |
+| P1103 | Alert "A new look … under Still" + "Switch to Still" | Points to a pending look draft | `renderer/components/buddy-avatar-section.tsx:242` | [x] | [x] | [x] |
+| P1104 | Living preview (click to react, Esc re-centers) | Animated avatar that reacts when clicked | `renderer/components/buddy-pet-preview.tsx:461` | [x] | [x] | [x] |
+| P1105 | Preview error tooltip | Shows why the preview failed | `renderer/components/buddy-pet-preview.tsx:484` | [x] | [x] | [x] |
+| P1106 | "Play/Pause {name}" button | Pauses the moving preview | `renderer/components/buddy-avatar-section.tsx:289` | [x] | [x] | [x] |
+| P1107 | "Test" button (key T) | Opens the Test dialog | `renderer/components/buddy-avatar-section.tsx:301` | [x] | [x] | [x] |
 | P1108 | Key "I" in the Alive view | Imports moves | `renderer/components/buddy-avatar-section.tsx:212` | [x] | [ ] | [x] |
-| P1109 | Test dialog "Test {name}" | Previews each state without going live | `renderer/components/buddy-test-dialog.tsx:144` | [x] | [ ] | [x] |
-| P1110 | Test "State" segmented control (Idle 1 / Talking 2 / Laughing 3 / Thinking 4) | Switches the preview state, by click or digit key | `renderer/components/buddy-test-dialog.tsx:218` | [x] | [ ] | [x] |
-| P1111 | Test reaction buttons | Plays each of the pack's reactions | `renderer/components/buddy-test-dialog.tsx:252` | [x] | [ ] | [x] |
-| P1112 | "Show the bubble while Talking" switch | Toggles the bubble in the test | `renderer/components/buddy-test-dialog.tsx:273` | [x] | [ ] | [x] |
-| P1113 | Still: "Current look" pose tiles (Default / Uses idle badges) | Shows the four pose pictures | `renderer/components/buddy-look-section.tsx:109` | [x] | [ ] | [x] |
-| P1114 | Still: "Making the new look…" + elapsed time + "Cancel" | Progress of drawing a new look, with cancel | `renderer/components/buddy-look-tiles.tsx:201` | [x] | [ ] | [x] |
-| P1115 | Draft pose tile "Redo" (key R) | Redraws one pose from the idle picture | `renderer/components/buddy-look-tiles.tsx:288` | [x] | [ ] | [x] |
-| P1116 | Draft "Use as my avatar" (⌘/Ctrl+Enter) | Wears the drafted look | `renderer/components/buddy-look-section.tsx:183` | [x] | [ ] | [x] |
-| P1117 | Draft "Delete…" + confirm "Delete the new look?" ("Keep it" / "Delete look") | Throws the draft away | `renderer/components/buddy-look-section.tsx:196` | [x] | [ ] | [x] |
-| P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [ ] | [x] |
-| P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [ ] | [x] |
+| P1109 | Test dialog "Test {name}" | Previews each state without going live | `renderer/components/buddy-test-dialog.tsx:144` | [x] | [x] | [x] |
+| P1110 | Test "State" segmented control (Idle 1 / Talking 2 / Laughing 3 / Thinking 4) | Switches the preview state, by click or digit key | `renderer/components/buddy-test-dialog.tsx:218` | [x] | [x] | [x] |
+| P1111 | Test reaction buttons | Plays each of the pack's reactions | `renderer/components/buddy-test-dialog.tsx:252` | [x] | [x] | [x] |
+| P1112 | "Show the bubble while Talking" switch | Toggles the bubble in the test | `renderer/components/buddy-test-dialog.tsx:273` | [x] | [x] | [x] |
+| P1113 | Still: "Current look" pose tiles (Default / Uses idle badges) | Shows the four pose pictures | `renderer/components/buddy-look-section.tsx:109` | [x] | [x] | [x] |
+| P1114 | Still: "Making the new look…" + elapsed time + "Cancel" | Progress of drawing a new look, with cancel | `renderer/components/buddy-look-tiles.tsx:201` | [x] | [x] | [x] |
+| P1115 | Draft pose tile "Redo" (key R) | Redraws one pose from the idle picture | `renderer/components/buddy-look-tiles.tsx:288` | [x] | [x] | [x] |
+| P1116 | Draft "Use as my avatar" (⌘/Ctrl+Enter) | Wears the drafted look | `renderer/components/buddy-look-section.tsx:183` | [x] | [x] | [x] |
+| P1117 | Draft "Delete…" + confirm "Delete the new look?" ("Keep it" / "Delete look") | Throws the draft away | `renderer/components/buddy-look-section.tsx:196` | [x] | [x] | [x] |
+| P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [x] | [x] |
+| P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [x] | [x] |
 | P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [ ] | [x] |
-| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [ ] | [x] |
-| P1122 | "Create" | Opens the Alive creator | `renderer/components/buddy-avatar-section.tsx:441` | [x] | [ ] | [x] |
-| P1123 | "Import moves…" | Imports a page-pet folder | `renderer/components/buddy-avatar-section.tsx:453` | [x] | [ ] | [x] |
-| P1124 | "Remove" + confirm "Remove {pack}?" ("Keep it" / "Remove") | Deletes the worn move pack | `renderer/components/buddy-avatar-section.tsx:524` | [x] | [ ] | [x] |
-| P1125 | Errors "Couldn't list your moves" / "Couldn't import those moves" | Failure alerts | `renderer/components/buddy-avatar-section.tsx:475` | [x] | [ ] | [x] |
-| P1126 | Cloud AI consent dialog | Grants cloud AI before creating | `renderer/components/buddy-avatar-section.tsx:361` | [x] | [ ] | [x] |
+| P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [x] | [x] |
+| P1122 | "Create" | Opens the Alive creator | `renderer/components/buddy-avatar-section.tsx:441` | [x] | [x] | [x] |
+| P1123 | "Import moves…" | Imports a page-pet folder | `renderer/components/buddy-avatar-section.tsx:453` | [x] | [x] | [x] |
+| P1124 | "Remove" + confirm "Remove {pack}?" ("Keep it" / "Remove") | Deletes the worn move pack | `renderer/components/buddy-avatar-section.tsx:524` | [x] | [x] | [x] |
+| P1125 | Errors "Couldn't list your moves" / "Couldn't import those moves" | Failure alerts | `renderer/components/buddy-avatar-section.tsx:475` | [x] | [x] | [x] |
+| P1126 | Cloud AI consent dialog | Grants cloud AI before creating | `renderer/components/buddy-avatar-section.tsx:361` | [x] | [x] | [x] |
 
 ### Avatar → Profile: Reactions and Motion (buddy-reactions-section.tsx, buddy-motion-section.tsx)
 

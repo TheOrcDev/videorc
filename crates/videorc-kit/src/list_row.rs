@@ -354,7 +354,10 @@ impl RenderOnce for ListRow {
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .when(tabular_meta, |meta| meta.tabular_nums())
-                    .child(meta)
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{}/meta", self.id)),
+                        meta,
+                    ))
             }))
             .children(self.meta_element);
         let pad_x = if self.flush { 0.0 } else { 12.0 };
