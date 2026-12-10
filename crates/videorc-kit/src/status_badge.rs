@@ -93,14 +93,14 @@ impl RenderOnce for StatusBadge {
                         t.muted_foreground
                     }))
                     .opacity(if emphasis { 0.8 } else { 1.0 })
-                    .child(label)
+                    .child(crate::label::static_text(label))
             }))
             .child(
                 div()
                     .max_w(px(160.0))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.value),
+                    .child(crate::label::static_text(self.value)),
             );
 
         let chip = div()

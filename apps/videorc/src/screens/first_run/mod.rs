@@ -1338,7 +1338,7 @@ fn row_title(words: impl Into<SharedString>, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(words.into())
+        .child(videorc_kit::label::static_text(words))
 }
 
 /// 12 px secondary words (`text-meta text-muted-foreground`).
@@ -1346,7 +1346,7 @@ fn meta_line(words: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words.into())
+        .child(videorc_kit::label::static_text(words))
 }
 
 /// `systemAccessStatus`'s tone as `StatusBadge`'s: the colour lives in the
@@ -1781,6 +1781,7 @@ impl Render for FirstRunScreen {
         };
         let card = floating(glass, 1.0, card_column(head, body, foot))
             .id("first-run-card")
+            .role(gpui::Role::Group)
             .aria_label(live)
             .w(relative(1.))
             .max_w(px(card_width(self.step)))
@@ -2248,7 +2249,9 @@ fn look_body(
                 .text_center()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child("Your camera and screen show here once Videorc can use them."),
+                .child(videorc_kit::label::static_text(
+                    "Your camera and screen show here once Videorc can use them.",
+                )),
         );
     } else if let Some(preset) = preset.as_deref() {
         let stroke = hsla(with_alpha(t.foreground, 0.4));
@@ -2699,7 +2702,10 @@ fn sound_body(
                             .min_w(px(0.))
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(reading.verdict.copy()),
+                            .child(videorc_kit::label::static_text_with_id(
+                                "first-run-sound-verdict",
+                                reading.verdict.copy(),
+                            )),
                     )
                     .child(
                         Button::new("first-run-set-level")
@@ -2916,6 +2922,7 @@ fn destinations_body(
         };
         list = list.item(
             div()
+                .id(SharedString::from(format!("first-run-dest-row-{id}")))
                 .flex()
                 .items_start()
                 .gap(px(12.))

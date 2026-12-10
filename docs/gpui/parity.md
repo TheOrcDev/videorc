@@ -350,6 +350,22 @@ share picker are opened and cancelled. No sound plays: the join chime rings only
   seed does: the run proves the disabled button), P376 (its words name macOS System Settings) and P389 (Videorc
   Camera).
 
+## Windows First run (2026-12-09, #2786)
+
+`scripts/lib/parity-proof-first-run.mjs` ran with `pnpm proof:parity --keywalk`: PASS 59/59 rows. 25 lines are ticked
+on Windows: P1455, P1456, P1458–P1461, P1463–P1467, P1469–P1478, P1480, P1481, P1487 and P1488. Each step opens through
+the debug `open-tab {dialog: 'first-run'}`; a refused microphone and a never-asked camera are the debug permissions
+override, so no Windows prompt shows and no "Allow…" is pressed; the camera is the debug fixture device and the
+destinations are fake accounts with every sign-in page captured. Setup is left with "Skip setup". No sound plays.
+
+- **Words in the tree**: the step counter, every row's name and words, the Look step's picture text and reasons, the
+  sound verdict and the destinations' notes were bare strings; each is now a text node, and the card is a group named
+  "Step 2 of 5, What are you making?". In the kit, `StatusBadge`'s words ("Granted", "Not connected") and
+  `SectionLabel`'s ("Background", "Layout", "Camera shape") are now text nodes too, on every screen that uses them.
+- **Still unticked**: P1454 (the auto-show decision is behaviour, not a picture), P1457 (the drag band shows nothing to
+  shoot), P1462 (the placeholder lasts only while setup loads), P1479 ("Set level for me" needs a speech peak, so
+  someone talking), P1486 (the offline alert needs the engine disconnected; no debug seed does that).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2404,40 +2420,40 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1454 | Auto-show decision | Shown on a fresh install or to resume; never auto-shown on Linux *(macOS and Windows (first-run.ts:84))* | `renderer/lib/first-run.ts:84` | [x] | [ ] | n/a |
-| P1455 | Step order: permissions, goal, look, sound, destinations | Linux skips Permissions; "Recordings" skips Destinations *(Permissions step not on Linux (first-run.ts:108))* | `renderer/lib/first-run.ts:7; first-run.ts:105` | [x] | [ ] | [x] |
-| P1456 | Welcome backdrop | Moving liquid-chrome backdrop; still with reduced motion or no GPU acceleration | `renderer/components/first-run/welcome-backdrop.tsx:59` | [x] | [ ] | [x] |
+| P1455 | Step order: permissions, goal, look, sound, destinations | Linux skips Permissions; "Recordings" skips Destinations *(Permissions step not on Linux (first-run.ts:108))* | `renderer/lib/first-run.ts:7; first-run.ts:105` | [x] | [x] | [x] |
+| P1456 | Welcome backdrop | Moving liquid-chrome backdrop; still with reduced motion or no GPU acceleration | `renderer/components/first-run/welcome-backdrop.tsx:59` | [x] | [x] | [x] |
 | P1457 | Title band | Drag band on the traffic-light line *(Linux: n/a, Linux keeps the native title bar in both apps (window-glass.ts platformChrome), so there are no traffic lights and a drag region in a framed window drags nothing)* | `renderer/components/first-run/first-run-setup.tsx:187` | [x] | [ ] | n/a |
-| P1458 | Step counter + live "Step X of Y, {title}" | Announces the step change | `renderer/components/first-run/setup-step-frame.tsx:89` | [x] | [ ] | [x] |
-| P1459 | "Skip setup" | Leaves setup from any step | `renderer/components/first-run/setup-step-frame.tsx:134` | [x] | [ ] | [x] |
-| P1460 | "Back" | Previous step | `renderer/components/first-run/setup-step-frame.tsx:161` | [x] | [ ] | [x] |
-| P1461 | Primary "Continue" / "Open Studio" / "Done" (replay) | Next step, or leaves on the last one | `renderer/components/first-run/first-run-setup.tsx:111` | [x] | [ ] | [x] |
+| P1458 | Step counter + live "Step X of Y, {title}" | Announces the step change | `renderer/components/first-run/setup-step-frame.tsx:89` | [x] | [x] | [x] |
+| P1459 | "Skip setup" | Leaves setup from any step | `renderer/components/first-run/setup-step-frame.tsx:134` | [x] | [x] | [x] |
+| P1460 | "Back" | Previous step | `renderer/components/first-run/setup-step-frame.tsx:161` | [x] | [x] | [x] |
+| P1461 | Primary "Continue" / "Open Studio" / "Done" (replay) | Next step, or leaves on the last one | `renderer/components/first-run/first-run-setup.tsx:111` | [x] | [x] | [x] |
 | P1462 | Placeholder | Solid window shown while the setup chunk loads | `renderer/components/app-shell.tsx:632` | [x] | [ ] | [x] |
-| P1463 | Permissions "Welcome to Videorc" | App icon, OS description, privacy line *(Linux: n/a, setup has no Permissions step on Linux in either app, and a saved step moves on to the next one (first-run-setup.tsx:83; GPUI first_run/mod.rs:330, open_first_run))* | `renderer/components/first-run/permissions-step.tsx:89` | [x] | [ ] | n/a |
-| P1464 | Rows "Screen Recording", "System audio", "Microphone", "Camera" | Status badge and tag ("Needed to record"/"Optional") per row *(none on Linux (system-access.ts:254); Screen Recording optional on Windows (system-access.ts:286))* | `renderer/lib/system-access.ts:282` | [x] | [ ] | [x] |
-| P1465 | Row action "Allow…" / "Reopen Videorc" / "Open System Settings…" | OS prompt, relaunch, or OS settings pane *(macOS / Windows)* | `renderer/lib/system-access-view.ts:50` | [x] | [ ] | n/a |
-| P1466 | Microphone level proof | "Say something. The bar moves when Videorc hears you." | `renderer/components/first-run/permissions-step.tsx:41` | [x] | [ ] | [x] |
-| P1467 | Permissions primary "Continue" / "Skip for now" | Continue once required grants are in | `renderer/components/first-run/permissions-step.tsx:103` | [x] | [ ] | [x] |
+| P1463 | Permissions "Welcome to Videorc" | App icon, OS description, privacy line *(Linux: n/a, setup has no Permissions step on Linux in either app, and a saved step moves on to the next one (first-run-setup.tsx:83; GPUI first_run/mod.rs:330, open_first_run))* | `renderer/components/first-run/permissions-step.tsx:89` | [x] | [x] | n/a |
+| P1464 | Rows "Screen Recording", "System audio", "Microphone", "Camera" | Status badge and tag ("Needed to record"/"Optional") per row *(none on Linux (system-access.ts:254); Screen Recording optional on Windows (system-access.ts:286))* | `renderer/lib/system-access.ts:282` | [x] | [x] | [x] |
+| P1465 | Row action "Allow…" / "Reopen Videorc" / "Open System Settings…" | OS prompt, relaunch, or OS settings pane *(macOS / Windows)* | `renderer/lib/system-access-view.ts:50` | [x] | [x] | n/a |
+| P1466 | Microphone level proof | "Say something. The bar moves when Videorc hears you." | `renderer/components/first-run/permissions-step.tsx:41` | [x] | [x] | [x] |
+| P1467 | Permissions primary "Continue" / "Skip for now" | Continue once required grants are in | `renderer/components/first-run/permissions-step.tsx:103` | [x] | [x] | [x] |
 | P1468 | "Nothing to grant here" empty state | Linux explanation (replay only) *(Linux only (permissions-step.tsx:68))* *(Linux: n/a, setup has no Permissions step on Linux in either app, and a saved step moves on to the next one (first-run-setup.tsx:83; GPUI first_run/mod.rs:330, open_first_run))* | `renderer/components/first-run/permissions-step.tsx:114` | n/a | n/a | n/a |
-| P1469 | Goal "What are you making?" rows "Recordings" / "Livestreams" / "Both" | Picks the goal and advances; ↑↓ move between rows | `renderer/components/first-run/goal-step.tsx:29` | [x] | [ ] | [x] |
-| P1470 | Look "Your look": scene picture | Live preview of the chosen look | `renderer/components/first-run/look-step.tsx:151` | [x] | [ ] | [x] |
-| P1471 | Look: "Orientation" ("Horizontal 16:9" / "Vertical 9:16") | Sets canvas orientation | `renderer/components/first-run/look-step.tsx:166` | [x] | [ ] | [x] |
-| P1472 | Look: "Camera shape" ("Rectangle" / "Rounded" / "Circle") | Sets camera mask, when it applies | `renderer/components/first-run/look-step.tsx:182` | [x] | [ ] | [x] |
-| P1473 | Look: "Background" tiles ("None" + live backgrounds) | Picks a live background | `renderer/components/first-run/look-step.tsx:196` | [x] | [ ] | [x] |
-| P1474 | Look: "Layout" scene cards | Picks a layout preset; unavailable ones give a reason | `renderer/components/first-run/look-step.tsx:231` | [x] | [ ] | [x] |
-| P1475 | Look: "Back to permissions" | Jumps back when a grant is missing | `renderer/components/first-run/look-step.tsx:250` | [x] | [ ] | [x] |
-| P1476 | Sound "Sound check": Microphone picker (None = "Off") | Switches the live microphone | `renderer/components/first-run/sound-step.tsx:172` | [x] | [ ] | [x] |
-| P1477 | Sound: "Videorc can't hear your microphone yet." + "Back to permissions" | Blocked-mic alert | `renderer/components/first-run/sound-step.tsx:200` | [x] | [ ] | [x] |
-| P1478 | Sound: level meter + "Microphone gain" fader + verdict | Live level and manual gain | `renderer/components/first-run/sound-step.tsx:206` | [x] | [ ] | [x] |
+| P1469 | Goal "What are you making?" rows "Recordings" / "Livestreams" / "Both" | Picks the goal and advances; ↑↓ move between rows | `renderer/components/first-run/goal-step.tsx:29` | [x] | [x] | [x] |
+| P1470 | Look "Your look": scene picture | Live preview of the chosen look | `renderer/components/first-run/look-step.tsx:151` | [x] | [x] | [x] |
+| P1471 | Look: "Orientation" ("Horizontal 16:9" / "Vertical 9:16") | Sets canvas orientation | `renderer/components/first-run/look-step.tsx:166` | [x] | [x] | [x] |
+| P1472 | Look: "Camera shape" ("Rectangle" / "Rounded" / "Circle") | Sets camera mask, when it applies | `renderer/components/first-run/look-step.tsx:182` | [x] | [x] | [x] |
+| P1473 | Look: "Background" tiles ("None" + live backgrounds) | Picks a live background | `renderer/components/first-run/look-step.tsx:196` | [x] | [x] | [x] |
+| P1474 | Look: "Layout" scene cards | Picks a layout preset; unavailable ones give a reason | `renderer/components/first-run/look-step.tsx:231` | [x] | [x] | [x] |
+| P1475 | Look: "Back to permissions" | Jumps back when a grant is missing | `renderer/components/first-run/look-step.tsx:250` | [x] | [x] | [x] |
+| P1476 | Sound "Sound check": Microphone picker (None = "Off") | Switches the live microphone | `renderer/components/first-run/sound-step.tsx:172` | [x] | [x] | [x] |
+| P1477 | Sound: "Videorc can't hear your microphone yet." + "Back to permissions" | Blocked-mic alert | `renderer/components/first-run/sound-step.tsx:200` | [x] | [x] | [x] |
+| P1478 | Sound: level meter + "Microphone gain" fader + verdict | Live level and manual gain | `renderer/components/first-run/sound-step.tsx:206` | [x] | [x] | [x] |
 | P1479 | Sound: "Set level for me" | Sets gain automatically from speech peak | `renderer/components/first-run/sound-step.tsx:228` | [x] | [ ] | [x] |
-| P1480 | Sound: "System audio" switch | Enables system audio capture *(row hidden where unsupported (lib/system-audio.ts:92))* | `renderer/components/first-run/sound-step.tsx:151` | [x] | [ ] | [x] |
-| P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [ ] | [x] |
+| P1480 | Sound: "System audio" switch | Enables system audio capture *(row hidden where unsupported (lib/system-audio.ts:92))* | `renderer/components/first-run/sound-step.tsx:151` | [x] | [x] | [x] |
+| P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [x] | [x] |
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [x] | [x] |
 | P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [x] | [x] | [x] |
 | P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [x] | [x] | [x] |
 | P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [x] | [x] |
 | P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [ ] | [x] |
-| P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [ ] | [x] |
-| P1488 | Replay entry "Run setup again…" | In Settings → General and ⌘K | `renderer/components/settings/general-settings.tsx:244` | [x] | [ ] | [x] |
+| P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [x] | [x] |
+| P1488 | Replay entry "Run setup again…" | In Settings → General and ⌘K | `renderer/components/settings/general-settings.tsx:244` | [x] | [x] | [x] |
 
 ### Linux setup alert
 

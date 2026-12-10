@@ -64,7 +64,7 @@ impl RenderOnce for SectionLabel {
             .child(if self.truncate {
                 truncated_words(self.words).into_any_element()
             } else {
-                self.words.into_any_element()
+                crate::label::static_text(self.words).into_any_element()
             })
             .children(self.count.map(|count| {
                 div()
@@ -80,7 +80,10 @@ impl RenderOnce for SectionLabel {
 /// ellipsis instead of being clipped (a wrapper around the label cannot do
 /// it: inside the label's flex row the words would keep their full width).
 fn truncated_words(words: SharedString) -> Div {
-    div().min_w(px(0.0)).truncate().child(words)
+    div()
+        .min_w(px(0.0))
+        .truncate()
+        .child(crate::label::static_text(words))
 }
 
 #[cfg(test)]
