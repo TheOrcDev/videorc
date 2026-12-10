@@ -52,6 +52,7 @@ use crate::protocol::{
 
 /// The live background's own quarantine, beside the VAAPI one.
 const LIVE_QUARANTINE_DIRECTORY_NAME: &str = "linux-live-background";
+const COMPOSITOR_QUARANTINE_DIRECTORY_NAME: &str = "linux-gpu-compositor";
 /// The sentinel's "what was probing" field.
 const SENTINEL_PROBE: &str = "live-background-gles";
 /// How long the worker waits for a request before checking its stop flag.
@@ -444,6 +445,12 @@ fn live_quarantine() -> ProbeQuarantine {
     )
 }
 
+pub(crate) fn compositor_quarantine() -> ProbeQuarantine {
+    ProbeQuarantine::new(
+        ProbeQuarantine::default_directory().with_file_name(COMPOSITOR_QUARANTINE_DIRECTORY_NAME),
+    )
+}
+
 fn pick_node() -> Result<RenderNodeCandidate, Failure> {
     let live = live_quarantine();
     if let Ok(Some(entry)) = live.adopt_stale_sentinel() {
@@ -479,6 +486,86 @@ fn pick_node() -> Result<RenderNodeCandidate, Failure> {
     })
 }
 
+/// The VAAPI pin constrains the choice, but only the compositor's own pin
+/// authorizes retrying a GPU that hung. Match quarantine by PCI identity too.
+#[cfg(target_os = "linux")]
+pub(crate) fn choose_compositor_node(
+    candidates: &[RenderNodeCandidate],
+    compositor_pin: Option<&Path>,
+    vaapi_pin: Option<&Path>,
+    vaapi: &[QuarantineEntry],
+    gles: &[QuarantineEntry],
+) -> Result<RenderNodeCandidate, LiveBackgroundStillReason> {
+    if compositor_pin.is_none()
+        && let Some(pin) = vaapi_pin
+    {
+        let candidate = candidates
+            .iter()
+            .find(|c| c.path == pin)
+            .ok_or(LiveBackgroundStillReason::NoGpu)?;
+        return choose_live_node(std::slice::from_ref(candidate), None, vaapi, gles);
+    }
+    choose_live_node(candidates, compositor_pin, vaapi, gles)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_compositor_node() -> Result<RenderNodeCandidate, LiveBackgroundStillReason> {
+    use crate::linux_vaapi::{DEVICE_PIN_ENV, parse_device_pin, render_node_candidates};
+    let pin = |name| {
+        parse_device_pin(std::env::var(name).ok().as_deref())
+            .map_err(|_| LiveBackgroundStillReason::NoGpu)
+    };
+    let compositor_pin = pin("VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE")?;
+    let vaapi_pin = if compositor_pin.is_none() {
+        pin(DEVICE_PIN_ENV)?
+    } else {
+        None
+    };
+    let compositor = compositor_quarantine();
+    match compositor.adopt_stale_sentinel() {
+        Ok(Some(entry)) => tracing::warn!(
+            "GPU compositor (Linux GLES): {} never came back last time; it is quarantined ({})",
+            entry.node,
+            entry.detail()
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "Could not adopt the compositor probe sentinel");
+            return Err(LiveBackgroundStillReason::NoGpu);
+        }
+    }
+    let mut quarantined = compositor.quarantined();
+    quarantined.extend(live_quarantine().quarantined());
+    // Hardware tests open actual devices too. Consult the machine lists
+    // read-only even when their test profile has an empty quarantine.
+    let mut vaapi = ProbeQuarantine::for_this_profile().quarantined();
+    if let Some(parent) = crate::storage::platform_default_database_path().parent() {
+        if cfg!(test) {
+            vaapi.extend(
+                ProbeQuarantine::new(parent.join(crate::linux_vaapi::QUARANTINE_DIRECTORY_NAME))
+                    .quarantined(),
+            );
+        }
+        let profile = ProbeQuarantine::default_directory();
+        for name in [
+            COMPOSITOR_QUARANTINE_DIRECTORY_NAME,
+            LIVE_QUARANTINE_DIRECTORY_NAME,
+        ] {
+            let machine = parent.join(name);
+            if machine != profile.with_file_name(name) {
+                quarantined.extend(ProbeQuarantine::new(machine).quarantined());
+            }
+        }
+    }
+    choose_compositor_node(
+        &render_node_candidates(Path::new("/dev/dri"), Path::new("/sys/class/drm")),
+        compositor_pin.as_deref(),
+        vaapi_pin.as_deref(),
+        &vaapi,
+        &quarantined,
+    )
+}
+
 // ---------------------------------------------------------------- EGL
 
 type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_5>;
@@ -488,6 +575,7 @@ const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
 
 type QueryDevices = unsafe extern "C" fn(i32, *mut *mut c_void, *mut i32) -> u32;
 type QueryDeviceString = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub(crate) type UnmapBuffer = unsafe extern "system" fn(u32) -> u8;
 
 /// The EGL config the surfaceless GLES 3.0 context asks for. `SURFACE_TYPE`
 /// must be named: its default is `EGL_WINDOW_BIT`, and a device-platform
@@ -503,36 +591,76 @@ const GLES3_CONFIG_ATTRIBUTES: [khronos_egl::Int; 5] = [
     khronos_egl::NONE,
 ];
 
+// EGL returns the same display for both workers on a GPU. eglTerminate
+// invalidates every context on that display, so only the last owner calls it.
+static DISPLAY_USERS: std::sync::LazyLock<Mutex<HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+fn release_display(egl: &Egl, display: khronos_egl::Display) {
+    let mut users = lock(&DISPLAY_USERS);
+    let key = display.as_ptr() as usize;
+    let count = users.get_mut(&key).expect("initialized EGL display");
+    *count -= 1;
+    if *count == 0 {
+        users.remove(&key);
+        let _ = egl.terminate(display);
+    }
+}
+
 /// One surfaceless GLES 3.0 context on one render node.
-struct GlesContext {
+pub(crate) struct HeadlessGlesContext {
     egl: Egl,
     display: khronos_egl::Display,
     context: khronos_egl::Context,
     gl: glow::Context,
 }
 
-impl GlesContext {
-    /// # Safety
-    /// Loads and calls into the system's EGL; the caller owns the thread the
-    /// context becomes current on.
-    unsafe fn open(node: &Path) -> Result<Self, Failure> {
-        let no_gpu = |detail: String| Failure::gpu(LiveBackgroundStillReason::NoGpu, detail);
+impl HeadlessGlesContext {
+    pub(crate) fn gl(&self) -> &glow::Context {
+        &self.gl
+    }
+
+    pub(crate) fn unmap_buffer_proc(&self) -> Result<UnmapBuffer, String> {
+        // glow discards glUnmapBuffer's GLboolean result.
+        let proc = self
+            .egl
+            .get_proc_address("glUnmapBuffer")
+            .ok_or_else(|| "GLES has no glUnmapBuffer".to_string())?;
+        // SAFETY: glUnmapBuffer takes a GLenum and returns a GLboolean.
+        Ok(unsafe { std::mem::transmute::<extern "system" fn(), UnmapBuffer>(proc) })
+    }
+
+    pub(crate) fn renderer_name(&self) -> String {
+        unsafe { self.gl.get_parameter_string(glow::RENDERER) }
+    }
+
+    /// Open on the dedicated thread that will use this context.
+    pub(crate) fn open(node: &Path) -> Result<Self, String> {
         let egl = unsafe { Egl::load_required() }
-            .map_err(|error| no_gpu(format!("EGL 1.5 is not available: {error}")))?;
+            .map_err(|error| format!("EGL 1.5 is not available: {error}"))?;
         let device = unsafe { egl_device_for_node(&egl, node) }?;
         let display = unsafe {
             egl.get_platform_display(EGL_PLATFORM_DEVICE_EXT, device, &[khronos_egl::ATTRIB_NONE])
         }
-        .map_err(|error| no_gpu(format!("eglGetPlatformDisplay: {error}")))?;
-        egl.initialize(display)
-            .map_err(|error| no_gpu(format!("eglInitialize: {error}")))?;
+        .map_err(|error| format!("eglGetPlatformDisplay: {error}"))?;
+        {
+            let mut users = lock(&DISPLAY_USERS);
+            match users.entry(display.as_ptr() as usize) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    egl.initialize(display)
+                        .map_err(|error| format!("eglInitialize: {error}"))?;
+                    entry.insert(1);
+                }
+            }
+        }
         let opened = (|| {
             egl.bind_api(khronos_egl::OPENGL_ES_API)
-                .map_err(|error| no_gpu(format!("eglBindAPI: {error}")))?;
+                .map_err(|error| format!("eglBindAPI: {error}"))?;
             let config = egl
                 .choose_first_config(display, &GLES3_CONFIG_ATTRIBUTES)
-                .map_err(|error| no_gpu(format!("eglChooseConfig: {error}")))?
-                .ok_or_else(|| no_gpu("no GLES 3 EGL config".to_string()))?;
+                .map_err(|error| format!("eglChooseConfig: {error}"))?
+                .ok_or_else(|| "no GLES 3 EGL config".to_string())?;
             let context = egl
                 .create_context(
                     display,
@@ -540,19 +668,19 @@ impl GlesContext {
                     None,
                     &[khronos_egl::CONTEXT_MAJOR_VERSION, 3, khronos_egl::NONE],
                 )
-                .map_err(|error| no_gpu(format!("eglCreateContext: {error}")))?;
+                .map_err(|error| format!("eglCreateContext: {error}"))?;
             // Surfaceless (EGL_KHR_surfaceless_context): every pass renders
             // into an FBO.
             if let Err(error) = egl.make_current(display, None, None, Some(context)) {
                 let _ = egl.destroy_context(display, context);
-                return Err(no_gpu(format!("eglMakeCurrent: {error}")));
+                return Err(format!("eglMakeCurrent: {error}"));
             }
             Ok(context)
         })();
         let context = match opened {
             Ok(context) => context,
             Err(failure) => {
-                let _ = egl.terminate(display);
+                release_display(&egl, display);
                 return Err(failure);
             }
         };
@@ -571,34 +699,33 @@ impl GlesContext {
     }
 }
 
-impl Drop for GlesContext {
+impl Drop for HeadlessGlesContext {
     fn drop(&mut self) {
         let _ = self.egl.make_current(self.display, None, None, None);
         let _ = self.egl.destroy_context(self.display, self.context);
-        let _ = self.egl.terminate(self.display);
+        release_display(&self.egl, self.display);
     }
 }
 
 /// The EGL device whose DRM render node is `node` (EGL_EXT_device_enumeration
 /// with EGL_EXT_device_drm_render_node). Never a fallback device.
-unsafe fn egl_device_for_node(egl: &Egl, node: &Path) -> Result<*mut c_void, Failure> {
-    let no_gpu = |detail: String| Failure::gpu(LiveBackgroundStillReason::NoGpu, detail);
+unsafe fn egl_device_for_node(egl: &Egl, node: &Path) -> Result<*mut c_void, String> {
     let query_devices = egl
         .get_proc_address("eglQueryDevicesEXT")
-        .ok_or_else(|| no_gpu("EGL has no eglQueryDevicesEXT".to_string()))?;
+        .ok_or_else(|| "EGL has no eglQueryDevicesEXT".to_string())?;
     let query_string = egl
         .get_proc_address("eglQueryDeviceStringEXT")
-        .ok_or_else(|| no_gpu("EGL has no eglQueryDeviceStringEXT".to_string()))?;
+        .ok_or_else(|| "EGL has no eglQueryDeviceStringEXT".to_string())?;
     // SAFETY: the EGL_EXT_device_enumeration / device_query signatures.
     let query_devices: QueryDevices = unsafe { std::mem::transmute(query_devices) };
     let query_string: QueryDeviceString = unsafe { std::mem::transmute(query_string) };
     let mut count = 0;
     if unsafe { query_devices(0, std::ptr::null_mut(), &mut count) } == 0 || count <= 0 {
-        return Err(no_gpu("EGL lists no devices".to_string()));
+        return Err("EGL lists no devices".to_string());
     }
     let mut devices = vec![std::ptr::null_mut(); count as usize];
     if unsafe { query_devices(count, devices.as_mut_ptr(), &mut count) } == 0 {
-        return Err(no_gpu("eglQueryDevicesEXT failed".to_string()));
+        return Err("eglQueryDevicesEXT failed".to_string());
     }
     devices.truncate(count.max(0) as usize);
     let wanted = node.to_string_lossy();
@@ -611,7 +738,7 @@ unsafe fn egl_device_for_node(egl: &Egl, node: &Path) -> Result<*mut c_void, Fai
             return Ok(device);
         }
     }
-    Err(no_gpu(format!("no EGL device drives {wanted}")))
+    Err(format!("no EGL device drives {wanted}"))
 }
 
 // ---------------------------------------------------------------- the worker
@@ -643,9 +770,10 @@ fn run_worker(shared: &Arc<Shared>) -> Result<(), Failure> {
         )
     })?);
     let result = (|| {
-        let context = unsafe { GlesContext::open(&node.path) }?;
-        let gl = &context.gl;
-        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        let context = HeadlessGlesContext::open(&node.path)
+            .map_err(|detail| Failure::gpu(LiveBackgroundStillReason::NoGpu, detail))?;
+        let gl = context.gl();
+        let renderer = context.renderer_name();
         if is_software_renderer(&renderer) && !allow_software_renderer() {
             return Err(Failure::gpu(
                 LiveBackgroundStillReason::SoftwareGpu,
@@ -1497,7 +1625,7 @@ unsafe fn delete_target(gl: &glow::Context, target: Target) {
     }
 }
 
-unsafe fn link_program(
+pub(crate) unsafe fn link_program(
     gl: &glow::Context,
     vertex: &str,
     fragment: &str,
@@ -1523,7 +1651,14 @@ unsafe fn link_program(
                 return Err(log);
             }
         };
-        let program = gl.create_program()?;
+        let program = match gl.create_program() {
+            Ok(program) => program,
+            Err(error) => {
+                gl.delete_shader(vertex);
+                gl.delete_shader(fragment);
+                return Err(error);
+            }
+        };
         gl.attach_shader(program, vertex);
         gl.attach_shader(program, fragment);
         gl.link_program(program);
@@ -1716,10 +1851,10 @@ mod tests {
             eprintln!("SKIP: no render node for a GLES golden check");
             return;
         };
-        let context = match unsafe { GlesContext::open(&node.path) } {
+        let context = match HeadlessGlesContext::open(&node.path) {
             Ok(context) => context,
             Err(failure) => {
-                eprintln!("SKIP: no GLES context ({})", failure.detail);
+                eprintln!("SKIP: no GLES context ({failure})");
                 return;
             }
         };

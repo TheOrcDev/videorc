@@ -83,6 +83,7 @@ struct Counters {
 /// the app should map now.
 struct Shared {
     stop: AtomicBool,
+    target_size: Arc<AtomicU64>,
     tick: SyncSender<()>,
     ticks: StdMutex<Receiver<()>>,
     ring: StdMutex<Option<PreviewCpuRing>>,
@@ -94,6 +95,7 @@ impl Default for Shared {
         let (tick, ticks) = sync_channel(1);
         Self {
             stop: AtomicBool::default(),
+            target_size: Arc::default(),
             tick,
             ticks: StdMutex::new(ticks),
             ring: StdMutex::default(),
@@ -150,6 +152,8 @@ impl Drop for Output {
 #[derive(Default)]
 pub struct PreviewCpuRingService {
     output: StdMutex<Option<Output>>,
+    // Shared with each writer so a viewport set before open survives a reopen.
+    target_size: Arc<AtomicU64>,
     /// The socket that opened the ring (its `owner` tag); a second socket's
     /// open is refused as busy.
     owner: StdMutex<Option<u64>>,
@@ -244,7 +248,10 @@ impl PreviewCpuRingService {
                 None => *current = Some(owner),
             }
         }
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            target_size: self.target_size.clone(),
+            ..Shared::default()
+        });
         let demand = pixel_demand.map(|demand| demand.hold());
         // The read-back's publish wakes this writer; the Output holds the
         // only strong reference, so a closed ring is never woken.
@@ -272,12 +279,15 @@ impl PreviewCpuRingService {
             .output
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Output {
-            shared,
+            shared: shared.clone(),
             thread: Some(thread),
             _demand: demand,
             _readback: readback_demand,
             _waker: waker,
         });
+        // A viewport change during startup may have happened before Output was
+        // visible to the setter. Make sure the writer checks the latest size.
+        shared.wake();
         Ok((
             self.status(),
             PreviewCpuRingOwner {
@@ -322,6 +332,29 @@ impl PreviewCpuRingService {
         {
             output.shared.wake();
         }
+    }
+
+    /// Fits CPU frames to the viewport in pixels. A zero side clears the target.
+    pub fn set_target_size(&self, width: u32, height: u32) {
+        let packed = if width == 0 || height == 0 {
+            0
+        } else {
+            (u64::from(width) << 32) | u64::from(height)
+        };
+        if self.target_size.swap(packed, Ordering::Relaxed) != packed
+            && let Some(output) = self
+                .output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+        {
+            output.shared.wake();
+        }
+    }
+
+    /// Returns to the platform's default sizing for CPU frames.
+    pub fn clear_target_size(&self) {
+        self.set_target_size(0, 0);
     }
 
     pub fn status(&self) -> PreviewCpuRingStatus {
@@ -463,7 +496,8 @@ struct Writer {
     picker: StorePicker,
     scene_of: Option<SceneOfFrame>,
     last_store: Option<CompositorFrameStore>,
-    last_sequence: Option<u64>,
+    last_frame: Option<FramePublication>,
+    sampling: Option<SamplingIndices>,
     ring: Option<RingWriter>,
     /// Plan 220 S4.2c: rings replaced by a newer size stay open (retired)
     /// for [`RETIRED_GRACE`], so a reader that opens the old handle a moment
@@ -473,7 +507,76 @@ struct Writer {
     generation: u64,
     /// A Windows D3D11 session's Preview, read back (the Preview's ring).
     readback: Option<Arc<CpuPreviewReadback>>,
-    last_readback: Option<u64>,
+    last_readback: Option<FramePublication>,
+}
+
+/// Retains the evidence of a held frame when it moves to a new ring.
+#[derive(Clone, Copy)]
+struct FramePublication {
+    id: u64,
+    target_size: u64,
+    evidence: Option<FrameEvidence>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameEvidence {
+    captured_at_micros: u64,
+    scene_revision: Option<u64>,
+}
+
+fn captured_at_micros(captured_at: Instant) -> u64 {
+    let age = captured_at.elapsed();
+    videorc_preview_ring::now_micros().saturating_sub(age.as_micros() as u64)
+}
+
+fn unpack_target_size(packed: u64) -> Option<(u32, u32)> {
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
+
+/// Fits the source to the viewport and the preview's resolution limit.
+fn preview_ring_target_dimensions(
+    source_width: u32,
+    source_height: u32,
+    viewport_target: Option<(u32, u32)>,
+    apply_default_cap: bool,
+) -> (u32, u32) {
+    let source = (source_width, source_height);
+    if source_width == 0 || source_height == 0 {
+        return source;
+    }
+    let (cap_width, cap_height) = if source_width >= source_height {
+        (1280, 720)
+    } else {
+        (720, 1280)
+    };
+    let (max_width, max_height) = match viewport_target {
+        Some((width, height)) if width > 0 && height > 0 => {
+            (width.min(cap_width), height.min(cap_height))
+        }
+        _ if apply_default_cap && (source_width > cap_width || source_height > cap_height) => {
+            (cap_width, cap_height)
+        }
+        _ => return source,
+    };
+    // A one-pixel viewport side uses the smallest even output when possible.
+    let max_width = max_width.max(2).min(source_width);
+    let max_height = max_height.max(2).min(source_height);
+    let (numerator, denominator) = if u64::from(max_width) * u64::from(source_height)
+        <= u64::from(max_height) * u64::from(source_width)
+    {
+        (u64::from(max_width), u64::from(source_width))
+    } else {
+        (u64::from(max_height), u64::from(source_height))
+    };
+    // Round to the nearest even dimension, bounded by the source and the box.
+    let fit = |source: u32, limit: u32| {
+        if source < 2 {
+            return source;
+        }
+        let pairs = (u64::from(source) * numerator + denominator) / (2 * denominator);
+        ((pairs * 2) as u32).clamp(2, limit & !1)
+    };
+    (fit(source_width, max_width), fit(source_height, max_height))
 }
 
 /// Linux zero-copy Wayland/X11 presenters pin the displayed + in-flight ring
@@ -492,7 +595,7 @@ fn preview_ring_convert_pool() -> &'static rayon::ThreadPool {
         let threads = std::thread::available_parallelism()
             .map(|cores| cores.get())
             .unwrap_or(1)
-            .clamp(1, 4);
+            .clamp(1, 6);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("videorc-ring-cvt-{index}"))
@@ -516,7 +619,8 @@ impl Writer {
             picker,
             scene_of,
             last_store: None,
-            last_sequence: None,
+            last_frame: None,
+            sampling: None,
             ring: None,
             retired: Vec::new(),
             generation: 0,
@@ -538,20 +642,29 @@ impl Writer {
         else {
             return false;
         };
-        if self.last_readback == Some(frame.id) {
+        let target_size = self.shared.target_size.load(Ordering::Relaxed);
+        if self
+            .last_readback
+            .is_some_and(|last| last.id == frame.id && last.target_size == target_size)
+        {
             self.shared
                 .counters
                 .frames_idle
                 .fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        self.last_readback = Some(frame.id);
-        self.write_readback_frame(&frame);
+        self.write_readback_frame(&frame, target_size);
         true
     }
 
-    fn write_readback_frame(&mut self, frame: &ReadbackFrame) {
-        let (width, height) = frame.ring_dimensions();
+    fn write_readback_frame(&mut self, frame: &ReadbackFrame, target_size: u64) {
+        let readback_size = frame.ring_dimensions();
+        let source_size = (frame.width, frame.height);
+        let (width, height) = if let Some(target) = unpack_target_size(target_size) {
+            preview_ring_target_dimensions(frame.width, frame.height, Some(target), false)
+        } else {
+            readback_size
+        };
         let ring_fits = self
             .ring
             .as_ref()
@@ -559,9 +672,14 @@ impl Writer {
         if !ring_fits && !self.replace_ring(width, height) {
             return;
         }
-        let age = frame.captured_at.elapsed();
-        let captured_at_micros =
-            videorc_preview_ring::now_micros().saturating_sub(age.as_micros() as u64);
+        let evidence = self
+            .last_readback
+            .filter(|last| last.id == frame.id)
+            .and_then(|last| last.evidence)
+            .unwrap_or_else(|| FrameEvidence {
+                captured_at_micros: captured_at_micros(frame.captured_at),
+                scene_revision: frame.scene_revision,
+            });
         let Some(ring) = self.ring.as_mut() else {
             return;
         };
@@ -573,7 +691,15 @@ impl Writer {
             return;
         };
         let started = Instant::now();
-        if !crate::preview_cpu_readback::write_ring_bgra(frame, slot.pixels_mut()) {
+        let dest = slot.pixels_mut();
+        let written = if (width, height) == readback_size {
+            crate::preview_cpu_readback::write_ring_bgra(frame, dest)
+        } else {
+            let sampling =
+                SamplingIndices::cached(&mut self.sampling, source_size, (width, height));
+            bgra_to_bgra_scaled_into(sampling, &frame.bgra, dest)
+        };
+        if !written {
             self.shared
                 .counters
                 .frames_without_pixels
@@ -583,10 +709,15 @@ impl Writer {
         let convert_us = started.elapsed().as_micros() as u64;
         slot.publish_with_evidence(
             frame.sequence,
-            captured_at_micros,
-            frame.scene_revision,
+            evidence.captured_at_micros,
+            evidence.scene_revision,
             Some(frame.source_live),
         );
+        self.last_readback = Some(FramePublication {
+            id: frame.id,
+            target_size,
+            evidence: Some(evidence),
+        });
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
         counters
@@ -621,7 +752,7 @@ impl Writer {
                 .as_ref()
                 .is_none_or(|last| !Arc::ptr_eq(last, &store));
             if changed {
-                self.last_sequence = None;
+                self.last_frame = None;
                 self.last_store = Some(store);
             }
         }
@@ -643,21 +774,40 @@ impl Writer {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if self.last_sequence == Some(frame.sequence) {
+        let source = FramePixels::of(&frame);
+        // Metal targets provide a whole-frame copy. CPU frames can be sampled
+        // directly at the viewport size.
+        let target_size = if matches!(source, Some((FramePixels::CpuI420, _, _))) {
+            self.shared.target_size.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let previous = self.last_frame.filter(|last| last.id == frame.sequence);
+        if previous.is_some_and(|last| last.target_size == target_size) {
             self.shared
                 .counters
                 .frames_idle
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.last_sequence = Some(frame.sequence);
-        let Some((source, width, height)) = FramePixels::of(&frame) else {
+        let Some((source, source_width, source_height)) = source else {
+            self.last_frame = Some(FramePublication {
+                id: frame.sequence,
+                target_size,
+                evidence: None,
+            });
             self.shared
                 .counters
                 .frames_without_pixels
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let (width, height) = preview_ring_target_dimensions(
+            source_width,
+            source_height,
+            unpack_target_size(target_size),
+            cfg!(target_os = "linux"),
+        );
         let ring_fits = self
             .ring
             .as_ref()
@@ -665,9 +815,11 @@ impl Writer {
         if !ring_fits && !self.replace_ring(width, height) {
             return;
         }
-        let age = frame.captured_at.elapsed();
-        let captured_at_micros =
-            videorc_preview_ring::now_micros().saturating_sub(age.as_micros() as u64);
+        let previous_evidence = previous.and_then(|last| last.evidence);
+        let captured_at_micros = previous_evidence.map_or_else(
+            || captured_at_micros(frame.captured_at),
+            |evidence| evidence.captured_at_micros,
+        );
         let Some(ring) = self.ring.as_mut() else {
             return;
         };
@@ -679,7 +831,18 @@ impl Writer {
             return;
         };
         let started = Instant::now();
-        if !source.write_bgra(&frame, width, height, slot.pixels_mut()) {
+        let dest = slot.pixels_mut();
+        let written = if (width, height) == (source_width, source_height) {
+            source.write_bgra(&frame, width, height, dest)
+        } else {
+            let sampling = SamplingIndices::cached(
+                &mut self.sampling,
+                (source_width, source_height),
+                (width, height),
+            );
+            yuv420p_to_bgra_scaled_into(sampling, &frame.bytes, dest)
+        };
+        if !written {
             // The slot is dropped unpublished: the reader keeps the frame it
             // has, and the next tick tries again.
             self.shared
@@ -689,11 +852,23 @@ impl Writer {
             return;
         }
         let convert_us = started.elapsed().as_micros() as u64;
-        let scene_revision = self
-            .scene_of
-            .as_mut()
-            .and_then(|scene_of| scene_of(frame.sequence));
+        let scene_revision = previous_evidence.map_or_else(
+            || {
+                self.scene_of
+                    .as_mut()
+                    .and_then(|scene_of| scene_of(frame.sequence))
+            },
+            |evidence| evidence.scene_revision,
+        );
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
+        self.last_frame = Some(FramePublication {
+            id: frame.sequence,
+            target_size,
+            evidence: Some(FrameEvidence {
+                captured_at_micros,
+                scene_revision,
+            }),
+        });
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
         counters
@@ -833,6 +1008,112 @@ const G_CB: i32 = -13_975;
 const G_CR: i32 = -34_925;
 const B_CB: i32 = 138_438;
 const ROUND: i32 = 1 << 15;
+
+/// Source coordinates of destination pixel centers, shared by both scalers.
+struct SamplingIndices {
+    source: (u32, u32),
+    destination: (u32, u32),
+    x: Vec<usize>,
+    y: Vec<usize>,
+}
+
+impl SamplingIndices {
+    fn new(source: (u32, u32), destination: (u32, u32)) -> Self {
+        let indices = |source: u32, destination: u32| {
+            let source = u64::from(source);
+            (0..u64::from(destination))
+                .map(|index| ((index * source + source / 2) / u64::from(destination)) as usize)
+                .collect()
+        };
+        Self {
+            source,
+            destination,
+            x: indices(source.0, destination.0),
+            y: indices(source.1, destination.1),
+        }
+    }
+
+    fn cached(cache: &mut Option<Self>, source: (u32, u32), destination: (u32, u32)) -> &Self {
+        let sampling = cache.get_or_insert_with(|| Self::new(source, destination));
+        if sampling.source != source || sampling.destination != destination {
+            *sampling = Self::new(source, destination);
+        }
+        sampling
+    }
+
+    fn write_rows(&self, dest: &mut [u8], write: impl Fn(usize, &mut [u8]) + Sync) -> bool {
+        let row_bytes = self.x.len() * 4;
+        let height = self.y.len();
+        let Some(dest) = dest.get_mut(..height * row_bytes) else {
+            return false;
+        };
+        if dest.is_empty() {
+            return false;
+        }
+        let write_band = |first, band: &mut [u8]| {
+            for (out_row, &source_y) in band.chunks_exact_mut(row_bytes).zip(&self.y[first..]) {
+                write(source_y, out_row);
+            }
+        };
+        if dest.len() >= 640 * 360 * 4 {
+            let pool = preview_ring_convert_pool();
+            let band_rows = height.div_ceil(pool.current_num_threads());
+            pool.install(|| {
+                dest.par_chunks_mut(band_rows * row_bytes)
+                    .enumerate()
+                    .for_each(|(band, rows)| write_band(band * band_rows, rows));
+            });
+        } else {
+            write_band(0, dest);
+        }
+        true
+    }
+}
+
+/// Samples I420 and converts directly into the destination BGRA rows. Each
+/// sampled luma coordinate selects its original 2x2 chroma block.
+fn yuv420p_to_bgra_scaled_into(sampling: &SamplingIndices, src: &[u8], dest: &mut [u8]) -> bool {
+    let (width, height) = (sampling.source.0 as usize, sampling.source.1 as usize);
+    let chroma_width = width.div_ceil(2);
+    let chroma_len = chroma_width * height.div_ceil(2);
+    if width == 0 || height == 0 || src.len() < width * height + 2 * chroma_len {
+        return false;
+    }
+    let (luma, chroma) = src.split_at(width * height);
+    let (cb_plane, cr_plane) = chroma.split_at(chroma_len);
+    sampling.write_rows(dest, |y, row| {
+        let luma_row = &luma[y * width..][..width];
+        let chroma_offset = (y / 2) * chroma_width;
+        let cb_row = &cb_plane[chroma_offset..][..chroma_width];
+        let cr_row = &cr_plane[chroma_offset..][..chroma_width];
+        for (pixel, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&sampling.x) {
+            let luma_value = Y_SCALE * (i32::from(luma_row[x]) - 16) + ROUND;
+            let cb = i32::from(cb_row[x / 2]) - 128;
+            let cr = i32::from(cr_row[x / 2]) - 128;
+            *pixel = [
+                ((luma_value + B_CB * cb) >> 16).clamp(0, 255) as u8,
+                ((luma_value + G_CB * cb + G_CR * cr) >> 16).clamp(0, 255) as u8,
+                ((luma_value + R_CR * cr) >> 16).clamp(0, 255) as u8,
+                255,
+            ];
+        }
+    })
+}
+
+/// Copies sampled BGRA pixels, including alpha, straight into the ring slot.
+fn bgra_to_bgra_scaled_into(sampling: &SamplingIndices, src: &[u8], dest: &mut [u8]) -> bool {
+    let (width, height) = (sampling.source.0 as usize, sampling.source.1 as usize);
+    let pixels = src.as_chunks::<4>().0;
+    if width == 0 || height == 0 || pixels.len() < width * height {
+        return false;
+    }
+    sampling.write_rows(dest, |y, row| {
+        let src_row = &pixels[y * width..][..width];
+        for (pixel, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&sampling.x) {
+            *pixel = src_row[x];
+        }
+    })
+}
 
 /// Converts one I420 frame into `dest`'s BGRA8 rows (`width * 4` bytes
 /// each, at least `height` of them), within one level of the compositor's
@@ -1113,6 +1394,99 @@ mod tests {
                 (state >> 33) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn preview_dimensions_fit_the_viewport_and_platform_cap() {
+        assert_eq!(
+            preview_ring_target_dimensions(3840, 2160, None, true),
+            (1280, 720)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(2160, 3840, None, true),
+            (720, 1280)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(3840, 2160, Some((868, 488)), false),
+            (868, 488)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(640, 360, Some((868, 488)), true),
+            (640, 360)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(3840, 2160, Some((4000, 4000)), false),
+            (1280, 720)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(3840, 2160, Some((869, 489)), true),
+            (868, 488)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(3840, 2160, None, false),
+            (3840, 2160)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(641, 361, None, true),
+            (641, 361)
+        );
+        assert_eq!(
+            preview_ring_target_dimensions(1, 9, Some((1, 1)), true),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn scaled_i420_matches_sampling_the_full_size_conversion() {
+        for ((width, height), smaller) in [((35, 19), (14, 8)), ((1281, 721), (640, 360))] {
+            let (w, h) = (width as usize, height as usize);
+            for gradient in [false, true] {
+                let plane = |width: usize, height: usize, range: usize, base: u8, phase: usize| {
+                    (0..width * height).map(move |i| {
+                        if gradient {
+                            base + ((i % width * 3 + i / width * 5 + phase) % range) as u8
+                        } else {
+                            base + phase as u8
+                        }
+                    })
+                };
+                let chroma = (w.div_ceil(2), h.div_ceil(2));
+                let src: Vec<_> = plane(w, h, 220, 16, 110)
+                    .chain(plane(chroma.0, chroma.1, 225, 16, 114))
+                    .chain(plane(chroma.0, chroma.1, 225, 16, 85))
+                    .collect();
+                let mut full = vec![0; w * h * 4];
+                yuv420p_to_bgra_into(width, height, &src, &mut full);
+                for (dst_width, dst_height) in [(width, height), smaller] {
+                    let sampling = SamplingIndices::new((width, height), (dst_width, dst_height));
+                    let (dw, dh) = (dst_width as usize, dst_height as usize);
+                    let mut scaled = vec![0; dw * dh * 4];
+                    assert!(yuv420p_to_bgra_scaled_into(&sampling, &src, &mut scaled));
+                    for (index, pixel) in scaled.chunks_exact(4).enumerate() {
+                        let x = (2 * (index % dw) + 1) * w / (2 * dw);
+                        let y = (2 * (index / dw) + 1) * h / (2 * dh);
+                        let offset = (y * w + x) * 4;
+                        assert_eq!(pixel, &full[offset..offset + 4], "pixel {index}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_bgra_copies_the_selected_pixels_including_alpha() {
+        let src: Vec<_> = (0_u8..24)
+            .flat_map(|pixel| [pixel, pixel + 24, pixel + 48, pixel + 72])
+            .collect();
+        let sampling = SamplingIndices::new((6, 4), (3, 2));
+        let mut scaled = [0; 24];
+        assert!(bgra_to_bgra_scaled_into(&sampling, &src, &mut scaled));
+        let expected: Vec<_> = [7, 9, 11, 19, 21, 23]
+            .into_iter()
+            .flat_map(|i| &src[i * 4..i * 4 + 4])
+            .copied()
+            .collect();
+        assert_eq!(scaled.as_slice(), expected.as_slice());
     }
 
     #[test]
@@ -1420,6 +1794,86 @@ mod tests {
             reader.wait_newer(2, Duration::from_secs(5)),
             videorc_preview_ring::Wait::Retired
         ));
+    }
+
+    #[test]
+    fn resizing_a_held_frame_retires_the_ring_and_preserves_its_evidence() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        store.lock().unwrap().publish(
+            42,
+            16,
+            8,
+            CompositorPixelFormat::yuv420p_cpu_buffer(),
+            Instant::now(),
+            vec![128; i420_len(16, 8)],
+        );
+        let service = Arc::new(PreviewCpuRingService::default());
+        service.set_target_size(12, 6);
+        let mut scene_revision = Some(5000);
+        let (_, _owner) = service
+            .open(
+                11,
+                PixelDemand::new(),
+                Box::new(move || Some(store.clone())),
+                Box::new(move |_| scene_revision.take()),
+                None,
+            )
+            .unwrap();
+        let wait_ring = |size| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(ring) = service.status().ring
+                    && (ring.width, ring.height) == size
+                {
+                    let reader =
+                        videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+                            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+                            name: ring.handle,
+                            bytes: ring.bytes,
+                        })
+                        .unwrap();
+                    let videorc_preview_ring::Wait::NewFrame(id) =
+                        reader.wait_newer(0, Duration::from_secs(5))
+                    else {
+                        panic!("no frame at size {size:?}");
+                    };
+                    break (ring.generation, reader, id);
+                }
+                assert!(Instant::now() < deadline, "no ring at size {size:?}");
+                std::thread::yield_now();
+            }
+        };
+        let (generation, old_reader, id) = wait_ring((12, 6));
+        let old_lease = old_reader.lease_latest().unwrap();
+        assert_eq!(old_lease.source_sequence, 42);
+        assert_eq!(old_lease.scene_revision, Some(5000));
+        let captured_at = old_lease.captured_at_micros;
+
+        service.set_target_size(8, 4);
+        let (resized, reader, _) = wait_ring((8, 4));
+        assert_eq!(resized, generation + 1);
+        let lease = reader.lease_latest().unwrap();
+        assert_eq!(lease.source_sequence, 42);
+        assert_eq!(lease.scene_revision, Some(5000));
+        assert_eq!(lease.captured_at_micros, captured_at);
+        assert_eq!(&lease.pixels()[..4], &[130, 130, 130, 255]);
+        assert_eq!(&old_lease.pixels()[..4], &[130, 130, 130, 255]);
+        drop(old_lease);
+        assert!(matches!(
+            old_reader.wait_newer(id, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::Retired
+        ));
+
+        service.clear_target_size();
+        let (cleared, reader, _) = wait_ring((16, 8));
+        assert_eq!(cleared, resized + 1);
+        let lease = reader.lease_latest().unwrap();
+        assert_eq!(lease.source_sequence, 42);
+        assert_eq!(lease.scene_revision, Some(5000));
+        assert_eq!(lease.captured_at_micros, captured_at);
     }
 
     /// Plan 260 D17/R2: during a Windows D3D11 session the compositor's

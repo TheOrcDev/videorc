@@ -5761,6 +5761,17 @@ fn publish_bgra_frame(
     height: u32,
     bytes: Vec<u8>,
 ) -> Vec<u8> {
+    publish_bgra_frame_at(shared, width, height, bytes, Instant::now(), 0.0)
+}
+
+fn publish_bgra_frame_at(
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    captured_at: Instant,
+    decode_ms: f64,
+) -> Vec<u8> {
     let callback_started_at = Instant::now();
     let frame_len = bytes.len();
     let mut guard = shared
@@ -5786,7 +5797,7 @@ fn publish_bgra_frame(
             height,
             pixels: effect_stage::EffectPixels::Bytes(bytes),
         };
-        let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, now);
+        let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, captured_at);
         let next_buffer = guard.frame_store.checkout_overwrite_buffer(frame_len);
         drop(guard);
         if let Some(pending) = pending {
@@ -5800,14 +5811,14 @@ fn publish_bgra_frame(
         height,
         PreviewCameraPixelFormat::Bgra8,
         (),
-        now,
+        captured_at,
         bytes,
     );
     let next_buffer = guard.frame_store.checkout_overwrite_buffer(frame_len);
     let publish_ms = callback_started_at.elapsed().as_secs_f64() * 1000.0;
     guard
         .capture_timings
-        .record_valid_frame(0.0, 0.0, publish_ms, frame_len as u64);
+        .record_valid_frame(0.0, decode_ms, publish_ms, frame_len as u64);
     next_buffer
 }
 
@@ -6199,8 +6210,8 @@ mod srt {
     }
 }
 
-/// Linux (L3): an owned FFmpeg V4L2 child writes BGRA frames to the camera
-/// frame store, the Windows DirectShow shape. Plan 257 S2: the child asks
+/// Linux V4L2 capture uses mmap for MJPEG and YUYV, with an owned FFmpeg
+/// child as the fallback. Plan 257 S2: the preview asks
 /// for one of the camera's own modes (`-input_format`, size, rate) and pipes
 /// it at its native size, fitted into the output canvas and never enlarged;
 /// the compositor scales it like any other camera frame. The capture box
@@ -6215,7 +6226,7 @@ mod linux {
     use super::*;
     use crate::linux_v4l2_camera::{
         V4l2CaptureRequest, V4l2Mode, V4l2StartFailure, cached_v4l2_modes, choose_v4l2_mode,
-        classify_v4l2_failure, forget_v4l2_modes, fourcc_label, largest_v4l2_size,
+        classify_v4l2_failure, forget_v4l2_modes, fourcc_label, largest_v4l2_size, native,
         v4l2_preview_ffmpeg_args,
     };
     use crate::process_job::spawn_owned_std;
@@ -6280,14 +6291,10 @@ mod linux {
         let target = camera_capture_target_dimensions(&config.layout, &config.video);
         let fps = config.video.fps.clamp(1, 120);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        {
-            let stop_flag = Arc::clone(&stop_flag);
-            thread::spawn(move || {
-                let _ = stop_rx.recv();
-                stop_flag.store(true, Ordering::Release);
-            });
-        }
+        let stop_flag = Arc::new(StopFlag {
+            stopped: AtomicBool::new(false),
+            rx: StdMutex::new(stop_rx),
+        });
 
         let probe_started_at = Instant::now();
         let modes = match cached_v4l2_modes(&config.unique_id) {
@@ -6326,7 +6333,7 @@ mod linux {
         let start_deadline = Instant::now() + LINUX_CAMERA_START_BUDGET;
         let mut last_stderr = String::new();
         for request in linux_camera_attempts(target, fps, modes.as_deref()) {
-            if stop_flag.load(Ordering::Acquire) {
+            if stop_flag.is_stopped() {
                 return;
             }
             let Some(first_frame_timeout) = linux_camera_attempt_first_frame_timeout(
@@ -6391,16 +6398,116 @@ mod linux {
         );
     }
 
+    // Either capture loop polls Stop at least every 50 ms. Share the receiver
+    // with the decoder so it can also observe Stop just before publication.
+    // An unplug or failed start leaves no thread blocked waiting for Stop.
+    struct StopFlag {
+        stopped: AtomicBool,
+        rx: StdMutex<std_mpsc::Receiver<()>>,
+    }
+
+    impl StopFlag {
+        fn is_stopped(&self) -> bool {
+            if self.stopped.load(Ordering::Acquire) {
+                return true;
+            }
+            let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(rx.try_recv(), Err(std_mpsc::TryRecvError::Empty)) {
+                self.stopped.store(true, Ordering::Release);
+            }
+            self.stopped.load(Ordering::Acquire)
+        }
+    }
+
     fn run_attempt(
         config: &NativeCameraPreviewConfig,
         shared: &Arc<StdMutex<PreviewCameraShared>>,
         startup_tx: &std_mpsc::Sender<NativeCameraStartup>,
-        stop_flag: &Arc<AtomicBool>,
+        stop_flag: &Arc<StopFlag>,
         (target, (width, height), fps, frame_len): ((u32, u32), (u32, u32), u32, usize),
         request: &V4l2CaptureRequest,
         first_frame_timeout: Duration,
     ) -> Attempt {
         let first_frame_deadline = Instant::now() + first_frame_timeout;
+        if let V4l2CaptureRequest::Mode(mode) = request
+            && native::supports(mode.fourcc)
+            && !std::env::var("VIDEORC_LINUX_CAMERA_FFMPEG")
+                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        {
+            // Reserve half this rung for FFmpeg if mmap opens but never decodes.
+            let native_deadline = first_frame_deadline - first_frame_timeout / 2;
+            let race = FirstFrameRace::default();
+            let mut startup_sent = false;
+            let result = native::Capture::open(&config.unique_id, *mode, fps).and_then(|capture| {
+                let buffer = {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.capture_pixel_format = Some(mode.fourcc);
+                    guard.frame_store.checkout_overwrite_buffer(frame_len)
+                };
+                let startup_tx = startup_tx.clone();
+                let startup_sent = &mut startup_sent;
+                let race = &race;
+                capture.run(
+                    (width, height),
+                    buffer,
+                    || {
+                        stop_flag.is_stopped()
+                            || (Instant::now() >= native_deadline && race.claim_timed_out())
+                    },
+                    move |bytes, captured_at, decode_ms| {
+                        if stop_flag.is_stopped()
+                            || (!*startup_sent
+                                && (Instant::now() >= native_deadline || !race.claim_live()))
+                        {
+                            return bytes;
+                        }
+                        let next = publish_bgra_frame_at(
+                            shared,
+                            width,
+                            height,
+                            bytes,
+                            captured_at,
+                            decode_ms,
+                        );
+                        if !*startup_sent {
+                            let _ = startup_tx.send(linux_camera_live_startup(
+                                &config.unique_id,
+                                target,
+                                (width, height),
+                                fps,
+                                request,
+                            ));
+                            *startup_sent = true;
+                        }
+                        next
+                    },
+                )
+            });
+            if stop_flag.is_stopped() {
+                return Attempt::Stopped;
+            }
+            if startup_sent {
+                if let Err(error) = result {
+                    tracing::warn!(camera = %config.unique_id, %error, "Native camera stream ended");
+                }
+                return Attempt::ProducedFrames;
+            }
+            let reason = match result {
+                Err(error) => match error.raw_os_error() {
+                    Some(libc::EPERM | libc::EACCES) => {
+                        return Attempt::FailedBeforeFirstFrame(format!(
+                            "Permission denied: {error}"
+                        ));
+                    }
+                    Some(libc::ENOENT | libc::ENODEV | libc::ENXIO) => {
+                        return Attempt::FailedBeforeFirstFrame(format!("No such device: {error}"));
+                    }
+                    _ => error.to_string(),
+                },
+                Ok(()) => "native first-frame deadline expired".to_owned(),
+            };
+            tracing::warn!(camera = %config.unique_id, ?mode, %reason, "Retrying V4L2 mode with FFmpeg");
+        }
         let mut command = Command::new(&config.ffmpeg_path);
         command
             .args(v4l2_preview_ffmpeg_args(
@@ -6486,9 +6593,12 @@ mod linux {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .wait();
         let _ = killer.join();
+        let stderr = stderr
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         if startup_sent {
             Attempt::ProducedFrames
-        } else if stop_flag.load(Ordering::Acquire) {
+        } else if stop_flag.is_stopped() {
             Attempt::Stopped
         } else if race.timed_out() {
             Attempt::FailedBeforeFirstFrame(format!(
@@ -6496,14 +6606,7 @@ mod linux {
                 first_frame_timeout.as_millis()
             ))
         } else {
-            Attempt::FailedBeforeFirstFrame(
-                String::from_utf8_lossy(
-                    &stderr
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                )
-                .into_owned(),
-            )
+            Attempt::FailedBeforeFirstFrame(String::from_utf8_lossy(&stderr).into_owned())
         }
     }
 
@@ -6535,12 +6638,12 @@ mod linux {
                     || mode.height < target_height;
                 let message = if short {
                     format!(
-                        "Requested {target_width}x{target_height}@{fps} was not available; selected native {}x{} at {:.0}-{:.0} fps. Linux V4L2 camera preview is using {label} from {device}, piped at {width}x{height}.",
+                        "Requested {target_width}x{target_height}@{fps} was not available; selected native {}x{} at {:.0}-{:.0} fps. Linux V4L2 camera preview is using {label} from {device}, delivered at {width}x{height}.",
                         mode.width, mode.height, mode.min_fps, mode.max_fps
                     )
                 } else {
                     format!(
-                        "Linux V4L2 camera preview is using the camera's native {label} from {device}, piped at {width}x{height}."
+                        "Linux V4L2 camera preview is using the camera's native {label} from {device}, delivered at {width}x{height}."
                     )
                 };
                 (
@@ -6583,27 +6686,25 @@ mod linux {
         }
     }
 
-    fn collect_stderr(stderr: Option<std::process::ChildStderr>) -> Arc<StdMutex<Vec<u8>>> {
-        let bytes = Arc::new(StdMutex::new(Vec::new()));
-        if let Some(mut stderr) = stderr {
-            let target = Arc::clone(&bytes);
+    fn collect_stderr(
+        stderr: Option<std::process::ChildStderr>,
+    ) -> Option<thread::JoinHandle<Vec<u8>>> {
+        stderr.map(|mut stderr| {
             thread::spawn(move || {
+                let mut bytes = Vec::new();
                 let mut chunk = [0_u8; 4096];
                 while let Ok(read) = stderr.read(&mut chunk) {
                     if read == 0 {
                         break;
                     }
-                    let mut target = target
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    bytes.extend_from_slice(&chunk[..read]);
                     // Keep the tail: FFmpeg's last lines carry the reason.
-                    target.extend_from_slice(&chunk[..read]);
-                    let excess = target.len().saturating_sub(16 * 1024);
-                    target.drain(..excess);
+                    let excess = bytes.len().saturating_sub(16 * 1024);
+                    bytes.drain(..excess);
                 }
-            });
-        }
-        bytes
+                bytes
+            })
+        })
     }
 
     /// Kills the attempt's FFmpeg on Stop, or when it has produced no frame by
@@ -6612,7 +6713,7 @@ mod linux {
     fn spawn_stop_flag_killer(
         child: Arc<StdMutex<Child>>,
         done: Arc<AtomicBool>,
-        stop_flag: Arc<AtomicBool>,
+        stop_flag: Arc<StopFlag>,
         (first_frame_deadline, race): (Instant, Arc<FirstFrameRace>),
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
@@ -6620,7 +6721,7 @@ mod linux {
                 // Past the deadline the killer acts only if it wins the race;
                 // a reader that already claimed Live keeps its child.
                 let stalled = Instant::now() >= first_frame_deadline && race.claim_timed_out();
-                if stop_flag.load(Ordering::Acquire) || stalled {
+                if stop_flag.is_stopped() || stalled {
                     let _ = child
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())

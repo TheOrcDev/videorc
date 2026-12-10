@@ -44,9 +44,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, Entity, FocusHandle, Pixels, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div,
-    prelude::*, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, Entity, FocusHandle, Pixels,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    canvas, div, prelude::*, px, size,
 };
 use videorc_app_core::{Level, Logger};
 use videorc_kit::theme::hsla;
@@ -85,6 +85,10 @@ pub(super) struct Native {
     pub(super) opening: bool,
     /// What is over the docked slot (a dialog, the first-run overlay).
     pub(super) cover: Cover,
+    docked_window: AnyWindowHandle,
+    parent_window: AnyWindowHandle,
+    redraw_parent: tokio::sync::mpsc::Sender<()>,
+    visibility_pending: bool,
 }
 
 type CoverProbe = Rc<dyn Fn(&App) -> bool>;
@@ -260,6 +264,9 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             &format!("[preview] {}", super::X11_SCHEMATIC_REASON),
         );
     }
+    let docked_window = window.window_handle();
+    let (redraw_parent, mut redraw_requests) = tokio::sync::mpsc::channel(1);
+    element.watch_wayland_parent_redraw(redraw_parent.clone());
     let phase = element.status().phase;
     let snapshots = studio.watch();
     let output = super::output_size(&snapshots.borrow());
@@ -271,6 +278,23 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
             while let Some(request) = requests_rx.recv().await {
                 if this
                     .update(cx, |preview, cx| preview.on_linux_request(request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
+            while redraw_requests.recv().await.is_some() {
+                if this
+                    .update(cx, |preview, cx| {
+                        if let Some(native) = &preview.native {
+                            let _ = native
+                                .parent_window
+                                .update(cx, |_, window, _| window.refresh());
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -291,6 +315,10 @@ pub(super) fn new(setup: PreviewSetup, window: &mut Window, cx: &mut App) -> Ent
                 floating: None,
                 opening: false,
                 cover: Cover::default(),
+                docked_window,
+                parent_window: docked_window,
+                redraw_parent,
+                visibility_pending: false,
             }),
             frame: None,
             closed: false,
@@ -426,6 +454,7 @@ impl Preview {
             Host::Floating => 1,
         }] = Some(slot);
         let mut moved = false;
+        let visibility_pending;
         {
             let Some(native) = self.native.as_mut() else {
                 return;
@@ -435,6 +464,10 @@ impl Preview {
                 match native.element.attach(window) {
                     Ok(()) => {
                         native.host = host;
+                        native.parent_window = window.window_handle();
+                        native
+                            .element
+                            .watch_wayland_parent_redraw(native.redraw_parent.clone());
                         moved = true;
                     }
                     Err(error) => self.logger.log(
@@ -446,23 +479,27 @@ impl Preview {
             if native.host != host {
                 return;
             }
-            if std::mem::take(&mut native.reset_pending)
-                && let Err(error) = native.element.reset_native_path(window)
-            {
-                self.logger.log(
-                    Level::Error,
-                    &format!("[preview] reset-native-path failed: {error}"),
-                );
+            if std::mem::take(&mut native.reset_pending) {
+                match native.element.reset_native_path(window) {
+                    Ok(()) => native
+                        .element
+                        .watch_wayland_parent_redraw(native.redraw_parent.clone()),
+                    Err(error) => self.logger.log(
+                        Level::Error,
+                        &format!("[preview] reset-native-path failed: {error}"),
+                    ),
+                }
             }
             native.element.place(slot_rect(slot), geometry);
+            visibility_pending = std::mem::take(&mut native.visibility_pending);
         }
-        if moved {
-            if host == Host::Floating {
-                self.mode = WindowMode::Floating;
-                self.logger
-                    .log(Level::Info, "[preview] the Preview is in its own window");
-            }
-            self.apply_linux_visibility();
+        if moved && host == Host::Floating {
+            self.mode = WindowMode::Floating;
+            self.logger
+                .log(Level::Info, "[preview] the Preview is in its own window");
+        }
+        if moved || visibility_pending {
+            self.sync_linux_visibility(true);
         }
     }
 
@@ -557,6 +594,10 @@ impl Preview {
     }
 
     pub(super) fn apply_linux_visibility(&mut self) {
+        self.sync_linux_visibility(false);
+    }
+
+    fn sync_linux_visibility(&mut self, slot_is_current: bool) {
         // P143: the CPU route shows GPUI's image (no child to hide).
         if self.cpu.is_some() {
             self.apply_windows_visibility();
@@ -578,6 +619,17 @@ impl Preview {
         // child; the feed rests when no Preview is on screen.
         let on_screen = !self.closed && (self.mode == WindowMode::Floating || self.docked_shown);
         if let Some(native) = self.native.as_mut() {
+            if visible
+                && !slot_is_current
+                && (!native.element.visible() || native.attach_pending.is_some())
+            {
+                // A returning slot can be at a different position. Publish
+                // its layout before showing the child or resuming the feed.
+                native.visibility_pending = true;
+                let _ = native.redraw_parent.try_send(());
+                return;
+            }
+            native.visibility_pending = false;
             native.element.set_visible(visible);
             // A closed Preview presents nothing and the backend renders no
             // preview frames (Electron destroys its host on close).
@@ -746,6 +798,7 @@ impl Preview {
         }
         if let Some(native) = self.native.as_mut() {
             native.attach_pending = Some(Host::Docked);
+            native.parent_window = native.docked_window;
         }
         self.mode = WindowMode::Docked;
         self.apply_linux_visibility();

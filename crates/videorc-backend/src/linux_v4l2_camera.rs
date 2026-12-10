@@ -4,9 +4,9 @@
 //! capture node of each device (`index == 0`; UVC cameras also expose a
 //! metadata node at index 1 that cannot stream). The device path in the id
 //! prefers the stable `/dev/v4l/by-id/*-video-index0` link, so a camera keeps
-//! its identity when USB enumeration order changes. Capture is the Windows
-//! DirectShow shape: an owned FFmpeg child (`-f v4l2`) writes scaled BGRA to
-//! the preview camera frame store, and recording composes from that store.
+//! its identity when USB enumeration order changes. Native capture drains mmap
+//! buffers to the latest frame. An owned FFmpeg child handles other formats
+//! and failed native starts. Both publish to the preview camera frame store.
 //!
 //! Access needs `video` group membership; a node the user cannot open is
 //! listed as permission-required with the fix named, never hidden.
@@ -710,6 +710,922 @@ pub fn classify_v4l2_failure(device_path: &str, stderr: &str) -> V4l2StartFailur
         V4l2StartFailure::Failed(format!(
             "Linux V4L2 camera preview ended before the first frame: {detail}"
         ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod native {
+    use super::{FOURCC_JPEG, FOURCC_MJPG, FOURCC_YUYV, V4l2Mode, ioctl::iowr};
+    use rayon::prelude::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Cursor};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const VIDEO_CAPTURE: u32 = 1;
+    const MMAP: u32 = 1;
+    const BUFFER_ERROR: u32 = 0x0040;
+
+    pub(crate) fn supports(code: u32) -> bool {
+        matches!(code, FOURCC_MJPG | FOURCC_JPEG | FOURCC_YUYV)
+    }
+
+    // Single-planar videodev2.h ABI. The format union includes pointer-bearing
+    // members even though we only use its v4l2_pix_format (first 12 words).
+    #[repr(C)]
+    union FormatData {
+        words: [u32; 50],
+        _align: *mut libc::c_void,
+    }
+    #[repr(C)]
+    struct Format {
+        kind: u32,
+        data: FormatData,
+    }
+    #[repr(C)]
+    union BufferLocation {
+        offset: u32,
+        _userptr: libc::c_ulong,
+    }
+    #[repr(C)]
+    struct Buffer {
+        index: u32,
+        kind: u32,
+        bytesused: u32,
+        flags: u32,
+        field: u32,
+        timestamp: libc::timeval,
+        timecode: [u32; 4],
+        sequence: u32,
+        memory: u32,
+        location: BufferLocation,
+        length: u32,
+        reserved2: u32,
+        request_fd: i32,
+    }
+    // ioctl numbers include the argument size. On 64-bit Linux the timestamp
+    // and the two pointer-aligned unions must match linux/videodev2.h.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<Format>() == 208);
+        assert!(std::mem::offset_of!(Format, data) == 8);
+        assert!(size_of::<Buffer>() == 88);
+        assert!(std::mem::offset_of!(Buffer, timestamp) == 24);
+        assert!(std::mem::offset_of!(Buffer, location) == 64);
+    };
+
+    impl Buffer {
+        fn new(index: u32) -> Self {
+            // All fields are integers or unions of integers.
+            unsafe {
+                Self {
+                    index,
+                    kind: VIDEO_CAPTURE,
+                    memory: MMAP,
+                    ..std::mem::zeroed()
+                }
+            }
+        }
+    }
+
+    const VIDIOC_S_FMT: u32 = iowr(5, size_of::<Format>());
+    const VIDIOC_REQBUFS: u32 = iowr(8, 20);
+    const VIDIOC_QUERYBUF: u32 = iowr(9, size_of::<Buffer>());
+    const VIDIOC_QBUF: u32 = iowr(15, size_of::<Buffer>());
+    const VIDIOC_DQBUF: u32 = iowr(17, size_of::<Buffer>());
+    const VIDIOC_STREAMON: u32 = (1 << 30) | (4 << 16) | (b'V' as u32) << 8 | 18;
+    const VIDIOC_STREAMOFF: u32 = VIDIOC_STREAMON + 1;
+    const VIDIOC_S_PARM: u32 = iowr(22, 204);
+
+    fn control<T>(file: &File, request: u32, arg: &mut T) -> io::Result<()> {
+        debug_assert_eq!(size_of::<T>(), ((request >> 16) & 0x3fff) as usize);
+        loop {
+            // Each caller supplies the matching UAPI type, live for the call.
+            if unsafe { libc::ioctl(file.as_raw_fd(), request as _, arg as *mut T) } >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    struct Mapping {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    pub(crate) struct Capture {
+        maps: Vec<Mapping>,
+        file: File,
+        mode: V4l2Mode,
+        stride: usize,
+    }
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            // Also releases partially queued buffers if setup failed.
+            let mut kind = VIDEO_CAPTURE;
+            let _ = control(&self.file, VIDIOC_STREAMOFF, &mut kind);
+        }
+    }
+
+    impl Capture {
+        pub(crate) fn open(path: &str, mode: V4l2Mode, fps: u32) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)?;
+            let mut words = [0u32; 50];
+            words[..3].copy_from_slice(&[mode.width, mode.height, mode.fourcc]);
+            let mut format = Format {
+                kind: VIDEO_CAPTURE,
+                data: FormatData { words },
+            };
+            control(&file, VIDIOC_S_FMT, &mut format)?;
+            // Single-planar pix format: width, height, fourcc, field, bytesperline.
+            let actual = unsafe { format.data.words };
+            if actual[..3] != words[..3]
+                || !supports(actual[2])
+                || bgra_len((actual[0], actual[1])).is_none()
+            {
+                return Err(io::Error::other(
+                    "V4L2 returned a different or invalid mode",
+                ));
+            }
+            let stride = actual[4] as usize;
+            if mode.fourcc == FOURCC_YUYV
+                && (!mode.width.is_multiple_of(2)
+                    || crate::camera_yuyv::yuyv_frame_len(mode.width, 1)
+                        .is_none_or(|row| row > stride)
+                    || stride.checked_mul(mode.height as usize).is_none())
+            {
+                return Err(io::Error::other("invalid V4L2 YUYV row stride or width"));
+            }
+            let mut parm = [0u32; 51]; // v4l2_streamparm and capture.timeperframe
+            parm[0] = VIDEO_CAPTURE;
+            parm[3] = 1;
+            parm[4] = if mode.max_fps >= 1.0 {
+                fps.min(mode.max_fps.round() as u32)
+            } else {
+                fps
+            }
+            .max(1);
+            if let Err(error) = control(&file, VIDIOC_S_PARM, &mut parm) {
+                tracing::warn!(
+                    camera = path,
+                    %error,
+                    "V4L2 VIDIOC_S_PARM failed; continuing with the driver's frame interval"
+                );
+            }
+            let mut request = [4u32, VIDEO_CAPTURE, MMAP, 0, 0];
+            control(&file, VIDIOC_REQBUFS, &mut request)?;
+            let mut capture = Self {
+                file,
+                maps: Vec::new(),
+                mode,
+                stride,
+            };
+            if request[0] < 2 {
+                return Err(io::Error::other("V4L2 granted fewer than two mmap buffers"));
+            }
+            for index in 0..request[0] {
+                let mut buf = Buffer::new(index);
+                control(&capture.file, VIDIOC_QUERYBUF, &mut buf)?;
+                let len = buf.length as usize;
+                if len == 0 || len > isize::MAX as usize {
+                    return Err(io::Error::other("invalid V4L2 mmap length"));
+                }
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        capture.file.as_raw_fd(),
+                        buf.location.offset as libc::off_t,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    return Err(io::Error::last_os_error());
+                }
+                if ptr.is_null() {
+                    return Err(io::Error::other("V4L2 returned a null mapping"));
+                }
+                capture.maps.push(Mapping { ptr, len });
+                capture.queue(index)?;
+            }
+            let mut kind = VIDEO_CAPTURE;
+            control(&capture.file, VIDIOC_STREAMON, &mut kind)?;
+            tracing::info!(
+                camera = path,
+                ?mode,
+                granted = request[0],
+                "Started V4L2 mmap capture"
+            );
+            Ok(capture)
+        }
+
+        fn queue(&self, index: u32) -> io::Result<()> {
+            control(&self.file, VIDIOC_QBUF, &mut Buffer::new(index))
+        }
+
+        fn drain(&self, slot: &Slot, copy: &mut Vec<u8>, dropped: &mut u64) -> io::Result<()> {
+            let mut newest = None;
+            for _ in 0..self.maps.len().saturating_mul(2) {
+                let mut buf = Buffer::new(0);
+                if let Err(e) = control(&self.file, VIDIOC_DQBUF, &mut buf) {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(e);
+                }
+                let map = self
+                    .maps
+                    .get(buf.index as usize)
+                    .ok_or_else(|| io::Error::other("invalid V4L2 buffer index"))?;
+                if buf.bytesused as usize > map.len {
+                    buf.flags |= BUFFER_ERROR;
+                }
+                if let Some(other) = select_latest(&mut newest, buf, dropped) {
+                    self.queue(other.index)?;
+                }
+            }
+            if let Some(buf) = newest {
+                let map = &self.maps[buf.index as usize];
+                let captured_at = capture_time(&buf);
+                // This index is dequeued, bytesused was checked against this
+                // mapping, and the borrow ends before QBUF returns ownership.
+                copy.clear();
+                copy.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(map.ptr.cast(), buf.bytesused as usize)
+                });
+                self.queue(buf.index)?;
+                *dropped += u64::from(slot.submit(copy, captured_at));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn run(
+            self,
+            output: (u32, u32),
+            buffer: Vec<u8>,
+            stop: impl Fn() -> bool,
+            publish: impl FnMut(Vec<u8>, Instant, f64) -> Vec<u8> + Send,
+        ) -> io::Result<()> {
+            if bgra_len(output) != Some(buffer.len()) {
+                return Err(io::Error::other("invalid camera publication buffer"));
+            }
+            let slot = Slot::default();
+            let mode = self.mode;
+            let stride = self.stride;
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("v4l2-decode".into())
+                    .spawn_scoped(scope, || {
+                        decode_loop(&slot, mode, stride, output, buffer, publish)
+                    })?;
+                // Wake the scoped worker on all exits, including unwind.
+                let sender = CloseSlot(&slot);
+                let mut copy = Vec::new();
+                let mut dropped = 0;
+                let mut fd = libc::pollfd {
+                    fd: self.file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let result = loop {
+                    if stop() || worker.is_finished() {
+                        break Ok(());
+                    }
+                    let ready = unsafe { libc::poll(&mut fd, 1, 50) };
+                    if ready < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                    if fd.revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        break Err(io::Error::from_raw_os_error(libc::ENODEV));
+                    }
+                    if fd.revents & libc::POLLERR != 0 {
+                        break Err(io::Error::other("V4L2 stream reported POLLERR"));
+                    }
+                    if fd.revents & libc::POLLIN != 0
+                        && let Err(e) = self.drain(&slot, &mut copy, &mut dropped)
+                    {
+                        break Err(e);
+                    }
+                };
+                drop(sender);
+                drop(self);
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("V4L2 decoder panicked"))?;
+                tracing::info!(
+                    ?mode,
+                    dropped_before_decode = dropped,
+                    "Ended V4L2 mmap capture"
+                );
+                result
+            })
+        }
+    }
+
+    fn select_latest(
+        newest: &mut Option<Buffer>,
+        incoming: Buffer,
+        dropped: &mut u64,
+    ) -> Option<Buffer> {
+        if incoming.flags & BUFFER_ERROR != 0 || incoming.bytesused == 0 {
+            return Some(incoming);
+        }
+        let previous = newest.replace(incoming);
+        *dropped += u64::from(previous.is_some());
+        previous
+    }
+
+    fn monotonic_age(now_us: i128, sensor_us: i128) -> Duration {
+        Duration::from_micros((now_us - sensor_us).clamp(0, 2_000_000) as u64)
+    }
+
+    fn capture_time(buf: &Buffer) -> Instant {
+        let now = Instant::now();
+        if buf.flags & 0xe000 != 0x2000 {
+            return now;
+        }
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+            return now;
+        }
+        let clock = i128::from(ts.tv_sec) * 1_000_000 + i128::from(ts.tv_nsec) / 1000;
+        let sensor =
+            i128::from(buf.timestamp.tv_sec) * 1_000_000 + i128::from(buf.timestamp.tv_usec);
+        now.checked_sub(monotonic_age(clock, sensor)).unwrap_or(now)
+    }
+
+    struct Frame {
+        bytes: Vec<u8>,
+        at: Instant,
+    }
+
+    #[derive(Default)]
+    struct SlotState {
+        pending: Option<Frame>,
+        spare: Vec<u8>,
+        closed: bool,
+    }
+
+    #[derive(Default)]
+    struct Slot {
+        state: Mutex<SlotState>,
+        ready: Condvar,
+    }
+
+    struct CloseSlot<'a>(&'a Slot);
+    impl Drop for CloseSlot<'_> {
+        fn drop(&mut self) {
+            self.0
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed = true;
+            self.0.ready.notify_one();
+        }
+    }
+    impl Slot {
+        fn submit(&self, bytes: &mut Vec<u8>, at: Instant) -> bool {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = state.pending.replace(Frame {
+                bytes: std::mem::take(bytes),
+                at,
+            });
+            let dropped = old.is_some();
+            *bytes = old
+                .map(|f| f.bytes)
+                .unwrap_or_else(|| std::mem::take(&mut state.spare));
+            self.ready.notify_one();
+            dropped
+        }
+
+        fn take(&self, recycled: Vec<u8>) -> Option<Frame> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.spare = recycled;
+            let mut state = self
+                .ready
+                .wait_while(state, |s| s.pending.is_none() && !s.closed)
+                .unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                None
+            } else {
+                state.pending.take()
+            }
+        }
+    }
+
+    fn bgra_len((w, h): (u32, u32)) -> Option<usize> {
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        // Bound native decoder allocations (including malformed JPEG headers).
+        (len > 0 && len <= 256 * 1024 * 1024).then_some(len)
+    }
+
+    type Handle = *mut libc::c_void;
+    type Init = unsafe extern "C" fn() -> Handle;
+    type Destroy = unsafe extern "C" fn(Handle) -> i32;
+    type Header = unsafe extern "C" fn(
+        Handle,
+        *const u8,
+        libc::c_ulong,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> i32;
+    type Decompress = unsafe extern "C" fn(
+        Handle,
+        *const u8,
+        libc::c_ulong,
+        *mut u8,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+    ) -> i32;
+    type GetErrorCode = unsafe extern "C" fn(Handle) -> libc::c_int;
+    const TJERR_WARNING: libc::c_int = 0;
+
+    struct Library(std::ptr::NonNull<libc::c_void>);
+    // POSIX dlopen handles may be used across threads. The cached library
+    // stays loaded for the lifetime of all function pointers obtained from it.
+    unsafe impl Send for Library {}
+    unsafe impl Sync for Library {}
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe {
+                libc::dlclose(self.0.as_ptr());
+            }
+        }
+    }
+    struct TurboApi {
+        init: Init,
+        destroy: Destroy,
+        header: Header,
+        decompress: Decompress,
+        get_error_code: Option<GetErrorCode>,
+        _library: Library,
+    }
+    impl TurboApi {
+        fn load(name: &std::ffi::CStr) -> Option<Self> {
+            let library = Library(std::ptr::NonNull::new(unsafe {
+                libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+            })?);
+            macro_rules! symbol {
+                ($name:expr, $ty:ty) => {{
+                    std::ptr::NonNull::new(unsafe {
+                        libc::dlsym(library.0.as_ptr(), $name.as_ptr())
+                    })
+                    .map(|addr| {
+                        // Signature and symbol are paired below per turbojpeg.h.
+                        unsafe { std::mem::transmute::<Handle, $ty>(addr.as_ptr()) }
+                    })
+                }};
+            }
+            Some(Self {
+                init: symbol!(c"tjInitDecompress", Init)?,
+                destroy: symbol!(c"tjDestroy", Destroy)?,
+                header: symbol!(c"tjDecompressHeader3", Header)?,
+                decompress: symbol!(c"tjDecompress2", Decompress)?,
+                get_error_code: symbol!(c"tjGetErrorCode", GetErrorCode),
+                _library: library,
+            })
+        }
+    }
+
+    struct Turbo {
+        api: &'static TurboApi,
+        handle: std::ptr::NonNull<libc::c_void>,
+    }
+    impl Drop for Turbo {
+        fn drop(&mut self) {
+            unsafe {
+                (self.api.destroy)(self.handle.as_ptr());
+            }
+        }
+    }
+    impl Turbo {
+        fn new() -> Option<Self> {
+            static API: OnceLock<Option<TurboApi>> = OnceLock::new();
+            let api = API
+                .get_or_init(|| {
+                    [c"libturbojpeg.so.0", c"libturbojpeg.so"]
+                        .into_iter()
+                        .find_map(TurboApi::load)
+                })
+                .as_ref()?;
+            Some(Self {
+                api,
+                handle: std::ptr::NonNull::new(unsafe { (api.init)() })?,
+            })
+        }
+
+        fn decode(
+            &mut self,
+            bytes: &[u8],
+            source: (u32, u32),
+            output: (u32, u32),
+            dst: &mut [u8],
+        ) -> bool {
+            let (mut w, mut h, mut subsamp, mut colorspace) = (0, 0, 0, 0);
+            let handle = self.handle.as_ptr();
+            let size = bytes.len() as libc::c_ulong;
+            if bgra_len(output) != Some(dst.len())
+                || unsafe {
+                    (self.api.header)(
+                        handle,
+                        bytes.as_ptr(),
+                        size,
+                        &mut w,
+                        &mut h,
+                        &mut subsamp,
+                        &mut colorspace,
+                    )
+                } != 0
+                || (w, h) != (source.0 as i32, source.1 as i32)
+            {
+                return false;
+            }
+            // TurboJPEG writes the largest supported DCT scale that fits
+            // these dimensions. Only ask for exact supported output sizes.
+            if !dct_scale(source, output) {
+                return false;
+            }
+            let result = unsafe {
+                (self.api.decompress)(
+                    handle,
+                    bytes.as_ptr(),
+                    size,
+                    dst.as_mut_ptr(),
+                    output.0 as i32,
+                    (output.0 * 4) as i32,
+                    output.1 as i32,
+                    8,    /* TJPF_BGRA */
+                    2048, /* TJFLAG_FASTDCT */
+                )
+            };
+            match result {
+                0 => true,
+                // TurboJPEG can finish decoding and still report a warning.
+                -1 => self
+                    .api
+                    .get_error_code
+                    .is_some_and(|get_error_code| unsafe {
+                        get_error_code(handle) == TJERR_WARNING
+                    }),
+                _ => false,
+            }
+        }
+    }
+
+    fn dct_scale((w, h): (u32, u32), output: (u32, u32)) -> bool {
+        [1, 2, 4, 8]
+            .into_iter()
+            .any(|n| (w.div_ceil(n), h.div_ceil(n)) == output)
+    }
+
+    fn rust_jpeg(bytes: &[u8], source: (u32, u32), dst: &mut [u8]) -> Option<()> {
+        use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder};
+        let repaired = with_missing_dht(bytes);
+        let jpeg = JpegDecoder::new(Cursor::new(repaired.as_deref().unwrap_or(bytes))).ok()?;
+        if jpeg.dimensions() != source || bgra_len(source) != Some(dst.len()) {
+            return None;
+        }
+        let rgb = DynamicImage::from_decoder(jpeg).ok()?.into_rgb8();
+        dst.par_chunks_exact_mut(4)
+            .zip(rgb.as_raw().par_chunks_exact(3))
+            .for_each(|(dst, rgb)| {
+                dst.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            });
+        Some(())
+    }
+
+    // Some UVC cameras omit the Annex K Huffman tables. The image JPEG
+    // encoder uses those standard tables; extract its DHT segments once.
+    fn jpeg_tables(bytes: &[u8], mut visit: impl FnMut(&[u8])) -> Option<usize> {
+        if !bytes.starts_with(&[0xff, 0xd8]) {
+            return None;
+        }
+        let mut pos = 2;
+        loop {
+            let start = pos;
+            if *bytes.get(pos)? != 0xff {
+                return None;
+            }
+            while *bytes.get(pos)? == 0xff {
+                pos += 1;
+            }
+            let marker = bytes[pos];
+            if marker == 0xda {
+                return Some(start);
+            }
+            pos += 1;
+            let len = u16::from_be_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?) as usize;
+            if len < 2 {
+                return None;
+            }
+            pos = pos.checked_add(len)?;
+            let segment = bytes.get(start..pos)?;
+            if marker == 0xc4 {
+                visit(segment);
+            }
+        }
+    }
+
+    fn with_missing_dht(bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut has_tables = false;
+        let sos = jpeg_tables(bytes, |_| has_tables = true)?;
+        if has_tables {
+            return None;
+        }
+        static STANDARD: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let dht = STANDARD
+            .get_or_init(|| {
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                    .encode(&[0, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+                    .ok()?;
+                let mut tables = Vec::new();
+                jpeg_tables(&jpeg, |part| tables.extend_from_slice(part))?;
+                Some(tables)
+            })
+            .as_ref()?;
+        Some([&bytes[..sos], dht.as_slice(), &bytes[sos..]].concat())
+    }
+
+    fn yuyv(bytes: &[u8], (w, h): (u32, u32), stride: usize, dst: &mut [u8]) -> Option<()> {
+        use crate::camera_yuyv::{yuyv_bt601_video_to_bgra, yuyv_frame_len};
+        let row = yuyv_frame_len(w, 1)?;
+        if !w.is_multiple_of(2) || stride < row || bgra_len((w, h)) != Some(dst.len()) {
+            return None;
+        }
+        let last = (h as usize - 1).checked_mul(stride)?.checked_add(row)?;
+        if bytes.len() < last {
+            return None;
+        }
+        if row == stride {
+            yuyv_bt601_video_to_bgra(bytes, w as usize, h as usize, dst);
+        } else {
+            for (input, output) in bytes
+                .chunks(stride)
+                .zip(dst.chunks_exact_mut(w as usize * 4))
+            {
+                yuyv_bt601_video_to_bgra(&input[..row], w as usize, 1, output);
+            }
+        }
+        Some(())
+    }
+
+    fn fit(src: &[u8], (sw, sh): (u32, u32), dst: &mut [u8], (dw, dh): (u32, u32)) {
+        let scale = (f64::from(dw) / f64::from(sw)).min(f64::from(dh) / f64::from(sh));
+        let w = ((f64::from(sw) * scale).round() as u32).clamp(1, dw);
+        let h = ((f64::from(sh) * scale).round() as u32).clamp(1, dh);
+        let (left, top) = ((dw - w) / 2, (dh - h) / 2);
+        dst.par_chunks_exact_mut(dw as usize * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y = y as u32;
+                let source_row = (top..top + h).contains(&y).then(|| {
+                    (u64::from(y - top) * u64::from(sh) / u64::from(h)) as usize * sw as usize
+                });
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let x = x as u32;
+                    if let Some(base) = source_row
+                        && (left..left + w).contains(&x)
+                    {
+                        let sx = (u64::from(x - left) * u64::from(sw) / u64::from(w)) as usize;
+                        let i = (base + sx) * 4;
+                        pixel.copy_from_slice(&src[i..i + 4]);
+                    } else {
+                        pixel.copy_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            });
+    }
+
+    struct Decoder {
+        mode: V4l2Mode,
+        stride: usize,
+        turbo: Option<Turbo>,
+        scratch: Vec<u8>,
+    }
+    impl Decoder {
+        fn decode(
+            &mut self,
+            bytes: &[u8],
+            output: (u32, u32),
+            dst: &mut [u8],
+        ) -> Option<&'static str> {
+            let source = (self.mode.width, self.mode.height);
+            if source != output
+                && dct_scale(source, output)
+                && let Some(turbo) = self.turbo.as_mut()
+                && turbo.decode(bytes, source, output, dst)
+            {
+                return Some("libturbojpeg");
+            }
+            let pixels = if source == output {
+                &mut *dst
+            } else {
+                self.scratch.resize(bgra_len(source)?, 0);
+                self.scratch.as_mut_slice()
+            };
+            let backend = if self.mode.fourcc == FOURCC_YUYV {
+                yuyv(bytes, source, self.stride, pixels)?;
+                "yuyv-bt601"
+            } else if self
+                .turbo
+                .as_mut()
+                .is_some_and(|t| t.decode(bytes, source, source, pixels))
+            {
+                "libturbojpeg"
+            } else {
+                rust_jpeg(bytes, source, pixels)?;
+                "image-jpeg"
+            };
+            if source != output {
+                fit(&self.scratch, source, dst, output);
+            }
+            Some(backend)
+        }
+    }
+
+    fn decode_loop(
+        slot: &Slot,
+        mode: V4l2Mode,
+        stride: usize,
+        output: (u32, u32),
+        mut buffer: Vec<u8>,
+        mut publish: impl FnMut(Vec<u8>, Instant, f64) -> Vec<u8>,
+    ) {
+        let mut decoder = Decoder {
+            mode,
+            stride,
+            turbo: if mode.fourcc == FOURCC_YUYV {
+                None
+            } else {
+                Turbo::new()
+            },
+            scratch: Vec::new(),
+        };
+        let mut recycle = Vec::new();
+        let mut backend = None;
+        while let Some(frame) = slot.take(recycle) {
+            let start = Instant::now();
+            if let Some(name) = decoder.decode(&frame.bytes, output, &mut buffer) {
+                let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+                if backend.replace(name) != Some(name) {
+                    tracing::info!(decoder = name, "V4L2 camera decoder selected");
+                }
+                if slot.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                    break;
+                }
+                buffer = publish(buffer, frame.at, decode_ms);
+            }
+            recycle = frame.bytes;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn drain_requeues_invalid_and_superseded_buffers() {
+            let mut kept = None;
+            let mut requeued = Vec::new();
+            let mut dropped = 0;
+            for (index, flags, bytes) in [(0, 0, 12), (1, BUFFER_ERROR, 12), (2, 0, 8), (3, 0, 0)] {
+                let mut buf = Buffer::new(index);
+                buf.flags = flags;
+                buf.bytesused = bytes;
+                if let Some(old) = select_latest(&mut kept, buf, &mut dropped) {
+                    requeued.push(old.index);
+                }
+            }
+            assert_eq!(requeued, [1, 0, 3]);
+            assert_eq!(kept.unwrap().index, 2);
+            assert_eq!(dropped, 1);
+        }
+
+        #[test]
+        fn unread_frame_is_replaced_before_decode() {
+            let slot = Slot::default();
+            let at = Instant::now();
+            assert!(!slot.submit(&mut vec![1], at));
+            let mut newest = vec![2, 3];
+            let later = at + Duration::from_millis(1);
+            assert!(slot.submit(&mut newest, later));
+            assert_eq!(newest, [1]);
+            let frame = slot.take(Vec::new()).unwrap();
+            assert_eq!(frame.bytes, [2, 3]);
+            assert_eq!(frame.at, later);
+            drop(CloseSlot(&slot));
+            assert!(slot.take(frame.bytes).is_none());
+        }
+
+        #[test]
+        fn timestamp_uses_monotonic_age_clamped_at_both_ends() {
+            assert_eq!(
+                monotonic_age(3_000_000, 2_987_000),
+                Duration::from_millis(13)
+            );
+            assert_eq!(monotonic_age(3_000_000, 4_000_000), Duration::ZERO);
+            assert_eq!(monotonic_age(3_000_000, 0), Duration::from_secs(2));
+            let mut buf = Buffer::new(0);
+            buf.flags = 0x4000;
+            let before = Instant::now();
+            assert!(capture_time(&buf) >= before);
+        }
+
+        #[test]
+        fn jpeg_backends_publish_bgra() {
+            const SIZE: (u32, u32) = (16, 16);
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+                .encode(
+                    &[210, 75, 18].repeat(256),
+                    16,
+                    16,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            let rgb = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+            let mut bgra = vec![0; 1024];
+            rust_jpeg(&jpeg, SIZE, &mut bgra).unwrap();
+            for (p, color) in bgra.chunks_exact(4).zip(rgb.pixels()) {
+                assert_eq!(p, [color[2], color[1], color[0], 255]);
+            }
+            if let Some(mut turbo) = Turbo::new() {
+                let mut fast = vec![0; 1024];
+                assert!(turbo.decode(&jpeg, SIZE, SIZE, &mut fast));
+                for (p, reference) in fast.chunks_exact(4).zip(bgra.chunks_exact(4)) {
+                    assert_eq!(p[3], 255);
+                    assert!(
+                        p[..3]
+                            .iter()
+                            .zip(reference)
+                            .all(|(&a, &b)| a.abs_diff(b) <= 2)
+                    );
+                }
+            }
+            // A camera may leave the standard Huffman tables out entirely.
+            let mut dht = Vec::new();
+            let sos = jpeg_tables(&jpeg, |part| dht.extend_from_slice(part)).unwrap();
+            let mut abbreviated = jpeg[..sos].to_vec();
+            // DHT segments need not be consecutive in the encoder's header.
+            let mut rest = dht.as_slice();
+            while !rest.is_empty() {
+                let len = 2 + u16::from_be_bytes([rest[2], rest[3]]) as usize;
+                let at = abbreviated
+                    .windows(len)
+                    .position(|s| s == &rest[..len])
+                    .unwrap();
+                abbreviated.drain(at..at + len);
+                rest = &rest[len..];
+            }
+            abbreviated.extend_from_slice(&jpeg[sos..]);
+            let mut repaired = vec![0; 1024];
+            rust_jpeg(&abbreviated, SIZE, &mut repaired).unwrap();
+            assert_eq!(repaired, bgra);
+        }
+
+        #[test]
+        fn padded_yuyv_fits_an_odd_output_and_rejects_short_rows() {
+            let src = [16, 128, 16, 128, 99, 99, 235, 128, 235, 128];
+            let mut pixels = [0; 16];
+            yuyv(&src, (2, 2), 6, &mut pixels).unwrap();
+            assert_eq!(&pixels[..4], [0, 0, 0, 255]);
+            assert_eq!(&pixels[8..12], [255; 4]);
+            assert!(yuyv(&src[..9], (2, 2), 6, &mut pixels).is_none());
+            let mut fitted = [0; 5 * 3 * 4];
+            fit(&pixels, (2, 2), &mut fitted, (5, 3));
+            assert_eq!(&fitted[44..48], [255; 4]);
+            assert_eq!(&fitted[56..60], [0, 0, 0, 255]);
+        }
     }
 }
 
