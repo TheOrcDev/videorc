@@ -501,6 +501,22 @@ reaches Health. Nothing downloads or installs, and Restart to update and the the
   chips' words are in the tree either way, where Electron hides them from screen readers).
 - **Proof note**: as for the Preview stage, the page keys need a Tab first.
 
+## Windows ⌘K palette (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-palette.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 28/28 rows over four
+states (open, a search with no match, a fake live session from `os-integration-parity-seed`, and a recording that is
+only a `recording.status` event; nothing records or goes live). 16 lines are ticked on
+Windows: P085–P087, P092, P093, P095, P098, P099, P101, P103–P106, P108–P110. Each group's heading and a row from each
+group are in the tree with the palette's own id; the footer reads the selected row; End livestream and the two clip rows
+show while on air. No row is run: "Play sound: …" and "Stop all sounds" are only read, and the walk presses Tab and
+Shift+Tab, never Enter.
+
+- **App change**: the group headings, "No results found." and the footer's words are text nodes (the kit's
+  `CommandGroup` and `CommandEmpty`, and the palette's footer).
+- **Left open, not built**: the GPUI palette has no "Edit scene" (P096; Background settings is there), no "Upcoming
+  events" or "Discord announcements" (P097) and no "Connect an agent…" (P107; Agents on shows only Stop agents).
+- **Left open**: P089 (the blur command, hidden while camera effects are off on Windows, as noted above).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -634,32 +650,32 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P085 | Input "Search commands…" / "No results found." | Filters commands | `renderer/components/command-palette.tsx:280` | [x] | [ ] | [x] |
-| P086 | Footer (selected item + ↵) | Shows the selected action and its key | `renderer/components/command-palette.tsx:855` | [x] | [ ] | [x] |
-| P087 | Group "Session": "Start recording" / "Go live…" / "Stop recording" / "End livestream" | Starts, or stops (End livestream asks first) | `renderer/components/command-palette.tsx:287` | [x] | [ ] | [x] |
+| P085 | Input "Search commands…" / "No results found." | Filters commands | `renderer/components/command-palette.tsx:280` | [x] | [x] | [x] |
+| P086 | Footer (selected item + ↵) | Shows the selected action and its key | `renderer/components/command-palette.tsx:855` | [x] | [x] | [x] |
+| P087 | Group "Session": "Start recording" / "Go live…" / "Stop recording" / "End livestream" | Starts, or stops (End livestream asks first) | `renderer/components/command-palette.tsx:287` | [x] | [x] | [x] |
 | P088 | Session: "Hide screen" / "Show screen" | Toggles screen privacy (default Ctrl+Alt+H) | `renderer/components/command-palette.tsx:324` | [x] | [x] | [x] |
 | P089 | Session: camera background command | Cycles camera background effect | `renderer/components/command-palette.tsx:332` | [x] | [ ] | [x] |
 | P090 | Session: green screen command | Toggles chroma key | `renderer/components/command-palette.tsx:343` | [x] | [x] | [x] |
 | P091 | Session: "Turn Videorc Camera on/off" | Toggles the virtual camera *(hidden where the camera is hidden)* *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/command-palette.tsx:360` | [x] | n/a | [x] |
-| P092 | Session: "Mute microphone" / "Unmute microphone" | Toggles mic mute | `renderer/components/command-palette.tsx:383` | [x] | [ ] | [x] |
-| P093 | Session: "Save a 30-second clip" / "Save a 1-minute clip" | Saves a clip; shown while live or replay is on | `renderer/components/command-palette.tsx:397` | [x] | [ ] | [x] |
+| P092 | Session: "Mute microphone" / "Unmute microphone" | Toggles mic mute | `renderer/components/command-palette.tsx:383` | [x] | [x] | [x] |
+| P093 | Session: "Save a 30-second clip" / "Save a 1-minute clip" | Saves a clip; shown while live or replay is on | `renderer/components/command-palette.tsx:397` | [x] | [x] | [x] |
 | P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [x] | [x] | [x] |
-| P095 | Group "Pages": every sidebar page + "Health" | Opens the page; shows its key *(Guests only with talk shows)* | `renderer/components/command-palette.tsx:441` | [x] | [ ] | [x] |
+| P095 | Group "Pages": every sidebar page + "Health" | Opens the page; shows its key *(Guests only with talk shows)* | `renderer/components/command-palette.tsx:441` | [x] | [x] | [x] |
 | P096 | Pages: "Edit scene", "Background settings" | Scene editor; Scene background panel | `renderer/components/command-palette.tsx:462` | [x] | [ ] | [x] |
 | P097 | Pages: "Upcoming events", "Discord announcements" | Opens those Destinations views | `renderer/components/command-palette.tsx:493` | [x] | [ ] | [x] |
-| P098 | Pages: "Open notifications" | Opens the bell's list | `renderer/components/command-palette.tsx:513` | [x] | [ ] | [x] |
-| P099 | Group "Windows": "Open/Close Preview", "Notes", "Stream Manager", "Captions reader" | Toggles each window | `renderer/components/command-palette.tsx:527` | [x] | [ ] | [x] |
+| P098 | Pages: "Open notifications" | Opens the bell's list | `renderer/components/command-palette.tsx:513` | [x] | [x] | [x] |
+| P099 | Group "Windows": "Open/Close Preview", "Notes", "Stream Manager", "Captions reader" | Toggles each window | `renderer/components/command-palette.tsx:527` | [x] | [x] | [x] |
 | P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [x] | [x] | [x] |
-| P101 | Group "Scenes": "Add scene…", "Switch to {name}" | Adds a scene / applies a saved scene | `renderer/components/command-palette.tsx:617` | [x] | [ ] | [x] |
+| P101 | Group "Scenes": "Add scene…", "Switch to {name}" | Adds a scene / applies a saved scene | `renderer/components/command-palette.tsx:617` | [x] | [x] | [x] |
 | P102 | Group "Banners": "Show/Hide banner: {name}", "Hide all banners" | Toggles banners | `renderer/components/command-palette.tsx:654` | [x] | [x] | [x] |
-| P103 | Group "Sounds": "Play sound: {name}", "Stop all sounds" | Plays a soundboard pad / stops all | `renderer/components/command-palette.tsx:690` | [x] | [ ] | [x] |
-| P104 | Group "Avatar": "Profile", "Greetings" | Opens Avatar tabs | `renderer/components/command-palette.tsx:723` | [x] | [ ] | [x] |
-| P105 | Group "Sidekick": "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Opens Sidekick tabs | `renderer/components/command-palette.tsx:742` | [x] | [ ] | [x] |
-| P106 | Group "Settings": "General", "Permissions", "Shortcuts" (⌘/), "Remote", "About" | Opens Settings tabs | `renderer/components/command-palette.tsx:761` | [x] | [ ] | [x] |
+| P103 | Group "Sounds": "Play sound: {name}", "Stop all sounds" | Plays a soundboard pad / stops all | `renderer/components/command-palette.tsx:690` | [x] | [x] | [x] |
+| P104 | Group "Avatar": "Profile", "Greetings" | Opens Avatar tabs | `renderer/components/command-palette.tsx:723` | [x] | [x] | [x] |
+| P105 | Group "Sidekick": "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Opens Sidekick tabs | `renderer/components/command-palette.tsx:742` | [x] | [x] | [x] |
+| P106 | Group "Settings": "General", "Permissions", "Shortcuts" (⌘/), "Remote", "About" | Opens Settings tabs | `renderer/components/command-palette.tsx:761` | [x] | [x] | [x] |
 | P107 | Settings: "Connect an agent…" | Settings → Remote with the connect dialog open | `renderer/components/command-palette.tsx:777` | [x] | [ ] | [x] |
-| P108 | Settings: "Run setup again…" | Replays first-run setup; hidden during a session | `renderer/components/command-palette.tsx:794` | [x] | [ ] | [x] |
-| P109 | Group "Appearance": "Light", "Dark", "System" (checked) | Sets the theme | `renderer/components/command-palette.tsx:808` | [x] | [ ] | [x] |
-| P110 | Appearance: "Chat in Studio" (checked) | Toggles the studioChat setting | `renderer/components/command-palette.tsx:839` | [x] | [ ] | [x] |
+| P108 | Settings: "Run setup again…" | Replays first-run setup; hidden during a session | `renderer/components/command-palette.tsx:794` | [x] | [x] | [x] |
+| P109 | Group "Appearance": "Light", "Dark", "System" (checked) | Sets the theme | `renderer/components/command-palette.tsx:808` | [x] | [x] | [x] |
+| P110 | Appearance: "Chat in Studio" (checked) | Toggles the studioChat setting | `renderer/components/command-palette.tsx:839` | [x] | [x] | [x] |
 
 
 ## Studio ⌘1 and Sources ⌘2

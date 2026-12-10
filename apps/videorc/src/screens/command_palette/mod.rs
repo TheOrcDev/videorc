@@ -1522,7 +1522,12 @@ impl Render for CommandPalette {
                 // runs it.
                 .child(
                     CommandFooter::new()
-                        .child(div().min_w(px(0.)).truncate().child(footer))
+                        .child(div().min_w(px(0.)).truncate().child(
+                            videorc_kit::label::static_text_with_id(
+                                "command-palette-footer",
+                                footer,
+                            ),
+                        ))
                         .child(div().flex_none().child(ShortcutKeys::keystrokes("enter"))),
                 ),
         )
