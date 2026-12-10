@@ -2654,8 +2654,6 @@ pub struct ActiveRecording {
     /// Capture lease over the preview compositor run when the session armed
     /// it in place (instant-record P4.1). Released after bridge teardown so
     /// the preview returns to its own dimensions and fps.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
-    // Windows releases it through the guard's Drop
     compositor_capture_lease: Option<CompositorCaptureLeaseGuard>,
     /// The compositor run this session started itself (the restart path:
     /// Linux, macOS sessions that can't arm in place, and Windows sessions
@@ -2665,7 +2663,7 @@ pub struct ActiveRecording {
     /// of rendering the session's output with no consumer (retest 150: ~2.3
     /// cores at 720p, ~5.5 at 1080p, idle), and so a live surface, which
     /// never adopts a capture's run, can start its own (W200).
-    restarted_compositor_run_id: Option<String>,
+    restarted_compositor_run: Option<RestartedCompositorRunGuard>,
     /// FFmpeg output clock published by the stderr monitor; the stop ladder
     /// extends its quit grace while this keeps advancing.
     ffmpeg_progress: FfmpegProgressBeacon,
@@ -2700,7 +2698,6 @@ impl CompositorCaptureLeaseGuard {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
     async fn release(mut self) {
         self.released = true;
         let _ = release_compositor_capture_lease(&self.state, &self.session_id).await;
@@ -2723,17 +2720,125 @@ impl Drop for CompositorCaptureLeaseGuard {
     }
 }
 
+/// Owns the compositor run a session started itself (the restart path) for
+/// exactly one session, the way [`CompositorCaptureLeaseGuard`] owns an armed
+/// run. A refused start stops it ([`StartingSessionCompositor`]); a
+/// cancelled one drops it, which schedules the stop (W201). The success path
+/// moves it into `ActiveRecording`, and `monitor_session` stops it explicitly
+/// after the encoder bridge is torn down.
+pub(crate) struct RestartedCompositorRunGuard {
+    state: AppState,
+    run_id: String,
+    stopped: bool,
+}
+
+impl std::fmt::Debug for RestartedCompositorRunGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RestartedCompositorRunGuard")
+            .field("run_id", &self.run_id)
+            .field("stopped", &self.stopped)
+            .finish()
+    }
+}
+
+impl RestartedCompositorRunGuard {
+    fn new(state: AppState, run_id: String) -> Self {
+        Self {
+            state,
+            run_id,
+            stopped: false,
+        }
+    }
+
+    /// Whether the run was still this session's and is now stopped.
+    async fn stop(mut self) -> bool {
+        self.stopped = true;
+        stop_restarted_session_compositor(&self.state, &self.run_id).await
+    }
+}
+
+impl Drop for RestartedCompositorRunGuard {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.state.clone();
+        let run_id = std::mem::take(&mut self.run_id);
+        handle.spawn(async move {
+            stop_restarted_session_compositor(&state, &run_id).await;
+        });
+    }
+}
+
 /// Stops the compositor run a session started itself (the restart path) by
 /// its exact id, so a newer run (the next Clips ring, a preview run) is never
 /// hit, and lets a live preview surface start its own run again: the surface
 /// never adopts or stops a capture's run, so until this one goes the Preview
-/// gets no frame (W200). Every platform's teardown calls it.
-async fn stop_restarted_session_compositor(state: &AppState, run_id: Option<String>) {
-    let Some(run_id) = run_id else {
-        return;
-    };
-    let _ = crate::compositor::stop_compositor_if_run_id(state, &run_id).await;
-    crate::preview_surface::reconcile_preview_after_capture_release(state).await;
+/// gets no frame (W200). The Preview is reconciled only when the run was
+/// still current: a newer run's owner reconciles its own. Whether it stopped
+/// the run.
+async fn stop_restarted_session_compositor(state: &AppState, run_id: &str) -> bool {
+    let stopped = crate::compositor::stop_compositor_if_run_id(state, run_id)
+        .await
+        .is_some();
+    if stopped {
+        crate::preview_surface::reconcile_preview_after_capture_release(state).await;
+    }
+    stopped
+}
+
+/// The compositor a session start took for its legs (an armed preview run's
+/// lease, or the run it started itself), owned by `start_session` until the
+/// session commits (W201, with #3034). A refused start gives it back once
+/// `start_session_with_timeline` has unwound, so its capture permit is gone
+/// first: a Preview reconciled while a capture still holds the permit
+/// retires its run instead of restarting it. A cancelled start drops the
+/// start's future (and the permit in it) before this slot, whose guards then
+/// schedule the same give-back.
+#[derive(Debug, Default)]
+struct StartingSessionCompositor {
+    capture_lease: Option<CompositorCaptureLeaseGuard>,
+    restarted_run: Option<RestartedCompositorRunGuard>,
+}
+
+impl StartingSessionCompositor {
+    /// Releases the armed preview run, or stops the start's own run by its
+    /// exact id, before the refusal is answered.
+    async fn give_back_after_refused_start(&mut self, state: &AppState) {
+        if let Some(lease) = self.capture_lease.take() {
+            lease.release().await;
+        }
+        if let Some(run) = self.restarted_run.take() {
+            let run_id = run.run_id.clone();
+            if run.stop().await {
+                state.emit_log(
+                    "info",
+                    format!("Stopped compositor run {run_id} after a refused session start"),
+                );
+            }
+        }
+    }
+}
+
+/// Hands the session's compositor back once the bridge writer no longer reads
+/// the frame store: releases the armed preview run, or stops the run the
+/// session started itself. Every platform's teardown awaits it, so the
+/// Preview has its run back when the teardown returns (W201: Windows used to
+/// leave the lease to a detached release in the guard's Drop).
+async fn return_session_compositor(
+    capture_lease: Option<CompositorCaptureLeaseGuard>,
+    restarted_run: Option<RestartedCompositorRunGuard>,
+) {
+    if let Some(lease) = capture_lease {
+        lease.release().await;
+    }
+    if let Some(run) = restarted_run {
+        run.stop().await;
+    }
 }
 
 /// Test-only stub of an active capture session, crate-visible so guards in
@@ -2796,7 +2901,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         stop_intent_sender: None,
         stop_requested: false,
         compositor_capture_lease: None,
-        restarted_compositor_run_id: None,
+        restarted_compositor_run: None,
         ffmpeg_progress: FfmpegProgressBeacon::default(),
     }
 }
@@ -4481,15 +4586,27 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
         .swap(true, std::sync::atomic::Ordering::AcqRel);
     let mut timeline = RecordingStartTimeline::start(params.requested_at_ms, cold);
     let failure_log = SessionStartFailureLog::new(state.database.clone());
-    let result =
-        start_session_with_timeline(state.clone(), params, &mut timeline, failure_log.pending())
-            .await;
+    // Declared before the start's future, so a cancelled start (the
+    // performance check's rung timeout) drops that future, and the capture
+    // permit inside it, before this slot's guards schedule their give-back.
+    let mut starting_compositor = StartingSessionCompositor::default();
+    let result = start_session_with_timeline(
+        state.clone(),
+        params,
+        &mut timeline,
+        failure_log.pending(),
+        &mut starting_compositor,
+    )
+    .await;
     if let Err(error) = &result
         && let Some(reason) = failure_log.report(error)
     {
         state.emit_log("warn", format!("Session start refused: {reason}"));
     }
     if result.is_err() {
+        starting_compositor
+            .give_back_after_refused_start(&state)
+            .await;
         release_cloud_show_after_failed_start(&state).await;
     }
     let outcome = if result.is_ok() { "running" } else { "refused" };
@@ -4590,6 +4707,7 @@ async fn start_session_with_timeline(
     mut params: StartSessionParams,
     timeline: &mut RecordingStartTimeline,
     start_failure: PendingStartFailure,
+    starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
     // Held until this start has run or failed, so a Record or Go Live that
@@ -6369,8 +6487,6 @@ async fn start_session_with_timeline(
     }
     let mut startup_barrier_result: Option<CompositorStartupBarrierResult> = None;
     let mut recording_startup_scene: Option<RecordingStartupSceneLease> = None;
-    let mut compositor_capture_lease: Option<CompositorCaptureLeaseGuard> = None;
-    let mut restarted_compositor_run_id: Option<String> = None;
     let (encoder_bridge_frame_store, encoder_bridge_stream_frame_store, source_iso_frame_stores) =
         if direct_d3d11_recording_source.is_some() {
             // The direct path owns the retained WGC source and schedules it on
@@ -6441,7 +6557,7 @@ async fn start_session_with_timeline(
                 .await
                 {
                     Ok(status) => {
-                        compositor_capture_lease = Some(CompositorCaptureLeaseGuard::new(
+                        starting_compositor.capture_lease = Some(CompositorCaptureLeaseGuard::new(
                             state.clone(),
                             session_id.clone(),
                         ));
@@ -6535,7 +6651,9 @@ async fn start_session_with_timeline(
                     },
                 )
                 .await;
-                restarted_compositor_run_id = started.run_id;
+                starting_compositor.restarted_run = started
+                    .run_id
+                    .map(|run_id| RestartedCompositorRunGuard::new(state.clone(), run_id));
             }
             if source_iso_plan.is_some() {
                 source_iso_capture_startup.batches =
@@ -8029,8 +8147,10 @@ async fn start_session_with_timeline(
         _capture_permit: Some(capture_permit),
         stop_intent_sender: Some(stop_intent_sender),
         stop_requested: false,
-        compositor_capture_lease: compositor_capture_lease.take(),
-        restarted_compositor_run_id: restarted_compositor_run_id.take(),
+        // Handed over only at the commit below: until then `start_session`
+        // owns them (`StartingSessionCompositor`).
+        compositor_capture_lease: None,
+        restarted_compositor_run: None,
         ffmpeg_progress: ffmpeg_progress.clone(),
     };
     // The fully-constructed pipeline is now committed to becoming an active
@@ -8167,6 +8287,10 @@ async fn start_session_with_timeline(
     pending_active.source_iso =
         source_iso_runtime.map(crate::source_iso::SourceIsoStartGuard::commit);
     let watchdog_pid = pending_active.pid;
+    // No await or `?` from here to the commit: the session owns its
+    // compositor from the moment it is the active recording.
+    pending_active.compositor_capture_lease = starting_compositor.capture_lease.take();
+    pending_active.restarted_compositor_run = starting_compositor.restarted_run.take();
     *recording = Some(pending_active);
     source_iso_capture_startup.state = None;
     source_iso_capture_startup.batches = None;
@@ -12792,9 +12916,12 @@ async fn monitor_session(
         // live surface never adopts or replaces a capture's run, so the
         // Preview waited on it for good: the first-run performance check's
         // benchmark run kept the first Studio's Preview from ever drawing.
-        let restarted_compositor_run_id = active.restarted_compositor_run_id.take();
+        // An armed preview run's lease is released here too, awaited in the
+        // same order as the other platforms (W201).
+        let compositor_capture_lease = active.compositor_capture_lease.take();
+        let restarted_compositor_run = active.restarted_compositor_run.take();
         drop(active);
-        stop_restarted_session_compositor(&state, restarted_compositor_run_id).await;
+        return_session_compositor(compositor_capture_lease, restarted_compositor_run).await;
         // Windows bridge registration is process-global too. Keep final
         // accounting truthful if a raw/MF writer remains live and would block
         // the next session's admission.
@@ -12812,7 +12939,7 @@ async fn monitor_session(
             ENCODER_BRIDGE_TEARDOWN_GRACE,
         );
         let compositor_capture_lease = active.compositor_capture_lease.take();
-        let restarted_compositor_run_id = active.restarted_compositor_run_id.take();
+        let restarted_compositor_run = active.restarted_compositor_run.take();
         let source_iso = active.source_iso.take();
         drop(active);
         let teardown_report = finish_recording_encoder_bridge_teardown(
@@ -12826,11 +12953,7 @@ async fn monitor_session(
         }
         // The bridge writer no longer reads the frame store: hand the armed
         // preview compositor back (or stop it when no surface is live).
-        if let Some(lease) = compositor_capture_lease {
-            lease.release().await;
-        } else {
-            stop_restarted_session_compositor(&state, restarted_compositor_run_id).await;
-        }
+        return_session_compositor(compositor_capture_lease, restarted_compositor_run).await;
         if let Some(report) = teardown_report {
             encoder_bridge_teardown_duration_ms = report.teardown_duration_ms;
             encoder_bridge_detached_writers = report
@@ -38555,27 +38678,7 @@ mod tests {
         let state = test_state();
         let session_run = crate::compositor::start_synthetic_compositor(
             state.clone(),
-            crate::compositor::CompositorStartParams {
-                benchmark: true,
-                target_fps: 30,
-                width: 64,
-                height: 36,
-                frame_consumer: crate::compositor::CompositorFrameConsumer::RawYuvEncoder,
-                stream_output: None,
-                source_iso_output: None,
-                caption_overlay_on_primary: false,
-                caption_overlay_on_aux: false,
-                highlight_overlay_on_primary: false,
-                highlight_overlay_on_aux: false,
-                buddy_overlay_on_primary: false,
-                buddy_overlay_on_aux: false,
-                chat_overlay_on_primary: false,
-                chat_overlay_on_aux: false,
-                replay_only: false,
-                highlight_overlay_on_program: false,
-                buddy_overlay_on_program: false,
-                chat_overlay_on_program: false,
-            },
+            restarted_session_run_params(),
         )
         .await
         .run_id
@@ -38607,8 +38710,7 @@ mod tests {
         );
 
         // An unknown id stops nothing.
-        stop_restarted_session_compositor(&state, None).await;
-        stop_restarted_session_compositor(&state, Some("another-run".to_string())).await;
+        stop_restarted_session_compositor(&state, "another-run").await;
         assert_eq!(
             crate::compositor::compositor_status(&state)
                 .await
@@ -38617,7 +38719,7 @@ mod tests {
             Some(session_run.as_str())
         );
 
-        stop_restarted_session_compositor(&state, Some(session_run.clone())).await;
+        stop_restarted_session_compositor(&state, &session_run).await;
         let preview = crate::compositor::compositor_status(&state).await;
         crate::preview_surface::destroy_preview_surface(&state)
             .await
@@ -38627,6 +38729,385 @@ mod tests {
         assert_ne!(preview.run_id.as_deref(), Some(session_run.as_str()));
         assert_eq!(
             preview.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// The restart path's compositor parameters, as a benchmark session on
+    /// the CPU encoder bridge starts them.
+    fn restarted_session_run_params() -> crate::compositor::CompositorStartParams {
+        crate::compositor::CompositorStartParams {
+            benchmark: true,
+            target_fps: 30,
+            width: 64,
+            height: 36,
+            frame_consumer: crate::compositor::CompositorFrameConsumer::RawYuvEncoder,
+            stream_output: None,
+            source_iso_output: None,
+            caption_overlay_on_primary: false,
+            caption_overlay_on_aux: false,
+            highlight_overlay_on_primary: false,
+            highlight_overlay_on_aux: false,
+            buddy_overlay_on_primary: false,
+            buddy_overlay_on_aux: false,
+            chat_overlay_on_primary: false,
+            chat_overlay_on_aux: false,
+            replay_only: false,
+            highlight_overlay_on_program: false,
+            buddy_overlay_on_program: false,
+            chat_overlay_on_program: false,
+        }
+    }
+
+    /// A live Preview drawing from its own run; that run's id.
+    async fn a_live_preview(state: &AppState) -> String {
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 1.0,
+                    ..Default::default()
+                },
+                target_fps: 30,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if crate::compositor::compositor_latest_frame_evidence(state)
+                    .await
+                    .is_some()
+                    && let Some(run_id) = crate::compositor::compositor_status(state).await.run_id
+                {
+                    return run_id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Preview draws from its run")
+    }
+
+    /// Waits for the Preview to draw from a run of its own, not `not_run`.
+    async fn the_preview_draws_again(
+        state: &AppState,
+        not_run: &str,
+    ) -> std::result::Result<crate::protocol::CompositorStatus, String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = crate::compositor::compositor_status(state).await;
+                if status.run_id.is_some()
+                    && status.run_id.as_deref() != Some(not_run)
+                    && status.frame_pipeline.consumer.as_deref() == Some("native-preview")
+                {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!("the Preview never drew from a run of its own (the session's was {not_run})")
+        })
+    }
+
+    async fn tear_down_the_preview(state: &AppState) {
+        crate::preview_surface::destroy_preview_surface(state)
+            .await
+            .expect("preview surface lifecycle available");
+        crate::compositor::stop_compositor(state).await;
+    }
+
+    /// Reads at once, without yielding to this runtime, so a task a guard's
+    /// Drop spawned cannot run in between. The render loop locks the
+    /// compositor from its own thread every frame, so a busy lock is tried
+    /// again rather than taken for a miss.
+    fn read_without_yielding<T, F: std::future::Future<Output = T>>(read: impl Fn() -> F) -> T {
+        use futures_util::FutureExt;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = tokio::task::unconstrained(read()).now_or_never() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "the compositor stayed locked");
+            std::thread::yield_now();
+        }
+    }
+
+    fn capture_arm_params() -> crate::compositor::CompositorArmParams {
+        crate::compositor::CompositorArmParams {
+            benchmark: false,
+            target_fps: 30,
+            lease: crate::compositor::CompositorLeaseKind::Capture,
+            width: 640,
+            height: 360,
+            frame_consumer: crate::compositor::CompositorFrameConsumer::VideoToolboxEncoder,
+            replay_only: false,
+            caption_overlay_on_primary: false,
+            caption_overlay_on_aux: false,
+            highlight_overlay_on_primary: false,
+            highlight_overlay_on_aux: false,
+            buddy_overlay_on_primary: false,
+            buddy_overlay_on_aux: false,
+            chat_overlay_on_primary: false,
+            chat_overlay_on_aux: false,
+            highlight_overlay_on_program: false,
+            buddy_overlay_on_program: false,
+            chat_overlay_on_program: false,
+        }
+    }
+
+    /// What a start takes for its legs: a run of its own (the restart path)
+    /// or the live Preview's run, armed in place.
+    #[derive(Clone, Copy)]
+    enum StartTakes {
+        ItsOwnRun,
+        ThePreviewRun,
+    }
+
+    /// `start_session_with_timeline` in small: the capture permit first, held
+    /// to the end of the start as `capture_permit` is, then the compositor
+    /// into the slot `start_session` owns, then a later fallible step (the
+    /// camera cadence preflight, a FIFO, the muxer) fails. With `hang`, the
+    /// start waits there instead, to be cancelled.
+    async fn a_start_that_takes_the_compositor(
+        state: &AppState,
+        starting: &mut StartingSessionCompositor,
+        takes: StartTakes,
+        hang: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
+        let _capture_permit = state.ffmpeg_work.begin_capture_when_available().await;
+        match takes {
+            StartTakes::ItsOwnRun => {
+                let started = crate::compositor::start_synthetic_compositor(
+                    state.clone(),
+                    restarted_session_run_params(),
+                )
+                .await;
+                starting.restarted_run = started
+                    .run_id
+                    .map(|run_id| RestartedCompositorRunGuard::new(state.clone(), run_id));
+            }
+            StartTakes::ThePreviewRun => {
+                crate::compositor::arm_compositor_for_capture(
+                    state,
+                    "session-refused",
+                    capture_arm_params(),
+                )
+                .await
+                .expect("the Preview's run arms in place");
+                starting.capture_lease = Some(CompositorCaptureLeaseGuard::new(
+                    state.clone(),
+                    "session-refused".to_string(),
+                ));
+            }
+        }
+        if let Some(taken) = hang {
+            let _ = taken.send(());
+            std::future::pending::<()>().await;
+        }
+        bail!("a later start step failed");
+    }
+
+    /// W201 with #3034: a start refused after it started its own compositor
+    /// run never reaches `monitor_session`. `start_session` stops the run
+    /// before it answers the refusal, and only once the start has unwound and
+    /// let go of its capture permit: a Preview reconciled while a capture
+    /// still holds it retires its run instead of starting one, and nothing
+    /// reconciles it again when the permit goes.
+    #[tokio::test]
+    async fn a_refused_start_stops_its_run_before_it_answers() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let mut starting = StartingSessionCompositor::default();
+        let result =
+            a_start_that_takes_the_compositor(&state, &mut starting, StartTakes::ItsOwnRun, None)
+                .await;
+        let session_run = starting
+            .restarted_run
+            .as_ref()
+            .map(|run| run.run_id.clone())
+            .expect("the start's own run");
+        assert_ne!(session_run, preview_run);
+        result.expect_err("the start is refused");
+        starting.give_back_after_refused_start(&state).await;
+        let answered = read_without_yielding(|| crate::compositor::compositor_status(&state));
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        assert_ne!(
+            answered.run_id.as_deref(),
+            Some(session_run.as_str()),
+            "the run is stopped before the refusal is answered"
+        );
+        preview.expect("the Preview starts its own run again");
+    }
+
+    /// W201: a cancelled start (the performance check's rung timeout drops
+    /// `start_session`) never answers a refusal. Its start future, and the
+    /// capture permit in it, drop before the slot `start_session` owns, whose
+    /// guard then stops the run.
+    #[tokio::test]
+    async fn a_cancelled_start_stops_its_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let (taken, restarted) = tokio::sync::oneshot::channel();
+        let start_state = state.clone();
+        let mut start = Box::pin(async move {
+            let mut starting = StartingSessionCompositor::default();
+            let result = a_start_that_takes_the_compositor(
+                &start_state,
+                &mut starting,
+                StartTakes::ItsOwnRun,
+                Some(taken),
+            )
+            .await;
+            if result.is_err() {
+                starting.give_back_after_refused_start(&start_state).await;
+            }
+        });
+        tokio::select! {
+            () = &mut start => panic!("the start waits after its restart"),
+            restarted = restarted => restarted.expect("the start restarted the compositor"),
+        }
+        let session_run = crate::compositor::compositor_status(&state)
+            .await
+            .run_id
+            .expect("the start's own run");
+        assert_ne!(session_run, preview_run);
+        drop(start);
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        preview.expect("the cancelled start's run is stopped and the Preview draws again");
+    }
+
+    /// W201: a start refused after it armed the Preview's run in place gives
+    /// the run back before it answers, once its capture permit is gone (the
+    /// same order as its own run's stop).
+    #[tokio::test]
+    async fn a_refused_start_gives_back_the_armed_preview_run_before_it_answers() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let mut starting = StartingSessionCompositor::default();
+        a_start_that_takes_the_compositor(&state, &mut starting, StartTakes::ThePreviewRun, None)
+            .await
+            .expect_err("the start is refused");
+        starting.give_back_after_refused_start(&state).await;
+        let leased =
+            read_without_yielding(|| crate::compositor::compositor_capture_lease_run_id(&state));
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+
+        assert_eq!(
+            leased, None,
+            "the lease is released before the refusal is answered"
+        );
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// #3034: the guard stops only its own run. Once a newer run is current
+    /// (a Preview that restarted, the next session), neither its stop nor its
+    /// Drop touches it.
+    #[tokio::test]
+    async fn a_stale_restarted_run_never_stops_a_newer_one() {
+        let state = test_state();
+        let stale = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            restarted_session_run_params(),
+        )
+        .await
+        .run_id
+        .expect("the start's own run");
+        let newer = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            restarted_session_run_params(),
+        )
+        .await
+        .run_id
+        .expect("a newer run");
+        assert_ne!(stale, newer);
+
+        let stopped = RestartedCompositorRunGuard::new(state.clone(), stale.clone())
+            .stop()
+            .await;
+        let after_stop = crate::compositor::compositor_status(&state).await.run_id;
+        drop(RestartedCompositorRunGuard::new(state.clone(), stale));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after_drop = crate::compositor::compositor_status(&state).await.run_id;
+        crate::compositor::stop_compositor(&state).await;
+
+        assert!(!stopped, "a stale id stops nothing");
+        assert_eq!(after_stop.as_deref(), Some(newer.as_str()));
+        assert_eq!(after_drop.as_deref(), Some(newer.as_str()));
+    }
+
+    /// W201: a session that armed the Preview's run in place gives it back
+    /// before its teardown returns. A lease left to the guard's Drop (what
+    /// the Windows teardown did) is still held at that point: its release is
+    /// a detached task that runs some time later.
+    #[tokio::test]
+    async fn the_teardown_returns_an_armed_preview_run_before_it_returns() {
+        use crate::compositor::{arm_compositor_for_capture, compositor_capture_lease_run_id};
+
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+        let arm = || arm_compositor_for_capture(&state, "session-teardown", capture_arm_params());
+        let lease_held =
+            || read_without_yielding(|| compositor_capture_lease_run_id(&state)).is_some();
+
+        // Left to Drop: the release has not run when the teardown returns.
+        // Capture admission is held for the take and ends with it, as
+        // `drop(active)` ends it before the teardown gives the run back.
+        let capture = state.ffmpeg_work.begin_capture_when_available().await;
+        arm().await.expect("the Preview's run arms in place");
+        drop(capture);
+        drop(CompositorCaptureLeaseGuard::new(
+            state.clone(),
+            "session-teardown".to_string(),
+        ));
+        assert!(
+            lease_held(),
+            "a dropped lease is released by a detached task, after the teardown"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while compositor_capture_lease_run_id(&state).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the detached release runs eventually");
+
+        // Awaited: the run is the Preview's again when the teardown returns.
+        let capture = state.ffmpeg_work.begin_capture_when_available().await;
+        arm().await.expect("the Preview's run arms in place again");
+        drop(capture);
+        return_session_compositor(
+            Some(CompositorCaptureLeaseGuard::new(
+                state.clone(),
+                "session-teardown".to_string(),
+            )),
+            None,
+        )
+        .await;
+        let released = !lease_held();
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+        assert!(released, "the teardown released the lease");
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
             Some("native-preview")
         );
     }
@@ -39657,7 +40138,7 @@ mod tests {
             stop_intent_sender: None,
             stop_requested: false,
             compositor_capture_lease: None,
-            restarted_compositor_run_id: None,
+            restarted_compositor_run: None,
             ffmpeg_progress: FfmpegProgressBeacon::default(),
         }
     }
@@ -50697,7 +51178,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             stop_intent_sender: Some(stop_intent_sender),
             stop_requested: false,
             compositor_capture_lease: None,
-            restarted_compositor_run_id: None,
+            restarted_compositor_run: None,
             ffmpeg_progress: FfmpegProgressBeacon::default(),
         });
 
