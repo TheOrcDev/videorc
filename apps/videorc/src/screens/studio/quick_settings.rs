@@ -116,7 +116,7 @@ fn section_view(
 /// The Chat row's value and its hint (plan 213 B1, `ChatDoorRow`): "3 new"
 /// while a livestream with chat is on air, with "Open Stream Manager" on
 /// hover; else the door and its key, "Stream Manager · Ctrl+Shift+J" ("·
-/// ⌘⇧J" on a Mac), the key printed as `ShortcutKeys` prints it, with the
+/// ⇧⌘J" on a Mac), the key printed as `ShortcutKeys` prints it, with the
 /// whole sentence on hover for when the inspector cuts the value. The
 /// accelerator is `door.accelerator`, as Electron prints it: the menu's
 /// binding sits behind the shell's modal gate, which the keymap only
