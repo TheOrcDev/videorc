@@ -160,7 +160,7 @@ test('NSIS script preserves Electron identity, uninstall GUID, URL scheme and us
   assert.ok(nsi.includes('WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "URL Protocol" ""'))
   assert.ok(
     nsi.includes(
-      'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\" \\"%1\\""'
+      'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\" $\\"%1$\\""'
     )
   )
 
@@ -274,6 +274,139 @@ test('NSIS script rejects unsafe control characters and escapes dollar signs in 
       iconPath: 'C:\\icon.ico'
     })
   )
+})
+
+// Splits one NSIS script line into tokens the way makensis does: whitespace
+// separates tokens, a token may be wrapped in ", ' or `, and inside a quoted
+// token the only escapes are `$\"`-style ($\ + char) and `$$`. A backslash is
+// NOT an escape, so `"\"x"` closes after the backslash and `x"` becomes a new
+// token, which is how makensis miscounted line 366 on main. Returns null for
+// blank and comment lines.
+function tokenizeNsisLine(line) {
+  const tokens = []
+  let i = 0
+  while (i < line.length) {
+    while (i < line.length && /\s/.test(line[i])) i += 1
+    if (i >= line.length || line[i] === ';' || line[i] === '#') break
+    const quote = `"'\``.includes(line[i]) ? line[i] : null
+    let value = ''
+    if (quote) {
+      i += 1
+      for (;;) {
+        if (i >= line.length) throw new Error(`unterminated ${quote} string: ${line}`)
+        if (line[i] === '$' && line[i + 1] === '\\' && i + 2 < line.length) {
+          value += line.slice(i, i + 3)
+          i += 3
+        } else if (line[i] === '$' && line[i + 1] === '$') {
+          value += '$$'
+          i += 2
+        } else if (line[i] === quote) {
+          i += 1
+          break
+        } else {
+          value += line[i]
+          i += 1
+        }
+      }
+    } else {
+      while (i < line.length && !/\s/.test(line[i])) {
+        value += line[i]
+        i += 1
+      }
+    }
+    tokens.push({ value, quote })
+  }
+  return tokens.length > 0 ? tokens : null
+}
+
+// makensis argument counts (excluding the command) for every registry and exec
+// instruction the generator emits.
+const NSIS_ARG_COUNTS = {
+  WriteRegStr: [4, 4],
+  WriteRegExpandStr: [4, 4],
+  WriteRegDWORD: [4, 4],
+  ReadRegStr: [4, 4],
+  DeleteRegKey: [2, 3],
+  Exec: [1, 1],
+  ExecWait: [1, 2],
+  CreateShortcut: [2, 9],
+  WriteUninstaller: [1, 1]
+}
+
+function checkNsisScriptTokens(nsi) {
+  const problems = []
+  nsi.split('\n').forEach((line, index) => {
+    let tokens
+    try {
+      tokens = tokenizeNsisLine(line)
+    } catch (error) {
+      problems.push(`line ${index + 1}: ${error.message}`)
+      return
+    }
+    if (!tokens) return
+    for (const token of tokens) {
+      if (!token.quote && /["'`]/.test(token.value)) {
+        problems.push(`line ${index + 1}: stray quote in unquoted token ${token.value}: ${line}`)
+      }
+      // `\"` inside a quoted NSIS string is the bug that broke makensis (W197):
+      // NSIS only knows `$\"`.
+      if (token.quote && /(^|[^$])\\"/.test(token.value.replaceAll('$\\"', ''))) {
+        problems.push(`line ${index + 1}: backslash-quote inside a quoted string: ${line}`)
+      }
+    }
+    const counts = NSIS_ARG_COUNTS[tokens[0].value]
+    if (counts) {
+      const args = tokens.length - 1
+      if (args < counts[0] || args > counts[1]) {
+        problems.push(
+          `line ${index + 1}: ${tokens[0].value} expects ${counts[0] === counts[1] ? counts[0] : counts.join('-')} parameters, got ${args}: ${line}`
+        )
+      }
+    }
+  })
+  return problems
+}
+
+test('NSIS tokenizer check rejects the backslash-quote line that broke makensis on main', () => {
+  const broken =
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\",0"'
+  const problems = checkNsisScriptTokens(broken)
+  assert.ok(problems.length > 0, 'old output must be flagged')
+  assert.ok(
+    problems.some((problem) => /WriteRegStr expects 4 parameters, got 5/.test(problem)),
+    problems.join('\n')
+  )
+  assert.ok(problems.some((problem) => /stray quote/.test(problem)), problems.join('\n'))
+  assert.deepEqual(
+    checkNsisScriptTokens(
+      '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\",0"'
+    ),
+    []
+  )
+})
+
+test('every generated NSIS line tokenizes cleanly with the right argument counts', () => {
+  for (const stagingDir of ['C:\\build\\win-unpacked', 'D:\\a\\videorc\\$weird "dir"\\win-unpacked']) {
+    const nsi = renderNsisScript({
+      version: '0.38.0',
+      stagingDir,
+      outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+      iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+      year: 2026
+    })
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    // The registry lines that embed quotes use NSIS's `$\"` escape.
+    assert.ok(
+      nsi.includes(
+        'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\" $\\"%1$\\""'
+      )
+    )
+    assert.ok(
+      nsi.includes(
+        'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "QuietUninstallString" "$\\"$INSTDIR\\${UNINSTALLER_EXE}$\\" /S"'
+      )
+    )
+  }
 })
 
 test('formatLatestYml produces a canonical single-installer Windows feed', () => {

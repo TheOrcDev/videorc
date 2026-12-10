@@ -63,6 +63,23 @@ test('every repo script the GPUI Windows job runs with node exists', () => {
   }
 })
 
+test('the first-run step skips out loud only while the GPUI smoke still refuses Windows', async () => {
+  const step = steps.find((candidate) => candidate.name === 'Smoke: first run')
+  assert.ok(step, 'the job has no first-run step')
+  const refusal = step.run.match(/\$refusal = '([^']+)'/)?.[1]
+  assert.ok(refusal, 'the first-run step names the refusal it keys the skip on')
+  const script = await readFile(new URL('scripts/smoke-first-run-gpui.mjs', repo), 'utf8')
+  if (script.includes(refusal)) {
+    // Never a silent pass: a notice on the run and a skipped record next to
+    // the other smoke records.
+    assert.match(step.run, /::notice title=smoke:first-run skipped::/)
+    assert.match(step.run, /status = 'skipped'/)
+    assert.match(step.run, /first-run-skipped\.json/)
+  }
+  // Otherwise (or after the skip) it runs the real smoke and keeps its exit code.
+  assert.match(step.run, /pnpm smoke:first-run\s*\n\s*exit \$LASTEXITCODE/)
+})
+
 test('the app-driven smokes run the GPUI debug build', () => {
   const smokes = steps.filter((step) => /^'?(Smoke|Proof):/.test(step.name))
   assert.equal(smokes.length, 5)
