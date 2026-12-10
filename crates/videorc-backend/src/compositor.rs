@@ -29,6 +29,11 @@ use crate::color::{
     rgb_to_uv_video_range_bt709 as rgb_to_uv, rgb_to_y_video_range_bt709 as rgb_to_y,
     rgb_to_yuv_video_range_bt709 as rgb_to_yuv,
 };
+#[cfg(target_os = "linux")]
+use crate::linux_gl_compositor::{
+    GpuCameraLook, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason, GpuLayer,
+    GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+};
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
 #[path = "compositor_leg_cost.rs"]
@@ -1475,8 +1480,11 @@ struct CompositorMetrics {
     frame_pipeline: CompositorFramePipelineStatus,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), derive(Clone))]
 struct CompositorLiveSources {
+    #[cfg(target_os = "linux")]
+    linux_gl: LinuxGlCompositorSlot,
     camera: Option<PreviewCameraFrameSource>,
     screen: Option<PreviewScreenFrameSource>,
     last_camera_frame: Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>,
@@ -10751,6 +10759,14 @@ fn publish_compositor_frame(
             waiting_since: simulcast_waiting_since,
         },
     };
+    #[cfg(target_os = "linux")]
+    live_sources.linux_gl.observe_sources(
+        [screen_key, camera_key],
+        [
+            primary_screen_frame.is_some(),
+            primary_camera_frame.is_some(),
+        ],
+    );
     let fingerprint = evidence_fingerprint(
         primary_camera_frame.map(|frame| (frame.sequence, frame.captured_at)),
         evidence_screen,
@@ -11107,7 +11123,40 @@ fn publish_compositor_frame(
                             .or(inputs.background_image_source),
                         ..inputs
                     };
-                    render_compositor_yuv420p_frame_with_chrome(inputs, &editor_chrome, &mut bytes);
+                    #[cfg(target_os = "linux")]
+                    if let Some(output) = try_linux_gl_compose(
+                        &mut live_sources.linux_gl,
+                        inputs,
+                        &editor_chrome,
+                        &mut bytes,
+                    ) {
+                        bytes = output.i420;
+                        let gpu_timings = GpuCompositorTimings {
+                            source_texture_ms: output.upload_us as f64 / 1000.0,
+                            command_wait_ms: output.readback_us as f64 / 1000.0,
+                            gpu_ms: output.render_us as f64 / 1000.0,
+                            total_ms: (output.upload_us + output.render_us + output.readback_us)
+                                as f64
+                                / 1000.0,
+                            immutable_texture_uploads: output.cache_misses as u64,
+                            immutable_texture_reuses: output.cache_hits as u64,
+                            gpu_readbacks: 1,
+                            yuv_frames_converted: 1,
+                            ..Default::default()
+                        };
+                        timings.gpu_source_texture_ms = gpu_timings.source_texture_ms;
+                        timings.gpu_command_wait_ms = gpu_timings.command_wait_ms;
+                        timings.gpu_total_ms = gpu_timings.total_ms;
+                        timings.merge_gpu(gpu_timings);
+                        primary_gpu_timings = Some(gpu_timings);
+                    }
+                    if primary_gpu_timings.is_none() {
+                        render_compositor_yuv420p_frame_with_chrome(
+                            inputs,
+                            &editor_chrome,
+                            &mut bytes,
+                        );
+                    }
                 } else {
                     release_cpu_live_background(&mut *live.renderer);
                     bytes = Vec::new();
@@ -12125,6 +12174,281 @@ fn banner_draft_of(draft: Option<&EditorDraft>) -> Option<(&str, OverlayRect)> {
     ))
 }
 
+/// Owned by the render loop. Observe device and visibility edges even on ticks
+/// that only publish metadata or draw a scene the GL worker cannot handle.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct LinuxGlCompositorSlot {
+    worker: Option<Result<LinuxGlCompositor, GpuFallbackReason>>,
+    devices: [Option<SourceKey>; 2],
+    present: [bool; 2],
+    privacy_generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxGlCompositorSlot {
+    fn observe_sources(&mut self, devices: [Option<&SourceKey>; 2], present: [bool; 2]) {
+        let changed = self.devices.each_ref().map(Option::as_ref) != devices;
+        let disappeared = self
+            .present
+            .into_iter()
+            .zip(present)
+            .any(|(was, now)| was && !now);
+        self.present = present;
+        if changed {
+            self.devices = devices.map(Option::<&_>::cloned);
+        }
+        if changed || disappeared {
+            self.privacy_generation = self.privacy_generation.wrapping_add(1);
+            if let Some(Ok(worker)) = &self.worker
+                && let Err(reason) = worker.invalidate_sources()
+            {
+                self.disable(reason);
+            }
+        }
+    }
+
+    fn disable(&mut self, reason: GpuFallbackReason) {
+        tracing::warn!(
+            ?reason,
+            "Linux GLES compositor stopped; using the CPU compositor"
+        );
+        self.worker = Some(Err(reason));
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<P> AsRef<[u8]> for FrameHandle<P> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_frame_texture<P: Send + Sync + 'static>(
+    key: u64,
+    frame: &FrameHandle<P>,
+    reject_stale: bool,
+) -> Option<GpuTextureSource> {
+    if reject_stale && source_frame_is_too_stale(frame.captured_at) {
+        return None;
+    }
+    Some(GpuTextureSource {
+        source_key: key,
+        frame_id: frame.storage_identity(),
+        width: frame.width,
+        height: frame.height,
+        is_bgra: true,
+        pixels: Arc::new(frame.clone()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_image_texture(key: u64, image: &CompositorImageSource) -> Option<GpuTextureSource> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let pixels = image.bgra.as_ref().or(image.rgba.as_ref())?;
+    let mut identity = DefaultHasher::new();
+    (image.content_revision, Arc::as_ptr(pixels)).hash(&mut identity);
+    Some(GpuTextureSource {
+        source_key: key,
+        frame_id: identity.finish(),
+        width: image.width?,
+        height: image.height?,
+        is_bgra: image.bgra.is_some(),
+        pixels: pixels.clone(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_layer(
+    source: GpuTextureSource,
+    rect: impl Into<SignedPixelRect>,
+    options: SourceRenderOptions,
+) -> Option<GpuLayer> {
+    let len = u64::from(source.width)
+        .checked_mul(u64::from(source.height))?
+        .checked_mul(4)?;
+    if source.pixels.as_ref().as_ref().len() as u64 != len || options.chroma_key.is_some() {
+        return None;
+    }
+    let fit = source_fit(
+        source.width,
+        source.height,
+        rect,
+        options.contain,
+        options.crop,
+        options.pan,
+    )?;
+    let (w, h) = (f64::from(source.width), f64::from(source.height));
+    Some(GpuLayer {
+        source,
+        dest_rect: [
+            fit.x.try_into().ok()?,
+            fit.y.try_into().ok()?,
+            fit.width.try_into().ok()?,
+            fit.height.try_into().ok()?,
+        ],
+        src_uv_rect: [
+            (fit.source_x / w) as f32,
+            (fit.source_y / h) as f32,
+            (fit.source_width / w) as f32,
+            (fit.source_height / h) as f32,
+        ],
+        mirror_x: options.mirror_x,
+        bilinear: options.linear && cpu_fit_is_scaled(&fit),
+        mask: match options.mask {
+            SceneMask::None => GpuLayerMask::None,
+            SceneMask::Circle => GpuLayerMask::Circle,
+            SceneMask::Rounded { radius_pct } => GpuLayerMask::RoundedRect {
+                radius_px: fit.width.min(fit.height) as f32 * radius_pct as f32 / 100.0,
+            },
+        },
+        camera_look: (!options.camera_look.is_neutral()).then_some(GpuCameraLook {
+            brightness: options.camera_look.brightness as f32,
+            contrast: options.camera_look.contrast as f32,
+            saturation: options.camera_look.saturation as f32,
+        }),
+        opaque: true,
+        premultiplied_alpha: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_scene_layers(
+    inputs: CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+) -> Option<Vec<GpuLayer>> {
+    let snapshot = inputs.snapshot?;
+    let scene = snapshot.scene.as_ref()?;
+    if inputs.width == 0
+        || inputs.height == 0
+        || !editor_chrome.is_empty()
+        || inputs.live_background.is_some()
+        || inputs.caption_overlay.is_some()
+        || inputs.highlight_overlay.is_some()
+        || inputs.chat_overlay.is_some()
+        || inputs.buddy_overlay.is_some()
+        || inputs.buddy_leg.is_some()
+        || !inputs.banners.is_empty()
+    {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(scene.sources.len() + 1);
+    let margin = if let Some(background) = &scene.background {
+        if background.live.is_some() {
+            return None;
+        }
+        layers.push(linux_layer(
+            linux_image_texture(1, inputs.background_image_source?)?,
+            scene_content_rect_pixels(0.0, inputs.width, inputs.height),
+            image_blit_options(
+                background_zoom_crop(Some(background)),
+                matches!(background.fit, BackgroundFit::Fit),
+            ),
+        )?);
+        background_stage_margin(Some(background))
+    } else {
+        0.0
+    };
+    if let Some(image) = inputs.active_image_source {
+        layers.push(linux_layer(
+            linux_image_texture(2, image)?,
+            scene_content_rect_pixels(margin, inputs.width, inputs.height),
+            scene_blit_options(
+                &SceneSourceKind::Screen,
+                &snapshot.layout,
+                SceneCrop::none(),
+            ),
+        )?);
+    } else {
+        let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+        // Inputs carry one screen/window capture and one camera. Two distinct
+        // devices of the same role cannot both be backed by that one frame.
+        let mut screen_device = None;
+        let mut camera_device = None;
+        for source in scene.sources.iter().filter(|source| {
+            source.visible
+                && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
+        }) {
+            let (previous, texture) = match source.kind {
+                SceneSourceKind::Screen | SceneSourceKind::Window => (
+                    &mut screen_device,
+                    linux_frame_texture(3, inputs.screen_frame?, false)?,
+                ),
+                SceneSourceKind::Camera => (
+                    &mut camera_device,
+                    linux_frame_texture(4, inputs.camera_frame?, true)?,
+                ),
+                SceneSourceKind::TestPattern => return None,
+            };
+            let device = (&source.kind, source.device_id.as_deref()?);
+            if *previous.get_or_insert(device) != device {
+                return None;
+            }
+            let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+            let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
+            layers.push(linux_layer(
+                texture,
+                rect,
+                scene_blit_options(
+                    &source.kind,
+                    &snapshot.layout,
+                    scene_crop_from_transform(&transform),
+                ),
+            )?);
+        }
+    }
+    Some(layers)
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_gl_compose(
+    slot: &mut LinuxGlCompositorSlot,
+    inputs: CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+    bytes: &mut Vec<u8>,
+) -> Option<GpuCompositeOutput> {
+    if matches!(slot.worker, Some(Err(_))) {
+        return None;
+    }
+    let layers = linux_scene_layers(inputs, editor_chrome)?;
+    let worker = slot
+        .worker
+        .get_or_insert_with(|| {
+            let worker = LinuxGlCompositor::open();
+            match &worker {
+                Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
+                Err(reason) => {
+                    tracing::info!(?reason, "Linux compositor using multicore CPU fallback")
+                }
+            }
+            worker
+        })
+        .as_ref()
+        .ok()?;
+    let request = GpuCompositeRequest {
+        canvas_width: inputs.width,
+        canvas_height: inputs.height,
+        background_rgba: [0, 0, 0, 255],
+        layers,
+        preview_size: None,
+        cpu_scene_sampling: true,
+        privacy_generation: slot.privacy_generation,
+        output_i420: std::mem::take(bytes),
+        output_preview_bgra: None,
+    };
+    match worker.composite(request) {
+        Ok(output) => Some(output),
+        Err(reason) => {
+            if reason == GpuFallbackReason::ContextLost {
+                slot.disable(reason);
+            }
+            bytes.resize(raw_yuv420p_len(inputs.width, inputs.height), 0);
+            None
+        }
+    }
+}
+
 /// Full frame render: the scene, then the banners, then the caption overlay
 /// and the rest — applied here (not in the scene renderer) so every scene
 /// early-return path still gets them.
@@ -12486,20 +12810,11 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             height,
             scene_content_rect_pixels(stage_margin, width, height),
             needs_base,
-            SourceRenderOptions {
-                crop: SceneCrop::none(),
-                pan: (0.0, 0.0),
-                // Screen-image stand-ins are screen-like: contain, never crop.
-                contain: matches!(
-                    compositor_scene_source_fit(&SceneSourceKind::Screen, &snapshot.layout),
-                    CompositorSceneSourceFit::Contain
-                ),
-                mirror_x: false,
-                mask: SceneMask::None,
-                chroma_key: None,
-                camera_look: crate::protocol::CameraLook::default(),
-                linear: false,
-            },
+            scene_blit_options(
+                &SceneSourceKind::Screen,
+                &snapshot.layout,
+                SceneCrop::none(),
+            ),
         )
     {
         return;
@@ -12538,39 +12853,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                 needs_base,
             ),
             SceneSourceKind::Screen | SceneSourceKind::Window => {
-                // Same contain-not-crop rule as the GPU path: nothing on the
-                // user's screen may be cropped away by the layout box.
-                let screen_contain = matches!(
-                    compositor_scene_source_fit(&source.kind, &snapshot.layout),
-                    CompositorSceneSourceFit::Contain
-                );
-                if let Some((pixels, (image_width, image_height), format)) =
-                    active_image_source.and_then(cached_image_cpu_pixels)
-                {
-                    blit_rgba_to_yuv420p(
-                        &RgbaSource {
-                            bytes: pixels,
-                            width: image_width,
-                            height: image_height,
-                            format,
-                        },
-                        bytes,
-                        width,
-                        height,
-                        rect,
-                        needs_base,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: (0.0, 0.0),
-                            contain: screen_contain,
-                            mirror_x: false,
-                            mask: SceneMask::None,
-                            chroma_key: None,
-                            camera_look: crate::protocol::CameraLook::default(),
-                            linear: false,
-                        },
-                    )
-                } else if let Some(frame) = screen_frame {
+                screen_frame.is_some_and(|frame| {
                     blit_rgba_to_yuv420p(
                         &RgbaSource {
                             bytes: &frame.bytes,
@@ -12583,20 +12866,13 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                         height,
                         rect,
                         needs_base,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: (0.0, 0.0),
-                            contain: screen_contain,
-                            mirror_x: false,
-                            mask: SceneMask::None,
-                            chroma_key: None,
-                            camera_look: crate::protocol::CameraLook::default(),
-                            linear: false,
-                        },
+                        scene_blit_options(
+                            &source.kind,
+                            &snapshot.layout,
+                            scene_crop_from_transform(&transform),
+                        ),
                     )
-                } else {
-                    false
-                }
+                })
             }
             SceneSourceKind::Camera => camera_frame
                 .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
@@ -12613,21 +12889,11 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                         height,
                         rect,
                         needs_base,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: source_cover_pan(&SceneSourceKind::Camera, &snapshot.layout),
-                            contain: matches!(
-                                scene_source_fit(&SceneSourceKind::Camera, &snapshot.layout),
-                                SceneFit::Contain
-                            ),
-                            mirror_x: snapshot.layout.camera_mirror,
-                            mask: camera_mask(&snapshot.layout),
-                            chroma_key: camera_chroma_key(&snapshot.layout),
-                            camera_look: snapshot.layout.camera_look,
-                            // Plan 200 D3: a scaled camera reads bilinear (CPU agrees
-                            // with the Metal linear sampler in kind).
-                            linear: true,
-                        },
+                        scene_blit_options(
+                            &source.kind,
+                            &snapshot.layout,
+                            scene_crop_from_transform(&transform),
+                        ),
                     )
                 }),
         };
@@ -13045,6 +13311,46 @@ struct SourceRenderOptions {
     linear: bool,
 }
 
+fn image_blit_options(crop: SceneCrop, contain: bool) -> SourceRenderOptions {
+    SourceRenderOptions {
+        crop,
+        pan: (0.0, 0.0),
+        contain,
+        mirror_x: false,
+        mask: SceneMask::None,
+        chroma_key: None,
+        camera_look: crate::protocol::CameraLook::default(),
+        linear: false,
+    }
+}
+
+fn scene_blit_options(
+    kind: &SceneSourceKind,
+    layout: &LayoutSettings,
+    crop: SceneCrop,
+) -> SourceRenderOptions {
+    if matches!(kind, SceneSourceKind::Camera) {
+        SourceRenderOptions {
+            crop,
+            pan: source_cover_pan(kind, layout),
+            contain: matches!(scene_source_fit(kind, layout), SceneFit::Contain),
+            mirror_x: layout.camera_mirror,
+            mask: camera_mask(layout),
+            chroma_key: camera_chroma_key(layout),
+            camera_look: layout.camera_look,
+            linear: true,
+        }
+    } else {
+        image_blit_options(
+            crop,
+            matches!(
+                compositor_scene_source_fit(kind, layout),
+                CompositorSceneSourceFit::Contain
+            ),
+        )
+    }
+}
+
 fn camera_look_rgb(r: u8, g: u8, b: u8, look: crate::protocol::CameraLook) -> (u8, u8, u8) {
     if look.is_neutral() {
         return (r, g, b);
@@ -13234,16 +13540,7 @@ fn render_scene_background_with_cache(
             height,
         },
         true,
-        SourceRenderOptions {
-            crop,
-            pan: (0.0, 0.0),
-            contain,
-            mirror_x: false,
-            mask: SceneMask::None,
-            chroma_key: None,
-            camera_look: crate::protocol::CameraLook::default(),
-            linear: false,
-        },
+        image_blit_options(crop, contain),
     );
     if drawn && let Some(key) = cache_key {
         cache.store(key, bytes);
@@ -18537,6 +18834,278 @@ mod tests {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    mod linux_gl_tests {
+        use super::*;
+
+        fn screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+            let pixels = (0..32u8)
+                .flat_map(|y| (0..64u8).flat_map(move |x| [220 - x, 30 + y, x, 255]))
+                .collect();
+            FrameStore::new(0).publish(
+                1,
+                64,
+                32,
+                PreviewScreenPixelFormat::Bgra8,
+                captured_at,
+                pixels,
+            )
+        }
+
+        fn camera_frame(captured_at: Instant) -> FrameHandle<PreviewCameraPixelFormat> {
+            let pixels = (0..32u8)
+                .flat_map(|y| (0..64u8).flat_map(move |x| [2 * x, 4 * y, 200 - x, 255]))
+                .collect();
+            FrameStore::new(0).publish(
+                1,
+                64,
+                32,
+                PreviewCameraPixelFormat::Bgra8,
+                captured_at,
+                pixels,
+            )
+        }
+
+        fn image() -> CompositorImageSource {
+            CompositorImageSource {
+                image_path: "background.png".into(),
+                file_revision: None,
+                width: Some(16),
+                height: Some(8),
+                rgba: Some(Arc::new(
+                    (0..8u8)
+                        .flat_map(|y| (0..16u8).flat_map(move |x| [x * 8, y * 20, 55, 255]))
+                        .collect(),
+                )),
+                bgra: None,
+                content_revision: 1,
+                state: "ready".into(),
+                message: None,
+            }
+        }
+
+        #[test]
+        fn unsupported_ticks_leave_the_pixel_buffer_and_worker_untouched() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            let sources = &mut scene.scene.as_mut().unwrap().sources;
+            let mut unbound = sources[0].clone();
+            unbound.device_id = None;
+            sources.push(unbound);
+            // PipeWire may hold this frame indefinitely while the desktop is still.
+            let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
+            let screen = screen_frame(stale_at);
+            let camera = camera_frame(sustained_camera_fixture_time());
+            let base = CompositorRenderInputs {
+                camera_frame: Some(&camera),
+                ..screen_crop_inputs(&scene, &screen, 128, 72)
+            };
+            let layers = linux_scene_layers(base, &[]).unwrap();
+            assert_eq!(layers.len(), 2);
+            for layer in layers {
+                let pointer = match layer.source.source_key {
+                    3 => screen.bytes.as_ptr(),
+                    4 => camera.bytes.as_ptr(),
+                    _ => panic!("unexpected capture layer"),
+                };
+                assert_eq!(pointer, layer.source.pixels.as_ref().as_ref().as_ptr());
+            }
+
+            let mut slot = LinuxGlCompositorSlot::default();
+            let mut bytes = vec![0xee; 37];
+            let mut rejected = |inputs, chrome: &[ChromeQuad]| {
+                assert!(try_linux_gl_compose(&mut slot, inputs, chrome, &mut bytes).is_none());
+                assert!(slot.worker.is_none());
+                assert_eq!(bytes, [0xee; 37]);
+            };
+            let mut keyed = scene.clone();
+            keyed.layout.camera_chroma_key_enabled = true;
+            let mut pattern = scene.clone();
+            pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
+            let overlay = test_caption_overlay(
+                4,
+                2,
+                [200; 4],
+                crate::captions::CaptionOverlayPosition::Bottom,
+            );
+            let missing = CompositorImageSource {
+                rgba: None,
+                ..image()
+            };
+            let mut background = scene.clone();
+            background.scene.as_mut().unwrap().background = Some(graded_test_background(0.0));
+            let stale_camera = camera_frame(stale_at);
+            for inputs in [
+                CompositorRenderInputs {
+                    snapshot: None,
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&keyed),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&pattern),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&background),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    active_image_source: Some(&missing),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    caption_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    highlight_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    chat_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    buddy_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    screen_frame: None,
+                    ..base
+                },
+                CompositorRenderInputs {
+                    camera_frame: Some(&stale_camera),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    camera_frame: None,
+                    ..base
+                },
+            ] {
+                rejected(inputs, &[]);
+            }
+            rejected(
+                base,
+                &[ChromeQuad {
+                    rect: crate::editor_chrome::ChromeRect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    },
+                    tone: crate::editor_chrome::ChromeTone::Dark,
+                }],
+            );
+        }
+
+        #[test]
+        fn privacy_generation_tracks_camera_and_screen_even_without_pixel_demand() {
+            let mut slot = LinuxGlCompositorSlot::default();
+            let screen = SourceKey::screen("screen-1");
+            let camera = SourceKey::camera("camera-1");
+            let devices = [Some(&screen), Some(&camera)];
+            slot.observe_sources(devices, [true, true]);
+            let generation = slot.privacy_generation;
+            slot.observe_sources(devices, [true, true]);
+            assert_eq!(slot.privacy_generation, generation);
+            slot.observe_sources(devices, [false, true]);
+            slot.observe_sources(devices, [false, false]);
+            assert_eq!(slot.privacy_generation, generation + 2);
+            slot.observe_sources(
+                [Some(&SourceKey::screen("screen-2")), Some(&camera)],
+                [false, false],
+            );
+            assert_eq!(slot.privacy_generation, generation + 3);
+            assert!(slot.worker.is_none());
+        }
+
+        #[test]
+        fn screen_camera_and_background_match_cpu_i420() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            scene.layout.camera_shape = CameraShape::Rounded;
+            scene.layout.camera_corner_radius_pct = 25;
+            scene.layout.camera_mirror = true;
+            scene.layout.camera_offset_x = 60;
+            scene.layout.camera_look.brightness = 0.08;
+            scene.layout.camera_look.saturation = 0.65;
+            scene.layout.camera_look.contrast = 1.15;
+            let composition = scene.scene.as_mut().unwrap();
+            composition.background = Some(graded_test_background(0.0));
+            let camera_source = composition
+                .sources
+                .iter_mut()
+                .find(|s| s.kind == SceneSourceKind::Camera)
+                .unwrap();
+            camera_source.transform = SceneTransform {
+                x: 0.5,
+                y: 0.375,
+                width: 0.375,
+                height: 0.5,
+                crop_left: 0.125,
+                ..full_frame_transform()
+            };
+            let mut slot = LinuxGlCompositorSlot::default();
+            let screen = screen_frame(Instant::now());
+            let camera = camera_frame(sustained_camera_fixture_time());
+            let picture = image();
+            for fit in [BackgroundFit::Fit, BackgroundFit::Fill] {
+                let bg = scene.scene.as_mut().unwrap().background.as_mut().unwrap();
+                bg.fit = fit;
+                // Dyadic 2x zoom (inset = 0.25, span = 0.5) avoids exact-integer
+                // f32-vs-f64 nearest-neighbor tie-breaks (e.g. 0.9999999999999998 vs 1.0).
+                bg.scale = 200.0;
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&camera),
+                    background_image_source: Some(&picture),
+                    ..screen_crop_inputs(&scene, &screen, 128, 80)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert_eq!(layers.len(), 3);
+                assert_eq!(
+                    layers[0].source.pixels.as_ref().as_ref().as_ptr(),
+                    picture.rgba.as_ref().unwrap().as_ptr()
+                );
+                assert!(matches!(layers[2].mask, GpuLayerMask::RoundedRect { .. }));
+                assert!(layers[2].mirror_x && layers[2].camera_look.is_some());
+                let mut reference = vec![0xee; raw_yuv420p_len(inputs.width, inputs.height)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                let mut bytes = vec![0; reference.len()];
+                let allocation = bytes.as_ptr();
+                let Some(output) = try_linux_gl_compose(&mut slot, inputs, &[], &mut bytes) else {
+                    if let Some(Err(
+                        reason @ (GpuFallbackReason::NoHardware
+                        | GpuFallbackReason::SoftwareRenderer
+                        | GpuFallbackReason::Quarantined
+                        | GpuFallbackReason::Disabled),
+                    )) = slot.worker
+                    {
+                        eprintln!("SKIP Linux scene parity: {reason:?}");
+                        return;
+                    }
+                    panic!("eligible GLES scene failed: {:?}", slot.worker);
+                };
+                assert_eq!(output.i420.as_ptr(), allocation);
+                assert_eq!(output.i420.len(), reference.len());
+                for (index, (gpu, cpu)) in output.i420.iter().zip(reference).enumerate() {
+                    assert!(
+                        gpu.abs_diff(cpu) <= 2,
+                        "I420 byte {index}: GPU {gpu}, CPU {cpu}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn cpu_screen_base_initializes_dirty_planes_including_bars_and_alpha_holes() {
         let (width, height) = (32, 24);
@@ -19631,6 +20200,8 @@ mod tests {
             );
             let frame = store.lock().unwrap().latest().expect("metadata frame");
             assert_eq!(frame.sequence, sequence);
+            #[cfg(target_os = "linux")]
+            assert!(live_sources.linux_gl.worker.is_none());
             assert!(frame.bytes.is_empty(), "native preview never CPU-composes");
             assert!(result.primary_published);
             assert_eq!(

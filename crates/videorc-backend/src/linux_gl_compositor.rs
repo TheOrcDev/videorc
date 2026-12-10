@@ -74,7 +74,6 @@ pub(crate) fn preflight(
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code, reason = "Wave 2 constructs layer masks from the scene")]
 pub(crate) enum GpuLayerMask {
     None,
     RoundedRect { radius_px: f32 },
@@ -96,7 +95,7 @@ pub(crate) struct GpuTextureSource {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) is_bgra: bool,
-    pub(crate) pixels: Arc<Vec<u8>>,
+    pub(crate) pixels: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -120,14 +119,16 @@ pub(crate) struct GpuCompositeRequest {
     pub(crate) background_rgba: [u8; 4],
     pub(crate) layers: Vec<GpuLayer>,
     pub(crate) preview_size: Option<(u32, u32)>,
+    /// Match the CPU scene blit's pixel origins, alpha threshold and co-sited chroma.
+    pub(crate) cpu_scene_sampling: bool,
     pub(crate) privacy_generation: u64,
     pub(crate) output_i420: Vec<u8>,
     pub(crate) output_preview_bgra: Option<Vec<u8>>,
 }
 
-#[allow(dead_code, reason = "Wave 2 consumes the frame and worker timings")]
 pub(crate) struct GpuCompositeOutput {
     pub(crate) i420: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code, reason = "optional preview readback"))]
     pub(crate) preview_bgra: Option<Vec<u8>>,
     pub(crate) upload_us: u64,
     pub(crate) render_us: u64,
@@ -143,13 +144,13 @@ enum Command {
     Stop,
 }
 
+#[derive(Debug)]
 pub(crate) struct LinuxGlCompositor {
     commands: mpsc::SyncSender<Command>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl LinuxGlCompositor {
-    #[allow(dead_code, reason = "Wave 2 starts the compositor worker")]
     pub(crate) fn open() -> Result<Self, GpuFallbackReason> {
         if GpuCompositorMode::from_env() == GpuCompositorMode::Disabled {
             return Err(GpuFallbackReason::Disabled);
@@ -172,7 +173,7 @@ impl LinuxGlCompositor {
                     Ok(probe) => probe,
                     Err(error) => {
                         tracing::warn!(%error, "Could not arm the compositor probe sentinel");
-                        let _ = ready.send(Err(GpuFallbackReason::NoHardware));
+                        let _ = ready.send(Err(GpuFallbackReason::ContextLost));
                         return;
                     }
                 };
@@ -193,7 +194,7 @@ impl LinuxGlCompositor {
                     Ok(state) => state,
                     Err(detail) => {
                         tracing::warn!(%detail, "Could not initialize compositor GL resources");
-                        let _ = ready.send(Err(GpuFallbackReason::NoHardware));
+                        let _ = ready.send(Err(GpuFallbackReason::ContextLost));
                         return;
                     }
                 };
@@ -233,7 +234,6 @@ impl LinuxGlCompositor {
         Ok(owner)
     }
 
-    #[allow(dead_code, reason = "Wave 2 submits composed scenes")]
     pub(crate) fn composite(&self, request: GpuCompositeRequest) -> CompositeResult {
         let (reply, rx) = mpsc::channel();
         self.commands
@@ -242,7 +242,6 @@ impl LinuxGlCompositor {
         rx.recv().map_err(|_| GpuFallbackReason::ContextLost)?
     }
 
-    #[allow(dead_code, reason = "Wave 2 forwards privacy invalidations")]
     pub(crate) fn invalidate_sources(&self) -> Result<(), GpuFallbackReason> {
         let (reply, rx) = mpsc::channel();
         self.commands
@@ -275,7 +274,7 @@ uniform highp sampler2D src;
 uniform vec4 crop;
 uniform vec2 extent;
 uniform float radius;
-uniform bool mirrorX, bgra, opaque, premult;
+uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample;
 uniform vec3 look;
 in highp vec2 local;
 out vec4 color;
@@ -289,7 +288,26 @@ void main() {
         if (length(max(distanceFromCenter - halfSize + r, 0.0)) > r) discard;
     }
     vec2 uv = vec2(mirrorX ? 1.0-local.x : local.x, local.y);
-    vec4 pixel = texture(src, crop.xy + crop.zw * uv);
+    uv = crop.xy + crop.zw * uv;
+    if (cpuScene) {
+        vec2 size = vec2(textureSize(src, 0));
+        vec2 origin = crop.xy * size;
+        vec2 span = crop.zw * size;
+        vec2 index = floor(local * extent);
+        if (linearSample) {
+            vec2 lo = clamp(origin, vec2(0), size - 1.0);
+            vec2 hi = clamp(origin + span - 1.0, vec2(0), size - 1.0);
+            vec2 pos = origin + (index + 0.5) * span / extent - 0.5;
+            // A sub-texel crop samples its midpoint (linear_source_tap).
+            vec2 mid = (lo + hi) * 0.5;
+            uv = (clamp(pos, min(lo, mid), max(hi, mid)) + 0.5) / size;
+        } else {
+            uv = (floor(origin + index * span / extent) + 0.5) / size;
+        }
+        if (mirrorX) uv.x = 1.0 - uv.x;
+    }
+    vec4 pixel = texture(src, uv);
+    if (cpuScene && pixel.a * 255.0 < 15.5) discard;
     vec3 rgb = bgra ? pixel.bgr : pixel.rgb;
     if (premult && !opaque && pixel.a > 0.0) rgb /= pixel.a;
     float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -306,6 +324,7 @@ precision highp float;
 precision highp int;
 uniform highp sampler2D src;
 uniform int plane;
+uniform bool cpuScene;
 out vec4 color;
 ivec3 rgb(ivec2 p) {
     p = min(p, textureSize(src, 0) - 1);
@@ -317,7 +336,7 @@ int sampleByte(ivec2 p) {
         return 16 + ((11968*c.r + 40258*c.g + 4064*c.b + 32768) >> 16);
     }
     p *= 2;
-    ivec3 c = (rgb(p) + rgb(p+ivec2(1,0)) + rgb(p+ivec2(0,1)) + rgb(p+1) + 2) / 4;
+    ivec3 c = cpuScene ? rgb(p) : (rgb(p) + rgb(p+ivec2(1,0)) + rgb(p+ivec2(0,1)) + rgb(p+1) + 2) / 4;
     if (plane == 1) return 128 + ((-6596*c.r - 22189*c.g + 28785*c.b + 32768) >> 16);
     return 128 + ((28785*c.r - 26147*c.g - 2638*c.b + 32768) >> 16);
 }
@@ -634,10 +653,20 @@ impl<'g> Renderer<'g> {
             gl,
             DRAW,
             &[
-                "rect", "crop", "extent", "radius", "mirrorX", "bgra", "opaque", "premult", "look",
+                "rect",
+                "crop",
+                "extent",
+                "radius",
+                "mirrorX",
+                "bgra",
+                "opaque",
+                "premult",
+                "look",
+                "cpuScene",
+                "linearSample",
             ],
         )?;
-        let pack = Program::new(gl, PACK, &["rect", "plane"])?;
+        let pack = Program::new(gl, PACK, &["rect", "plane", "cpuScene"])?;
         let preview = Program::new(gl, PREVIEW, &["rect"])?;
         let pbos = [
             PackBuffer::new(gl, unmap_buffer)?,
@@ -690,11 +719,19 @@ impl<'g> Renderer<'g> {
     ) -> Result<Option<std::time::Duration>, String> {
         let src = &layer.source;
         let key = (src.source_key, src.frame_id, src.width, src.height);
-        if let Some(index) = self.sources.iter().position(|entry| entry.0 == key) {
-            let entry = self.sources.remove(index).expect("cached source");
-            self.draw_layer(layer, entry.1.name, canvas);
-            self.sources.push_back(entry);
-            return Ok(None);
+        if let Some(index) = self
+            .sources
+            .iter()
+            .position(|(cached, _)| cached.0 == src.source_key)
+        {
+            let (cached, texture) = self.sources.remove(index).expect("cached source");
+            if cached == key {
+                self.draw_layer(layer, texture.name, canvas);
+                self.sources.push_back((cached, texture));
+                return Ok(None);
+            }
+            // Drop the previous frame even if its replacement exceeds the budget.
+            self.cache_bytes -= rgba_bytes(texture.size);
         }
         let size = (src.width, src.height);
         let bytes = rgba_bytes(size);
@@ -706,7 +743,7 @@ impl<'g> Renderer<'g> {
             }
         }
         let before = Instant::now();
-        let texture = Texture::new(self.gl, size, Some(src.pixels.as_slice()))?;
+        let texture = Texture::new(self.gl, size, Some(src.pixels.as_ref().as_ref()))?;
         let upload = before.elapsed();
         self.draw_layer(layer, texture.name, canvas);
         if cacheable {
@@ -749,6 +786,7 @@ impl<'g> Renderer<'g> {
             );
             for (name, flag) in [
                 ("mirrorX", layer.mirror_x),
+                ("linearSample", layer.bilinear),
                 ("bgra", layer.source.is_bgra),
                 ("opaque", layer.opaque),
                 ("premult", layer.premultiplied_alpha),
@@ -786,7 +824,8 @@ impl<'g> Renderer<'g> {
             || request.layers.iter().any(|layer| {
                 let src = &layer.source;
                 let size = (src.width, src.height);
-                !self.valid_size(size) || src.pixels.len() as u64 != rgba_bytes(size)
+                !self.valid_size(size)
+                    || src.pixels.as_ref().as_ref().len() as u64 != rgba_bytes(size)
             })
         {
             return Err(GpuFallbackReason::InvalidInput);
@@ -810,6 +849,13 @@ impl<'g> Renderer<'g> {
             gl.clear_color(r * a, g * a, b * a, a);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::BLEND);
+            for program in [&self.draw, &self.pack] {
+                gl.use_program(Some(program.name));
+                gl.uniform_1_i32(
+                    program.at("cpuScene"),
+                    i32::from(request.cpu_scene_sampling),
+                );
+            }
         }
         let mut hits = 0;
         let mut misses = 0;
@@ -1003,6 +1049,7 @@ mod tests {
             background_rgba: [0, 0, 0, 255],
             layers: vec![layer],
             preview_size: preview,
+            cpu_scene_sampling: false,
             privacy_generation: generation,
             output_i420: vec![0xee; 23],
             output_preview_bgra: Some(vec![0xee; 17]),
@@ -1093,6 +1140,12 @@ mod tests {
         worker.invalidate_sources().unwrap();
         let fresh = composite(&src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
+
+        // A new frame for this source evicts its predecessor in the same generation.
+        src.source.frame_id = 2;
+        assert_eq!(composite(&src, 2).cache_misses, 1);
+        src.source.frame_id = 1;
+        assert_eq!(composite(&src, 2).cache_misses, 1);
     }
 
     fn masks_and_look(worker: &LinuxGlCompositor) {
@@ -1163,7 +1216,12 @@ mod tests {
     fn hardware_compositor_pixels_and_privacy() {
         let worker = match LinuxGlCompositor::start() {
             Ok(worker) => worker,
-            Err(reason @ (GpuFallbackReason::NoHardware | GpuFallbackReason::SoftwareRenderer)) => {
+            Err(
+                reason @ (GpuFallbackReason::NoHardware
+                | GpuFallbackReason::SoftwareRenderer
+                | GpuFallbackReason::Quarantined
+                | GpuFallbackReason::Disabled),
+            ) => {
                 eprintln!("SKIP compositor hardware tests: {reason:?}");
                 return;
             }
