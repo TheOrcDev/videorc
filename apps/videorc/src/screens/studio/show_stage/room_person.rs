@@ -47,8 +47,14 @@ fn tone_of(tone: Tone) -> StatusTone {
 
 /// `CountLabel` inside a `SectionLabel` (`px-1`): the words, then the count
 /// in the muted tone at normal weight, 6 px apart ("On stage 3").
+///
+/// One node carries "On stage 3" for a screen reader: GPUI puts no bare
+/// string in the accessibility tree.
 pub fn count_label(words: &str, count: usize, t: &Theme) -> AnyElement {
     div()
+        .id(SharedString::from(format!("count-{words}")))
+        .role(gpui::Role::Group)
+        .aria_label(SharedString::from(format!("{words} {count}")))
         .px(px(4.))
         .flex()
         .items_center()

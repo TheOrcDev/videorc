@@ -335,6 +335,21 @@ makes the Library read them, and Rename and Delete are cancelled.
   Premium lock instead of the plan's entitlement) and P1332 (the poster is decorative, `alt=""` in Electron too, so it
   has no node; screenshots only).
 
+## Windows Show stage (2026-12-09, #2786)
+
+`scripts/lib/parity-proof-show-stage.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 52/53 rows. 30 lines are
+ticked on Windows: P357–P364, P366–P375, P377–P385, P390, P391 and P394. The room is the debug gallery seed (no LiveKit,
+no network); join requests, an empty stage, an empty backstage, the room's message and a live show waiting for its
+program are `cloud.state` pushes, each the gallery's open room with one thing changed. Close the room, Rename and the
+share picker are opened and cancelled. No sound plays: the join chime rings only from the backend's own room poll.
+
+- **Words in the tree**: the "Room view" well is a group with its name; the "Room" label, the tiles' name plates, the
+  empty-backstage line and the Program monitor's "Waiting for the program…" / empty text were bare strings and are now
+  text nodes; the plate's voice mark reads "Muted" or "Talking"; each list's count is one node ("On stage 2").
+- **Still unticked**: P388 ("Listen to the program" is enabled only while the room sends the program's audio, and no
+  seed does: the run proves the disabled button), P376 (its words name macOS System Settings) and P389 (Videorc
+  Camera).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -828,44 +843,44 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P357 | "Show stage" section + description | Replaces Preview while room open | `renderer/components/studio/show-stage.tsx:186` | [x] | [ ] | [x] |
-| P358 | "Close the room" + confirm "Close the room?" | Closes room; guests leave, recording finalizes | `renderer/components/guests/close-room-button.tsx:45` | [x] | [ ] | [x] |
-| P359 | "Room view" well | Room tracks at room latency, program geometry | `renderer/components/studio/show-stage.tsx:228` | [x] | [ ] | [x] |
-| P360 | "Nobody is on stage." | Empty stage | `renderer/components/studio/show-stage.tsx:246` | [x] | [ ] | [x] |
-| P361 | "Room" label tooltip | Explains room view vs Program | `renderer/components/studio/show-stage.tsx:248` | [x] | [ ] | [x] |
-| P362 | "Joining the room…"/"Reconnecting…" | Connection status pill | `renderer/components/studio/show-stage.tsx:259` | [x] | [ ] | [x] |
-| P363 | Tile states | "Waiting for the screen", "No picture yet", "Back in a moment" | `renderer/components/studio/show-stage.tsx:371` | [x] | [ ] | [x] |
-| P364 | Name plates (Muted / Talking) | Voice state on picture | `renderer/components/studio/show-stage.tsx:383` | [x] | [ ] | [x] |
+| P357 | "Show stage" section + description | Replaces Preview while room open | `renderer/components/studio/show-stage.tsx:186` | [x] | [x] | [x] |
+| P358 | "Close the room" + confirm "Close the room?" | Closes room; guests leave, recording finalizes | `renderer/components/guests/close-room-button.tsx:45` | [x] | [x] | [x] |
+| P359 | "Room view" well | Room tracks at room latency, program geometry | `renderer/components/studio/show-stage.tsx:228` | [x] | [x] | [x] |
+| P360 | "Nobody is on stage." | Empty stage | `renderer/components/studio/show-stage.tsx:246` | [x] | [x] | [x] |
+| P361 | "Room" label tooltip | Explains room view vs Program | `renderer/components/studio/show-stage.tsx:248` | [x] | [x] | [x] |
+| P362 | "Joining the room…"/"Reconnecting…" | Connection status pill | `renderer/components/studio/show-stage.tsx:259` | [x] | [x] | [x] |
+| P363 | Tile states | "Waiting for the screen", "No picture yet", "Back in a moment" | `renderer/components/studio/show-stage.tsx:371` | [x] | [x] | [x] |
+| P364 | Name plates (Muted / Talking) | Voice state on picture | `renderer/components/studio/show-stage.tsx:383` | [x] | [x] | [x] |
 | P365 | Host circle / portrait fill | Circle host shape; portrait blurred fill | `renderer/components/studio/show-stage.tsx:331` | [x] | [x] | [x] |
-| P366 | Local problem alert | Host media problem warning | `renderer/components/studio/show-stage.tsx:196` | [x] | [ ] | [x] |
-| P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [ ] | [x] |
-| P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [ ] | [x] |
-| P369 | "Layout" cards | Choose stage layout (incl. "Two screens") | `renderer/components/studio/show-stage.tsx:598` | [x] | [ ] | [x] |
-| P370 | Layout reasons line | Why layouts are disabled | `renderer/components/studio/show-stage.tsx:617` | [x] | [ ] | [x] |
-| P371 | "Screens" cards ("On stage"/"Put on stage") | Put shared screen on/off stage | `renderer/components/studio/show-stage.tsx:737` | [x] | [ ] | [x] |
-| P372 | Screens empty text | No screens yet + guest hint | `renderer/components/studio/show-stage.tsx:733` | [x] | [ ] | [x] |
-| P373 | "Share screen…" | Lists display sources; opens "Share a screen" dialog | `renderer/components/studio/show-stage.tsx:714` | [x] | [ ] | [x] |
-| P374 | "Stop sharing" | Stops host screen share | `renderer/components/studio/show-stage.tsx:703` | [x] | [ ] | [x] |
-| P375 | Dialog "Share a screen" | Thumbnail grid of screens/windows to share | `renderer/components/studio/show-stage.tsx:764` | [x] | [ ] | [x] |
+| P366 | Local problem alert | Host media problem warning | `renderer/components/studio/show-stage.tsx:196` | [x] | [x] | [x] |
+| P367 | "Wants to join" list, "Let in"/"Decline" | Admit or refuse join requests (max 3) | `renderer/components/guests/room-person.tsx:293` | [x] | [x] | [x] |
+| P368 | "n more want to join" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1406` | [x] | [x] | [x] |
+| P369 | "Layout" cards | Choose stage layout (incl. "Two screens") | `renderer/components/studio/show-stage.tsx:598` | [x] | [x] | [x] |
+| P370 | Layout reasons line | Why layouts are disabled | `renderer/components/studio/show-stage.tsx:617` | [x] | [x] | [x] |
+| P371 | "Screens" cards ("On stage"/"Put on stage") | Put shared screen on/off stage | `renderer/components/studio/show-stage.tsx:737` | [x] | [x] | [x] |
+| P372 | Screens empty text | No screens yet + guest hint | `renderer/components/studio/show-stage.tsx:733` | [x] | [x] | [x] |
+| P373 | "Share screen…" | Lists display sources; opens "Share a screen" dialog | `renderer/components/studio/show-stage.tsx:714` | [x] | [x] | [x] |
+| P374 | "Stop sharing" | Stops host screen share | `renderer/components/studio/show-stage.tsx:703` | [x] | [x] | [x] |
+| P375 | Dialog "Share a screen" | Thumbnail grid of screens/windows to share | `renderer/components/studio/show-stage.tsx:764` | [x] | [x] | [x] |
 | P376 | Empty "Nothing to share. Check Screen Recording in System Settings." | No sources listed *(all (macOS wording))* *(Linux: n/a, the backend always lists "Screen (portal)" and "Window (portal)" (`linux_portal_capture.rs` `portal_capture_devices`) and "Share a screen" keeps them, off with the backend's reason, when no portal can share the screen (`source_selection.rs` `share_choices`, linux-lab/portal-entries-unavailable), so the list is never empty)* | `renderer/components/studio/show-stage.tsx:774` | [x] | [ ] | n/a |
-| P377 | "Hide screen"/"Show screen" + key + chip | Same privacy state on stage | `renderer/components/studio/show-stage.tsx:819` | [x] | [ ] | [x] |
-| P378 | "On stage n" / "Backstage n" lists | Everyone in room | `renderer/components/studio/show-stage.tsx:1457` | [x] | [ ] | [x] |
-| P379 | "Bring on" / "Send backstage" | Moves guest on or off stage | `renderer/components/studio/show-stage.tsx:1564` | [x] | [ ] | [x] |
-| P380 | Person mic toggle / screen-share toggle | Mute guest/host; stop guest share | `renderer/components/guests/room-person.tsx:395` | [x] | [ ] | [x] |
-| P381 | Person ⋯ "Spotlight"/"End spotlight" | Spotlight layout for person | `renderer/components/studio/show-stage.tsx:1522` | [x] | [ ] | [x] |
-| P382 | Host ⋯ "Turn camera off"/"Turn camera on" | Host camera in room | `renderer/components/studio/show-stage.tsx:1541` | [x] | [ ] | [x] |
-| P383 | Guest ⋯ "Rename…", "Remove…", "Ban…" | Moderation dialogs ("Rename guest", confirms) | `renderer/components/guests/guest-moderation.tsx:93` | [x] | [ ] | [x] |
-| P384 | Backstage empty + "Invite link" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1475` | [x] | [ ] | [x] |
-| P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [ ] | [x] |
+| P377 | "Hide screen"/"Show screen" + key + chip | Same privacy state on stage | `renderer/components/studio/show-stage.tsx:819` | [x] | [x] | [x] |
+| P378 | "On stage n" / "Backstage n" lists | Everyone in room | `renderer/components/studio/show-stage.tsx:1457` | [x] | [x] | [x] |
+| P379 | "Bring on" / "Send backstage" | Moves guest on or off stage | `renderer/components/studio/show-stage.tsx:1564` | [x] | [x] | [x] |
+| P380 | Person mic toggle / screen-share toggle | Mute guest/host; stop guest share | `renderer/components/guests/room-person.tsx:395` | [x] | [x] | [x] |
+| P381 | Person ⋯ "Spotlight"/"End spotlight" | Spotlight layout for person | `renderer/components/studio/show-stage.tsx:1522` | [x] | [x] | [x] |
+| P382 | Host ⋯ "Turn camera off"/"Turn camera on" | Host camera in room | `renderer/components/studio/show-stage.tsx:1541` | [x] | [x] | [x] |
+| P383 | Guest ⋯ "Rename…", "Remove…", "Ban…" | Moderation dialogs ("Rename guest", confirms) | `renderer/components/guests/guest-moderation.tsx:93` | [x] | [x] | [x] |
+| P384 | Backstage empty + "Invite link" | Opens Guests page | `renderer/components/studio/show-stage.tsx:1475` | [x] | [x] | [x] |
+| P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [x] | [x] |
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [x] | [x] |
 | P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [x] | [x] |
 | P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [ ] | [x] |
 | P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(dev builds only: Electron offers it only when `roomProgramCameraEnabled()` holds, i.e. `ROOM_PROGRAM_CAMERA_PRODUCTION_ENABLED` (false, pinned by `shared/room-program-camera.test.ts:52`) or an unpackaged build with `VIDEORC_ROOM_PROGRAM_CAMERA=1`; GPUI keeps the same gate in `guests/program_camera.rs`)* | `renderer/components/studio/show-stage.tsx:1043` | dev | dev | dev |
-| P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [ ] | [x] |
-| P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [x] | [ ] | [x] |
+| P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [x] | [x] |
+| P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [x] | [x] | [x] |
 | P392 | Reason/status lines | Avatar, animation, graphics, scene, Videorc Camera status | `renderer/components/studio/show-stage.tsx:1178` | [x] | [x] | [x] |
 | P393 | Opt-in chips → Guests | Program opt-ins; opens Guests | `renderer/components/studio/show-stage.tsx:1212` | [x] | [x] | [x] |
-| P394 | Output profile chips (tooltip) | What each cloud output sends | `renderer/components/studio/show-stage.tsx:1234` | [x] | [ ] | [x] |
+| P394 | Output profile chips (tooltip) | What each cloud output sends | `renderer/components/studio/show-stage.tsx:1234` | [x] | [x] | [x] |
 
 ### Talk-show room host and camera-off avatar
 
