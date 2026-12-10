@@ -8,6 +8,7 @@ use videorc_kit::{
     PanelSection, StatusBadge,
     dialog::Dialog,
     icon::{IconName, icon},
+    label::{static_text, static_text_with_id},
     scroll_area::ScrollArea,
     status_dot::StatusTone,
     theme::{self, FONT, TypeScale, hsla},
@@ -103,7 +104,15 @@ impl HealthScreen {
                 let action = action_for(warning.pane);
                 // The fix sits under the words (`col-start-2 mt-1.5`, xs
                 // outline); the corner holds only the Dismiss icon.
-                let mut description = div().flex().flex_col().gap(px(6.)).child(detail);
+                let mut description =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(static_text_with_id(
+                            SharedString::from(format!("{id}/detail")),
+                            detail,
+                        ));
                 if let (Some(action), Some(label)) =
                     (action, access::system_access_action_label(action, platform))
                 {
@@ -250,7 +259,10 @@ impl HealthScreen {
                     .when(group.empty_warns, |line| {
                         line.child(icon(IconName::WarningFill, 14., hsla(t.warning)))
                     })
-                    .child(group.empty.clone()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("{id}-empty")),
+                        group.empty.clone(),
+                    )),
             );
         }
         let mut metrics = GroupedList::new();
@@ -274,7 +286,10 @@ impl HealthScreen {
                         )
                         .child(StatusBadge::new(words.value.clone()).tone(tone(words.tone))),
                     )
-                    .child(detail.clone()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("{id}-stage-{index}/detail")),
+                        detail.clone(),
+                    )),
             );
         }
         // P082: the Alerts group's rows (`data-testid="watchdog-history-row"`):
@@ -307,21 +322,30 @@ impl HealthScreen {
                     .description(crash.description.clone()),
             );
         }
-        for log in &group.logs {
+        for (index, log) in group.logs.iter().enumerate() {
             section = section.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(format!(
-                        "{} · {} · {} · {}",
-                        log.time, log.level, log.code, log.source
+                    .child(static_text_with_id(
+                        SharedString::from(format!("{id}-log-{index}/meta")),
+                        format!(
+                            "{} · {} · {} · {}",
+                            log.time, log.level, log.code, log.source
+                        ),
                     ))
-                    .child(log.message.clone()),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("{id}-log-{index}/message")),
+                        log.message.clone(),
+                    )),
             );
         }
         if !group.note.is_empty() {
-            section = section.child(group.note.clone());
+            section = section.child(static_text_with_id(
+                SharedString::from(format!("{id}-note")),
+                group.note.clone(),
+            ));
         }
         if let Some(action) = &group.action {
             section = section.child(
@@ -340,7 +364,7 @@ impl HealthScreen {
         let rows = self.cloud_room.as_ref()?;
         let section = PanelSection::new("cloud-program-health")
             .title(cloud_health::CLOUD_ROOM_TITLE)
-            .description(cloud_health::PROGRAM_PREVIEW_NOTE);
+            .description_text(cloud_health::PROGRAM_PREVIEW_NOTE);
         let mut body = div().flex().flex_col().gap(px(12.));
         for (layer, rows) in cloud_health::program_health_layers(rows) {
             let mut list = GroupedList::new().label(layer.label());
@@ -444,7 +468,7 @@ impl Render for HealthScreen {
                 hsla(t.muted_foreground),
             ))
             .title(h::copy::CHECKS_TITLE)
-            .description(h::copy::CHECKS_DESCRIPTION)
+            .description_text(h::copy::CHECKS_DESCRIPTION)
             .child(verdict_alert)
             .children(alerts)
             .children(linux_alerts);
@@ -460,7 +484,7 @@ impl Render for HealthScreen {
         // The export is the section's action, on the title line.
         let mut support = PanelSection::new("health-support")
             .title(h::copy::SUPPORT_BUNDLE_TITLE)
-            .description(h::copy::SUPPORT_BUNDLE_DESCRIPTION)
+            .description_text(h::copy::SUPPORT_BUNDLE_DESCRIPTION)
             .action(
                 Button::new("export-support-bundle")
                     .label(if self.export_pending {
@@ -482,12 +506,13 @@ impl Render for HealthScreen {
                 "Show in folder"
             };
             support = support
-                .child("Support bundle exported")
-                .child(
+                .child(static_text("Support bundle exported"))
+                .child(static_text_with_id(
+                    "support-bundle-file",
                     path.file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                )
+                ))
                 .child(
                     Button::new("reveal-support-bundle")
                         .label(label)
