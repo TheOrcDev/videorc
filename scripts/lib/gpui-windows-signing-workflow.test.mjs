@@ -105,7 +105,7 @@ test('the uninstaller is generated, signed and checked before makensis packs it 
     /mode: 'generate', outFile: uninstaller/,
     /mode: 'prebuilt', file: uninstaller/,
     /& \$env:MAKENSIS \/V3 \(Join-Path \$packageRoot 'uninstaller-generator\.nsi'\)/,
-    /Start-Process -FilePath \(Join-Path \$packageRoot 'uninstaller-generator\.exe'\) -Wait -PassThru/,
+    /\[System\.Diagnostics\.Process\]::Start\(\(Join-Path \$packageRoot 'uninstaller-generator\.exe'\)\); if \(-not \$generator\.WaitForExit\(60000\)\) \{ \$generator\.Kill\(\$true\); throw /,
     /\$uninstallerParams\.Files = \$uninstaller/,
     /Assert-VideorcSignature \$uninstaller/,
     /& \$env:MAKENSIS \/V3 \(Join-Path \$packageRoot 'installer\.nsi'\)/,

@@ -43,6 +43,7 @@ import {
   UNINSTALLER_EXE,
   UNINSTALLER_GENERATOR_EXE,
   UNINSTALLER_GENERATOR_NSI,
+  UNINSTALLER_GENERATOR_TIMEOUT_MS,
   VERSION_FILE,
   WER_HELPER,
   bundleCopies,
@@ -304,7 +305,13 @@ function main() {
       'utf8'
     )
     execFileSync(makensis, ['/V3', generatorNsi], { stdio: 'inherit' })
-    execFileSync(generatorExe, [], { stdio: 'inherit' })
+    // A generator that hangs (a dialog on a headless box) must not hang the
+    // package: 60 s is far beyond the second it takes.
+    execFileSync(generatorExe, [], {
+      stdio: 'inherit',
+      timeout: UNINSTALLER_GENERATOR_TIMEOUT_MS,
+      killSignal: 'SIGKILL'
+    })
     if (!fs.existsSync(uninstaller)) {
       throw new Error(`the uninstaller generator did not write ${uninstaller}`)
     }

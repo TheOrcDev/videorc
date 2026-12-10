@@ -64,6 +64,8 @@ export const STAGE_DIR = 'win-unpacked'
 export const UNINSTALLER_DIR = 'uninstaller'
 export const UNINSTALLER_GENERATOR_NSI = 'uninstaller-generator.nsi'
 export const UNINSTALLER_GENERATOR_EXE = 'uninstaller-generator.exe'
+/** How long the uninstaller generator may run before the package gives up on it (it takes about a second). */
+export const UNINSTALLER_GENERATOR_TIMEOUT_MS = 60_000
 /**
  * The Rust binaries Videorc builds for the package. Each links the C runtime
  * statically (`.cargo/config.toml`), so none may import the Visual C++

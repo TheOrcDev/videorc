@@ -1034,7 +1034,7 @@ jobs:
           #    generator, run it to write the uninstaller, sign that file.
           & $env:MAKENSIS /V3 (Join-Path $packageRoot 'uninstaller-generator.nsi')
           if ($LASTEXITCODE -ne 0) { throw 'makensis failed on the uninstaller generator.' }
-          $generator = Start-Process -FilePath (Join-Path $packageRoot 'uninstaller-generator.exe') -Wait -PassThru
+          $generator = [System.Diagnostics.Process]::Start((Join-Path $packageRoot 'uninstaller-generator.exe')); if (-not $generator.WaitForExit(60000)) { $generator.Kill($true); throw 'The uninstaller generator did not finish within 60 s.' }
           if ($generator.ExitCode -ne 0) { throw "The uninstaller generator exited $($generator.ExitCode)." }
           $uninstaller = Join-Path $packageRoot 'uninstaller\Uninstall Videorc.exe'
           if (-not (Test-Path -LiteralPath $uninstaller)) { throw "The generator did not write $uninstaller." }
