@@ -989,26 +989,28 @@ impl Render for AvatarScreen {
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, Entity, TestAppContext};
     use serde_json::json;
-    use videorc_app_core::BackendEvent;
+    use std::sync::Arc;
+    use videorc_app_core::{
+        BackendClient, BackendEvent, BackendState, ClientConfig, Studio, StudioConfig,
+    };
 
-    /// W189 (W187's Sidekick fix, for Avatar): the page's create gates read
-    /// "signed in" from the app's one account store, as the sidebar does,
-    /// not from a read of its own that could miss the backend's `Ready`. The
-    /// Studio's backend never starts, so no read of the page's own runs.
-    #[gpui::test]
-    fn avatar_follows_the_apps_account_store(cx: &mut TestAppContext) {
-        use gpui::AppContext as _;
-        use std::sync::Arc;
-        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+    use crate::app::accounts::AppAccounts;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        let (_backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
+    /// Avatar over the app's account store, on a Studio whose backend never
+    /// starts, so no read of the page's own runs. The caller enters the
+    /// runtime and holds the backend's sender.
+    fn avatar_over_the_store(
+        runtime: &tokio::runtime::Runtime,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        tokio::sync::watch::Sender<BackendState>,
+        AppAccounts,
+        Entity<super::AvatarScreen>,
+    ) {
+        let (backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
             generation: 0,
             attempt: None,
         });
@@ -1029,17 +1031,21 @@ mod tests {
                 },
             )
         });
-        let user_data_dir = std::env::temp_dir().join(format!(
-            "videorc-w189-avatar-account-{}",
-            std::process::id()
-        ));
+        let user_data_dir =
+            std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
         let avatar = cx.new(|cx| super::AvatarScreen::new(studio, handle, user_data_dir, cx));
         cx.run_until_parked();
-        let signed_in =
-            |cx: &mut TestAppContext| avatar.read_with(cx, |screen, _| screen.signed_in);
-        assert!(!signed_in(cx), "the store starts signed out");
-        assert!(avatar.read_with(cx, |screen, _| screen.follows_account));
+        (backend_state, accounts, avatar)
+    }
 
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn sign_in(accounts: &AppAccounts) {
         accounts.on_event(&BackendEvent::Untyped {
             event: "account.changed".into(),
             payload: json!({
@@ -1047,6 +1053,23 @@ mod tests {
                 "reason": "signed-in"
             }),
         });
+    }
+
+    /// W189 (W187's Sidekick fix, for Avatar): the page's create gates read
+    /// "signed in" from the app's one account store, as the sidebar does,
+    /// not from a read of its own that could miss the backend's `Ready`.
+    #[gpui::test]
+    fn avatar_follows_the_apps_account_store(cx: &mut TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, accounts, avatar) =
+            avatar_over_the_store(&runtime, "w189-avatar-account", cx);
+        let signed_in =
+            |cx: &mut TestAppContext| avatar.read_with(cx, |screen, _| screen.signed_in);
+        assert!(!signed_in(cx), "the store starts signed out");
+        assert!(avatar.read_with(cx, |screen, _| screen.follows_account));
+
+        sign_in(&accounts);
         cx.run_until_parked();
         assert!(signed_in(cx), "Avatar follows the store's sign-in");
 
@@ -1056,5 +1079,39 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!signed_in(cx), "and its sign-out");
+    }
+
+    /// W189 review (Neon): clearing a parity seed that said signed out,
+    /// while the store says signed in, gives the page the store's answer at
+    /// once, not the seeded one until the next account change.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn clearing_the_parity_seed_takes_signed_in_from_the_store(cx: &mut TestAppContext) {
+        use videorc_app_core::studio::SmokeAvatarParitySeed;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, accounts, avatar) =
+            avatar_over_the_store(&runtime, "w189-avatar-seed", cx);
+        sign_in(&accounts);
+        cx.run_until_parked();
+        let signed_in =
+            |cx: &mut TestAppContext| avatar.read_with(cx, |screen, _| screen.signed_in);
+        assert!(signed_in(cx));
+
+        avatar.update(cx, |screen, cx| {
+            screen.apply_smoke_avatar_seed(
+                Some(SmokeAvatarParitySeed {
+                    signed_in: Some(false),
+                    ..SmokeAvatarParitySeed::default()
+                }),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(!signed_in(cx), "the seed holds the page signed out");
+
+        avatar.update(cx, |screen, cx| screen.apply_smoke_avatar_seed(None, cx));
+        cx.run_until_parked();
+        assert!(signed_in(cx), "cleared, the page says what the store says");
     }
 }
