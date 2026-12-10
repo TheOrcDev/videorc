@@ -53,7 +53,7 @@ import {
 } from './lib/record-latency-gate.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { evaluateRecordingWallDuration } from './lib/recording-duration-gate.mjs'
-import { resolveTakeCanvas } from './lib/recording-step-down.mjs'
+import { judgedTakeCanvas } from './lib/recording-step-down.mjs'
 import {
   connectRemote,
   enableRemoteControl,
@@ -154,9 +154,8 @@ const explicitWidth = optionalPositiveInteger(args['expect-width'], 'expect-widt
 const explicitHeight = optionalPositiveInteger(args['expect-height'], 'expect-height')
 // Sizes passed on the command line are judged as given. The profile's own
 // size gives way only to a Windows step-down the backend announces
-// (recording-step-down.mjs): no hardware encoder, a record-only take made
-// smaller on purpose.
-const expectationIsExplicit = explicitWidth !== undefined || explicitHeight !== undefined
+// (recording-step-down.mjs judgedTakeCanvas): no hardware encoder, a
+// record-only take made smaller on purpose.
 const expectedWidth = explicitWidth ?? videoProfile.width
 const expectedHeight = explicitHeight ?? videoProfile.height
 const enforce = args.enforce
@@ -421,13 +420,16 @@ async function waitForBackendState(ws, method, predicate, label) {
   fail(`timed out waiting for ${label}; last ${method}: ${JSON.stringify(last)}`)
 }
 
-/** The size a cycle's take is judged at (see expectationIsExplicit). */
+/** The size a cycle's take is judged at (see judgedTakeCanvas). */
 function cycleCanvas({ cycleIndex, sessionId }) {
-  if (expectationIsExplicit) {
-    return { width: expectedWidth, height: expectedHeight, steppedDown: null }
-  }
-  const canvas = resolveTakeCanvas({
-    scenario: { label: `cycle ${cycleIndex}`, width: expectedWidth, height: expectedHeight },
+  const canvas = judgedTakeCanvas({
+    explicitWidth,
+    explicitHeight,
+    scenario: {
+      label: `cycle ${cycleIndex}`,
+      width: videoProfile.width,
+      height: videoProfile.height
+    },
     healthEvents: recorder.events
       .filter((record) => record.event === 'health.event')
       .map((record) => record.payload),
@@ -920,9 +922,13 @@ try {
   console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
   process.exitCode = 1
 } finally {
+  // A teardown failure of the fixture window (--real-screen) fails the run
+  // and its outcome line, like the app's own teardown (W198b).
+  const fixtureFailures = []
   if (fixture) {
     await stopWindowsFixtureWindow(fixture).catch((error) => {
       console.error(`record-latency: could not stop the fixture window: ${error.message}`)
+      fixtureFailures.push({ owner: 'fixture window', error })
       process.exitCode = 1
     })
   }
@@ -939,7 +945,7 @@ try {
     )
     process.exitCode = 1
   }
-  writeOutcome(cleanup.failures)
+  writeOutcome([...fixtureFailures, ...cleanup.failures])
 }
 
 /**
