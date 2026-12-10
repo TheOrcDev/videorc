@@ -3082,7 +3082,18 @@ impl Render for Shell {
             .when(first_run_surface == ShellSurface::Setup, |shell| {
                 shell.child(self.first_run.clone())
             })
-            .child(self.notices.read(cx).toasts())
+            // The toasts stay with assistive technology while a dialog leaves
+            // the rest of the window out (W193): one answering a press inside
+            // the dialog is still announced. The layer covers the root, so
+            // the toasts sit where they did without it.
+            .child(
+                div()
+                    .id("toast-layer")
+                    .absolute()
+                    .inset_0()
+                    .aria_exposed_behind_modal()
+                    .child(self.notices.read(cx).toasts()),
+            )
     }
 }
 

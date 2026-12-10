@@ -983,6 +983,8 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    /// The accessibility scope it was queued in (Videorc patch, W193).
+    a11y_scope: Option<a11y::A11yScopeId>,
 }
 
 /// The ids of the elements being drawn, root first, with the hash of every
@@ -1048,6 +1050,9 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    /// The accessibility scope it was queued in, entered again while it is
+    /// prepainted: a dialog's popup is inside the dialog (Videorc patch, W193).
+    a11y_scope: Option<a11y::A11yScopeId>,
 }
 
 pub(crate) struct Frame {
@@ -4267,9 +4272,13 @@ impl Window {
                 continue;
             }
 
+            let scoped = self.enter_a11y_scope(tooltip_request.a11y_scope);
             self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
                 element.prepaint(window, cx)
             });
+            if scoped {
+                self.a11y.nodes.end_scope();
+            }
 
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
@@ -4309,7 +4318,15 @@ impl Window {
             traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
 
             for deferred_draw_ix in traversal_order {
-                let (element, parent_node, current_view, rem_size, absolute_offset, prepaint_range) = {
+                let (
+                    element,
+                    parent_node,
+                    current_view,
+                    rem_size,
+                    absolute_offset,
+                    prepaint_range,
+                    a11y_scope,
+                ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -4322,12 +4339,14 @@ impl Window {
                         deferred_draw.rem_size,
                         deferred_draw.absolute_offset,
                         deferred_draw.prepaint_range.clone(),
+                        deferred_draw.a11y_scope,
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
+                    let scoped = self.enter_a11y_scope(a11y_scope);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4337,6 +4356,9 @@ impl Window {
                             });
                         });
                     });
+                    if scoped {
+                        self.a11y.nodes.end_scope();
+                    }
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                         accessed_entities;
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
@@ -4357,6 +4379,21 @@ impl Window {
             self.element_id_stack.clear();
             self.text_style_stack.clear();
             round_start = round_end;
+        }
+    }
+
+    /// Re-enters the accessibility scope a deferred draw or tooltip was
+    /// queued in; true when the caller must end it (Videorc patch, W193).
+    fn enter_a11y_scope(&mut self, scope: Option<a11y::A11yScopeId>) -> bool {
+        scope.is_some_and(|scope| self.a11y.is_active() && self.a11y.nodes.resume_scope(scope))
+    }
+
+    /// The accessibility scope being drawn now, for a draw queued now.
+    fn current_a11y_scope(&self) -> Option<a11y::A11yScopeId> {
+        if self.a11y.is_active() {
+            self.a11y.nodes.current_scope()
+        } else {
+            None
         }
     }
 
@@ -4430,7 +4467,13 @@ impl Window {
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
                 .iter_mut()
-                .map(|request| request.take()),
+                // A scope id is this frame's; a reused one would name another.
+                .map(|request| {
+                    request.take().map(|request| TooltipRequest {
+                        a11y_scope: None,
+                        ..request
+                    })
+                }),
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -4468,6 +4511,8 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    // Reused, it pushes no nodes; a scope id is per frame.
+                    a11y_scope: None,
                 }),
         );
     }
@@ -4577,9 +4622,12 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        let a11y_scope = self.current_a11y_scope();
+        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
+            id,
+            tooltip,
+            a11y_scope,
+        }));
         id
     }
 
@@ -4951,6 +4999,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            a11y_scope: self.current_a11y_scope(),
         });
     }
 

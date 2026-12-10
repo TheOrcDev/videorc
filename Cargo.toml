@@ -70,7 +70,10 @@ qrcode = { version = "0.14", default-features = false }
 #    features, so `tnum` keeps digits one width under `.SystemUIFont` on Linux
 #    (IBM Plex Sans there, rarely installed, so always a fallback). And, for
 #    tests only (`test-support`), `Window::simulate_a11y_action`, which sends
-#    an accessibility action through GPUI's own handling.
+#    an accessibility action through GPUI's own handling. And `aria_modal`:
+#    an open dialog leaves the page behind it out of the accessibility tree,
+#    as the web's aria-modal dialog does, its popups and tooltips with it,
+#    and `aria_exposed_behind_modal` keeps the toasts in it (W193).
 # 3. gpui-pre-linux 0.3.14: X11 IME through XIM (S0.5). No IC request before
 #    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
 #    dropped XIM for the session), and the IC is focused when it is made (on

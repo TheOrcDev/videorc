@@ -63,6 +63,7 @@ pub struct Dialog {
     close_button: bool,
     palette: bool,
     appearance: Option<Appearance>,
+    initial_focus: Option<FocusHandle>,
     on_open_change: Option<OpenChange>,
 }
 
@@ -84,6 +85,7 @@ impl Dialog {
             close_button: true,
             palette: false,
             appearance: None,
+            initial_focus: None,
             on_open_change: None,
         }
     }
@@ -103,6 +105,13 @@ impl Dialog {
         handler: impl Fn(bool, DialogChangeReason, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_open_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// Where focus goes as the dialog opens (Radix's first field, or an
+    /// `autoFocus`): a field inside it. Without one, the dialog itself.
+    pub fn initial_focus(mut self, focus: FocusHandle) -> Self {
+        self.initial_focus = Some(focus);
         self
     }
 
@@ -159,6 +168,7 @@ impl RenderOnce for Dialog {
             inside: cx.focus_handle(),
             before: None,
             focused_open: false,
+            initial_pending: false,
         });
         let focus = state.read(cx).inside.clone();
         let open = self.handle.is_open();
@@ -173,10 +183,20 @@ impl RenderOnce for Dialog {
                 state.focused_open = true;
                 state.inside.clone()
             });
-            window.defer(cx, move |window, cx| inside.focus(window, cx));
+            let target = self.initial_focus.clone().unwrap_or(inside);
+            window.defer(cx, move |window, cx| target.focus(window, cx));
+        } else if open && state.read(cx).initial_pending {
+            // Opened through the handle: focus went to the dialog at once;
+            // the field it starts on is this render's (the owner may have
+            // built the field just before opening).
+            state.update(cx, |state, _| state.initial_pending = false);
+            if let Some(target) = self.initial_focus.clone() {
+                window.defer(cx, move |window, cx| target.focus(window, cx));
+            }
         } else if !open && state.read(cx).focused_open {
             let before = state.update(cx, |state, _| {
                 state.focused_open = false;
+                state.initial_pending = false;
                 state.before.take()
             });
             if let Some(before) = before {
@@ -263,6 +283,9 @@ impl RenderOnce for Dialog {
                 .child(footer),
         )
         .id("dialog-surface")
+        // The page behind an open dialog is left out of the accessibility
+        // tree, as Radix's `aria-hidden` on the rest of the page.
+        .when(open, |surface| surface.aria_modal())
         .occlude()
         .w(px(self.size.width()))
         .max_h(px(max_height))
@@ -298,12 +321,14 @@ impl RenderOnce for Dialog {
                             if !state.focused_open {
                                 state.before = before;
                                 state.focused_open = true;
+                                state.initial_pending = true;
                             }
                             state.inside.clone()
                         });
                         inside.focus(window, cx);
                     } else if let Some(before) = state.update(cx, |state, _| {
                         state.focused_open = false;
+                        state.initial_pending = false;
                         state.before.take()
                     }) {
                         before.focus(window, cx);
@@ -323,10 +348,12 @@ impl RenderOnce for Dialog {
     }
 }
 
-/// A dialog's focus: its own handle, what had focus before it opened, and
-/// whether this open cycle already moved focus in.
+/// A dialog's focus: its own handle, what had focus before it opened,
+/// whether this open cycle already moved focus in, and whether its
+/// `initial_focus` field still has to take it (opened through the handle).
 struct DialogFocus {
     inside: FocusHandle,
     before: Option<FocusHandle>,
     focused_open: bool,
+    initial_pending: bool,
 }

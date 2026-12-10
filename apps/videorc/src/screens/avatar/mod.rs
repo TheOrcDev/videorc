@@ -1038,6 +1038,71 @@ mod tests {
         (backend_state, accounts, avatar)
     }
 
+    /// W193 (Electron's `autoFocus` in `buddy-library-section.tsx`): Rename
+    /// opens with its Name field focused and Edit personality with its
+    /// Personality field, each time, not the dialog with a Tab still to go.
+    #[gpui::test]
+    fn library_edit_dialogs_open_on_their_first_field(cx: &mut TestAppContext) {
+        use super::EditKind;
+        use gpui::Focusable as _;
+
+        cx.update(videorc_kit::init);
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, _accounts, avatar) =
+            avatar_over_the_store(&runtime, "w193-avatar-edit-focus", cx);
+        let library = serde_json::from_value(json!({
+            "signedIn": true,
+            "mine": [{ "id": "mine-1", "name": "Grim", "personality": "Calm." }]
+        }))
+        .unwrap();
+        avatar.update(cx, |screen, _| screen.library = Some(library));
+        let shown = avatar.clone();
+        let (_, window) = cx.add_window_view(|_, _| Host(shown));
+        window.run_until_parked();
+
+        // Twice each: the second open runs through the handle's own
+        // open-change with fields built just before it.
+        for kind in [
+            EditKind::Rename,
+            EditKind::Personality,
+            EditKind::Rename,
+            EditKind::Personality,
+        ] {
+            window.update(|window, cx| {
+                avatar.update(cx, |screen, cx| {
+                    screen.open_edit(kind.clone(), "mine-1".into(), window, cx)
+                })
+            });
+            window.run_until_parked();
+            let focused = window.update(|window, cx| {
+                let screen = avatar.read(cx);
+                let edit = screen.edit.as_ref().expect("the dialog's form");
+                let field = match &kind {
+                    EditKind::Rename => edit.name.focus_handle(cx),
+                    _ => edit.personality.focus_handle(cx),
+                };
+                (screen.edit_handle.is_open(), field.is_focused(window))
+            });
+            assert_eq!(focused, (true, true), "{kind:?} opens on its first field");
+            avatar.update(window, |screen, cx| screen.close_edit(cx));
+            window.run_until_parked();
+        }
+    }
+
+    /// The Avatar screen as a window's root.
+    struct Host(Entity<super::AvatarScreen>);
+
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

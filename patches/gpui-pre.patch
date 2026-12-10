@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, six Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, seven Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1), and its disabled and read-only states (#2704).
@@ -23,6 +23,15 @@
 #    prove a control's default action (the gpui test window has no adapter).
 #    Only to a node that supports the action, as assistive technology only
 #    offers those: it returns false and sends nothing otherwise.
+# 7. aria_modal(): while an element marked modal is drawn, the accessibility
+#    tree holds only its nodes and their ancestors, as the web's aria-modal
+#    dialog leaves the page behind it inert; the page comes back when it is
+#    gone. Two dialogs with a Name field each (a page's and a Rename's) were
+#    both in the tree, indistinguishable to a screen reader (W193). Deferred
+#    draws and tooltips carry the scope they were queued in, so a Select,
+#    popover, menu or tooltip a dialog opens stays inside it; the dialog's
+#    node reports modal. aria_exposed_behind_modal() keeps a layer (the
+#    toasts) in the tree behind a modal, as live regions stay on the web.
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -82,7 +91,15 @@
      serde_json::Value::Object(map)
 --- a/src/window/a11y.rs
 +++ b/src/window/a11y.rs
-@@ -213,6 +213,13 @@
+@@ -107,6 +107,7 @@
+ use collections::{FxHashMap, FxHashSet};
+ use smallvec::SmallVec;
+ use std::hash::{Hash, Hasher};
++use std::ops::Range;
+ use std::sync::{
+     Arc,
+     atomic::{AtomicBool, Ordering},
+@@ -213,6 +214,13 @@
          self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
      }
  
@@ -96,14 +113,10 @@
      pub(crate) fn is_enabled(&self) -> bool {
          !self.force_disabled
      }
-@@ -267,8 +274,27 @@
-             return;
+@@ -271,6 +279,25 @@
          }
-         if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
-+            self.nodes.set_active_descendant(node_id);
-+        }
-+    }
-+
+     }
+ 
 +    /// [`set_active_descendant`][Self::set_active_descendant] for a node
 +    /// whose owner (the focused element) is not one of its ancestors: the
 +    /// caller checked that the owner is focused (Videorc patch, plan 260).
@@ -112,8 +125,8 @@
 +            return;
 +        }
 +        if self.nodes.has_node(node_id) && self.nodes.focus.is_some() {
-             self.nodes.set_active_descendant(node_id);
-         }
++            self.nodes.set_active_descendant(node_id);
++        }
 +    }
 +
 +    /// The last frame's node with this accessible name that offers `action`
@@ -121,12 +134,344 @@
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub(crate) fn node_labelled(&self, label: &str, action: Action) -> Option<NodeId> {
 +        self.debug.node_labelled(label, action)
++    }
++
+     /// Clear per-frame state and push the root node to start a new frame.
+     pub(crate) fn begin_frame(&mut self) {
+         self.focus_ids.clear();
+@@ -383,10 +410,42 @@
+     /// pattern, which allows a focused container to act as if a descendant is
+     /// focused.
+     active_descendant: Option<NodeId>,
++    /// This frame's modal and exposed scopes, in the order they began
++    /// (Videorc patch, plan 260 W193).
++    scopes: Vec<A11yScope>,
++    /// The scopes being drawn now, innermost last, each with where its
++    /// current range of [`Self::all_nodes`] began.
++    open_scopes: SmallVec<[(A11yScopeId, usize); 4]>,
+     #[cfg(debug_assertions)]
+     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+ }
+ 
++/// What an `aria_modal` or `aria_exposed_behind_modal` element asks of the
++/// tree (Videorc patch, plan 260 W193).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum A11yScopeKind {
++    /// While drawn, only its nodes (and exposed ones) stay in the tree.
++    Modal,
++    /// Its nodes stay in the tree behind a modal (the toast layer).
++    Exposed,
++}
++
++/// A scope's index in this frame's [`A11yNodeBuilder::scopes`]. Deferred draws
++/// and tooltips carry the one they were queued in, so a popup or tooltip a
++/// dialog opens is inside the dialog's scope though it is drawn later.
++pub(crate) type A11yScopeId = usize;
++
++struct A11yScope {
++    kind: A11yScopeKind,
++    /// The node it began under (the dialog's own node for a dialog surface).
++    anchor: NodeId,
++    /// The nodes on the stack each time it was entered: its ancestors.
++    ancestors: SmallVec<[NodeId; 8]>,
++    /// The ranges of [`A11yNodeBuilder::all_nodes`] its nodes went into: its
++    /// own draw, then each deferred draw or tooltip queued inside it.
++    ranges: SmallVec<[Range<usize>; 2]>,
++}
++
+ impl A11yNodeBuilder {
+     fn new() -> Self {
+         Self {
+@@ -396,11 +455,122 @@
+             seen_ids: FxHashSet::default(),
+             focus: None,
+             active_descendant: None,
++            scopes: Vec::new(),
++            open_scopes: SmallVec::new(),
+             #[cfg(debug_assertions)]
+             node_info: FxHashMap::default(),
+         }
      }
  
-     /// Clear per-frame state and push the root node to start a new frame.
++    /// Begins a scope: until the matching [`Self::end_scope`], every node
++    /// pushed is inside it. While a modal scope is in the frame, assistive
++    /// technology sees only its nodes, exposed scopes' nodes and their
++    /// ancestors; the rest of the window is left out of the tree, as the
++    /// web's `aria-modal` dialog leaves the page behind it inert (Videorc
++    /// patch, plan 260 W193).
++    pub(crate) fn begin_scope(&mut self, kind: A11yScopeKind) {
++        let anchor = self.ids_stack.last().copied().unwrap_or(ROOT_NODE_ID);
++        self.scopes.push(A11yScope {
++            kind,
++            anchor,
++            ancestors: SmallVec::new(),
++            ranges: SmallVec::new(),
++        });
++        self.enter_scope(self.scopes.len() - 1);
++    }
++
++    /// Re-enters a scope from earlier this frame, for a deferred draw or a
++    /// tooltip queued inside it. False (nothing entered) for an id from
++    /// another frame.
++    pub(crate) fn resume_scope(&mut self, id: A11yScopeId) -> bool {
++        if id >= self.scopes.len() {
++            return false;
++        }
++        self.enter_scope(id);
++        true
++    }
++
++    fn enter_scope(&mut self, id: A11yScopeId) {
++        let ancestors = &mut self.scopes[id].ancestors;
++        for node in &self.ids_stack {
++            if !ancestors.contains(node) {
++                ancestors.push(*node);
++            }
++        }
++        self.open_scopes.push((id, self.all_nodes.len()));
++    }
++
++    /// Ends the scope [`Self::begin_scope`] or [`Self::resume_scope`]
++    /// entered last.
++    pub(crate) fn end_scope(&mut self) {
++        let Some((id, start)) = self.open_scopes.pop() else {
++            debug_assert!(false, "end_scope without begin_scope");
++            return;
++        };
++        self.scopes[id].ranges.push(start..self.all_nodes.len());
++    }
++
++    /// The scope being drawn now, for a deferred draw or tooltip queued now.
++    pub(crate) fn current_scope(&self) -> Option<A11yScopeId> {
++        self.open_scopes.last().map(|(id, _)| *id)
++    }
++
++    /// Leaves out of `nodes` everything a modal scope hides. The modal that
++    /// began last (the topmost dialog layer, or the inner of two nested ones)
++    /// wins; its nodes and every exposed scope's stay, with their ancestors,
++    /// each ancestor keeping only kept children. The dialog's own node is
++    /// marked modal.
++    fn hide_behind_modal(&mut self) {
++        let Some(modal) = self
++            .scopes
++            .iter()
++            .rposition(|scope| scope.kind == A11yScopeKind::Modal)
++        else {
++            return;
++        };
++        let mut keep: FxHashSet<NodeId> = FxHashSet::default();
++        let mut ancestors: FxHashSet<NodeId> = FxHashSet::default();
++        for (index, scope) in self.scopes.iter().enumerate() {
++            if index != modal && scope.kind != A11yScopeKind::Exposed {
++                continue;
++            }
++            ancestors.extend(scope.ancestors.iter().copied());
++            for range in &scope.ranges {
++                let range = range.start.min(self.all_nodes.len())..range.end.min(self.all_nodes.len());
++                keep.extend(self.all_nodes[range].iter().map(|(id, _)| *id));
++            }
++        }
++        keep.extend(ancestors.iter().copied());
++        let anchor = self.scopes[modal].anchor;
++        self.all_nodes.retain_mut(|(id, node)| {
++            if !keep.contains(id) {
++                return false;
++            }
++            if ancestors.contains(id) {
++                let children: Vec<NodeId> = node
++                    .children()
++                    .iter()
++                    .copied()
++                    .filter(|child| keep.contains(child))
++                    .collect();
++                node.set_children(children);
++            }
++            if *id == anchor && anchor != ROOT_NODE_ID {
++                node.set_modal();
++            }
++            true
++        });
++        self.seen_ids.retain(|id| keep.contains(id));
++        // Focus or an active descendant behind the dialog (its first frame,
++        // before focus moves in) is reported on the dialog's own node.
++        if self.focus.is_some_and(|id| !keep.contains(&id)) {
++            self.focus = Some(anchor);
++        }
++        if self.active_descendant.is_some_and(|id| !keep.contains(&id)) {
++            self.active_descendant = None;
++        }
++    }
++
+     /// Records provenance for a node already pushed this frame. Debug builds only.
+     #[cfg(debug_assertions)]
+     pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
+@@ -487,6 +657,8 @@
+         self.nodes_stack.push(root_node);
+         self.focus = None;
+         self.active_descendant = None;
++        self.scopes.clear();
++        self.open_scopes.clear();
+     }
+ 
+     /// Returns whether a node with the given ID has been pushed in this frame.
+@@ -560,6 +732,9 @@
+                 self.all_nodes.push((id, node));
+             }
+         }
++        debug_assert!(self.open_scopes.is_empty(), "begin_scope without end_scope");
++        self.open_scopes.clear();
++        self.hide_behind_modal();
+ 
+         let focus = match self.active_descendant {
+             Some(id) if self.has_node(id) => id,
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -7547,6 +7547,18 @@
+@@ -983,6 +983,8 @@
+ pub(crate) struct TooltipRequest {
+     id: TooltipId,
+     tooltip: AnyTooltip,
++    /// The accessibility scope it was queued in (Videorc patch, W193).
++    a11y_scope: Option<a11y::A11yScopeId>,
+ }
+ 
+ /// The ids of the elements being drawn, root first, with the hash of every
+@@ -1048,6 +1050,9 @@
+     /// The entities the deferred element accessed while it was last drawn, in
+     /// any phase, restored when its prepaint is reused.
+     accessed_entities: FxHashSet<EntityId>,
++    /// The accessibility scope it was queued in, entered again while it is
++    /// prepainted: a dialog's popup is inside the dialog (Videorc patch, W193).
++    a11y_scope: Option<a11y::A11yScopeId>,
+ }
+ 
+ pub(crate) struct Frame {
+@@ -4267,9 +4272,13 @@
+                 continue;
+             }
+ 
++            let scoped = self.enter_a11y_scope(tooltip_request.a11y_scope);
+             self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
+                 element.prepaint(window, cx)
+             });
++            if scoped {
++                self.a11y.nodes.end_scope();
++            }
+ 
+             self.tooltip_bounds = Some(TooltipBounds {
+                 id: tooltip_request.id,
+@@ -4309,7 +4318,15 @@
+             traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
+ 
+             for deferred_draw_ix in traversal_order {
+-                let (element, parent_node, current_view, rem_size, absolute_offset, prepaint_range) = {
++                let (
++                    element,
++                    parent_node,
++                    current_view,
++                    rem_size,
++                    absolute_offset,
++                    prepaint_range,
++                    a11y_scope,
++                ) = {
+                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                     self.element_id_stack
+                         .clone_from(&deferred_draw.element_id_stack);
+@@ -4322,12 +4339,14 @@
+                         deferred_draw.rem_size,
+                         deferred_draw.absolute_offset,
+                         deferred_draw.prepaint_range.clone(),
++                        deferred_draw.a11y_scope,
+                     )
+                 };
+                 self.next_frame.dispatch_tree.set_active_node(parent_node);
+ 
+                 let prepaint_start = self.prepaint_index();
+                 if let Some(mut element) = element {
++                    let scoped = self.enter_a11y_scope(a11y_scope);
+                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                         self.with_rendered_view(current_view, |window| {
+                             window.with_rem_size(Some(rem_size), |window| {
+@@ -4337,6 +4356,9 @@
+                             });
+                         });
+                     });
++                    if scoped {
++                        self.a11y.nodes.end_scope();
++                    }
+                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
+                         accessed_entities;
+                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
+@@ -4360,6 +4382,21 @@
+         }
+     }
+ 
++    /// Re-enters the accessibility scope a deferred draw or tooltip was
++    /// queued in; true when the caller must end it (Videorc patch, W193).
++    fn enter_a11y_scope(&mut self, scope: Option<a11y::A11yScopeId>) -> bool {
++        scope.is_some_and(|scope| self.a11y.is_active() && self.a11y.nodes.resume_scope(scope))
++    }
++
++    /// The accessibility scope being drawn now, for a draw queued now.
++    fn current_a11y_scope(&self) -> Option<a11y::A11yScopeId> {
++        if self.a11y.is_active() {
++            self.a11y.nodes.current_scope()
++        } else {
++            None
++        }
++    }
++
+     fn paint_deferred_draws(&mut self, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 
+@@ -4430,7 +4467,13 @@
+             self.rendered_frame.tooltip_requests
+                 [range.start.tooltips_index..range.end.tooltips_index]
+                 .iter_mut()
+-                .map(|request| request.take()),
++                // A scope id is this frame's; a reused one would name another.
++                .map(|request| {
++                    request.take().map(|request| TooltipRequest {
++                        a11y_scope: None,
++                        ..request
++                    })
++                }),
+         );
+         self.next_frame.accessed_element_states.extend(
+             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
+@@ -4468,6 +4511,8 @@
+                     prepaint_range: deferred_draw.prepaint_range.clone(),
+                     paint_range: deferred_draw.paint_range.clone(),
+                     accessed_entities: deferred_draw.accessed_entities.clone(),
++                    // Reused, it pushes no nodes; a scope id is per frame.
++                    a11y_scope: None,
+                 }),
+         );
+     }
+@@ -4577,9 +4622,12 @@
+     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+         self.invalidator.debug_assert_prepaint();
+         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
+-        self.next_frame
+-            .tooltip_requests
+-            .push(Some(TooltipRequest { id, tooltip }));
++        let a11y_scope = self.current_a11y_scope();
++        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
++            id,
++            tooltip,
++            a11y_scope,
++        }));
+         id
+     }
+ 
+@@ -4951,6 +4999,7 @@
+             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
+             paint_range: PaintIndex::default()..PaintIndex::default(),
+             accessed_entities: FxHashSet::default(),
++            a11y_scope: self.current_a11y_scope(),
+         });
+     }
+ 
+@@ -7547,6 +7596,18 @@
          self.a11y.is_active()
      }
  
@@ -145,12 +490,10 @@
      /// Debug representation of the last frame's accessibility information.
      pub fn debug_a11y_tree_json(&self) -> Option<String> {
          self.a11y.debug_tree_json()
-@@ -7568,6 +7580,36 @@
-             .entry(node_id)
-             .or_default()
+@@ -7570,6 +7631,36 @@
              .push((action, Box::new(listener)));
-+    }
-+
+     }
+ 
 +    /// Send `action` to the last frame's node named `label`, as assistive
 +    /// technology does (VoiceOver's press, Narrator's Invoke), through the
 +    /// same handling: the node's own listener, else GPUI's built-in one.
@@ -179,9 +522,11 @@
 +            cx,
 +        );
 +        true
-     }
- 
++    }
++
      #[cfg(not(target_family = "wasm"))]
+     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+         // Take listeners out temporarily so the closures can borrow Window
 --- a/src/window/native_view.rs
 +++ b/src/window/native_view.rs
 @@ -76,6 +76,8 @@
@@ -337,13 +682,10 @@
  #[cfg(test)]
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
-@@ -1417,6 +1417,22 @@
-     /// focused, the claim is ignored.
-     fn aria_active_descendant(mut self) -> Self {
-         self.interactivity().report_active_descendant_focus = true;
-+        self
-+    }
-+
+@@ -1420,6 +1420,46 @@
+         self
+     }
+ 
 +    /// Mark this element as the active descendant of `owner` while `owner`
 +    /// holds focus, wherever `owner` sits in the tree: the web's
 +    /// `aria-activedescendant` set on a combobox's text input that points
@@ -357,22 +699,81 @@
 +    /// (Videorc patch: the command palette's results, plan 260.)
 +    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
 +        self.interactivity().active_descendant_of = Some(owner.clone());
-         self
-     }
++        self
++    }
++
++    /// Make this element modal for assistive technology, as the web's
++    /// `aria-modal` dialog with the page behind it inert: while it is drawn,
++    /// the accessibility tree holds only the nodes inside it and its
++    /// ancestors, and the rest of the window comes back when it is gone.
++    /// Two modal elements in one frame: the one drawn last (the topmost
++    /// dialog layer) wins. Popups and tooltips it opens (drawn later, as
++    /// deferred draws) are inside it. The node it sits in (the dialog's)
++    /// reports `modal`. (Videorc patch: dialogs over a page with same-named
++    /// controls, plan 260 W193.)
++    fn aria_modal(mut self) -> Self {
++        self.interactivity().a11y_scope = Some(crate::window::a11y::A11yScopeKind::Modal);
++        self
++    }
++
++    /// Keep this element's nodes in the accessibility tree while an
++    /// [`aria_modal`][Self::aria_modal] element hides the rest of the window:
++    /// a toast layer, whose toasts answer presses inside a dialog, as the
++    /// web's live regions stay outside an `aria-modal` dialog. (Videorc patch,
++    /// plan 260 W193.)
++    fn aria_exposed_behind_modal(mut self) -> Self {
++        self.interactivity().a11y_scope = Some(crate::window::a11y::A11yScopeKind::Exposed);
++        self
++    }
++
+     /// Contribute synthetic accessibility nodes — nodes that don't correspond
+     /// to any element — as children of this element's a11y node. For example,
+     /// text runs describing an editor's text content.
+@@ -2114,6 +2154,7 @@
+             (child_max - child_min).into()
+         };
  
-@@ -2285,6 +2301,7 @@
++        let a11y_scope = self.interactivity.a11y_scope;
+         self.interactivity.prepaint(
+             global_id,
+             inspector_id,
+@@ -2127,6 +2168,13 @@
+                     return hitbox;
+                 }
+ 
++                // Videorc patch (plan 260 W193): an `aria_modal` element's
++                // children are the only part of the window assistive
++                // technology sees while it is drawn (with exposed ones).
++                let scope = a11y_scope.filter(|_| window.a11y.is_active());
++                if let Some(kind) = scope {
++                    window.a11y.nodes.begin_scope(kind);
++                }
+                 window.with_image_cache(image_cache, |window| {
+                     window.with_element_offset(scroll_offset, |window| {
+                         if let Some(order_fn) = &self.prepaint_order_fn {
+@@ -2147,6 +2195,9 @@
+                         listener(children_bounds, window, cx);
+                     }
+                 });
++                if scope.is_some() {
++                    window.a11y.nodes.end_scope();
++                }
+ 
+                 hitbox
+             },
+@@ -2285,6 +2336,8 @@
          Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
      pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
      pub(crate) report_active_descendant_focus: bool,
 +    pub(crate) active_descendant_of: Option<FocusHandle>,
++    pub(crate) a11y_scope: Option<crate::window::a11y::A11yScopeKind>,
      pub(crate) override_role: Option<accesskit::Role>,
      pub(crate) aria: AriaProperties,
  
-@@ -2441,6 +2458,15 @@
-                     .a11y
+@@ -2442,6 +2495,15 @@
                      .set_active_descendant(global_id.accesskit_node_id());
              }
-+        }
+         }
 +        if let Some(owner) = self.active_descendant_of.as_ref()
 +            && owner.is_focused(window)
 +            && window.a11y.is_active()
@@ -381,6 +782,7 @@
 +            window
 +                .a11y
 +                .set_active_descendant_of_focused(global_id.accesskit_node_id());
-         }
++        }
          window.with_optional_element_state::<InteractiveElementState, _>(
              global_id,
+             |element_state, window| {
