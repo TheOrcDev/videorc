@@ -713,6 +713,52 @@ mod tests {
         }
     }
 
+    /// A dialog with a Select and a button with a tooltip, over a page with a
+    /// field, beside the shell's toast layer (exposed behind a modal).
+    struct DialogWithPopups {
+        page_name: Entity<InputState>,
+        handle: DialogHandle,
+    }
+
+    impl Render for DialogWithPopups {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::accesskit::Role;
+            use videorc_kit::button::Button;
+            use videorc_kit::select::Select;
+            div()
+                .id("page")
+                .size_full()
+                .child(Input::new("avatar-name", &self.page_name).accessibility_label("Name"))
+                .child(
+                    Dialog::new("go-live", &self.handle, "Go live")
+                        .child(
+                            Select::new("privacy")
+                                .accessibility_label("Privacy")
+                                .option("public", "Public")
+                                .option("unlisted", "Unlisted")
+                                .value(Some("public".into())),
+                        )
+                        .child(
+                            Button::new("record")
+                                .label("Record")
+                                .tooltip("Start recording"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toast-layer")
+                        .absolute()
+                        .inset_0()
+                        .aria_exposed_behind_modal()
+                        .child(div().id("toast").role(Role::Status).aria_label("Saved")),
+                )
+        }
+    }
+
     /// Every node with this name, hidden or not (what a screen reader's
     /// virtual cursor walks), and whether it sits in a dialog. Both fields
     /// carry gpui-base's one element id (`input-state`), so where they sit is
@@ -745,6 +791,101 @@ mod tests {
         let mut found = Vec::new();
         named(&tree, "Name", false, &mut found);
         found.into_iter().map(|(_, in_dialog)| in_dialog).collect()
+    }
+
+    fn find<'a>(tree: &'a UiNode, label: &str) -> Vec<&'a UiNode> {
+        let mut found = Vec::new();
+        named(tree, label, false, &mut found);
+        found.into_iter().map(|(node, _)| node).collect()
+    }
+
+    /// W193 review (Neon): a popup or tooltip a dialog opens is drawn after
+    /// it (a deferred draw, a tooltip), yet is inside it: an open Select's
+    /// list and options, with focus on them, and a tooltip stay in the tree.
+    /// The toast layer stays too (a toast answering a press in the dialog
+    /// is still announced); the page behind stays out.
+    #[gpui::test]
+    fn a_dialogs_popups_tooltips_and_the_toasts_stay_with_assistive_technology(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, accesskit::Action, point, px};
+
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|window, cx| DialogWithPopups {
+            page_name: cx.new(|cx| InputState::new(window, cx)),
+            handle: DialogHandle::new(false),
+        });
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let handle = view.read_with(window, |view, _| view.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        let open = tree(window);
+        assert!(
+            find(&open, "Name").is_empty(),
+            "the page is behind the dialog"
+        );
+        assert_eq!(find(&open, "Saved").len(), 1, "the toast stays");
+
+        // The Select opens (as VoiceOver's press does): its list and options
+        // are in the tree and focus is in the list.
+        assert!(window.update(|window, cx| window.simulate_a11y_action(
+            "Privacy",
+            Action::Click,
+            cx
+        )));
+        let listed = tree(window);
+        let list: Vec<&UiNode> = {
+            let mut all = Vec::new();
+            fn walk<'a>(node: &'a UiNode, out: &mut Vec<&'a UiNode>) {
+                out.push(node);
+                node.children.iter().for_each(|child| walk(child, out));
+            }
+            walk(&listed, &mut all);
+            all
+        };
+        let listbox = list
+            .iter()
+            .find(|node| node.role == "list-box")
+            .expect("the open Select's list is in the tree");
+        let options: Vec<&str> = listbox
+            .children
+            .iter()
+            .map(|node| node.label.as_str())
+            .collect();
+        assert!(
+            options.contains(&"Public") && options.contains(&"Unlisted"),
+            "{options:?}"
+        );
+        assert!(
+            listbox.focused || listbox.children.iter().any(|option| option.focused),
+            "focus (or the active option) is in the list, not moved back to the dialog"
+        );
+        assert_eq!(find(&listed, "Saved").len(), 1);
+        assert!(find(&listed, "Name").is_empty());
+
+        // Closed again, the pointer rests on Record: its tooltip shows.
+        window.simulate_keystrokes("escape");
+        let closed = tree(window);
+        let record = find(&closed, "Record")
+            .into_iter()
+            .find_map(|node| node.bounds)
+            .expect("Record has bounds");
+        let center = point(
+            px((record.x + record.width / 2.0) as f32),
+            px((record.y + record.height / 2.0) as f32),
+        );
+        window.simulate_mouse_move(center, None, Modifiers::none());
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        window.run_until_parked();
+        let tipped = tree(window);
+        assert_eq!(
+            find(&tipped, "Start recording").len(),
+            1,
+            "the tooltip over a control in the dialog is in the tree"
+        );
+        assert!(find(&tipped, "Name").is_empty());
     }
 
     /// W193: an open dialog leaves the page behind it out of the

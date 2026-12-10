@@ -107,6 +107,7 @@ use accesskit::{Action, NodeId, TreeUpdate};
 use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -409,23 +410,40 @@ pub(crate) struct A11yNodeBuilder {
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
     active_descendant: Option<NodeId>,
-    /// Modal scopes opened and not yet closed this frame (Videorc patch,
-    /// plan 260 W193).
-    open_modals: SmallVec<[ModalScope; 2]>,
-    /// The modal scope that hides the rest of the tree: of those closed this
-    /// frame, the one opened last (the topmost dialog).
-    modal: Option<ModalScope>,
+    /// This frame's modal and exposed scopes, in the order they began
+    /// (Videorc patch, plan 260 W193).
+    scopes: Vec<A11yScope>,
+    /// The scopes being drawn now, innermost last, each with where its
+    /// current range of [`Self::all_nodes`] began.
+    open_scopes: SmallVec<[(A11yScopeId, usize); 4]>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
 
-/// An element marked `aria_modal` (Videorc patch, plan 260 W193): the nodes
-/// on the stack when it began (its ancestors in the tree) and the range of
-/// [`A11yNodeBuilder::all_nodes`] its descendants were finalized into.
-struct ModalScope {
-    path: SmallVec<[NodeId; 4]>,
-    start: usize,
-    end: usize,
+/// What an `aria_modal` or `aria_exposed_behind_modal` element asks of the
+/// tree (Videorc patch, plan 260 W193).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A11yScopeKind {
+    /// While drawn, only its nodes (and exposed ones) stay in the tree.
+    Modal,
+    /// Its nodes stay in the tree behind a modal (the toast layer).
+    Exposed,
+}
+
+/// A scope's index in this frame's [`A11yNodeBuilder::scopes`]. Deferred draws
+/// and tooltips carry the one they were queued in, so a popup or tooltip a
+/// dialog opens is inside the dialog's scope though it is drawn later.
+pub(crate) type A11yScopeId = usize;
+
+struct A11yScope {
+    kind: A11yScopeKind,
+    /// The node it began under (the dialog's own node for a dialog surface).
+    anchor: NodeId,
+    /// The nodes on the stack each time it was entered: its ancestors.
+    ancestors: SmallVec<[NodeId; 8]>,
+    /// The ranges of [`A11yNodeBuilder::all_nodes`] its nodes went into: its
+    /// own draw, then each deferred draw or tooltip queued inside it.
+    ranges: SmallVec<[Range<usize>; 2]>,
 }
 
 impl A11yNodeBuilder {
@@ -437,63 +455,98 @@ impl A11yNodeBuilder {
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
-            open_modals: SmallVec::new(),
-            modal: None,
+            scopes: Vec::new(),
+            open_scopes: SmallVec::new(),
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
         }
     }
 
-    /// Begins a modal scope: until the matching [`Self::end_modal`], every
-    /// node pushed is inside it. While a scope is in the frame, assistive
-    /// technology sees only its nodes and their ancestors; the rest of the
-    /// window is left out of the tree, as the web's `aria-modal` dialog
-    /// leaves the page behind it inert (Videorc patch, plan 260 W193).
-    pub(crate) fn begin_modal(&mut self) {
-        self.open_modals.push(ModalScope {
-            path: self.ids_stack.iter().copied().collect(),
-            start: self.all_nodes.len(),
-            end: self.all_nodes.len(),
+    /// Begins a scope: until the matching [`Self::end_scope`], every node
+    /// pushed is inside it. While a modal scope is in the frame, assistive
+    /// technology sees only its nodes, exposed scopes' nodes and their
+    /// ancestors; the rest of the window is left out of the tree, as the
+    /// web's `aria-modal` dialog leaves the page behind it inert (Videorc
+    /// patch, plan 260 W193).
+    pub(crate) fn begin_scope(&mut self, kind: A11yScopeKind) {
+        let anchor = self.ids_stack.last().copied().unwrap_or(ROOT_NODE_ID);
+        self.scopes.push(A11yScope {
+            kind,
+            anchor,
+            ancestors: SmallVec::new(),
+            ranges: SmallVec::new(),
         });
+        self.enter_scope(self.scopes.len() - 1);
     }
 
-    /// Ends the modal scope [`Self::begin_modal`] opened last.
-    pub(crate) fn end_modal(&mut self) {
-        let Some(mut scope) = self.open_modals.pop() else {
-            debug_assert!(false, "end_modal without begin_modal");
-            return;
-        };
-        scope.end = self.all_nodes.len();
-        // Layered dialogs prepaint in layer order, so the later one is on top;
-        // a scope nested in another began later too, and is the inner one.
-        if self
-            .modal
-            .as_ref()
-            .is_none_or(|current| scope.start >= current.start)
-        {
-            self.modal = Some(scope);
+    /// Re-enters a scope from earlier this frame, for a deferred draw or a
+    /// tooltip queued inside it. False (nothing entered) for an id from
+    /// another frame.
+    pub(crate) fn resume_scope(&mut self, id: A11yScopeId) -> bool {
+        if id >= self.scopes.len() {
+            return false;
         }
+        self.enter_scope(id);
+        true
     }
 
-    /// Leaves out of `nodes` everything a modal scope hides: only the scope's
-    /// nodes and its ancestors stay, each ancestor keeping only the child on
-    /// the way to the scope (and the scope's own top nodes).
-    fn hide_behind_modal(&mut self) {
-        let Some(scope) = self.modal.take() else {
+    fn enter_scope(&mut self, id: A11yScopeId) {
+        let ancestors = &mut self.scopes[id].ancestors;
+        for node in &self.ids_stack {
+            if !ancestors.contains(node) {
+                ancestors.push(*node);
+            }
+        }
+        self.open_scopes.push((id, self.all_nodes.len()));
+    }
+
+    /// Ends the scope [`Self::begin_scope`] or [`Self::resume_scope`]
+    /// entered last.
+    pub(crate) fn end_scope(&mut self) {
+        let Some((id, start)) = self.open_scopes.pop() else {
+            debug_assert!(false, "end_scope without begin_scope");
             return;
         };
-        let mut keep: FxHashSet<NodeId> = scope.path.iter().copied().collect();
-        keep.extend(
-            self.all_nodes[scope.start..scope.end.min(self.all_nodes.len())]
-                .iter()
-                .map(|(id, _)| *id),
-        );
-        let path: FxHashSet<NodeId> = scope.path.iter().copied().collect();
+        self.scopes[id].ranges.push(start..self.all_nodes.len());
+    }
+
+    /// The scope being drawn now, for a deferred draw or tooltip queued now.
+    pub(crate) fn current_scope(&self) -> Option<A11yScopeId> {
+        self.open_scopes.last().map(|(id, _)| *id)
+    }
+
+    /// Leaves out of `nodes` everything a modal scope hides. The modal that
+    /// began last (the topmost dialog layer, or the inner of two nested ones)
+    /// wins; its nodes and every exposed scope's stay, with their ancestors,
+    /// each ancestor keeping only kept children. The dialog's own node is
+    /// marked modal.
+    fn hide_behind_modal(&mut self) {
+        let Some(modal) = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.kind == A11yScopeKind::Modal)
+        else {
+            return;
+        };
+        let mut keep: FxHashSet<NodeId> = FxHashSet::default();
+        let mut ancestors: FxHashSet<NodeId> = FxHashSet::default();
+        for (index, scope) in self.scopes.iter().enumerate() {
+            if index != modal && scope.kind != A11yScopeKind::Exposed {
+                continue;
+            }
+            ancestors.extend(scope.ancestors.iter().copied());
+            for range in &scope.ranges {
+                let range = range.start.min(self.all_nodes.len())..range.end.min(self.all_nodes.len());
+                keep.extend(self.all_nodes[range].iter().map(|(id, _)| *id));
+            }
+        }
+        keep.extend(ancestors.iter().copied());
+        let anchor = self.scopes[modal].anchor;
         self.all_nodes.retain_mut(|(id, node)| {
             if !keep.contains(id) {
                 return false;
             }
-            if path.contains(id) {
+            if ancestors.contains(id) {
                 let children: Vec<NodeId> = node
                     .children()
                     .iter()
@@ -502,14 +555,16 @@ impl A11yNodeBuilder {
                     .collect();
                 node.set_children(children);
             }
+            if *id == anchor && anchor != ROOT_NODE_ID {
+                node.set_modal();
+            }
             true
         });
         self.seen_ids.retain(|id| keep.contains(id));
         // Focus or an active descendant behind the dialog (its first frame,
         // before focus moves in) is reported on the dialog's own node.
-        let fallback = scope.path.last().copied().unwrap_or(ROOT_NODE_ID);
         if self.focus.is_some_and(|id| !keep.contains(&id)) {
-            self.focus = Some(fallback);
+            self.focus = Some(anchor);
         }
         if self.active_descendant.is_some_and(|id| !keep.contains(&id)) {
             self.active_descendant = None;
@@ -602,8 +657,8 @@ impl A11yNodeBuilder {
         self.nodes_stack.push(root_node);
         self.focus = None;
         self.active_descendant = None;
-        self.open_modals.clear();
-        self.modal = None;
+        self.scopes.clear();
+        self.open_scopes.clear();
     }
 
     /// Returns whether a node with the given ID has been pushed in this frame.
@@ -677,8 +732,8 @@ impl A11yNodeBuilder {
                 self.all_nodes.push((id, node));
             }
         }
-        debug_assert!(self.open_modals.is_empty(), "begin_modal without end_modal");
-        self.open_modals.clear();
+        debug_assert!(self.open_scopes.is_empty(), "begin_scope without end_scope");
+        self.open_scopes.clear();
         self.hide_behind_modal();
 
         let focus = match self.active_descendant {
