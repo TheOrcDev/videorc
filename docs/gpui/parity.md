@@ -609,6 +609,21 @@ never read. Import setup and Run setup again are never pressed.
 - **Left open**: P1383 (Graphics acceleration status and Retry on next launch, Windows only) is not built in the GPUI
   app.
 
+## Windows Schedule / Edit dialog (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-schedule-dialog.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 40/40 rows over 11
+states. All 17 lines are ticked on Windows: P860–P876. The capabilities and the event are the debug
+`destinations-upcoming-parity-seed`, and every save (`scheduledStreams.saveDraft`, `.create`, `.update`, `.schedule`)
+is a refused mitm answer, so nothing is saved or scheduled and no platform is asked. New on YouTube and on X, YouTube
+with no channel, a published event edited (locked channel and audience, Event created), a filled X form (Save draft and
+Schedule enabled), the time zone search with no match, a local time that happens twice (1:30 on the night the clocks
+go back, in this PC's zone), a provider's warning, a refused update and a conflict (both sent with Ctrl+Enter from the
+Title field), and Discard changes? after an edit. Open event on YouTube and Open Setup are never pressed.
+
+- **No app change**: every line was already in the tree.
+- **Proof note**: Ctrl+Enter is handled by the form, so a field must hold the focus (the dialog itself has it when it
+  opens). A locked control is a text row with `disabled: true` (a disabled control row never passes).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1815,23 +1830,23 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [x] | [ ] | [x] |
-| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [x] | [ ] | [x] |
-| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [x] | [ ] | [x] |
-| P863 | Title / Description / Privacy (YouTube) | Broadcast info fields | `renderer/components/schedule-stream-dialog.tsx:417` | [x] | [ ] | [x] |
-| P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [x] | [ ] | [x] |
-| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [ ] | [x] |
-| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [ ] | [x] |
-| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [ ] | [x] |
-| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [ ] | [x] |
-| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [ ] | [x] |
-| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [ ] | [x] |
-| P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [ ] | [x] |
-| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [ ] | [x] |
-| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [ ] | [x] |
-| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [x] | [ ] | [x] |
-| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [x] | [ ] | [x] |
-| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [x] | [ ] | [x] |
+| P860 | Title "Schedule on {platform}" / "Edit {platform} {noun}" | Dialog title | `renderer/components/schedule-stream-dialog.tsx:353` | [x] | [x] | [x] |
+| P861 | "YouTube channel"/"X account" select | Account; locked when editing | `renderer/components/schedule-stream-dialog.tsx:368` | [x] | [x] | [x] |
+| P862 | "Sign in to … first." + "Open Setup" | No connected account | `renderer/components/schedule-stream-dialog.tsx:401` | [x] | [x] | [x] |
+| P863 | Title / Description / Privacy (YouTube) | Broadcast info fields | `renderer/components/schedule-stream-dialog.tsx:417` | [x] | [x] | [x] |
+| P864 | "Date and time" (datetime-local) + summary | Start time | `renderer/components/schedule-stream-dialog.tsx:436` | [x] | [x] | [x] |
+| P865 | "Planned end" | X planned end | `renderer/components/schedule-stream-dialog.tsx:454` | [x] | [x] | [x] |
+| P866 | "Time zone" picker ("Search time zones…", "No time zones found.") | Searchable zone list | `renderer/components/schedule-stream-dialog.tsx:472,709` | [x] | [x] | [x] |
+| P867 | "This time happens twice" select | DST ambiguity choice | `renderer/components/schedule-stream-dialog.tsx:500` | [x] | [x] | [x] |
+| P868 | "Keep replay available" switch | X replay setting | `renderer/components/schedule-stream-dialog.tsx:537` | [x] | [x] | [x] |
+| P869 | "Made for kids" select | YouTube audience; locked once published | `renderer/components/schedule-stream-dialog.tsx:546` | [x] | [x] | [x] |
+| P870 | Thumbnail field | Event thumbnail | `renderer/components/schedule-stream-dialog.tsx:579` | [x] | [x] | [x] |
+| P871 | "Event created." + "Open event on {platform}" | Success alert with Outline button | `renderer/components/schedule-stream-dialog.tsx:589` | [x] | [x] | [x] |
+| P872 | "This event changed while you were editing" + "Reload latest changes" | Conflict resolution | `renderer/components/schedule-stream-dialog.tsx:605` | [x] | [x] | [x] |
+| P873 | Error / capability warning alerts | Save failure or provider reason | `renderer/components/schedule-stream-dialog.tsx:625` | [x] | [x] | [x] |
+| P874 | "Cancel" / "Save draft" | Close / save draft locally | `renderer/components/schedule-stream-dialog.tsx:636,641` | [x] | [x] | [x] |
+| P875 | "Schedule on {platform}" / "Update {noun}" + ⌘↵ | Publishes; ⌘/Ctrl+Enter shortcut | `renderer/components/schedule-stream-dialog.tsx:346,663` | [x] | [x] | [x] |
+| P876 | Dialog "Discard changes?" ("Keep editing"/"Discard changes") | Guards unsaved edits | `renderer/components/schedule-stream-dialog.tsx:676` | [x] | [x] | [x] |
 
 ### Discord view (discord-section.tsx)
 
