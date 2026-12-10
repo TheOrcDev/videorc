@@ -119,39 +119,20 @@ impl LibraryScreen {
                 if item.separated {
                     group += 1;
                 }
-                let implemented = matches!(
-                    item.id,
-                    MenuId::Play
-                        | MenuId::BuddyReport
-                        | MenuId::StreamManager
-                        | MenuId::Markers
-                        | MenuId::Reveal
-                        | MenuId::ExportMp4
-                        | MenuId::Rename
-                        | MenuId::Duplicate
-                        | MenuId::Check
-                        | MenuId::Repair
-                        | MenuId::Restore
-                        | MenuId::Delete
-                );
+                // Every item has its action (`actions.rs` matches each
+                // `MenuId`, with no catch-all).
                 let weak = cx.entity().downgrade();
                 let id = row.id.clone();
                 let action = item.id;
+                let item_icon = item.icon;
                 let item =
                     KebabMenuItem::new(item.id.as_str(), item.label.clone(), move |window, cx| {
                         let _ =
                             weak.update(cx, |this, cx| this.action(id.clone(), action, window, cx));
                     })
-                    .disabled(
-                        item.disabled
-                            || !implemented
-                            || row.menu_disabled
-                            || self.busy.contains(&row.id),
-                    )
+                    .disabled(item.disabled || row.menu_disabled || self.busy.contains(&row.id))
                     .disabled_reason(item.reason.clone().unwrap_or_else(|| {
-                        if !implemented {
-                            "This action isn't available in this window yet.".into()
-                        } else if row.menu_disabled {
+                        if row.menu_disabled {
                             "Videorc is reconnecting…".into()
                         } else {
                             "This recording isn't ready for that action.".into()
@@ -161,7 +142,7 @@ impl LibraryScreen {
                     .group(group.to_string());
                 // Electron's row menu (`library-tab.tsx`): each item's icon,
                 // and Rename's and Delete's keys.
-                let item = match menu_icon(action) {
+                let item = match menu_icon(action, item_icon) {
                     Some(name) => item.icon(move |ink| icon(name, 16., ink)),
                     None => item,
                 };
@@ -273,10 +254,11 @@ fn status_tone(tone: p::StatusTone) -> StatusTone {
 }
 
 impl LibraryScreen {
-    /// `runNoiseCleanupAction` for the row's direct button: Upgrade opens
-    /// Premium, Start queues the cleanup, and the cleaned copy or its source
-    /// opens in the Library.
-    fn noise_action(
+    /// `runNoiseCleanupAction`, for the row's direct button and its ⋯ menu:
+    /// Upgrade opens Premium, Start queues the cleanup, Cancel (the menu's
+    /// only) stops it, and the cleaned copy or its source opens in the
+    /// Library.
+    pub(super) fn noise_action(
         &mut self,
         id: &str,
         action: NoiseCleanupAction,
@@ -322,7 +304,41 @@ impl LibraryScreen {
                 );
             }
             // Cancel lives in the row's menu, never on the direct button.
-            NoiseCleanupAction::Cancel => {}
+            NoiseCleanupAction::Cancel => {
+                let data = self.core.data();
+                let Some(job_id) =
+                    latest_job_for_session(&data.noise_jobs, id).map(|job| job.id.clone())
+                else {
+                    return;
+                };
+                let core = self.core.clone();
+                let studio = self.studio.clone();
+                let toast_id = format!("noise-cleanup:{id}");
+                self.task(
+                    async move {
+                        core.cancel_noise_cleanup(&job_id)
+                            .await
+                            .map_err(|_| "Couldn't cancel noise cleanup.".to_string())
+                    },
+                    move |this, result, _| match result {
+                        // `noiseCleanupCancellationNotice`: canceled only
+                        // once the backend says so.
+                        Ok(job) => {
+                            let (title, description) =
+                                videorc_app_core::library::noise::cancellation_notice(&job);
+                            let toast = videorc_app_core::notices::ToastRequest::info(title)
+                                .id(toast_id)
+                                .description(description)
+                                .finish();
+                            studio.post_notices(vec![
+                                videorc_app_core::notices::NoticeCommand::Show(toast),
+                            ]);
+                        }
+                        Err(error) => this.message = Some(error),
+                    },
+                    cx,
+                );
+            }
         }
     }
 
@@ -1030,8 +1046,11 @@ impl LibraryScreen {
 /// FolderOpen, WaveformSlash, FileVideo, ChatCircle, PencilSimple, Copy,
 /// CheckCircle, ArrowCounterClockwise and Trash. Repair's Wrench isn't in
 /// the kit's set yet.
-fn menu_icon(id: MenuId) -> Option<IconName> {
+/// The item's icon; `page` is app-core's name for it, which says when noise
+/// cleanup is the Premium lock.
+fn menu_icon(id: MenuId, page: &str) -> Option<IconName> {
     Some(match id {
+        MenuId::NoiseCleanup if page == "lock" => IconName::LockKey,
         MenuId::Play => IconName::Play,
         MenuId::BuddyReport => IconName::UserSound,
         MenuId::CleanCut | MenuId::ReviewCleanCut => IconName::Scissors,

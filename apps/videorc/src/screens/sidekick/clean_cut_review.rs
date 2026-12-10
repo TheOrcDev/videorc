@@ -54,11 +54,12 @@ use videorc_protocol::{
     CleanCutTranscriptSegment, CleanCutTranscriptWord, RecordingFinalizationState, SessionListItem,
 };
 
-use super::SidekickScreen;
 use super::clean_cut::OpenLibrarySession;
+use super::{SidekickScreen, Tab};
 use crate::screens::session_player::{self, Player, PlayheadMoved};
 
 const BACK_TO_CLEAN_CUT: &str = "Back to Clean cut";
+const BACK_TO_LIBRARY: &str = "Back to Library";
 const KIND_OF_CUT: &str = "Kind of cut";
 const WHAT_PLAYS: &str = "What plays";
 const PREVIEW_THE_CUT: &str = "Preview the cut";
@@ -183,6 +184,9 @@ pub struct ReviewState {
     mode: CleanCutMode,
     /// The job asked for; `None` follows the newest job of `mode`.
     job_id: Option<String>,
+    /// Opened from the Library (origin Library, E-12): leaving goes back
+    /// to its row.
+    from_library: bool,
     load: Load,
     /// Only the newest load lands.
     generation: u64,
@@ -522,22 +526,64 @@ impl SidekickScreen {
     }
 
     /// Opens one job's review in place of the card, its recording in the
-    /// shared player.
+    /// shared player. On the recording the Library asked for, it goes back
+    /// to the Library.
     pub(crate) fn open_clean_cut_review(
         &mut self,
         job_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((session_id, mode)) = self.clean_cut.as_ref().and_then(|clean| {
-            clean
-                .jobs
-                .iter()
-                .find(|job| job.id == job_id)
-                .map(|job| (job.source_session_id.clone(), job.mode))
+        let Some((session_id, mode, from_library)) = self.clean_cut.as_ref().and_then(|clean| {
+            clean.jobs.iter().find(|job| job.id == job_id).map(|job| {
+                (
+                    job.source_session_id.clone(),
+                    job.mode,
+                    clean
+                        .library_focus
+                        .returns_to_library(&job.source_session_id),
+                )
+            })
         }) else {
             return;
         };
+        self.open_review(session_id, mode, Some(job_id), from_library, window, cx);
+    }
+
+    /// The Library's ⋯ → Make a clean cut… (`review: None`: the card picks
+    /// that recording, and an open review closes, its draft kept) or Review
+    /// clean cut (the recording's newest finished cut of `mode`), as
+    /// Electron's `applyCleanCutRequest` does. Either way the review goes
+    /// back to the Library.
+    pub(crate) fn open_clean_cut_from_library(
+        &mut self,
+        session_id: String,
+        review: Option<CleanCutMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_clean_cut(window, cx);
+        self.select_tab(Tab::CleanCut.index(), cx);
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.picked = Some(session_id.clone());
+            clean.library_focus.ask(&session_id);
+        }
+        match review {
+            Some(mode) => self.open_review(session_id, mode, None, true, window, cx),
+            None => self.close_clean_cut_review(cx),
+        }
+        cx.notify();
+    }
+
+    fn open_review(
+        &mut self,
+        session_id: String,
+        mode: CleanCutMode,
+        job_id: Option<String>,
+        from_library: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_clean_cut_review(cx);
         let player = session_player::hosted(session_player::Mode::Embedded, window, cx);
         let playhead = player.as_ref().map(|player| {
@@ -549,7 +595,8 @@ impl SidekickScreen {
         let review = ReviewState {
             session_id,
             mode,
-            job_id: Some(job_id),
+            job_id,
+            from_library,
             load: Load::Loading,
             generation: 0,
             draft: Draft::default(),
@@ -1106,7 +1153,31 @@ impl SidekickScreen {
             review.leave.open(window, cx);
             cx.notify();
         } else {
-            self.close_clean_cut_review(cx);
+            self.leave_clean_cut_review(cx);
+        }
+    }
+
+    /// Leaves the review for where it was opened (E-12): the Library's row
+    /// (whose opening drops the Library's ask, `openLibrarySession`), or
+    /// Clean cut's list.
+    fn leave_clean_cut_review(&mut self, cx: &mut Context<Self>) {
+        let library_row = self
+            .review()
+            .filter(|review| review.from_library)
+            .map(|review| review.session_id.clone());
+        self.close_clean_cut_review(cx);
+        if let Some(session_id) = library_row {
+            self.forget_library_focus();
+            cx.emit(OpenLibrarySession(session_id));
+        }
+    }
+
+    /// Drops the Library's ask (`setCleanCutRequest(null)`): the shell calls
+    /// it on every way to a page except the Library's own Clean cut route.
+    /// A review already open keeps its way back, as Electron's does.
+    pub(crate) fn forget_library_focus(&mut self) {
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.library_focus.forget();
         }
     }
 
@@ -1134,7 +1205,7 @@ impl SidekickScreen {
         if let Some(next) = next {
             clean.persist_drafts(&next);
         }
-        self.close_clean_cut_review(cx);
+        self.leave_clean_cut_review(cx);
     }
 
     /// "Save changes": one `cleanCut.updateEdl`, then the cut renders again.
@@ -1527,6 +1598,12 @@ fn header(
     };
     let other_job = view::latest_job(&clean.jobs, &review.session_id, other);
     let locked = |mode: CleanCutMode| review.mode != mode && (changes > 0 || other_job.is_none());
+    // Back where the review was opened (E-12): the Library row, or the list.
+    let back = if review.from_library {
+        BACK_TO_LIBRARY
+    } else {
+        BACK_TO_CLEAN_CUT
+    };
 
     let mut row = div()
         .flex()
@@ -1543,9 +1620,9 @@ fn header(
         .child(
             Button::new("clean-cut-review-back")
                 .variant(ButtonVariant::Ghost)
-                .accessibility_label(BACK_TO_CLEAN_CUT)
+                .accessibility_label(back)
                 .child(icon(IconName::ArrowLeft, 16., fg))
-                .child(BACK_TO_CLEAN_CUT)
+                .child(back)
                 .on_click(cx.listener(|screen, _, window, cx| screen.review_back(window, cx))),
         )
         .child(

@@ -81,6 +81,40 @@ impl LibraryScreen {
             MenuId::Delete => self.ask_delete(vec![id], window, cx),
             MenuId::Play => self.external_recording(id, cx),
             MenuId::BuddyReport => cx.emit(OpenSidekickReport(id)),
+            // Sidekick → Clean cut: the card on this recording, or its
+            // finished cut's review (Electron's `openCleanCut`, origin
+            // Library).
+            MenuId::CleanCut => cx.emit(OpenSidekickCleanCut {
+                session_id: id,
+                review: None,
+            }),
+            MenuId::ReviewCleanCut => {
+                let review = self
+                    .view()
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.clean_cut_review);
+                if let Some(mode) = review {
+                    cx.emit(OpenSidekickCleanCut {
+                        session_id: id,
+                        review: Some(mode),
+                    });
+                }
+            }
+            // The same action as the row's own noise button; the menu adds
+            // Cancel and Show source.
+            MenuId::NoiseCleanup => {
+                let action = self
+                    .view()
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.noise_menu);
+                if let Some(action) = action {
+                    self.noise_action(&id, action, window, cx);
+                }
+            }
             MenuId::StreamManager => self.open_in_stream_manager(id, cx),
             MenuId::Markers => {
                 if let Some(session) = self
@@ -166,7 +200,6 @@ impl LibraryScreen {
                     cx,
                 );
             }
-            _ => {}
         }
         cx.notify();
     }

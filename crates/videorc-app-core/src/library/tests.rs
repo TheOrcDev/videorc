@@ -932,7 +932,7 @@ async fn noise_cleanup_and_cloud_download_events_reach_the_page_and_the_bell() {
     });
     assert!(notices.try_recv().is_err());
     library.cloud_view_shown(false);
-    assert_eq!(LIBRARY_EVENTS.len(), 4);
+    assert_eq!(LIBRARY_EVENTS.len(), 5);
 }
 
 // ── The page as one value ───────────────────────────────────────────────
@@ -1341,4 +1341,261 @@ fn noise_cleanup_holds_file_actions_and_locks_the_row() {
     }
     assert!(item("c", MenuId::Rename).is_some());
     assert_eq!(MenuId::parse("noise-cleanup"), Some(MenuId::NoiseCleanup));
+}
+
+// ── W184: the ⋯ menu's Clean cut and noise cleanup (P1341, P1344) ────────
+
+fn clean_cut_job(id: &str, source: &str, mode: &str, state: &str) -> videorc_protocol::CleanCutJob {
+    serde_json::from_value(json!({
+        "id": id, "sourceSessionId": source, "mode": mode, "state": state,
+        "progress": 0.5, "edlRevision": 0,
+        "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:00:01Z"
+    }))
+    .unwrap()
+}
+
+/// The page with Clean cut's real rules (`buddy::clean_cut_view::Rules`),
+/// these jobs, and noise cleanup locked (`Some(reason)`) or allowed.
+fn menu_page(
+    sessions: &[SessionListItem],
+    clean_cuts: &[videorc_protocol::CleanCutJob],
+    noise_locked: Option<&str>,
+) -> LibraryView {
+    let logs = BTreeMap::new();
+    let ui = LibraryUi::default();
+    let session_view = IdleStudio(status(RecordingState::Idle, None));
+    library_view(&ViewInput {
+        data: DataFacts {
+            sessions,
+            has_more: false,
+            loading_more: false,
+            loaded: true,
+            online: true,
+            totals: None,
+            logs: &logs,
+        },
+        session: &session_view,
+        clean_cut: &crate::buddy::clean_cut_view::Rules,
+        ui: &ui,
+        free_bytes: None,
+        now: chrono::Utc::now(),
+        clean_cuts,
+        noise_jobs: &[],
+        noise_premium_locked: noise_locked,
+    })
+}
+
+fn menu_item(page: &LibraryView, row: &str, id: MenuId) -> Option<MenuItem> {
+    page.rows
+        .iter()
+        .find(|r| r.id == row)
+        .unwrap()
+        .menu
+        .iter()
+        .find(|item| item.id == id)
+        .cloned()
+}
+
+/// `library-tab.tsx:1488-1517`: an eligible recording offers "Make a clean
+/// cut…"; a recording with a finished cut (its job, or its cut copy) offers
+/// "Review clean cut" in that cut's mode; a short take, a cut copy and a
+/// streamed-only session offer neither. A cut in flight holds the row's
+/// file actions.
+#[test]
+fn the_menu_offers_clean_cut_on_eligible_rows_and_review_on_finished_cuts() {
+    let sessions = vec![
+        // Eligible: a finished recording, a minute long, with its MP4.
+        session(json!({"id": "a", "startedAt": "2026-11-01T10:00:00Z",
+            "mp4Path": "/r/a.mp4", "durationMs": 60_000})),
+        // Too short to cut, but it has a cut copy (`e`).
+        session(json!({"id": "b", "startedAt": "2026-11-02T10:00:00Z",
+            "mp4Path": "/r/b.mp4", "durationMs": 3_000})),
+        // Eligible, with a finished Condensed cut.
+        session(json!({"id": "c", "startedAt": "2026-11-03T10:00:00Z",
+            "mp4Path": "/r/c.mp4", "durationMs": 1_800_000})),
+        // Streamed without recording.
+        session(json!({"id": "d", "startedAt": "2026-11-04T10:00:00Z",
+            "mode": "stream", "mp4Path": "/r/d.mp4", "durationMs": 60_000})),
+        // The cut copy of `b`.
+        session(json!({"id": "e", "startedAt": "2026-11-05T10:00:00Z",
+            "mp4Path": "/r/e.mp4", "durationMs": 60_000,
+            "cleanCutOfSessionId": "b", "cleanCutMode": "clean", "sourceTitle": "B"})),
+        // Eligible, with a cut in flight.
+        session(json!({"id": "f", "startedAt": "2026-11-06T10:00:00Z",
+            "mp4Path": "/r/f.mp4", "durationMs": 60_000})),
+    ];
+    let jobs = vec![
+        clean_cut_job("job-c", "c", "condensed", "completed"),
+        clean_cut_job("job-f", "f", "clean", "transcribing"),
+    ];
+    let page = menu_page(&sessions, &jobs, None);
+    let row = |id: &str| page.rows.iter().find(|r| r.id == id).unwrap();
+
+    let make = menu_item(&page, "a", MenuId::CleanCut).expect("Make a clean cut…");
+    assert_eq!(make.label, "Make a clean cut…");
+    assert!(!make.disabled);
+    assert!(menu_item(&page, "a", MenuId::ReviewCleanCut).is_none());
+    assert_eq!(row("a").clean_cut_review, None);
+
+    assert!(menu_item(&page, "b", MenuId::CleanCut).is_none());
+    let review = menu_item(&page, "b", MenuId::ReviewCleanCut).expect("Review clean cut");
+    assert_eq!(review.label, "Review clean cut");
+    assert!(!review.disabled);
+    assert_eq!(
+        row("b").clean_cut_review,
+        Some(videorc_protocol::CleanCutMode::Clean)
+    );
+
+    assert!(menu_item(&page, "c", MenuId::CleanCut).is_some());
+    assert!(menu_item(&page, "c", MenuId::ReviewCleanCut).is_some());
+    assert_eq!(
+        row("c").clean_cut_review,
+        Some(videorc_protocol::CleanCutMode::Condensed)
+    );
+
+    for neither in ["d", "e"] {
+        assert!(
+            menu_item(&page, neither, MenuId::CleanCut).is_none(),
+            "{neither}"
+        );
+        assert!(
+            menu_item(&page, neither, MenuId::ReviewCleanCut).is_none(),
+            "{neither}"
+        );
+    }
+
+    // The cut in flight: its chip shows and its file actions wait.
+    let cutting = row("f");
+    assert!(cutting.clean_cut.is_some());
+    assert!(!cutting.selectable);
+    let delete = menu_item(&page, "f", MenuId::Delete).unwrap();
+    assert!(delete.disabled);
+    assert_eq!(delete.reason.as_deref(), Some(copy::CLEAN_CUT_HOLD_REASON));
+
+    // Both items open, in the menu's open group, before Markers.
+    let labels: Vec<&str> = row("c").menu.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(
+        &labels[..4],
+        ["Play", "Make a clean cut…", "Review clean cut", "Markers"]
+    );
+    assert_eq!(MenuId::parse("clean-cut"), Some(MenuId::CleanCut));
+    assert_eq!(
+        MenuId::parse("review-clean-cut"),
+        Some(MenuId::ReviewCleanCut)
+    );
+}
+
+/// `library-tab.tsx:1530-1541` with the account's gate: a Basic account's
+/// item is the Premium upgrade (lock icon, Electron's words); Premium's runs
+/// the cleanup (the same action as the row's button). A cleaned copy's item
+/// shows its source, with no button on the row.
+#[test]
+fn the_noise_cleanup_item_follows_the_premium_gate() {
+    let sessions = vec![
+        session(json!({"id": "a", "startedAt": "2026-11-01T10:00:00Z",
+            "mp4Path": "/r/a.mp4", "durationMs": 60_000})),
+        session(json!({"id": "a-clean", "startedAt": "2026-11-02T10:00:00Z",
+            "mp4Path": "/r/a-clean.mp4", "processingKind": "noise-cleanup",
+            "derivedFromSessionId": "a", "sourceTitle": "A"})),
+    ];
+    let reason = crate::account::entitlements::copy::NOISE_CLEANUP_REASON;
+
+    let basic = menu_page(&sessions, &[], Some(reason));
+    let locked = menu_item(&basic, "a", MenuId::NoiseCleanup).unwrap();
+    assert_eq!(locked.label, "Reduce noise · Premium");
+    assert_eq!(locked.icon, "lock");
+    assert!(!locked.disabled);
+    let row = basic.rows.iter().find(|r| r.id == "a").unwrap();
+    assert_eq!(row.noise_menu, Some(noise::NoiseCleanupAction::Upgrade));
+    assert_eq!(row.noise.as_ref().unwrap().detail.as_deref(), Some(reason));
+
+    let premium = menu_page(&sessions, &[], None);
+    let start = menu_item(&premium, "a", MenuId::NoiseCleanup).unwrap();
+    assert_eq!(start.label, "Reduce noise");
+    assert_eq!(start.icon, "waveform-muted");
+    assert!(!start.disabled);
+    let row = premium.rows.iter().find(|r| r.id == "a").unwrap();
+    assert_eq!(row.noise_menu, Some(noise::NoiseCleanupAction::Start));
+    assert_eq!(
+        row.noise.as_ref().unwrap().direct_action,
+        row.noise_menu,
+        "the menu runs what the row's button runs"
+    );
+
+    let copy_row = premium.rows.iter().find(|r| r.id == "a-clean").unwrap();
+    assert!(copy_row.noise.is_none());
+    assert_eq!(
+        copy_row.noise_menu,
+        Some(noise::NoiseCleanupAction::ShowSource)
+    );
+    assert!(
+        !menu_item(&premium, "a-clean", MenuId::NoiseCleanup)
+            .unwrap()
+            .disabled
+    );
+}
+
+/// The Library reads Clean cut's jobs (`cleanCut.list`, no parameters) and
+/// follows `cleanCut.status`: a stale update never replaces a newer one, and
+/// a finished cut reads the list again (its copy is a new row).
+#[tokio::test]
+async fn the_library_follows_clean_cut_jobs() {
+    let (library, fake, _) = library();
+    fake.answer(
+        CLEAN_CUT_LIST,
+        json!([{
+            "id": "job-1", "sourceSessionId": "s1", "mode": "clean", "state": "analyzing",
+            "progress": 0.4, "edlRevision": 0,
+            "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:01:00Z"
+        }]),
+    );
+    library.refresh_clean_cuts().await.unwrap();
+    assert!(fake.calls().contains(&"cleanCut.list null".to_string()));
+    let jobs = library.data().clean_cuts;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, videorc_protocol::CleanCutJobState::Analyzing);
+
+    // An older update is dropped.
+    library.on_event(BackendEvent::Untyped {
+        event: CLEAN_CUT_STATUS_EVENT.into(),
+        payload: json!({
+            "id": "job-1", "sourceSessionId": "s1", "mode": "clean", "state": "queued",
+            "progress": 0.0, "edlRevision": 0,
+            "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:00:30Z"
+        }),
+    });
+    assert_eq!(
+        library.data().clean_cuts[0].state,
+        videorc_protocol::CleanCutJobState::Analyzing
+    );
+
+    // The finished cut lands, and the list is read again.
+    library.on_event(BackendEvent::Untyped {
+        event: CLEAN_CUT_STATUS_EVENT.into(),
+        payload: json!({
+            "id": "job-1", "sourceSessionId": "s1", "mode": "clean", "state": "completed",
+            "progress": 1.0, "edlRevision": 1, "outputSessionId": "s1-cut",
+            "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:05:00Z"
+        }),
+    });
+    assert_eq!(
+        library.data().clean_cuts[0].state,
+        videorc_protocol::CleanCutJobState::Completed
+    );
+    for _ in 0..50 {
+        if fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("sessions.list"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.starts_with("sessions.list"))
+    );
+    assert!(LIBRARY_EVENTS.contains(&CLEAN_CUT_STATUS_EVENT));
 }
