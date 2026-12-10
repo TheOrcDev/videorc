@@ -2658,12 +2658,13 @@ pub struct ActiveRecording {
     // Windows releases it through the guard's Drop
     compositor_capture_lease: Option<CompositorCaptureLeaseGuard>,
     /// The compositor run this session started itself (the restart path:
-    /// Linux, and macOS sessions that can't arm in place). Stopped by exact
-    /// run id after bridge teardown so the idle preview goes back to its own
-    /// surface size and fps instead of rendering the session's output with
-    /// no consumer (retest 150: ~2.3 cores at 720p, ~5.5 at 1080p, idle).
-    /// Windows restores its own D3D11 preview in its teardown.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    /// Linux, macOS sessions that can't arm in place, and Windows sessions
+    /// on the CPU encoder bridge with no preview run to arm). Stopped by
+    /// exact run id after bridge teardown ([`stop_restarted_session_compositor`])
+    /// so the idle preview goes back to its own surface size and fps instead
+    /// of rendering the session's output with no consumer (retest 150: ~2.3
+    /// cores at 720p, ~5.5 at 1080p, idle), and so a live surface, which
+    /// never adopts a capture's run, can start its own (W200).
     restarted_compositor_run_id: Option<String>,
     /// FFmpeg output clock published by the stderr monitor; the stop ladder
     /// extends its quit grace while this keeps advancing.
@@ -2720,6 +2721,19 @@ impl Drop for CompositorCaptureLeaseGuard {
             let _ = release_compositor_capture_lease(&state, &session_id).await;
         });
     }
+}
+
+/// Stops the compositor run a session started itself (the restart path) by
+/// its exact id, so a newer run (the next Clips ring, a preview run) is never
+/// hit, and lets a live preview surface start its own run again: the surface
+/// never adopts or stops a capture's run, so until this one goes the Preview
+/// gets no frame (W200). Every platform's teardown calls it.
+async fn stop_restarted_session_compositor(state: &AppState, run_id: Option<String>) {
+    let Some(run_id) = run_id else {
+        return;
+    };
+    let _ = crate::compositor::stop_compositor_if_run_id(state, &run_id).await;
+    crate::preview_surface::reconcile_preview_after_capture_release(state).await;
 }
 
 /// Test-only stub of an active capture session, crate-visible so guards in
@@ -12772,7 +12786,15 @@ async fn monitor_session(
         if let Some(suspension) = active.windows_d3d11_preview_compositor_suspension.take() {
             suspension.restore().await;
         }
+        // W200: a session on the CPU encoder bridge (no Media Foundation
+        // encoder, e.g. OpenH264 on a computer with no GPU) that found no
+        // preview run to arm started its own. Nothing above stops it, and a
+        // live surface never adopts or replaces a capture's run, so the
+        // Preview waited on it for good: the first-run performance check's
+        // benchmark run kept the first Studio's Preview from ever drawing.
+        let restarted_compositor_run_id = active.restarted_compositor_run_id.take();
         drop(active);
+        stop_restarted_session_compositor(&state, restarted_compositor_run_id).await;
         // Windows bridge registration is process-global too. Keep final
         // accounting truthful if a raw/MF writer remains live and would block
         // the next session's admission.
@@ -12806,12 +12828,8 @@ async fn monitor_session(
         // preview compositor back (or stop it when no surface is live).
         if let Some(lease) = compositor_capture_lease {
             lease.release().await;
-        } else if let Some(run_id) = restarted_compositor_run_id {
-            // The restart path has no lease to hand back: stop this session's
-            // own run (a newer run, e.g. the next Clips ring, is never hit)
-            // and let a live preview surface start its own run again.
-            let _ = crate::compositor::stop_compositor_if_run_id(&state, &run_id).await;
-            crate::preview_surface::reconcile_preview_after_capture_release(&state).await;
+        } else {
+            stop_restarted_session_compositor(&state, restarted_compositor_run_id).await;
         }
         if let Some(report) = teardown_report {
             encoder_bridge_teardown_duration_ms = report.teardown_duration_ms;
@@ -38523,6 +38541,94 @@ mod tests {
             events,
             Database::open_in_memory_for_tests(),
         )
+    }
+
+    /// W200: the first-run performance check on a Windows computer with no
+    /// Media Foundation encoder (OpenH264) starts its benchmark's compositor
+    /// run itself while the Preview rests. A Preview that opens later never
+    /// adopts or stops a capture's run, so until the session's teardown
+    /// stops that run the Preview gets no frame ("Preview failed" on the
+    /// first Studio). The teardown's helper stops it by its exact id and the
+    /// live surface starts its own run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_session_run_is_stopped_and_the_preview_starts_its_own() {
+        let state = test_state();
+        let session_run = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            crate::compositor::CompositorStartParams {
+                benchmark: true,
+                target_fps: 30,
+                width: 64,
+                height: 36,
+                frame_consumer: crate::compositor::CompositorFrameConsumer::RawYuvEncoder,
+                stream_output: None,
+                source_iso_output: None,
+                caption_overlay_on_primary: false,
+                caption_overlay_on_aux: false,
+                highlight_overlay_on_primary: false,
+                highlight_overlay_on_aux: false,
+                buddy_overlay_on_primary: false,
+                buddy_overlay_on_aux: false,
+                chat_overlay_on_primary: false,
+                chat_overlay_on_aux: false,
+                replay_only: false,
+                highlight_overlay_on_program: false,
+                buddy_overlay_on_program: false,
+                chat_overlay_on_program: false,
+            },
+        )
+        .await
+        .run_id
+        .expect("the session's own run");
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 1.0,
+                    ..Default::default()
+                },
+                target_fps: 30,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        let blocked = crate::compositor::compositor_status(&state).await;
+        assert_eq!(
+            blocked.run_id.as_deref(),
+            Some(session_run.as_str()),
+            "the surface never takes a capture's run: the Preview waits on it"
+        );
+        assert_ne!(
+            blocked.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+
+        // An unknown id stops nothing.
+        stop_restarted_session_compositor(&state, None).await;
+        stop_restarted_session_compositor(&state, Some("another-run".to_string())).await;
+        assert_eq!(
+            crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .as_deref(),
+            Some(session_run.as_str())
+        );
+
+        stop_restarted_session_compositor(&state, Some(session_run.clone())).await;
+        let preview = crate::compositor::compositor_status(&state).await;
+        crate::preview_surface::destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        crate::compositor::stop_compositor(&state).await;
+        assert!(preview.run_id.is_some(), "the Preview runs a compositor");
+        assert_ne!(preview.run_id.as_deref(), Some(session_run.as_str()));
+        assert_eq!(
+            preview.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
     }
 
     /// Issue #2974: the Preview's compositor stops before a D3D11 session's

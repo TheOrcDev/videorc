@@ -62,7 +62,6 @@ use videorc_kit::icon::{IconName, icon};
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::motion::{Glass, floating};
 use videorc_kit::platform_glyph::PlatformGlyph;
-use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
@@ -1287,6 +1286,36 @@ fn card_width(step: Step) -> f32 {
 /// The card's `p-5` (`DIALOG_SURFACE_CLASS`).
 const CARD_PADDING: f32 = 20.;
 
+/// The card's column, the kit `Dialog`'s recipe: the head and the foot keep
+/// their height, and the body between them is the scroller itself, taking
+/// what is left. A `ScrollArea` there filled its parent by percentage, which
+/// a card only as tall as its content never resolves: it kept its content's
+/// height, so on a short window (Your look at 1280x800, W200) Back and
+/// Continue sat on the card's bottom edge, or the body ran under them.
+fn card_column(
+    head: impl IntoElement,
+    body: impl IntoElement,
+    foot: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .child(head)
+        .child(
+            div()
+                .id("first-run-body")
+                .debug_selector(|| "first-run-body".into())
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .child(foot)
+}
+
 /// Your look's content width (the `xl` card less its padding) and one of its
 /// two columns (`grid gap-5 sm:grid-cols-2`).
 const LOOK_WIDTH: f32 = 728.;
@@ -1750,29 +1779,17 @@ impl Render for FirstRunScreen {
             drop: t.glass_float_dialog_drop,
             radius: radius::PANEL,
         };
-        let card = floating(
-            glass,
-            1.0,
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(20.))
-                .child(head)
-                .child(ScrollArea::new("first-run-body").child(body))
-                .child(foot),
-        )
-        .id("first-run-card")
-        .aria_label(live)
-        .w(relative(1.))
-        .max_w(px(card_width(self.step)))
-        .max_h(relative(1.))
-        .flex()
-        .flex_col()
-        .p(px(CARD_PADDING))
-        .text_size(px(14.))
-        .text_color(hsla(t.popover_foreground));
+        let card = floating(glass, 1.0, card_column(head, body, foot))
+            .id("first-run-card")
+            .aria_label(live)
+            .w(relative(1.))
+            .max_w(px(card_width(self.step)))
+            .max_h(relative(1.))
+            .flex()
+            .flex_col()
+            .p(px(CARD_PADDING))
+            .text_size(px(14.))
+            .text_color(hsla(t.popover_foreground));
 
         // Liquid Chrome's poster edge to edge (the backdrop's still): dimmed
         // under dark, turned around under light. Decoration only. Once the
@@ -2962,7 +2979,96 @@ fn destinations_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{ShellSurface, shell_surface_for};
+    use super::{CARD_PADDING, ShellSurface, card_column, shell_surface_for};
+    use gpui::{Bounds, Pixels, TestAppContext, div, prelude::*, px, relative};
+
+    /// A window `height` tall holding the card as `render` builds it (no
+    /// more than the space it is given, `CARD_PADDING` inside), with a
+    /// head, a body `body` tall and Back / Continue's row.
+    struct Card {
+        height: f32,
+        body: f32,
+    }
+
+    impl Render for Card {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .w(px(800.))
+                .h(px(self.height))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .debug_selector(|| "card".into())
+                                .w(px(768.))
+                                .max_h(relative(1.))
+                                .flex()
+                                .flex_col()
+                                .p(px(CARD_PADDING))
+                                .child(card_column(
+                                    div().flex_none().h(px(60.)),
+                                    div().h(px(self.body)),
+                                    div()
+                                        .debug_selector(|| "foot".into())
+                                        .flex_none()
+                                        .h(px(36.)),
+                                )),
+                        ),
+                )
+        }
+    }
+
+    /// The card's, the body scroller's and the footer's bounds.
+    fn card_body_foot(cx: &mut TestAppContext, height: f32, body: f32) -> [Bounds<Pixels>; 3] {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Card { height, body });
+        window.run_until_parked();
+        ["card", "first-run-body", "foot"]
+            .map(|selector| window.debug_bounds(selector).expect(selector))
+    }
+
+    /// W200: Your look at 1280x800 is taller than the card's room. The body
+    /// scrolls in what is left, ending above the footer, and Back /
+    /// Continue stay inside the card, above its padding.
+    #[gpui::test]
+    fn a_tall_step_keeps_its_footer_inside_the_card(cx: &mut TestAppContext) {
+        let [card, body, foot] = card_body_foot(cx, 600., 1000.);
+        assert!(card.size.height <= px(600.), "{card:?}");
+        assert!(body.size.height < px(1000.), "the body scrolls: {body:?}");
+        assert!(
+            body.bottom() <= foot.top() - px(20.) + px(0.5),
+            "the body ends above the footer, never under it: {body:?}, {foot:?}"
+        );
+        assert!(
+            foot.bottom() <= card.bottom() - px(CARD_PADDING) + px(0.5),
+            "the footer sits inside the card: {foot:?} in {card:?}"
+        );
+        assert_eq!(foot.size.height, px(36.), "the footer keeps its height");
+    }
+
+    /// A short step's card is as tall as its content, not the window.
+    #[gpui::test]
+    fn a_short_step_keeps_its_card_to_its_content(cx: &mut TestAppContext) {
+        let [card, body, foot] = card_body_foot(cx, 600., 100.);
+        assert_eq!(body.size.height, px(100.), "{body:?}");
+        let content = 2. * CARD_PADDING + 60. + 20. + 100. + 20. + 36.;
+        assert!(
+            (f32::from(card.size.height) - content).abs() < 1.,
+            "{card:?} should be {content} px tall"
+        );
+        assert!(foot.bottom() <= card.bottom() - px(CARD_PADDING) + px(0.5));
+    }
 
     #[test]
     fn shell_surface_holds_placeholder_before_hydration_and_hides_workspace_during_setup() {
