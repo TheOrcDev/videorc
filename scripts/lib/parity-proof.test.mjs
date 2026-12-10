@@ -16,6 +16,8 @@ import { pathToFileURL } from 'node:url'
 import {
   PROCESS_TABLE_TIMEOUT_MS,
   PROOF_LOOKS,
+  SCROLL_INTO_VIEW_MAX_ATTEMPTS,
+  SCROLL_INTO_VIEW_SETTLE_MS,
   SWAY_BOUNDS_COMMAND_ROLES,
   buildSwayBoundsCommand,
   buildSwayFocusCommand,
@@ -27,6 +29,7 @@ import {
   isInside,
   lookParams,
   ownedProcessTree,
+  parseOutsideWindowError,
   parseProcessTable,
   runCommandStep,
   runWithCleanup,
@@ -37,10 +40,12 @@ import {
   radioGroupLabels,
   renderSummary,
   rowSpecProblem,
+  scrollDeltaForOutsideWindow,
   selectSwayWindow,
   shiftTabExpectation,
   waitForQuiet,
   withPreservedClipboard,
+  withScrollIntoView,
   platformModifiers
 } from './parity-proof.mjs'
 import {
@@ -1081,4 +1086,173 @@ test('the process table query has a timeout on every platform', () => {
   assert.equal(calls.length, 2)
   for (const call of calls)
     assert.match(call, /timeout: PROCESS_TABLE_TIMEOUT_MS,\s*killSignal: 'SIGKILL'/)
+})
+
+// W202: a 1028×749 Windows runner puts the Scene inspector below the fold; pointer steps scroll it into view.
+test('parseOutsideWindowError and scrollDeltaForOutsideWindow parse GPUI viewport refusals', () => {
+  const below = parseOutsideWindowError(
+    'Show in recording is outside the window (996, 1493 in 1028×749); scroll it into view first.'
+  )
+  assert.deepEqual(below, { x: 996, y: 1493, width: 1028, height: 749 })
+  assert.deepEqual(scrollDeltaForOutsideWindow(below), { dx: 0, dy: 1119 })
+
+  const above = parseOutsideWindowError(
+    'Timing is outside the window (618, -120 in 1028x749); scroll it into view first.'
+  )
+  assert.deepEqual(above, { x: 618, y: -120, width: 1028, height: 749 })
+  assert.deepEqual(scrollDeltaForOutsideWindow(above), { dx: 0, dy: -494 })
+
+  const right = parseOutsideWindowError(
+    'Chip is outside the window (1400, 300 in 1028×749); scroll it into view first.'
+  )
+  assert.deepEqual(scrollDeltaForOutsideWindow(right), { dx: 886, dy: 0 })
+
+  // Clamped step for very large offsets.
+  assert.deepEqual(scrollDeltaForOutsideWindow({ x: 400, y: 9000, width: 1028, height: 749 }), {
+    dx: 0,
+    dy: 4000
+  })
+
+  // Already inside, zero viewport, or unrelated errors produce null.
+  assert.equal(scrollDeltaForOutsideWindow({ x: 400, y: 300, width: 1028, height: 749 }), null)
+  assert.equal(
+    parseOutsideWindowError('Timed out waiting: label "Bring to front" is disabled.'),
+    null
+  )
+  assert.equal(
+    parseOutsideWindowError(
+      'X is outside the window (10, 20 in 0×749); scroll it into view first.'
+    ),
+    null
+  )
+  assert.equal(parseOutsideWindowError(null), null)
+})
+
+test('withScrollIntoView scrolls an off-screen target into view and succeeds without touching other errors', async () => {
+  // Already in view: zero scrolls, zero sleeps.
+  const scrolls = []
+  const sleeps = []
+  const immediate = await withScrollIntoView(async () => 'ok', {
+    scroll: async (delta) => scrolls.push(delta),
+    sleep: async (ms) => sleeps.push(ms)
+  })
+  assert.equal(immediate, 'ok')
+  assert.deepEqual(scrolls, [])
+  assert.deepEqual(sleeps, [])
+
+  // Below a 1028×749 window (e.g. Timing at y = 1761, capped at maxScroll = 1216): scrolls down and clicks.
+  let scrollTop = 0
+  const maxScroll = 1216
+  let clicks = 0
+  const result = await withScrollIntoView(
+    async () => {
+      clicks += 1
+      const y = 1761 - scrollTop
+      if (y < 0 || y >= 749) {
+        throw new Error(
+          `Timing is outside the window (618, ${y} in 1028×749); scroll it into view first.`
+        )
+      }
+      return { clicked: true, y }
+    },
+    {
+      scroll: async ({ dy }) => {
+        scrolls.push(dy)
+        scrollTop = Math.max(0, Math.min(maxScroll, scrollTop + dy))
+      },
+      sleep: async (ms) => sleeps.push(ms)
+    }
+  )
+  assert.deepEqual(result, { clicked: true, y: 545 })
+  assert.equal(clicks, 2)
+  assert.deepEqual(scrolls, [1387])
+  assert.deepEqual(sleeps, [SCROLL_INTO_VIEW_SETTLE_MS])
+
+  // Above the window (negative y): scrolls up and clicks.
+  scrolls.length = 0
+  scrollTop = 900
+  const up = await withScrollIntoView(
+    async () => {
+      const y = 120 - scrollTop
+      if (y < 0 || y >= 749) {
+        throw new Error(
+          `Select Highlight is outside the window (408, ${y} in 1028×749); scroll it into view first.`
+        )
+      }
+      return { clicked: true, y }
+    },
+    {
+      scroll: async ({ dy }) => {
+        scrolls.push(dy)
+        scrollTop = Math.max(0, Math.min(maxScroll, scrollTop + dy))
+      },
+      sleep: async () => {}
+    }
+  )
+  assert.equal(up.clicked, true)
+  assert.ok(scrolls.length === 1 && scrolls[0] < 0)
+
+  // Non-viewport error (e.g. disabled button): rethrown at once, zero scrolls.
+  scrolls.length = 0
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        throw new Error('Timed out waiting: label "Bring to front" is disabled.')
+      },
+      { scroll: async (delta) => scrolls.push(delta), sleep: async () => {} }
+    ),
+    /is disabled/
+  )
+  assert.deepEqual(scrolls, [])
+})
+
+test('withScrollIntoView stops early when stuck and respects maxAttempts when still off-screen', async () => {
+  // Unscrollable target (same coordinates after every scroll): stops after 2 scrolls instead of 12.
+  const stuckScrolls = []
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        throw new Error(
+          'Hide is outside the window (984, 1397 in 1028×749); scroll it into view first.'
+        )
+      },
+      { scroll: async (delta) => stuckScrolls.push(delta), sleep: async () => {} }
+    ),
+    /outside the window/
+  )
+  assert.equal(stuckScrolls.length, 2)
+
+  // Target that keeps creeping without reaching the window: strictly capped at maxAttempts.
+  let y = 5000
+  const creepingScrolls = []
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        y -= 10
+        throw new Error(
+          `Timing is outside the window (618, ${y} in 1028×749); scroll it into view first.`
+        )
+      },
+      {
+        scroll: async (delta) => creepingScrolls.push(delta),
+        sleep: async () => {},
+        maxAttempts: 4
+      }
+    ),
+    /outside the window/
+  )
+  assert.equal(creepingScrolls.length, 4)
+  assert.ok(SCROLL_INTO_VIEW_MAX_ATTEMPTS > 0 && SCROLL_INTO_VIEW_MAX_ATTEMPTS <= 20)
+})
+
+test('sc-banner-front clicks Bring to front without opt and restores banner order in close', () => {
+  const scenario = ALL_SCENARIOS.find((entry) => entry.id === 'sc-banner-front')
+  assert.ok(scenario)
+  const frontStep = scenario.steps.find((step) => step.click?.name === 'Bring to front')
+  assert.ok(frontStep)
+  assert.notEqual(frontStep.opt, true, 'opt would swallow an outside-the-window refusal')
+  assert.ok(
+    scenario.close?.some((step) => step.click?.name === 'Send to back'),
+    'restores banner order so every look starts from the back'
+  )
 })

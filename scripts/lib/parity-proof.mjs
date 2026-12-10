@@ -35,6 +35,82 @@ export async function runCommandStep(step, run) {
   }
 }
 
+/** Max scroll retries before `withScrollIntoView` gives up on an off-screen control. */
+export const SCROLL_INTO_VIEW_MAX_ATTEMPTS = 12
+/** Wait after `ui-scroll` so GPUI paints the scrolled frame into its accessibility tree. */
+export const SCROLL_INTO_VIEW_SETTLE_MS = 200
+const SCROLL_INTO_VIEW_MAX_STEP = 4000
+
+/**
+ * Parses the GPUI UI driver's viewport refusal (`<label> is outside the window (<x>, <y> in <w>×<h>);
+ * scroll it into view first.`). Returns `{ x, y, width, height }`, or `null` for any other error.
+ */
+export function parseOutsideWindowError(message) {
+  const match =
+    /outside the window \((-?[\d.]+),\s*(-?[\d.]+) in ([\d.]+)[×x]([\d.]+)\); scroll it into view first/i.exec(
+      String(message ?? '')
+    )
+  if (!match) return null
+  const x = Number(match[1])
+  const y = Number(match[2])
+  const width = Number(match[3])
+  const height = Number(match[4])
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null
+  return { x, y, width, height }
+}
+
+/**
+ * Scroll delta (`{ dx, dy }`, DOM wheel sign: positive reveals what is below/right) that moves an
+ * off-screen target toward the centre of the viewport, so it clears any top header or bottom bar.
+ */
+export function scrollDeltaForOutsideWindow(outside, maxStep = SCROLL_INTO_VIEW_MAX_STEP) {
+  if (!outside) return null
+  const { x, y, width, height } = outside
+  const clamp = (value) => Math.max(-maxStep, Math.min(maxStep, value))
+  const dx = x < 0 || x >= width ? clamp(Math.round(x - width / 2)) : 0
+  const dy = y < 0 || y >= height ? clamp(Math.round(y - height / 2)) : 0
+  if (dx === 0 && dy === 0) return null
+  return { dx, dy }
+}
+
+/**
+ * Runs a pointer action (`ui-click` / `ui-type`). When GPUI refuses before dispatch because the
+ * target sits outside the window, scrolls the viewport toward it and retries. Any other error (not
+ * found, disabled, timeout) is rethrown without scrolling. Bounded by `maxAttempts` and bails early
+ * if two consecutive scrolls leave the target at the exact same coordinates.
+ */
+export async function withScrollIntoView(
+  action,
+  {
+    scroll,
+    sleep = () => Promise.resolve(),
+    maxAttempts = SCROLL_INTO_VIEW_MAX_ATTEMPTS,
+    settleMs = SCROLL_INTO_VIEW_SETTLE_MS
+  }
+) {
+  let previous = null
+  let unchanged = 0
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await action()
+    } catch (error) {
+      const outside = parseOutsideWindowError(error?.message)
+      if (!outside || attempt >= maxAttempts) throw error
+      const delta = scrollDeltaForOutsideWindow(outside)
+      if (!delta) throw error
+      if (previous && previous.x === outside.x && previous.y === outside.y) {
+        unchanged += 1
+        if (unchanged >= 2) throw error
+      } else {
+        unchanged = 0
+      }
+      previous = outside
+      await scroll(delta)
+      if (settleMs > 0) await sleep(settleMs)
+    }
+  }
+}
+
 // Saves the system clipboard before a scenario that presses Copy (`c`), and restores it in `finally`
 // even if the scenario throws. When `read` returns null (unavailable or unsupported OS), leaves the
 // clipboard untouched.
