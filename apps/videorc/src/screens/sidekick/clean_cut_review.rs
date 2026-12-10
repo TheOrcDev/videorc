@@ -539,7 +539,9 @@ impl SidekickScreen {
                 (
                     job.source_session_id.clone(),
                     job.mode,
-                    clean.library_focus.as_deref() == Some(job.source_session_id.as_str()),
+                    clean
+                        .library_focus
+                        .returns_to_library(&job.source_session_id),
                 )
             })
         }) else {
@@ -564,7 +566,7 @@ impl SidekickScreen {
         self.select_tab(Tab::CleanCut.index(), cx);
         if let Some(clean) = self.clean_cut.as_mut() {
             clean.picked = Some(session_id.clone());
-            clean.library_focus = Some(session_id.clone());
+            clean.library_focus.ask(&session_id);
         }
         match review {
             Some(mode) => self.open_review(session_id, mode, None, true, window, cx),
@@ -1155,8 +1157,9 @@ impl SidekickScreen {
         }
     }
 
-    /// Leaves the review for where it was opened (E-12): the Library's row,
-    /// or Clean cut's list.
+    /// Leaves the review for where it was opened (E-12): the Library's row
+    /// (whose opening drops the Library's ask, `openLibrarySession`), or
+    /// Clean cut's list.
     fn leave_clean_cut_review(&mut self, cx: &mut Context<Self>) {
         let library_row = self
             .review()
@@ -1164,7 +1167,17 @@ impl SidekickScreen {
             .map(|review| review.session_id.clone());
         self.close_clean_cut_review(cx);
         if let Some(session_id) = library_row {
+            self.forget_library_focus();
             cx.emit(OpenLibrarySession(session_id));
+        }
+    }
+
+    /// Drops the Library's ask (`setCleanCutRequest(null)`): the shell calls
+    /// it on every way to a page except the Library's own Clean cut route.
+    /// A review already open keeps its way back, as Electron's does.
+    pub(crate) fn forget_library_focus(&mut self) {
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.library_focus.forget();
         }
     }
 

@@ -74,6 +74,32 @@ pub struct OpenLibrarySession(pub String);
 
 impl EventEmitter<OpenLibrarySession> for SidekickScreen {}
 
+/// Electron's `CleanCutFocus` with origin Library (`app-shell.tsx`'s
+/// `cleanCutRequest`): the Library's ⋯ menu asked for Clean cut on this
+/// recording, so a review of it goes back to the Library
+/// (`clean-cut-card.tsx:264`). Picking another recording in the card keeps
+/// it (that recording's reviews just don't go back); any other way to a
+/// page, a Sidekick report, or a Library row opening drops it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryFocus(Option<String>);
+
+impl LibraryFocus {
+    /// The Library's ⋯ → Make a clean cut… / Review clean cut.
+    pub fn ask(&mut self, session_id: &str) {
+        self.0 = Some(session_id.to_string());
+    }
+
+    /// `setCleanCutRequest(null)`.
+    pub fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    /// A review of `source_session_id` opened now goes back to the Library.
+    pub fn returns_to_library(&self, source_session_id: &str) -> bool {
+        self.0.as_deref() == Some(source_session_id)
+    }
+}
+
 pub struct CleanCutState {
     pub jobs: Vec<CleanCutJob>,
     /// Until the jobs are listed, a recording that already has its cut
@@ -93,9 +119,9 @@ pub struct CleanCutState {
     /// `None` follows the newest recording, so the next one that ends takes
     /// its place.
     pub picked: Option<String>,
-    /// The recording the Library's ⋯ menu opened Clean cut on
-    /// (`CleanCutFocus` with origin Library): its review goes back there.
-    pub library_focus: Option<String>,
+    /// The recording the Library's ⋯ menu opened Clean cut on: its review
+    /// goes back there.
+    pub library_focus: LibraryFocus,
     pub pending: bool,
     /// What asked for cloud AI consent while the dialog is open.
     pub ask: Option<ConsentAsk>,
@@ -121,7 +147,7 @@ impl CleanCutState {
             mode: CleanCutMode::Clean,
             target_minutes: CONDENSED_DEFAULT_TARGET_MINUTES,
             picked: None,
-            library_focus: None,
+            library_focus: LibraryFocus::default(),
             pending: false,
             ask: None,
             consent: DialogHandle::new(false),
@@ -1037,4 +1063,31 @@ fn consent_dialog(
             }),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LibraryFocus;
+
+    /// W184 review: the Library's ask holds only for the recording it named,
+    /// survives picking another recording (`clean-cut-card.tsx:264` compares
+    /// at review time), and is gone once forgotten (any page opened, a
+    /// report, Back to Library), so a later review goes back to Clean cut.
+    #[test]
+    fn the_library_ask_names_one_recording_until_it_is_forgotten() {
+        let mut focus = LibraryFocus::default();
+        assert!(!focus.returns_to_library("rec-1"));
+        focus.ask("rec-1");
+        assert!(focus.returns_to_library("rec-1"));
+        // Another recording picked in the card: its review stays in Sidekick.
+        assert!(!focus.returns_to_library("rec-2"));
+        assert!(focus.returns_to_library("rec-1"));
+        // A newer Library ask replaces it.
+        focus.ask("rec-2");
+        assert!(!focus.returns_to_library("rec-1"));
+        assert!(focus.returns_to_library("rec-2"));
+        focus.forget();
+        assert!(!focus.returns_to_library("rec-2"));
+        assert_eq!(focus, LibraryFocus::default());
+    }
 }

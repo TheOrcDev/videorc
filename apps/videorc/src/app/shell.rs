@@ -561,10 +561,12 @@ impl Shell {
             window,
             |this, _, open: &crate::screens::library::OpenSidekickCleanCut, window, cx| {
                 let (session_id, review) = (open.session_id.clone(), open.review);
+                // The page first: opening a page drops any earlier ask, and
+                // this one is the Library's.
+                this.open_page(PageId::Ai, window, cx);
                 this.sidekick.update(cx, |sidekick, cx| {
                     sidekick.open_clean_cut_from_library(session_id, review, window, cx)
                 });
-                this.open_page(PageId::Ai, window, cx);
             },
         )
         .detach();
@@ -2266,6 +2268,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Electron's `setActive` (and `openBuddyReport`, `openLibrarySession`):
+        // every way to a page, even the one showing, drops the Library's
+        // Clean cut ask. Only its own route sets it again, after this.
+        self.sidekick
+            .update(cx, |sidekick, _| sidekick.forget_library_focus());
         // P017: a fired page shortcut closes the reminder layer.
         if self.command_held {
             self.command_held = false;
