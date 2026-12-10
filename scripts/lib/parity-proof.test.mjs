@@ -25,6 +25,8 @@ import {
   focusedStop,
   isInside,
   lookParams,
+  ownedProcessTree,
+  parseProcessTable,
   runCommandStep,
   runWithCleanup,
   nodeName,
@@ -981,4 +983,87 @@ test('a row with no states is refused without reading an undefined state', () =>
   assert.deepEqual(asked, [])
   assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: 7 }), /label must be/)
   assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: '' }), /label must be/)
+})
+
+// W198: the sweep reaps the apps it launched by pid. On Windows a parent pid outlives its parent and pids are reused
+// at once, so the walk must never reach a process the app could not have started.
+test('parseProcessTable reads ps rows and Windows rows with creation times', () => {
+  assert.deepEqual(parseProcessTable('  10   1\n 11 10\n'), [
+    { pid: 10, ppid: 1, created: null },
+    { pid: 11, ppid: 10, created: null }
+  ])
+  assert.deepEqual(
+    parseProcessTable('0 0 \r\n4 0 1700000000000\r\nnoise\r\n812 4 1700000000500\r\n'),
+    [
+      { pid: 0, ppid: 0, created: null },
+      { pid: 4, ppid: 0, created: 1700000000000 },
+      { pid: 812, ppid: 4, created: 1700000000500 }
+    ]
+  )
+})
+
+test('ownedProcessTree on Windows skips an old process whose dead parent once had the app pid', () => {
+  // The app got pid 600, a number a dead launcher of the runner once held: the runner (700) still names 600 as its
+  // parent, and its worker (701) hangs under it. The backend (601) is the app's own.
+  const table = [
+    { pid: 700, ppid: 600, created: 1_000 },
+    { pid: 701, ppid: 700, created: 1_100 },
+    { pid: 600, ppid: 50, created: 10_000 },
+    { pid: 601, ppid: 600, created: 10_400 },
+    { pid: 602, ppid: 601, created: 10_900 }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, notBefore: 9_990, requireTimes: true }),
+    [600, 601, 602]
+  )
+})
+
+test('ownedProcessTree on Windows never takes the stranger that reused a dead app pid', () => {
+  // The seeding app (pid 600) ran 10_000..20_000 and left an orphan (601). Later pid 600 went to a service host
+  // (created 50_000) with its own child (603).
+  const table = [
+    { pid: 600, ppid: 4, created: 50_000 },
+    { pid: 603, ppid: 600, created: 50_100 },
+    { pid: 601, ppid: 600, created: 10_400 },
+    { pid: 700, ppid: 600, created: 1_000 }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, {
+      rootAlive: false,
+      notBefore: 9_990,
+      exitedAt: 20_000,
+      requireTimes: true
+    }),
+    [601]
+  )
+  // Without an exit time there is no safe window: nothing.
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: false, notBefore: 9_990, requireTimes: true }),
+    []
+  )
+})
+
+test('ownedProcessTree on Windows takes no row without a creation time', () => {
+  const table = [
+    { pid: 600, ppid: 4, created: 10_000 },
+    { pid: 601, ppid: 600, created: null }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, notBefore: 9_000, requireTimes: true }),
+    [600]
+  )
+})
+
+test('ownedProcessTree off Windows walks a live app and names nothing for an exited one', () => {
+  const table = [
+    { pid: 600, ppid: 1, created: null },
+    { pid: 601, ppid: 600, created: null },
+    { pid: 602, ppid: 601, created: null },
+    { pid: 603, ppid: 1, created: null }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, requireTimes: false }),
+    [600, 601, 602]
+  )
+  assert.deepEqual(ownedProcessTree(table, 600, { rootAlive: false, requireTimes: false }), [])
 })
