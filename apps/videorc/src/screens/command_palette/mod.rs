@@ -242,8 +242,10 @@ struct Row {
     context: Option<&'static str>,
     /// The key that runs it, as an accelerator (`CommandShortcut`).
     shortcut: Option<String>,
-    /// The look or the switch in use wears the check.
-    checked: bool,
+    /// The look or the switch in use wears the check: `Some` on a row that
+    /// can wear one (the Appearance group), its option node then reads
+    /// checked or not; `None` on every other row.
+    checked: Option<bool>,
     keywords: Vec<String>,
     command: Command,
     enabled: bool,
@@ -268,7 +270,7 @@ impl Row {
             label,
             context: None,
             shortcut: None,
-            checked: false,
+            checked: None,
             keywords: Vec::new(),
             command,
             enabled,
@@ -291,7 +293,7 @@ impl Row {
         self
     }
     fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
+        self.checked = Some(checked);
         self
     }
     fn icon(mut self, icon: IconName) -> Self {
@@ -371,6 +373,10 @@ pub struct CommandPalette {
     /// Which opening the reads belong to: an answer for an earlier one is
     /// dropped.
     opening: u64,
+    /// The view tests' Studio state in place of the Studio's own, whose
+    /// backend never starts (so its settings never hydrate).
+    #[cfg(test)]
+    snapshot: Option<videorc_app_core::studio::StudioSnapshot>,
 }
 
 /// One opening's backend reads (see [`CommandPalette::load_states`]).
@@ -462,7 +468,17 @@ impl CommandPalette {
             camera: None,
             reads: OpenReads::default(),
             opening: 0,
+            #[cfg(test)]
+            snapshot: None,
         }
+    }
+
+    fn snapshot(&self) -> videorc_app_core::studio::StudioSnapshot {
+        #[cfg(test)]
+        if let Some(snapshot) = &self.snapshot {
+            return snapshot.clone();
+        }
+        self.studio.snapshot()
     }
 
     /// What ⌘K reads from the backend each time Search opens, the three at
@@ -619,7 +635,7 @@ impl CommandPalette {
         cx.notify();
     }
     fn catalogue(&self) -> Vec<Row> {
-        let s = self.studio.snapshot();
+        let s = self.snapshot();
         let connected = self.studio.is_connected();
         let view = TransportView::from_snapshot(&s, &StartGates::of_snapshot(&s), false);
         let globals = s.settings.studio.global_shortcuts();
@@ -1424,7 +1440,7 @@ impl Render for CommandPalette {
                         .flex_none()
                         .child(ShortcutKeys::accelerator(accelerator.clone())),
                 );
-            } else if row.checked {
+            } else if row.checked == Some(true) {
                 item = item.child(div().ml_auto().flex_none().child(icon(
                     IconName::Check,
                     16.,
@@ -1440,6 +1456,7 @@ impl Render for CommandPalette {
                 SharedString::from(row.label.clone()),
                 selected,
                 (!row.enabled).then_some(row.context),
+                row.checked,
                 &search_focus,
                 item,
             ));
@@ -1503,13 +1520,15 @@ impl Render for CommandPalette {
 /// (cmdk's `aria-disabled` item reads its context with it, P100): the option
 /// is what a screen reader reads, not the row inside it. `off`: `None` a
 /// working row, `Some(None)` off with no reason, `Some(Some(reason))` off
-/// with its reason.
+/// with its reason. `checked`: `Some` on a row that can wear the check,
+/// read as checked or not; `None` on every other row.
 /// The box adds no layout: it is the row's full width and never shrinks.
 pub(crate) fn result_option(
     index: usize,
     label: SharedString,
     selected: bool,
     off: Option<Option<&'static str>>,
+    checked: Option<bool>,
     search_focus: &gpui::FocusHandle,
     row: impl IntoElement,
 ) -> impl IntoElement {
@@ -1518,6 +1537,16 @@ pub(crate) fn result_option(
         .role(gpui::Role::ListBoxOption)
         .aria_label(label)
         .aria_selected(selected)
+        // A row that wears the check (the theme in use, Chat in Studio on)
+        // says so, as the menus' check rows do (`aria-checked` on an
+        // option): the glyph alone reads nothing.
+        .when_some(checked, |option, checked| {
+            option.aria_toggled(if checked {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+        })
         .when_some(off.flatten(), |option, reason| {
             option.aria_description(reason)
         })
@@ -1669,6 +1698,123 @@ fn page_keywords(page: PageId) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real palette, open, over a Studio whose backend never starts.
+    /// The runtime must outlive the window.
+    fn open_palette(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tokio::runtime::Runtime,
+        Entity<CommandPalette>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use videorc_app_core::{BackendState, ClientConfig, StudioConfig};
+        cx.update(videorc_kit::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let studio = {
+            let _entered = runtime.enter();
+            let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+                generation: 0,
+                attempt: None,
+            });
+            let (client, _) = BackendClient::start(backend, ClientConfig::default());
+            Arc::new(Studio::new(Arc::new(client), StudioConfig::default()))
+        };
+        let handle = runtime.handle().clone();
+        let (palette, window) =
+            cx.add_window_view(|window, cx| CommandPalette::new(studio, handle, window, cx));
+        window.update(|window, _| window.activate_a11y_in_process());
+        palette.update_in(window, |palette, window, cx| palette.toggle(window, cx));
+        window.run_until_parked();
+        (runtime, palette, window)
+    }
+
+    /// The settings as hydrated: `videorc.theme` (`None` the default) and
+    /// Chat in Studio. The palette reads them again, as a Studio change makes
+    /// it do while it is open.
+    fn set_appearance(
+        palette: &Entity<CommandPalette>,
+        theme: Option<&str>,
+        chat: bool,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        palette.update(window, |palette, cx| {
+            let mut snapshot = palette.studio.snapshot();
+            snapshot.settings.hydrated = true;
+            snapshot.settings.theme = theme.map(str::to_string);
+            snapshot.settings.studio.set("studioChat", json!(chat));
+            palette.snapshot = Some(snapshot);
+            palette.refresh(cx);
+        });
+        window.run_until_parked();
+    }
+
+    /// Each result option's label and checked state (`None`: it can't wear
+    /// the check).
+    fn option_checks(window: &mut gpui::VisualTestContext) -> Vec<(String, Option<bool>)> {
+        use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiNode};
+        fn walk(node: &UiNode, out: &mut Vec<(String, Option<bool>)>) {
+            if node.role == "list-box-option" {
+                out.push((node.label.clone(), node.checked));
+            }
+            for child in &node.children {
+                walk(child, out);
+            }
+        }
+        let tree = window
+            .update(|window, _| parse_gpui_tree(&window.debug_a11y_tree_json().unwrap()).unwrap());
+        let mut out = Vec::new();
+        walk(&tree, &mut out);
+        out
+    }
+
+    fn checked_of(options: &[(String, Option<bool>)], label: &str) -> Option<bool> {
+        let found: Vec<_> = options.iter().filter(|(l, _)| l == label).collect();
+        assert_eq!(found.len(), 1, "one {label:?} option in {options:?}");
+        found[0].1
+    }
+
+    /// W194: the check glyph on the theme in use and on Chat in Studio is
+    /// what a screen reader reads too: those options read checked or not and
+    /// follow the settings; every other option has no checked state at all.
+    #[gpui::test]
+    fn the_appearance_rows_read_checked_as_their_check_shows(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        set_appearance(&palette, Some("system"), true, window);
+        let options = option_checks(window);
+        assert_eq!(checked_of(&options, "System"), Some(true));
+        assert_eq!(checked_of(&options, "Light"), Some(false));
+        assert_eq!(checked_of(&options, "Dark"), Some(false));
+        assert_eq!(checked_of(&options, "Chat in Studio"), Some(true));
+        let check_rows = ["Light", "Dark", "System", "Chat in Studio"];
+        let others: Vec<_> = options
+            .iter()
+            .filter(|(label, _)| !check_rows.contains(&label.as_str()))
+            .collect();
+        assert!(!others.is_empty(), "{options:?}");
+        assert!(
+            others.iter().all(|(_, checked)| checked.is_none()),
+            "no other row reads a checked state: {others:?}"
+        );
+
+        set_appearance(&palette, Some("light"), false, window);
+        let options = option_checks(window);
+        assert_eq!(checked_of(&options, "Light"), Some(true));
+        assert_eq!(checked_of(&options, "Dark"), Some(false));
+        assert_eq!(checked_of(&options, "System"), Some(false));
+        assert_eq!(checked_of(&options, "Chat in Studio"), Some(false));
+
+        // Nothing stored is Dark (`ThemeChoice::parse`).
+        set_appearance(&palette, None, true, window);
+        let options = option_checks(window);
+        assert_eq!(checked_of(&options, "Dark"), Some(true));
+        assert_eq!(checked_of(&options, "Light"), Some(false));
+        assert_eq!(checked_of(&options, "System"), Some(false));
+        assert_eq!(checked_of(&options, "Chat in Studio"), Some(true));
+    }
 
     fn banner(id: &str, name: &str, shown: bool) -> PaletteBanner {
         PaletteBanner {
