@@ -473,6 +473,20 @@ state shows it here, opens it with the Preview shortcut or in its own window, or
   surface, a failed Preview): they need a debug seed. P134 (the docked surface) has no node of its own in the tree.
   P142 and P144 are macOS-and-Windows warnings the Windows proof surface never shows.
 
+## Windows Avatar → My avatars (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-avatar-library.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 33/36 rows over 13
+states, and the other three in reruns of their states (`--only lib-rename,lib-edit`): Rename's Save is enabled once
+the name changes, and the personality fields are multi-line inputs. All 22 lines are ticked on Windows: P1055–P1076.
+The library (`cohost.library.get`), the persona's picture and the web's allowance are the backend proxy's answers
+(`--mitm`). Nothing is used, saved, renamed, edited, made Alive, deleted or dismissed: the menus and dialogs are
+opened and cancelled; Use, Start, Dismiss, Save to my library and Sign in are never pressed.
+
+- **App change**: the library's busy line, signed-out, unavailable and empty lines, group labels, each card's name,
+  tagline and detail, and the edit dialog's labels and help are text nodes.
+- **Proof note**: the Rename dialog's Name field is reached with Tab: the page's own Name field sits behind the dialog
+  with the same accessible name and id (`input-state`), so a selector finds that one first.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1987,28 +2001,28 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1055 | Section "My avatars" + Syncing spinner | Avatar library. A spinner shows while it syncs | `renderer/components/buddy-library-section.tsx:179` | [x] | [ ] | [x] |
-| P1056 | "New avatar…" button | Opens the 4-step avatar onboarding dialog | `renderer/components/buddy-library-section.tsx:189` | [x] | [ ] | [x] |
-| P1057 | Invitation alert "Make this avatar your own, or pick another." + "Start" | Opens the onboarding at step 1 | `renderer/components/buddy-library-section.tsx:205` | [x] | [ ] | [x] |
-| P1058 | Invitation "Dismiss" (X, tooltip) | Hides the invitation for good | `renderer/components/buddy-library-section.tsx:225` | [x] | [ ] | [x] |
-| P1059 | Alert (avatar is local only) + "Save to my library" | Uploads an avatar that only exists on this computer to the library | `renderer/components/buddy-library-section.tsx:248` | [x] | [ ] | [x] |
-| P1060 | Busy status line | Says what the library is working on | `renderer/components/buddy-library-section.tsx:267` | [x] | [ ] | [x] |
-| P1061 | Alert (avatar picked on another device) + "Use" | Switches to the avatar chosen on another device | `renderer/components/buddy-library-section.tsx:279` | [x] | [ ] | [x] |
-| P1062 | Group "Official" gallery cards | Built-in avatars, each with a "Use" button | `renderer/components/buddy-library-section.tsx:300` | [x] | [ ] | [x] |
-| P1063 | Group "Made by you" gallery | The user's avatars | `renderer/components/buddy-library-section.tsx:316` | [x] | [ ] | [x] |
-| P1064 | Signed-out empty state + "Sign in" | Asks the user to sign in to see web-made avatars | `renderer/components/buddy-library-section.tsx:317` | [x] | [ ] | [x] |
-| P1065 | Empty "Avatars you create show up here…" / unavailable line | Shown when there are no avatars or the library can't load | `renderer/components/buddy-library-section.tsx:338` | [x] | [ ] | [x] |
-| P1066 | Card "Use" button | Makes this avatar the active one | `renderer/components/buddy-library-section.tsx:469` | [x] | [ ] | [x] |
-| P1067 | Card "Alive" tag / Active state | Marks cards that move, and the card in use | `renderer/components/buddy-library-section.tsx:452` | [x] | [ ] | [x] |
-| P1068 | Card "More for {name}" menu | Opens the card's actions menu | `renderer/components/buddy-library-section.tsx:482` | [x] | [ ] | [x] |
-| P1069 | Menu "Rename" | Opens a rename dialog (made-by-you avatars only) | `renderer/components/buddy-library-section.tsx:500` | [x] | [ ] | [x] |
-| P1070 | Menu "Edit personality" | Opens the personality and About-you editor | `renderer/components/buddy-library-section.tsx:507` | [x] | [ ] | [x] |
-| P1071 | Menu "Make it Alive" | Uses this avatar, then opens the Alive creator | `renderer/components/buddy-library-section.tsx:517` | [x] | [ ] | [x] |
-| P1072 | Menu "Delete" (destructive) | Asks before deleting the avatar | `renderer/components/buddy-library-section.tsx:525` | [x] | [ ] | [x] |
-| P1073 | Delete confirm "Delete {name}?" ("Cancel" / "Delete" / "Deleting…") | Removes the avatar's pictures from the account | `renderer/components/buddy-library-section.tsx:580` | [x] | [ ] | [x] |
-| P1074 | Rename dialog: "Name" input (1–24 characters) + "Cancel" / "Save" | Renames a library avatar | `renderer/components/buddy-library-section.tsx:686` | [x] | [ ] | [x] |
-| P1075 | Edit-personality dialog: "Personality" and "About you (optional)" textareas with counters | Edits the library avatar's personality and context | `renderer/components/buddy-library-section.tsx:706` | [x] | [ ] | [x] |
-| P1076 | Error alert (destructive) | Shows a failed library sync or action | `renderer/components/buddy-library-section.tsx:364` | [x] | [ ] | [x] |
+| P1055 | Section "My avatars" + Syncing spinner | Avatar library. A spinner shows while it syncs | `renderer/components/buddy-library-section.tsx:179` | [x] | [x] | [x] |
+| P1056 | "New avatar…" button | Opens the 4-step avatar onboarding dialog | `renderer/components/buddy-library-section.tsx:189` | [x] | [x] | [x] |
+| P1057 | Invitation alert "Make this avatar your own, or pick another." + "Start" | Opens the onboarding at step 1 | `renderer/components/buddy-library-section.tsx:205` | [x] | [x] | [x] |
+| P1058 | Invitation "Dismiss" (X, tooltip) | Hides the invitation for good | `renderer/components/buddy-library-section.tsx:225` | [x] | [x] | [x] |
+| P1059 | Alert (avatar is local only) + "Save to my library" | Uploads an avatar that only exists on this computer to the library | `renderer/components/buddy-library-section.tsx:248` | [x] | [x] | [x] |
+| P1060 | Busy status line | Says what the library is working on | `renderer/components/buddy-library-section.tsx:267` | [x] | [x] | [x] |
+| P1061 | Alert (avatar picked on another device) + "Use" | Switches to the avatar chosen on another device | `renderer/components/buddy-library-section.tsx:279` | [x] | [x] | [x] |
+| P1062 | Group "Official" gallery cards | Built-in avatars, each with a "Use" button | `renderer/components/buddy-library-section.tsx:300` | [x] | [x] | [x] |
+| P1063 | Group "Made by you" gallery | The user's avatars | `renderer/components/buddy-library-section.tsx:316` | [x] | [x] | [x] |
+| P1064 | Signed-out empty state + "Sign in" | Asks the user to sign in to see web-made avatars | `renderer/components/buddy-library-section.tsx:317` | [x] | [x] | [x] |
+| P1065 | Empty "Avatars you create show up here…" / unavailable line | Shown when there are no avatars or the library can't load | `renderer/components/buddy-library-section.tsx:338` | [x] | [x] | [x] |
+| P1066 | Card "Use" button | Makes this avatar the active one | `renderer/components/buddy-library-section.tsx:469` | [x] | [x] | [x] |
+| P1067 | Card "Alive" tag / Active state | Marks cards that move, and the card in use | `renderer/components/buddy-library-section.tsx:452` | [x] | [x] | [x] |
+| P1068 | Card "More for {name}" menu | Opens the card's actions menu | `renderer/components/buddy-library-section.tsx:482` | [x] | [x] | [x] |
+| P1069 | Menu "Rename" | Opens a rename dialog (made-by-you avatars only) | `renderer/components/buddy-library-section.tsx:500` | [x] | [x] | [x] |
+| P1070 | Menu "Edit personality" | Opens the personality and About-you editor | `renderer/components/buddy-library-section.tsx:507` | [x] | [x] | [x] |
+| P1071 | Menu "Make it Alive" | Uses this avatar, then opens the Alive creator | `renderer/components/buddy-library-section.tsx:517` | [x] | [x] | [x] |
+| P1072 | Menu "Delete" (destructive) | Asks before deleting the avatar | `renderer/components/buddy-library-section.tsx:525` | [x] | [x] | [x] |
+| P1073 | Delete confirm "Delete {name}?" ("Cancel" / "Delete" / "Deleting…") | Removes the avatar's pictures from the account | `renderer/components/buddy-library-section.tsx:580` | [x] | [x] | [x] |
+| P1074 | Rename dialog: "Name" input (1–24 characters) + "Cancel" / "Save" | Renames a library avatar | `renderer/components/buddy-library-section.tsx:686` | [x] | [x] | [x] |
+| P1075 | Edit-personality dialog: "Personality" and "About you (optional)" textareas with counters | Edits the library avatar's personality and context | `renderer/components/buddy-library-section.tsx:706` | [x] | [x] | [x] |
+| P1076 | Error alert (destructive) | Shows a failed library sync or action | `renderer/components/buddy-library-section.tsx:364` | [x] | [x] | [x] |
 
 ### Avatar onboarding dialog (buddy-onboarding.tsx, copy in lib/buddy-onboarding-copy.ts)
 
