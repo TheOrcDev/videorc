@@ -86,9 +86,10 @@ pub struct Hub {
     /// A "cut is ready" entry's Review (`openCleanCut({ review: true })`),
     /// by the entry's key, while the entry is there.
     clean_cut_reviews: HashMap<String, NoticeAction>,
-    /// Cut revisions announced in this window (`announcedInWindow`): the
-    /// stored list catches up after its write.
-    clean_cut_announced: HashSet<String>,
+    /// Cut revisions announced in this window (`announcedInWindow`), in the
+    /// order they were said, newest last; every write stores them merged
+    /// with what was stored.
+    clean_cut_announced: Vec<String>,
 }
 
 impl Hub {
@@ -156,7 +157,7 @@ impl Hub {
             cloud_status: None,
             cloud_cap_warned: BTreeSet::new(),
             clean_cut_reviews: HashMap::new(),
-            clean_cut_announced: HashSet::new(),
+            clean_cut_announced: Vec::new(),
         };
         this.backend(initial_backend);
         this.refresh();
