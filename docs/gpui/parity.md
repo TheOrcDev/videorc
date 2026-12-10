@@ -314,8 +314,9 @@ running state and YouTube's API pause are pushed by the proxy, and every questio
 - **Permissions row**: its words didn't wrap and pushed "Reconnect" off the card; they now wrap beside it, as Electron's
   `shrink-0` button.
 - **P705**: YouTube's paused alert had no "Use stream key" or YouTube Studio link; both are there now, as in Electron.
-- **P693** (still unticked): the row's context ("Stream key", "9:16 · account") is inside the kit row's button, whose
-  name is the title alone, so it isn't in the tree. P698 (the chevron) is an icon with no node; P715 is dev only.
+- **P693**: the row's context ("Stream key", "9:16 · account") wasn't in the tree. Since `ListRow`'s title and context
+  became text nodes (the Clean cut section below), a rerun (2026-12-10) passes 64/64 and P693 is ticked too. P698 (the
+  chevron) is an icon with no node; P715 is dev only.
 
 ## Windows Library Local (2026-12-09, #2786)
 
@@ -1384,7 +1385,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P692 | Row title button (destination label) | Click/Enter/Space expands or collapses the card | `renderer/components/streaming/destination-card.tsx:418` | [x] | [x] | [x] |
-| P693 | Row context ("9:16 · account" / "Stream key") | Shows orientation and how it connects | `renderer/components/streaming/destination-card.tsx:329` | [x] | [ ] | [x] |
+| P693 | Row context ("9:16 · account" / "Stream key") | Shows orientation and how it connects | `renderer/components/streaming/destination-card.tsx:329` | [x] | [x] | [x] |
 | P694 | State badge ("Needs setup", "Prepared", "API paused", runtime state) | Shows idle/saved/live state of destination | `renderer/components/streaming/destination-card.tsx:423` | [x] | [x] | [x] |
 | P695 | "Falling behind" badge + uplink line | Uplink overflowed; viewers skipped seconds | `renderer/components/streaming/destination-card.tsx:424,463` | [x] | [x] | [x] |
 | P696 | Quality tag badge | Names a per-destination quality override | `renderer/components/streaming/destination-card.tsx:429` | [x] | [x] | [x] |
