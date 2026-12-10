@@ -258,6 +258,7 @@ pub(crate) fn toolbar(title: &'static str, focus: &gpui::FocusHandle, t: &Theme)
 
 pub struct Shell {
     _tab_focus: gpui::Subscription,
+    _keep_focus: gpui::Subscription,
     /// The window's own focus (the root element's): a page with no focus of
     /// its own hands the focus here, so the shell's keys (page chords, ⌘K,
     /// Tab) still find a key context after a page switch (P018).
@@ -754,9 +755,13 @@ impl Shell {
             },
         )
         .detach();
+        let root_focus = cx.focus_handle();
         let mut shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
-            root_focus: cx.focus_handle(),
+            // W192: the shell's keys work before anything is clicked, and
+            // after the focused element goes away.
+            _keep_focus: super::tab_focus::keep_focus(&root_focus, window, cx),
+            root_focus,
             sidebar_focus: Default::default(),
             title_focus: cx.focus_handle(),
             page: PageId::Studio,
@@ -2919,6 +2924,7 @@ impl Render for Shell {
         if root_error {
             return div()
                 .size_full()
+                .track_focus(&self.root_focus)
                 .tab_root(cx)
                 .font_family(FONT)
                 .bg(hsla(t.glass_solid))
