@@ -366,6 +366,23 @@ destinations are fake accounts with every sign-in page captured. Setup is left w
   shoot), P1462 (the placeholder lasts only while setup loads), P1479 ("Set level for me" needs a speech peak, so
   someone talking), P1486 (the offline alert needs the engine disconnected; no debug seed does that).
 
+## Windows Sidekick → Community (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-community.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 51/52 rows. 27 lines are
+ticked on Windows: P1184–P1208, P1210 and P1211. The people are fake: the debug `studio-cohost-parity-seed` answers
+Premium, the Sidekick settings, the list and each person's card inside the app, and the header counts and the link
+suggestions are answered by the backend proxy (`--mitm`). Every Forget is opened and cancelled; nothing is waved,
+linked, marked, exported or imported, and the preview is never played. No sound plays.
+
+- **Words in the tree**: the section descriptions (the header line "Videorc knows 3 people…" among them) now use
+  `PanelSection::description_text`; the settings rows' descriptions, the remember offer's words, the suggested
+  accounts' names, the disclosure line and the person card's name, accounts, stats, support, memories and suggestions
+  were bare strings and are now text nodes.
+- **P1195**: the card has "Mark as bot" and "Forget Ada…" as buttons on the card, not in a "More for Ada" menu; both
+  are proved as buttons, and Forget asks first.
+- **Still unticked**: P1209 ("Copied" shows for 1.5 s, as in Electron, and is gone before the shots; the line and
+  "Copy" pass).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2054,34 +2071,34 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1184 | Premium lock alert | Says "Sidekick remembers" needs Premium | `renderer/components/community/community-tab.tsx:98` | [x] | [ ] | [x] |
-| P1185 | "Your community" header + "Reading your past streams" progress | Summary of the community and backfill progress | `renderer/components/community/community-tab.tsx:156` | [x] | [ ] | [x] |
-| P1186 | Remember offer alert ("Turn on" / "Not now") | Offers to turn on Sidekick remembers | `renderer/components/community/remember-offer.tsx:42` | [x] | [ ] | [x] |
-| P1187 | "Links that need you": "Same person" / "Not the same" | Resolves suggestions to merge accounts | `renderer/components/community/community-tab.tsx:222` | [x] | [ ] | [x] |
-| P1188 | "People": "Search people" input | Filters people | `renderer/components/community/community-tab.tsx:366` | [x] | [ ] | [x] |
-| P1189 | "Sort people" select (Streams / Last chat / Name) | Sorts the list | `renderer/components/community/community-tab.tsx:379` | [x] | [ ] | [x] |
-| P1190 | "Show" segmented (Regulars / Everyone / Linked / Bots) | Filters the list | `renderer/components/community/community-tab.tsx:391` | [x] | [ ] | [x] |
-| P1191 | People list rows / empty state / loading spinner | Opens a person's card | `renderer/components/community/community-tab.tsx:402` | [x] | [ ] | [x] |
-| P1192 | Person card dialog (name title) | Shows the person's details | `renderer/components/community/community-tab.tsx:125` | [x] | [ ] | [x] |
-| P1193 | Card "Wave" / "Waved" | Avatar waves at this person | `renderer/components/community/person-card-body.tsx:366` | [x] | [ ] | [x] |
-| P1194 | Card "Same person as…" picker (search, "Same person" confirm) | Links two accounts as one person | `renderer/components/community/person-card-body.tsx:389` | [x] | [ ] | [x] |
-| P1195 | Card "More for {name}" menu: "Mark as bot" / "Not a bot", "Forget {name}…" | Bot flag and forgetting a person | `renderer/components/community/person-card-body.tsx:204` | [x] | [ ] | [x] |
-| P1196 | Memory "Forget …" + confirm | Deletes one remembered fact | `renderer/components/community/person-card-body.tsx:300` | [x] | [ ] | [x] |
-| P1197 | Linked account "Not the same" | Unlinks an account | `renderer/components/community/person-card-body.tsx:520` | [x] | [ ] | [x] |
-| P1198 | Suggestion alert "Same person" / "Not the same" | Answers a link suggestion | `renderer/components/community/person-card-body.tsx:557` | [x] | [ ] | [x] |
-| P1199 | "Your note" textarea (⌘/Ctrl+Enter) | Private note about the person | `renderer/components/community/person-card-body.tsx:602` | [x] | [ ] | [x] |
-| P1200 | YouTube retention note | Explains YouTube data limits | `renderer/components/community/person-card-body.tsx:340` | [x] | [ ] | [x] |
-| P1201 | "Preview": "Play a welcome" / "Play a milestone" | Local preview of the avatar's reactions | `renderer/components/community/community-preview.tsx:84` | [x] | [ ] | [x] |
-| P1202 | Settings: "Remember my community" switch | Turns on tracking of regulars | `renderer/components/community/community-tab.tsx:590` | [x] | [ ] | [x] |
-| P1203 | "Welcome regulars on stream" switch | Bubble welcome for regulars | `renderer/components/community/community-tab.tsx:596` | [x] | [ ] | [x] |
-| P1204 | "Show milestone cards automatically" switch | Auto-shows milestone cards | `renderer/components/community/community-tab.tsx:608` | [x] | [ ] | [x] |
-| P1205 | "Regular after" select | Streams needed before someone counts as a regular | `renderer/components/community/community-tab.tsx:620` | [x] | [ ] | [x] |
-| P1206 | Retention quiet alert | Explains what is kept | `renderer/components/community/community-tab.tsx:645` | [x] | [ ] | [x] |
-| P1207 | Premium: "Sidekick remembers" switch | Keeps facts viewers share | `renderer/components/community/community-tab.tsx:666` | [x] | [ ] | [x] |
-| P1208 | Premium: "Community sync" switch (always disabled) | Placeholder for syncing across computers | `renderer/components/community/community-tab.tsx:680` | [x] | [ ] | [x] |
+| P1184 | Premium lock alert | Says "Sidekick remembers" needs Premium | `renderer/components/community/community-tab.tsx:98` | [x] | [x] | [x] |
+| P1185 | "Your community" header + "Reading your past streams" progress | Summary of the community and backfill progress | `renderer/components/community/community-tab.tsx:156` | [x] | [x] | [x] |
+| P1186 | Remember offer alert ("Turn on" / "Not now") | Offers to turn on Sidekick remembers | `renderer/components/community/remember-offer.tsx:42` | [x] | [x] | [x] |
+| P1187 | "Links that need you": "Same person" / "Not the same" | Resolves suggestions to merge accounts | `renderer/components/community/community-tab.tsx:222` | [x] | [x] | [x] |
+| P1188 | "People": "Search people" input | Filters people | `renderer/components/community/community-tab.tsx:366` | [x] | [x] | [x] |
+| P1189 | "Sort people" select (Streams / Last chat / Name) | Sorts the list | `renderer/components/community/community-tab.tsx:379` | [x] | [x] | [x] |
+| P1190 | "Show" segmented (Regulars / Everyone / Linked / Bots) | Filters the list | `renderer/components/community/community-tab.tsx:391` | [x] | [x] | [x] |
+| P1191 | People list rows / empty state / loading spinner | Opens a person's card | `renderer/components/community/community-tab.tsx:402` | [x] | [x] | [x] |
+| P1192 | Person card dialog (name title) | Shows the person's details | `renderer/components/community/community-tab.tsx:125` | [x] | [x] | [x] |
+| P1193 | Card "Wave" / "Waved" | Avatar waves at this person | `renderer/components/community/person-card-body.tsx:366` | [x] | [x] | [x] |
+| P1194 | Card "Same person as…" picker (search, "Same person" confirm) | Links two accounts as one person | `renderer/components/community/person-card-body.tsx:389` | [x] | [x] | [x] |
+| P1195 | Card "More for {name}" menu: "Mark as bot" / "Not a bot", "Forget {name}…" | Bot flag and forgetting a person | `renderer/components/community/person-card-body.tsx:204` | [x] | [x] | [x] |
+| P1196 | Memory "Forget …" + confirm | Deletes one remembered fact | `renderer/components/community/person-card-body.tsx:300` | [x] | [x] | [x] |
+| P1197 | Linked account "Not the same" | Unlinks an account | `renderer/components/community/person-card-body.tsx:520` | [x] | [x] | [x] |
+| P1198 | Suggestion alert "Same person" / "Not the same" | Answers a link suggestion | `renderer/components/community/person-card-body.tsx:557` | [x] | [x] | [x] |
+| P1199 | "Your note" textarea (⌘/Ctrl+Enter) | Private note about the person | `renderer/components/community/person-card-body.tsx:602` | [x] | [x] | [x] |
+| P1200 | YouTube retention note | Explains YouTube data limits | `renderer/components/community/person-card-body.tsx:340` | [x] | [x] | [x] |
+| P1201 | "Preview": "Play a welcome" / "Play a milestone" | Local preview of the avatar's reactions | `renderer/components/community/community-preview.tsx:84` | [x] | [x] | [x] |
+| P1202 | Settings: "Remember my community" switch | Turns on tracking of regulars | `renderer/components/community/community-tab.tsx:590` | [x] | [x] | [x] |
+| P1203 | "Welcome regulars on stream" switch | Bubble welcome for regulars | `renderer/components/community/community-tab.tsx:596` | [x] | [x] | [x] |
+| P1204 | "Show milestone cards automatically" switch | Auto-shows milestone cards | `renderer/components/community/community-tab.tsx:608` | [x] | [x] | [x] |
+| P1205 | "Regular after" select | Streams needed before someone counts as a regular | `renderer/components/community/community-tab.tsx:620` | [x] | [x] | [x] |
+| P1206 | Retention quiet alert | Explains what is kept | `renderer/components/community/community-tab.tsx:645` | [x] | [x] | [x] |
+| P1207 | Premium: "Sidekick remembers" switch | Keeps facts viewers share | `renderer/components/community/community-tab.tsx:666` | [x] | [x] | [x] |
+| P1208 | Premium: "Community sync" switch (always disabled) | Placeholder for syncing across computers | `renderer/components/community/community-tab.tsx:680` | [x] | [x] | [x] |
 | P1209 | "Your data": disclosure line + "Copy" / "Copied" | Copies the viewer disclosure line | `renderer/components/community/community-tab.tsx:711` | [x] | [ ] | [x] |
-| P1210 | "Export…" / "Import…" | Saves or loads the community file | `renderer/components/community/community-tab.tsx:724` | [x] | [ ] | [x] |
-| P1211 | "Forget everyone…" + confirm "Forget everyone?" | Wipes all community data | `renderer/components/community/community-tab.tsx:746` | [x] | [ ] | [x] |
+| P1210 | "Export…" / "Import…" | Saves or loads the community file | `renderer/components/community/community-tab.tsx:724` | [x] | [x] | [x] |
+| P1211 | "Forget everyone…" + confirm "Forget everyone?" | Wipes all community data | `renderer/components/community/community-tab.tsx:746` | [x] | [x] | [x] |
 
 ### Sidekick → Voice (buddy-voice-commands.tsx)
 
