@@ -661,11 +661,34 @@ nothing records, goes live or plays a sound.
 - **Proof note**: the footer's Alt hint names what Alt does to the selected box: "no snap" for the camera, "no snap /
   crop edge" for a screen (P521 crops one in the smoke).
 
+## Windows OS integration: links and global shortcuts (2026-12-10, #2786)
+
+`scripts/smoke-os-integration-1-parity.mjs` now runs on Windows: ALL 15/15 checks pass on an isolated profile. 13
+lines are ticked on Windows: P1517–P1519, P1521 and P1526–P1534. P1535 (the Wayland reason) is n/a on Windows.
+
+- **Links**: each `videorc://` link (an OAuth callback, an account callback, the Sidekick library with `alive`) is a
+  real second launch of the app with the link in its argv. The second launch exits 0 and hands it over; the first
+  records it from `second-instance`. P1521 minimizes the app's own window (found by its PID) first, and the second
+  launch restores it: closing Windows' main window quits the app (P1514), so the macOS form (main window hidden)
+  doesn't apply.
+- **Global shortcuts**: each action runs as its key press runs it (`global-shortcuts-fire`), and the smoke checks what
+  it did. Record reaches Recording and the next press stops it; Go Live's first press while live arms "Press again
+  to end the livestream"; the microphone's mute flips and comes back; System audio's switch flips and comes back;
+  with the clips ring running a mark saves a clip ("Clip saved"); next, previous, slot and per-scene keys put each
+  scene on stream; Hide screen flips the privacy.
+- **App change**: `main-window-state`'s `miniaturized` reads `IsIconic` on Windows (it was always false).
+- **Smoke on Windows**: the binaries carry `.exe`; the macOS menu bar, text context menu, Dock and Window-menu kill
+  switches are skipped by name (P1494–P1515, P1506), as is the scheme registration (P1516, the installer's, W13). The
+  clips ring is disarmed for the Record check and put back after the mute check: its session would overwrite
+  P1528's seeded live one, and with no microphone in the profile (Windows has no fixture microphone) a running
+  session refuses a mute.
+- **Not judged here**: the keys as the OS delivers them; `global-shortcuts-state` shows each registered.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,439 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,438 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -2823,11 +2846,11 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1514 | Close all windows | Quits the app *(Windows and Linux (macOS stays running))* | `main/index.ts:20208` | n/a | [x] | [x] |
 | P1515 | Close or quit while live | Holds the close and asks End livestream | `main/index.ts:3183` | [x] | [x] | [x] |
 | P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [x] | [ ] | [x] |
-| P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [x] | [ ] | [x] |
-| P1518 | `videorc://account/callback` | Videorc account sign-in callback | `main/index.ts:11065` | [x] | [ ] | [x] |
-| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | Opens Sidekick/avatar library; `alive` uses it, then opens creator | `main/buddy-deep-link.ts:20; main/index.ts:11043` | [x] | [ ] | [x] |
+| P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [x] | [x] | [x] |
+| P1518 | `videorc://account/callback` | Videorc account sign-in callback | `main/index.ts:11065` | [x] | [x] | [x] |
+| P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | Opens Sidekick/avatar library; `alive` uses it, then opens creator | `main/buddy-deep-link.ts:20; main/index.ts:11043` | [x] | [x] | [x] |
 | P1520 | `open-url` handler | Receives deep links (queued until ready) *(macOS)* | `main/index.ts:18259` | [x] | n/a | n/a |
-| P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [ ] | [x] |
+| P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [x] | [x] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
 | P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [x] |
 | P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron)* | `main/index.ts:17089` | n/a | [ ] | deferred |
@@ -2866,16 +2889,16 @@ are in `briefs/gpui-remaining-gaps.md`.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1526 | "Hide screen" (default Ctrl+Alt+H) | Toggles screen privacy while Videorc is in the background *(all except Wayland)* | `shared/global-shortcuts.ts:66` | [x] | [ ] | [x] |
-| P1527 | "Record / stop recording" | Global record toggle (unset by default) *(all except Wayland)* | `shared/global-shortcuts.ts:67` | [x] | [ ] | [x] |
-| P1528 | "Go Live / end livestream" | Global stream toggle; stop needs a second press within the arm window *(all except Wayland)* | `shared/global-shortcuts.ts:68; renderer/src/lib/session-stop.ts:98` | [x] | [ ] | [x] |
-| P1529 | "Mute / unmute microphone" | Global mic toggle *(all except Wayland)* | `shared/global-shortcuts.ts:69` | [x] | [ ] | [x] |
-| P1530 | "Turn system audio on or off" | Toggles system audio; toast if not possible *(all except Wayland)* | `shared/global-shortcuts.ts:70; renderer/src/lib/global-shortcuts.ts:93` | [x] | [ ] | [x] |
-| P1531 | "Save a 30-second clip" / "Save a 1-minute clip" | Global clip marks *(all except Wayland)* | `shared/global-shortcuts.ts:71` | [x] | [ ] | [x] |
-| P1532 | "Next scene" / "Previous scene" | Cycles scenes *(all except Wayland)* | `shared/global-shortcuts.ts:73` | [x] | [ ] | [x] |
-| P1533 | "Scene 1–9" slots | Default Ctrl+Alt+N (mac) / Ctrl+Alt+Shift+N elsewhere *(all except Wayland)* | `shared/global-shortcuts.ts:31` | [x] | [ ] | [x] |
-| P1534 | Per-scene keys `scene:<id>` | Switches to that saved scene *(all except Wayland)* | `shared/global-shortcuts.ts:62` | [x] | [ ] | [x] |
-| P1535 | Wayland unavailable reason | "Global shortcuts can't work in this Wayland session…" *(Linux Wayland)* | `main/global-shortcut-lifecycle.ts:29` | n/a | [ ] | [x] |
+| P1526 | "Hide screen" (default Ctrl+Alt+H) | Toggles screen privacy while Videorc is in the background *(all except Wayland)* | `shared/global-shortcuts.ts:66` | [x] | [x] | [x] |
+| P1527 | "Record / stop recording" | Global record toggle (unset by default) *(all except Wayland)* | `shared/global-shortcuts.ts:67` | [x] | [x] | [x] |
+| P1528 | "Go Live / end livestream" | Global stream toggle; stop needs a second press within the arm window *(all except Wayland)* | `shared/global-shortcuts.ts:68; renderer/src/lib/session-stop.ts:98` | [x] | [x] | [x] |
+| P1529 | "Mute / unmute microphone" | Global mic toggle *(all except Wayland)* | `shared/global-shortcuts.ts:69` | [x] | [x] | [x] |
+| P1530 | "Turn system audio on or off" | Toggles system audio; toast if not possible *(all except Wayland)* | `shared/global-shortcuts.ts:70; renderer/src/lib/global-shortcuts.ts:93` | [x] | [x] | [x] |
+| P1531 | "Save a 30-second clip" / "Save a 1-minute clip" | Global clip marks *(all except Wayland)* | `shared/global-shortcuts.ts:71` | [x] | [x] | [x] |
+| P1532 | "Next scene" / "Previous scene" | Cycles scenes *(all except Wayland)* | `shared/global-shortcuts.ts:73` | [x] | [x] | [x] |
+| P1533 | "Scene 1–9" slots | Default Ctrl+Alt+N (mac) / Ctrl+Alt+Shift+N elsewhere *(all except Wayland)* | `shared/global-shortcuts.ts:31` | [x] | [x] | [x] |
+| P1534 | Per-scene keys `scene:<id>` | Switches to that saved scene *(all except Wayland)* | `shared/global-shortcuts.ts:62` | [x] | [x] | [x] |
+| P1535 | Wayland unavailable reason | "Global shortcuts can't work in this Wayland session…" *(Linux Wayland)* | `main/global-shortcut-lifecycle.ts:29` | n/a | n/a | [x] |
 | P1536 | Registration toasts ("Global shortcuts don't work here", "Global shortcuts didn't register") | Reports keys that failed or are taken | `renderer/lib/global-shortcuts.ts:235` | [x] | [x] | [x] |
 | P1537 | Shortcut recorder arm | Suspends global keys while Settings records a key; 30 s idle disarms | `main/index.ts:963` | [x] | [x] | [x] |
 

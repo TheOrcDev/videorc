@@ -65,6 +65,8 @@ function collectNodes(node, out = []) {
 }
 
 function descendants(rootPid) {
+  // Windows has no `ps -axo`; the app's own stop reaps its backend there.
+  if (process.platform === 'win32') return []
   let table = []
   try {
     table = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
@@ -149,7 +151,9 @@ const place = (name) => {
   }
   return target
 }
-const bins = { app: place('Videorc'), backend: place('videorc-backend') }
+const macos = process.platform === 'darwin'
+const exe = process.platform === 'win32' ? '.exe' : ''
+const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
 const stateDir = mkdtempSync(join(tmpdir(), 'os-integration-1-state-'))
 const savedClipboard = readClipboard()
 const ownedChildren = new Set()
@@ -207,13 +211,21 @@ const cleanup = async () => {
 }
 
 try {
-  // P1516: Verify packaged macOS Info.plist registers videorc:// protocol scheme.
-  {
-    const pkg = JSON.parse(readFileSync(join(repo, 'apps/desktop/package.json'), 'utf8'))
-    const plist = plistXml(infoPlistValues({ version: pkg.version }))
-    assert.ok(plist.includes('<key>CFBundleURLTypes</key>'), 'Info.plist missing CFBundleURLTypes')
-    assert.ok(plist.includes('<string>videorc</string>'), 'Info.plist missing videorc URL scheme')
-    record('P1516', 'Info.plist videorc:// protocol registration', `version=${pkg.version}`)
+  if (macos) {
+    // P1516: Verify packaged macOS Info.plist registers videorc:// protocol scheme.
+    {
+      const pkg = JSON.parse(readFileSync(join(repo, 'apps/desktop/package.json'), 'utf8'))
+      const plist = plistXml(infoPlistValues({ version: pkg.version }))
+      assert.ok(
+        plist.includes('<key>CFBundleURLTypes</key>'),
+        'Info.plist missing CFBundleURLTypes'
+      )
+      assert.ok(plist.includes('<string>videorc</string>'), 'Info.plist missing videorc URL scheme')
+      record('P1516', 'Info.plist videorc:// protocol registration', `version=${pkg.version}`)
+    }
+  } else {
+    // Windows registers the scheme in its installer (W13); a debug build has none.
+    console.log("SKIP [P1516] videorc:// registration is the installer's (Windows)")
   }
 
   // Launch isolated GPUI Videorc instance (auto-skips first-run via seeded state dir).
@@ -277,372 +289,404 @@ try {
   backend = await connectBackend(app.connections['backend-ready'], 60_000)
   const rpc = (method, params = {}) => backendRequest(backend, 60_000, method, params)
 
-  // ── 1. macOS Menu Bar Audit & Activation (P1494-P1503, P1505-P1508) ──
-  const menuSnap = await smoke('app-menu')
-  const menus = menuSnap.menus ?? []
-  const appMenu = findSubmenu(menus, 'Videorc', 0)
-  const editMenu = findSubmenu(menus, 'Edit')
-  const viewMenu = findSubmenu(menus, 'View')
-  const windowMenu = findSubmenu(menus, 'Window')
-  const helpMenu = findSubmenu(menus, 'Help')
-  assert.ok(
-    appMenu && editMenu && viewMenu && windowMenu && helpMenu,
-    'All 5 macOS menus must exist'
-  )
-
-  // P1494: App menu "About Videorc"
-  const aboutItem = findMenuItem(appMenu.items, 'About Videorc')
-  assert.ok(aboutItem?.enabled, 'About Videorc must exist and be enabled')
-  record('P1494', 'App menu "About Videorc"', 'present & enabled in [NSApp mainMenu]')
-
-  // P1495: App menu "Settings..." (Cmd+,) opens Settings
-  const settingsItem = findMenuItem(appMenu.items, 'Settings…')
-  assertChord(settingsItem, ',', ['cmd'], 'Settings…')
-  await smoke('app-menu-activate', { path: ['App', 'Settings…'] })
-  await sleep(300)
-  let st = await smoke('main-window-state')
-  assert.equal(st.page, 'Settings', 'Settings… menu item must open Settings page')
-  record('P1495', 'App menu "Settings…" (⌘,)', 'verified chord + opened Settings page')
-
-  // P1496: App menu Services, Hide, Hide Others, Show All, Quit
-  const servicesItem = findMenuItem(appMenu.items, 'Services')
-  const hideItem = findMenuItem(appMenu.items, 'Hide Videorc')
-  const hideOthersItem = findMenuItem(appMenu.items, 'Hide Others')
-  const showAllItem = findMenuItem(appMenu.items, 'Show All')
-  const quitItem = findMenuItem(appMenu.items, 'Quit Videorc')
-  assert.ok(servicesItem?.hasSubmenu, 'Services submenu must exist in App menu')
-  assertChord(hideItem, 'h', ['cmd'], 'Hide Videorc')
-  assertChord(hideOthersItem, 'h', ['alt', 'cmd'], 'Hide Others')
-  assert.ok(showAllItem, 'Show All must exist in App menu')
-  assertChord(quitItem, 'q', ['cmd'], 'Quit Videorc')
-  record(
-    'P1496',
-    'App menu Services/Hide/Hide Others/Show All/Quit',
-    'all 5 roles present with chords'
-  )
-
-  // P1497: Edit Undo, Redo, Cut, Copy, Paste, Paste and Match Style (Opt+Shift+Cmd+V), Delete, Select All
-  assertChord(findMenuItem(editMenu.items, 'Undo'), 'z', ['cmd'], 'Undo')
-  assertChord(findMenuItem(editMenu.items, 'Redo'), 'z', ['shift', 'cmd'], 'Redo')
-  assertChord(findMenuItem(editMenu.items, 'Cut'), 'x', ['cmd'], 'Cut')
-  assertChord(findMenuItem(editMenu.items, 'Copy'), 'c', ['cmd'], 'Copy')
-  assertChord(findMenuItem(editMenu.items, 'Paste'), 'v', ['cmd'], 'Paste')
-  assertChord(
-    findMenuItem(editMenu.items, 'Paste and Match Style'),
-    'v',
-    ['alt', 'shift', 'cmd'],
-    'Paste and Match Style'
-  )
-  assert.ok(findMenuItem(editMenu.items, 'Delete'), 'Delete must exist in Edit menu')
-  assertChord(findMenuItem(editMenu.items, 'Select All'), 'a', ['cmd'], 'Select All')
-  record(
-    'P1497',
-    'Edit menu standard roles + distinct Paste and Match Style chord',
-    'Undo/Redo/Cut/Copy/Paste (⌘V)/Paste & Match Style (⌥⇧⌘V)/Delete/Select All'
-  )
-
-  // P1498: Edit -> Speech -> Start Speaking / Stop Speaking
-  const speechItem = findMenuItem(editMenu.items, 'Speech')
-  assert.ok(speechItem?.hasSubmenu, 'Edit -> Speech submenu must exist')
-  assert.ok(
-    findMenuItem(speechItem.items, 'Start Speaking')?.enabled,
-    'Start Speaking must be enabled'
-  )
-  assert.ok(
-    findMenuItem(speechItem.items, 'Stop Speaking')?.enabled,
-    'Stop Speaking must be enabled'
-  )
-  await smoke('app-menu-activate', { path: ['Edit', 'Speech', 'Stop Speaking'] })
-  record(
-    'P1498',
-    'Edit -> Speech -> Start/Stop Speaking',
-    'submenu verified + Stop Speaking invoked'
-  )
-
-  // P1499-P1503: View menu page items + dynamic Guests key shift
-  assertChord(findMenuItem(viewMenu.items, 'Studio'), '1', ['cmd'], 'Studio')
-  assertChord(findMenuItem(viewMenu.items, 'Sources'), '2', ['cmd'], 'Sources')
-  assertChord(findMenuItem(viewMenu.items, 'Scene'), '3', ['cmd'], 'Scene')
-  assertChord(findMenuItem(viewMenu.items, 'Captions'), '4', ['cmd'], 'Captions')
-  assertChord(findMenuItem(viewMenu.items, 'Output'), '5', ['cmd'], 'Output')
-  assertChord(findMenuItem(viewMenu.items, 'Destinations'), '6', ['cmd'], 'Destinations')
-  assert.equal(findMenuItem(viewMenu.items, 'Guests'), null, 'Guests omitted while hidden')
-  assertChord(findMenuItem(viewMenu.items, 'Avatar'), '7', ['cmd'], 'Avatar (no Guests)')
-  assertChord(findMenuItem(viewMenu.items, 'Sidekick'), '8', ['cmd'], 'Sidekick (no Guests)')
-  assertChord(findMenuItem(viewMenu.items, 'Images'), 'g', ['shift', 'cmd'], 'Images')
-  assertChord(findMenuItem(viewMenu.items, 'Sounds'), 's', ['shift', 'cmd'], 'Sounds')
-  assertChord(findMenuItem(viewMenu.items, 'Library'), '0', ['cmd'], 'Library')
-
-  await smoke('app-menu-activate', { path: ['View', 'Studio'] })
-  await sleep(250)
-  assert.equal((await smoke('main-window-state')).page, 'Studio')
-  record('P1499', 'View: "Studio" ⌘1', 'chord + live navigation')
-
-  for (const [label, expectedPage] of [
-    ['Sources', 'Sources'],
-    ['Scene', 'Layouts'],
-    ['Captions', 'Captions'],
-    ['Output', 'Recording']
-  ]) {
-    await smoke('app-menu-activate', { path: ['View', label] })
-    await sleep(200)
-    assert.equal((await smoke('main-window-state')).page, expectedPage)
-  }
-  record(
-    'P1500',
-    'View: Sources ⌘2, Scene ⌘3, Captions ⌘4, Output ⌘5',
-    'all 4 chords + live navigation'
-  )
-
-  // Dynamic Guests toggle shifts Avatar ⌘7 -> ⌘8 and Sidekick ⌘8 -> ⌘9
-  await smoke('os-integration-parity-seed', { guestsMenu: true })
-  await sleep(200)
-  const viewWithGuests = findSubmenu((await smoke('app-menu')).menus, 'View')
-  assertChord(findMenuItem(viewWithGuests.items, 'Guests'), '7', ['cmd'], 'Guests visible')
-  assertChord(findMenuItem(viewWithGuests.items, 'Avatar'), '8', ['cmd'], 'Avatar shifted to ⌘8')
-  assertChord(
-    findMenuItem(viewWithGuests.items, 'Sidekick'),
-    '9',
-    ['cmd'],
-    'Sidekick shifted to ⌘9'
-  )
-  await smoke('os-integration-parity-seed', { guestsMenu: false })
-  await sleep(200)
-  const viewWithoutGuests = findSubmenu((await smoke('app-menu')).menus, 'View')
-  assert.equal(findMenuItem(viewWithoutGuests.items, 'Guests'), null, 'Guests removed again')
-  assertChord(
-    findMenuItem(viewWithoutGuests.items, 'Avatar'),
-    '7',
-    ['cmd'],
-    'Avatar restored to ⌘7'
-  )
-  assertChord(
-    findMenuItem(viewWithoutGuests.items, 'Sidekick'),
-    '8',
-    ['cmd'],
-    'Sidekick restored to ⌘8'
-  )
-  record(
-    'P1501',
-    'View: Destinations ⌘6, dynamic Guests ⌘7, Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9',
-    'verified live shift'
-  )
-
-  await smoke('app-menu-activate', { path: ['View', 'Images'] })
-  await sleep(200)
-  assert.equal((await smoke('main-window-state')).page, 'Assets')
-  await smoke('app-menu-activate', { path: ['View', 'Sounds'] })
-  await sleep(200)
-  assert.equal((await smoke('main-window-state')).page, 'Sounds')
-  record('P1502', 'View: Images ⇧⌘G, Sounds ⇧⌘S', 'chords + live navigation')
-
-  await smoke('app-menu-activate', { path: ['View', 'Library'] })
-  await sleep(200)
-  assert.equal((await smoke('main-window-state')).page, 'Library')
-  record('P1503', 'View: Library ⌘0', 'chord + live navigation')
-
-  // P1505: View: Toggle Full Screen (Ctrl+Cmd+F)
-  assertChord(
-    findMenuItem(viewMenu.items, 'Toggle Full Screen'),
-    'f',
-    ['ctrl', 'cmd'],
-    'Toggle Full Screen'
-  )
-  record('P1505', 'View: Toggle Full Screen', 'present & enabled with ⌃⌘F')
-
-  // P1506: Window: Preview ⌘P, Notes ⇧⌘N, Stream Manager ⇧⌘J, Captions reader ⇧⌘C + toggles + reopen main
-  assertChord(findMenuItem(windowMenu.items, 'Preview'), 'p', ['cmd'], 'Preview')
-  assertChord(findMenuItem(windowMenu.items, 'Notes'), 'n', ['shift', 'cmd'], 'Notes')
-  assertChord(
-    findMenuItem(windowMenu.items, 'Stream Manager'),
-    'j',
-    ['shift', 'cmd'],
-    'Stream Manager'
-  )
-  assertChord(
-    findMenuItem(windowMenu.items, 'Captions reader'),
-    'c',
-    ['shift', 'cmd'],
-    'Captions reader'
-  )
-
-  // Hide main window, then toggle Notes -> main window reopens AND Notes opens!
-  await smoke('os-integration-parity-seed', { closeMain: true })
-  await sleep(300)
-  assert.equal(
-    (await smoke('main-window-state')).visible,
-    false,
-    'Main window hidden after closeMain'
-  )
-  await smoke('app-menu-activate', { path: ['Window', 'Notes'] })
-  await sleep(400)
-  st = await smoke('main-window-state')
-  assert.equal(st.visible, true, 'Window -> Notes must reopen hidden main window')
-  assert.equal(st.notesOpen, true, 'Window -> Notes must open Notes window')
-  await smoke('app-menu-activate', { path: ['Window', 'Notes'] })
-  await sleep(300)
-  assert.equal(
-    (await smoke('main-window-state')).notesOpen,
-    false,
-    'Window -> Notes toggles closed'
-  )
-
-  await smoke('app-menu-activate', { path: ['Window', 'Stream Manager'] })
-  await sleep(400)
-  assert.equal((await smoke('main-window-state')).streamManagerOpen, true)
-  // Close Stream Manager deterministically (stream_manager/window.rs is owned by
-  // another lane and runs its ToggleStreamManager handler synchronously).
-  await smoke('comments-window-close')
-  await sleep(350)
-  assert.equal((await smoke('main-window-state')).streamManagerOpen, false)
-  assert.equal((await smoke('main-window-state')).visible, true)
-
-  await smoke('app-menu-activate', { path: ['Window', 'Captions reader'] })
-  await sleep(400)
-  assert.equal((await smoke('main-window-state')).captionsOpen, true)
-  await smoke('app-menu-activate', { path: ['Window', 'Captions reader'] })
-  await sleep(300)
-  assert.equal((await smoke('main-window-state')).captionsOpen, false)
-
-  // P1507: Window: Minimize, Zoom, Close, Bring All to Front
-  assertChord(findMenuItem(windowMenu.items, 'Minimize'), 'm', ['cmd'], 'Minimize')
-  assert.ok(findMenuItem(windowMenu.items, 'Zoom')?.enabled, 'Zoom must be enabled')
-  assertChord(findMenuItem(windowMenu.items, 'Close Window'), 'w', ['cmd'], 'Close Window')
-  assert.ok(
-    findMenuItem(windowMenu.items, 'Bring All to Front')?.enabled,
-    'Bring All to Front must be enabled'
-  )
-  await smoke('app-menu-activate', { path: ['Window', 'Bring All to Front'] })
-  await sleep(200)
-  record(
-    'P1507',
-    'Window: Minimize, Zoom, Close Window, Bring All to Front',
-    'chords + arrangeInFront invoked'
-  )
-
-  // P1508: Help -> Release Notes (intercepted locally, zero external browser tabs!)
-  const pkg = JSON.parse(readFileSync(join(repo, 'apps/desktop/package.json'), 'utf8'))
-  const releaseNotesItem = findMenuItem(helpMenu.items, 'Release Notes')
-  assert.ok(releaseNotesItem?.enabled, 'Help -> Release Notes must exist and be enabled')
-  await smoke('os-integration-parity-seed', { interceptUrls: true })
-  await smoke('app-menu-activate', { path: ['Help', 'Release Notes'] })
-  await sleep(250)
-  const urlSeed = await smoke('os-integration-parity-seed', {})
-  assert.deepEqual(urlSeed.openedUrls, [`https://www.videorc.com/releases/${pkg.version}`])
-  await smoke('os-integration-parity-seed', { interceptUrls: false })
-  record(
-    'P1508',
-    'Help: "Release Notes"',
-    `verified exact URL https://www.videorc.com/releases/${pkg.version}`
-  )
-
-  // ── 2. Text Context Menu live Copy/Paste + Spelling (P1510) ──
-  await smoke('open-tab', { tab: 'streaming' })
-  await sleep(350)
-  await smoke('ui-scroll', { dy: 380 })
-  await sleep(250)
-  await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'recieve' })
-  await sleep(250)
-  await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
-  await sleep(350)
-  let tree = await smoke('ui-tree', { depth: 40 })
-  let menuItems = collectNodes(tree).filter((n) => n.role === 'menu-item')
-  assert.ok(
-    menuItems.some((n) => /^receive$/i.test(n.label ?? '')),
-    `Expected spelling suggestion for "recieve", got: ${menuItems.map((n) => n.label).join(', ')}`
-  )
-  for (const name of ['Cut', 'Copy', 'Paste', 'Select All']) {
+  let st = null
+  // Sections 1 to 3 are the macOS menu bar, its text context menu and the Dock.
+  if (macos) {
+    // ── 1. macOS Menu Bar Audit & Activation (P1494-P1503, P1505-P1508) ──
+    const menuSnap = await smoke('app-menu')
+    const menus = menuSnap.menus ?? []
+    const appMenu = findSubmenu(menus, 'Videorc', 0)
+    const editMenu = findSubmenu(menus, 'Edit')
+    const viewMenu = findSubmenu(menus, 'View')
+    const windowMenu = findSubmenu(menus, 'Window')
+    const helpMenu = findSubmenu(menus, 'Help')
     assert.ok(
-      menuItems.some((n) => n.label === name),
-      `Missing context menu item: ${name}`
+      appMenu && editMenu && viewMenu && windowMenu && helpMenu,
+      'All 5 macOS menus must exist'
     )
+
+    // P1494: App menu "About Videorc"
+    const aboutItem = findMenuItem(appMenu.items, 'About Videorc')
+    assert.ok(aboutItem?.enabled, 'About Videorc must exist and be enabled')
+    record('P1494', 'App menu "About Videorc"', 'present & enabled in [NSApp mainMenu]')
+
+    // P1495: App menu "Settings..." (Cmd+,) opens Settings
+    const settingsItem = findMenuItem(appMenu.items, 'Settings…')
+    assertChord(settingsItem, ',', ['cmd'], 'Settings…')
+    await smoke('app-menu-activate', { path: ['App', 'Settings…'] })
+    await sleep(300)
+    st = await smoke('main-window-state')
+    assert.equal(st.page, 'Settings', 'Settings… menu item must open Settings page')
+    record('P1495', 'App menu "Settings…" (⌘,)', 'verified chord + opened Settings page')
+
+    // P1496: App menu Services, Hide, Hide Others, Show All, Quit
+    const servicesItem = findMenuItem(appMenu.items, 'Services')
+    const hideItem = findMenuItem(appMenu.items, 'Hide Videorc')
+    const hideOthersItem = findMenuItem(appMenu.items, 'Hide Others')
+    const showAllItem = findMenuItem(appMenu.items, 'Show All')
+    const quitItem = findMenuItem(appMenu.items, 'Quit Videorc')
+    assert.ok(servicesItem?.hasSubmenu, 'Services submenu must exist in App menu')
+    assertChord(hideItem, 'h', ['cmd'], 'Hide Videorc')
+    assertChord(hideOthersItem, 'h', ['alt', 'cmd'], 'Hide Others')
+    assert.ok(showAllItem, 'Show All must exist in App menu')
+    assertChord(quitItem, 'q', ['cmd'], 'Quit Videorc')
+    record(
+      'P1496',
+      'App menu Services/Hide/Hide Others/Show All/Quit',
+      'all 5 roles present with chords'
+    )
+
+    // P1497: Edit Undo, Redo, Cut, Copy, Paste, Paste and Match Style (Opt+Shift+Cmd+V), Delete, Select All
+    assertChord(findMenuItem(editMenu.items, 'Undo'), 'z', ['cmd'], 'Undo')
+    assertChord(findMenuItem(editMenu.items, 'Redo'), 'z', ['shift', 'cmd'], 'Redo')
+    assertChord(findMenuItem(editMenu.items, 'Cut'), 'x', ['cmd'], 'Cut')
+    assertChord(findMenuItem(editMenu.items, 'Copy'), 'c', ['cmd'], 'Copy')
+    assertChord(findMenuItem(editMenu.items, 'Paste'), 'v', ['cmd'], 'Paste')
+    assertChord(
+      findMenuItem(editMenu.items, 'Paste and Match Style'),
+      'v',
+      ['alt', 'shift', 'cmd'],
+      'Paste and Match Style'
+    )
+    assert.ok(findMenuItem(editMenu.items, 'Delete'), 'Delete must exist in Edit menu')
+    assertChord(findMenuItem(editMenu.items, 'Select All'), 'a', ['cmd'], 'Select All')
+    record(
+      'P1497',
+      'Edit menu standard roles + distinct Paste and Match Style chord',
+      'Undo/Redo/Cut/Copy/Paste (⌘V)/Paste & Match Style (⌥⇧⌘V)/Delete/Select All'
+    )
+
+    // P1498: Edit -> Speech -> Start Speaking / Stop Speaking
+    const speechItem = findMenuItem(editMenu.items, 'Speech')
+    assert.ok(speechItem?.hasSubmenu, 'Edit -> Speech submenu must exist')
+    assert.ok(
+      findMenuItem(speechItem.items, 'Start Speaking')?.enabled,
+      'Start Speaking must be enabled'
+    )
+    assert.ok(
+      findMenuItem(speechItem.items, 'Stop Speaking')?.enabled,
+      'Stop Speaking must be enabled'
+    )
+    await smoke('app-menu-activate', { path: ['Edit', 'Speech', 'Stop Speaking'] })
+    record(
+      'P1498',
+      'Edit -> Speech -> Start/Stop Speaking',
+      'submenu verified + Stop Speaking invoked'
+    )
+
+    // P1499-P1503: View menu page items + dynamic Guests key shift
+    assertChord(findMenuItem(viewMenu.items, 'Studio'), '1', ['cmd'], 'Studio')
+    assertChord(findMenuItem(viewMenu.items, 'Sources'), '2', ['cmd'], 'Sources')
+    assertChord(findMenuItem(viewMenu.items, 'Scene'), '3', ['cmd'], 'Scene')
+    assertChord(findMenuItem(viewMenu.items, 'Captions'), '4', ['cmd'], 'Captions')
+    assertChord(findMenuItem(viewMenu.items, 'Output'), '5', ['cmd'], 'Output')
+    assertChord(findMenuItem(viewMenu.items, 'Destinations'), '6', ['cmd'], 'Destinations')
+    assert.equal(findMenuItem(viewMenu.items, 'Guests'), null, 'Guests omitted while hidden')
+    assertChord(findMenuItem(viewMenu.items, 'Avatar'), '7', ['cmd'], 'Avatar (no Guests)')
+    assertChord(findMenuItem(viewMenu.items, 'Sidekick'), '8', ['cmd'], 'Sidekick (no Guests)')
+    assertChord(findMenuItem(viewMenu.items, 'Images'), 'g', ['shift', 'cmd'], 'Images')
+    assertChord(findMenuItem(viewMenu.items, 'Sounds'), 's', ['shift', 'cmd'], 'Sounds')
+    assertChord(findMenuItem(viewMenu.items, 'Library'), '0', ['cmd'], 'Library')
+
+    await smoke('app-menu-activate', { path: ['View', 'Studio'] })
+    await sleep(250)
+    assert.equal((await smoke('main-window-state')).page, 'Studio')
+    record('P1499', 'View: "Studio" ⌘1', 'chord + live navigation')
+
+    for (const [label, expectedPage] of [
+      ['Sources', 'Sources'],
+      ['Scene', 'Layouts'],
+      ['Captions', 'Captions'],
+      ['Output', 'Recording']
+    ]) {
+      await smoke('app-menu-activate', { path: ['View', label] })
+      await sleep(200)
+      assert.equal((await smoke('main-window-state')).page, expectedPage)
+    }
+    record(
+      'P1500',
+      'View: Sources ⌘2, Scene ⌘3, Captions ⌘4, Output ⌘5',
+      'all 4 chords + live navigation'
+    )
+
+    // Dynamic Guests toggle shifts Avatar ⌘7 -> ⌘8 and Sidekick ⌘8 -> ⌘9
+    await smoke('os-integration-parity-seed', { guestsMenu: true })
+    await sleep(200)
+    const viewWithGuests = findSubmenu((await smoke('app-menu')).menus, 'View')
+    assertChord(findMenuItem(viewWithGuests.items, 'Guests'), '7', ['cmd'], 'Guests visible')
+    assertChord(findMenuItem(viewWithGuests.items, 'Avatar'), '8', ['cmd'], 'Avatar shifted to ⌘8')
+    assertChord(
+      findMenuItem(viewWithGuests.items, 'Sidekick'),
+      '9',
+      ['cmd'],
+      'Sidekick shifted to ⌘9'
+    )
+    await smoke('os-integration-parity-seed', { guestsMenu: false })
+    await sleep(200)
+    const viewWithoutGuests = findSubmenu((await smoke('app-menu')).menus, 'View')
+    assert.equal(findMenuItem(viewWithoutGuests.items, 'Guests'), null, 'Guests removed again')
+    assertChord(
+      findMenuItem(viewWithoutGuests.items, 'Avatar'),
+      '7',
+      ['cmd'],
+      'Avatar restored to ⌘7'
+    )
+    assertChord(
+      findMenuItem(viewWithoutGuests.items, 'Sidekick'),
+      '8',
+      ['cmd'],
+      'Sidekick restored to ⌘8'
+    )
+    record(
+      'P1501',
+      'View: Destinations ⌘6, dynamic Guests ⌘7, Avatar ⌘7/⌘8, Sidekick ⌘8/⌘9',
+      'verified live shift'
+    )
+
+    await smoke('app-menu-activate', { path: ['View', 'Images'] })
+    await sleep(200)
+    assert.equal((await smoke('main-window-state')).page, 'Assets')
+    await smoke('app-menu-activate', { path: ['View', 'Sounds'] })
+    await sleep(200)
+    assert.equal((await smoke('main-window-state')).page, 'Sounds')
+    record('P1502', 'View: Images ⇧⌘G, Sounds ⇧⌘S', 'chords + live navigation')
+
+    await smoke('app-menu-activate', { path: ['View', 'Library'] })
+    await sleep(200)
+    assert.equal((await smoke('main-window-state')).page, 'Library')
+    record('P1503', 'View: Library ⌘0', 'chord + live navigation')
+
+    // P1505: View: Toggle Full Screen (Ctrl+Cmd+F)
+    assertChord(
+      findMenuItem(viewMenu.items, 'Toggle Full Screen'),
+      'f',
+      ['ctrl', 'cmd'],
+      'Toggle Full Screen'
+    )
+    record('P1505', 'View: Toggle Full Screen', 'present & enabled with ⌃⌘F')
+
+    // P1506: Window: Preview ⌘P, Notes ⇧⌘N, Stream Manager ⇧⌘J, Captions reader ⇧⌘C + toggles + reopen main
+    assertChord(findMenuItem(windowMenu.items, 'Preview'), 'p', ['cmd'], 'Preview')
+    assertChord(findMenuItem(windowMenu.items, 'Notes'), 'n', ['shift', 'cmd'], 'Notes')
+    assertChord(
+      findMenuItem(windowMenu.items, 'Stream Manager'),
+      'j',
+      ['shift', 'cmd'],
+      'Stream Manager'
+    )
+    assertChord(
+      findMenuItem(windowMenu.items, 'Captions reader'),
+      'c',
+      ['shift', 'cmd'],
+      'Captions reader'
+    )
+
+    // Hide main window, then toggle Notes -> main window reopens AND Notes opens!
+    await smoke('os-integration-parity-seed', { closeMain: true })
+    await sleep(300)
+    assert.equal(
+      (await smoke('main-window-state')).visible,
+      false,
+      'Main window hidden after closeMain'
+    )
+    await smoke('app-menu-activate', { path: ['Window', 'Notes'] })
+    await sleep(400)
+    st = await smoke('main-window-state')
+    assert.equal(st.visible, true, 'Window -> Notes must reopen hidden main window')
+    assert.equal(st.notesOpen, true, 'Window -> Notes must open Notes window')
+    await smoke('app-menu-activate', { path: ['Window', 'Notes'] })
+    await sleep(300)
+    assert.equal(
+      (await smoke('main-window-state')).notesOpen,
+      false,
+      'Window -> Notes toggles closed'
+    )
+
+    await smoke('app-menu-activate', { path: ['Window', 'Stream Manager'] })
+    await sleep(400)
+    assert.equal((await smoke('main-window-state')).streamManagerOpen, true)
+    // Close Stream Manager deterministically (stream_manager/window.rs is owned by
+    // another lane and runs its ToggleStreamManager handler synchronously).
+    await smoke('comments-window-close')
+    await sleep(350)
+    assert.equal((await smoke('main-window-state')).streamManagerOpen, false)
+    assert.equal((await smoke('main-window-state')).visible, true)
+
+    await smoke('app-menu-activate', { path: ['Window', 'Captions reader'] })
+    await sleep(400)
+    assert.equal((await smoke('main-window-state')).captionsOpen, true)
+    await smoke('app-menu-activate', { path: ['Window', 'Captions reader'] })
+    await sleep(300)
+    assert.equal((await smoke('main-window-state')).captionsOpen, false)
+
+    // P1507: Window: Minimize, Zoom, Close, Bring All to Front
+    assertChord(findMenuItem(windowMenu.items, 'Minimize'), 'm', ['cmd'], 'Minimize')
+    assert.ok(findMenuItem(windowMenu.items, 'Zoom')?.enabled, 'Zoom must be enabled')
+    assertChord(findMenuItem(windowMenu.items, 'Close Window'), 'w', ['cmd'], 'Close Window')
+    assert.ok(
+      findMenuItem(windowMenu.items, 'Bring All to Front')?.enabled,
+      'Bring All to Front must be enabled'
+    )
+    await smoke('app-menu-activate', { path: ['Window', 'Bring All to Front'] })
+    await sleep(200)
+    record(
+      'P1507',
+      'Window: Minimize, Zoom, Close Window, Bring All to Front',
+      'chords + arrangeInFront invoked'
+    )
+
+    // P1508: Help -> Release Notes (intercepted locally, zero external browser tabs!)
+    const pkg = JSON.parse(readFileSync(join(repo, 'apps/desktop/package.json'), 'utf8'))
+    const releaseNotesItem = findMenuItem(helpMenu.items, 'Release Notes')
+    assert.ok(releaseNotesItem?.enabled, 'Help -> Release Notes must exist and be enabled')
+    await smoke('os-integration-parity-seed', { interceptUrls: true })
+    await smoke('app-menu-activate', { path: ['Help', 'Release Notes'] })
+    await sleep(250)
+    const urlSeed = await smoke('os-integration-parity-seed', {})
+    assert.deepEqual(urlSeed.openedUrls, [`https://www.videorc.com/releases/${pkg.version}`])
+    await smoke('os-integration-parity-seed', { interceptUrls: false })
+    record(
+      'P1508',
+      'Help: "Release Notes"',
+      `verified exact URL https://www.videorc.com/releases/${pkg.version}`
+    )
+
+    // ── 2. Text Context Menu live Copy/Paste + Spelling (P1510) ──
+    await smoke('open-tab', { tab: 'streaming' })
+    await sleep(350)
+    await smoke('ui-scroll', { dy: 380 })
+    await sleep(250)
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'recieve' })
+    await sleep(250)
+    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
+    await sleep(350)
+    let tree = await smoke('ui-tree', { depth: 40 })
+    let menuItems = collectNodes(tree).filter((n) => n.role === 'menu-item')
+    assert.ok(
+      menuItems.some((n) => /^receive$/i.test(n.label ?? '')),
+      `Expected spelling suggestion for "recieve", got: ${menuItems.map((n) => n.label).join(', ')}`
+    )
+    for (const name of ['Cut', 'Copy', 'Paste', 'Select All']) {
+      assert.ok(
+        menuItems.some((n) => n.label === name),
+        `Missing context menu item: ${name}`
+      )
+    }
+    // Activate the first spelling suggestion ("receive") via keyboard and verify live replacement!
+    await smoke('ui-key', { key: 'ArrowDown' })
+    await sleep(100)
+    await smoke('ui-key', { key: 'Enter' })
+    await sleep(300)
+    const titleAfterFix = collectNodes(await smoke('ui-tree', { depth: 40 })).find(
+      (n) => n.role === 'text-input' && n.label === 'Title'
+    )
+    assert.equal(
+      titleAfterFix?.value,
+      'receive',
+      'Selecting spelling suggestion must replace misspelled word'
+    )
+    // Verify "No Guesses Found" on gibberish
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'zxqvbnmjk' })
+    await sleep(250)
+    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
+    await sleep(350)
+    tree = await smoke('ui-tree', { depth: 40 })
+    assert.ok(
+      collectNodes(tree).some((n) => n.role === 'menu-item' && n.label === 'No Guesses Found'),
+      'Expected disabled "No Guesses Found" menu item'
+    )
+    await smoke('ui-key', { key: 'Escape' })
+    await sleep(200)
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: '' })
+    record(
+      'P1510',
+      'Text context menu spelling + Cut/Copy/Paste/Select All',
+      'verified live NSSpellChecker replace + No Guesses Found + edit items'
+    )
+
+    // ── 3. Dock reopen (P1513) & Close/Quit while live (P1515, P1496) ──
+    await smoke('open-tab', { tab: 'studio' })
+    await sleep(300)
+    await smoke('os-integration-parity-seed', { closeMain: true })
+    await sleep(350)
+    assert.equal(
+      (await smoke('main-window-state')).visible,
+      false,
+      'Main window must hide on macOS close'
+    )
+    await smoke('os-integration-parity-seed', { reopenMain: true })
+    await sleep(350)
+    assert.equal(
+      (await smoke('main-window-state')).visible,
+      true,
+      'Dock reopen must show main window'
+    )
+    record('P1513', 'Dock click / activate reopens hidden main window', 'visible false -> true')
+
+    // Close-while-live holds close and shows End livestream dialog (test twice to prove ExitGuard fix!).
+    await smoke('os-integration-parity-seed', { livestreamOnAir: true })
+    await sleep(200)
+    await smoke('os-integration-parity-seed', { closeMain: true })
+    await sleep(350)
+    st = await smoke('main-window-state')
+    assert.equal(st.visible, true, 'Close while live must NOT hide main window')
+    assert.equal(st.endLivestreamOpen, true, 'Close while live must open End livestream dialog')
+    await smoke('ui-click', { role: 'button', label: 'Keep streaming' })
+    await sleep(300)
+    assert.equal((await smoke('main-window-state')).endLivestreamOpen, false)
+
+    // Quit-while-live via App menu "Quit Videorc" also holds quit and opens End livestream dialog!
+    await smoke('app-menu-activate', { path: ['App', 'Quit Videorc'] })
+    await sleep(350)
+    st = await smoke('main-window-state')
+    assert.equal(st.endLivestreamOpen, true, 'Quit while live must open End livestream dialog')
+    await smoke('ui-click', { role: 'button', label: 'Keep streaming' })
+    await sleep(300)
+    await smoke('os-integration-parity-seed', { livestreamOnAir: false })
+    record(
+      'P1515',
+      'Close and Quit while live hold exit and open End livestream',
+      'verified both Close and Quit Videorc'
+    )
+  } else {
+    console.log('SKIP [P1494-P1515] the macOS menu bar, text context menu and Dock')
   }
-  // Activate the first spelling suggestion ("receive") via keyboard and verify live replacement!
-  await smoke('ui-key', { key: 'ArrowDown' })
-  await sleep(100)
-  await smoke('ui-key', { key: 'Enter' })
-  await sleep(300)
-  const titleAfterFix = collectNodes(await smoke('ui-tree', { depth: 40 })).find(
-    (n) => n.role === 'text-input' && n.label === 'Title'
-  )
-  assert.equal(
-    titleAfterFix?.value,
-    'receive',
-    'Selecting spelling suggestion must replace misspelled word'
-  )
-  // Verify "No Guesses Found" on gibberish
-  await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'zxqvbnmjk' })
-  await sleep(250)
-  await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
-  await sleep(350)
-  tree = await smoke('ui-tree', { depth: 40 })
-  assert.ok(
-    collectNodes(tree).some((n) => n.role === 'menu-item' && n.label === 'No Guesses Found'),
-    'Expected disabled "No Guesses Found" menu item'
-  )
-  await smoke('ui-key', { key: 'Escape' })
-  await sleep(200)
-  await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: '' })
-  record(
-    'P1510',
-    'Text context menu spelling + Cut/Copy/Paste/Select All',
-    'verified live NSSpellChecker replace + No Guesses Found + edit items'
-  )
-
-  // ── 3. Dock reopen (P1513) & Close/Quit while live (P1515, P1496) ──
-  await smoke('open-tab', { tab: 'studio' })
-  await sleep(300)
-  await smoke('os-integration-parity-seed', { closeMain: true })
-  await sleep(350)
-  assert.equal(
-    (await smoke('main-window-state')).visible,
-    false,
-    'Main window must hide on macOS close'
-  )
-  await smoke('os-integration-parity-seed', { reopenMain: true })
-  await sleep(350)
-  assert.equal(
-    (await smoke('main-window-state')).visible,
-    true,
-    'Dock reopen must show main window'
-  )
-  record('P1513', 'Dock click / activate reopens hidden main window', 'visible false -> true')
-
-  // Close-while-live holds close and shows End livestream dialog (test twice to prove ExitGuard fix!).
-  await smoke('os-integration-parity-seed', { livestreamOnAir: true })
-  await sleep(200)
-  await smoke('os-integration-parity-seed', { closeMain: true })
-  await sleep(350)
-  st = await smoke('main-window-state')
-  assert.equal(st.visible, true, 'Close while live must NOT hide main window')
-  assert.equal(st.endLivestreamOpen, true, 'Close while live must open End livestream dialog')
-  await smoke('ui-click', { role: 'button', label: 'Keep streaming' })
-  await sleep(300)
-  assert.equal((await smoke('main-window-state')).endLivestreamOpen, false)
-
-  // Quit-while-live via App menu "Quit Videorc" also holds quit and opens End livestream dialog!
-  await smoke('app-menu-activate', { path: ['App', 'Quit Videorc'] })
-  await sleep(350)
-  st = await smoke('main-window-state')
-  assert.equal(st.endLivestreamOpen, true, 'Quit while live must open End livestream dialog')
-  await smoke('ui-click', { role: 'button', label: 'Keep streaming' })
-  await sleep(300)
-  await smoke('os-integration-parity-seed', { livestreamOnAir: false })
-  record(
-    'P1515',
-    'Close and Quit while live hold exit and open End livestream',
-    'verified both Close and Quit Videorc'
-  )
 
   // ── 4. Deep Links (P1517-P1520) & Single Instance Lock (P1521) ──
-  await smoke('deep-link-apple-event', {
-    url: 'videorc://oauth/callback?provider=youtube&state=smoke-state&code=smoke-code'
-  })
+  // macOS delivers a link as the open-URL Apple Event; Windows and Linux hand it to the running app from a second
+  // launch's argv, so there each link is a real second launch.
+  const linkSource = macos ? 'apple-event' : 'second-instance'
+  const secondLaunch = async (url) => {
+    const child = spawn(bins.app, ['--profile', profileDir, url], {
+      env: {
+        ...process.env,
+        VIDEORC_USER_DATA_DIR: profileDir,
+        VIDEORC_APP_DATA_DIR: profileDir,
+        VIDEORC_SMOKE_SKIP_FIRST_RUN: '1'
+      },
+      stdio: 'ignore'
+    })
+    ownedChildren.add(child)
+    const exit = await new Promise((resolveExit, rejectExit) => {
+      const timer = setTimeout(
+        () => rejectExit(new Error('Second instance did not exit within 10s')),
+        10_000
+      )
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer)
+        ownedChildren.delete(child)
+        resolveExit({ code, signal })
+      })
+    })
+    assert.equal(exit.code, 0, `Second instance must exit 0, got ${JSON.stringify(exit)}`)
+  }
+  const deliver = (url) => (macos ? smoke('deep-link-apple-event', { url }) : secondLaunch(url))
+  await deliver('videorc://oauth/callback?provider=youtube&state=smoke-state&code=smoke-code')
   await sleep(350)
   let dl = await smoke('deep-links-state')
   assert.ok(
     (dl.received ?? []).some(
-      (e) => e.source === 'apple-event' && e.kind === 'connect' && e.accepted === true
+      (e) => e.source === linkSource && e.kind === 'connect' && e.accepted === true
     ),
     `Expected oauth callback recorded in deep-links-state: ${JSON.stringify(dl)}`
   )
@@ -652,13 +696,11 @@ try {
     'synthetic callback accepted & forwarded with zero real OAuth'
   )
 
-  await smoke('deep-link-apple-event', {
-    url: 'videorc://account/callback?token=smoke-invalid'
-  })
+  await deliver('videorc://account/callback?token=smoke-invalid')
   await sleep(350)
   dl = await smoke('deep-links-state')
   assert.ok(
-    (dl.received ?? []).some((e) => e.source === 'apple-event' && e.kind === 'account'),
+    (dl.received ?? []).some((e) => e.source === linkSource && e.kind === 'account'),
     `Expected account callback recorded in deep-links-state: ${JSON.stringify(dl)}`
   )
   record(
@@ -669,14 +711,12 @@ try {
 
   await smoke('open-tab', { tab: 'studio' })
   await sleep(250)
-  await smoke('deep-link-apple-event', {
-    url: 'videorc://buddy/library?alive=11111111-1111-4111-8111-111111111111'
-  })
+  await deliver('videorc://buddy/library?alive=11111111-1111-4111-8111-111111111111')
   await sleep(500)
   dl = await smoke('deep-links-state')
   assert.ok(
     (dl.received ?? []).some(
-      (e) => e.source === 'apple-event' && e.kind === 'buddy' && e.accepted === true
+      (e) => e.source === linkSource && e.kind === 'buddy' && e.accepted === true
     ),
     `Expected buddy deep link recorded in deep-links-state: ${JSON.stringify(dl)}`
   )
@@ -685,13 +725,42 @@ try {
     'videorc://buddy & videorc://buddy/library?alive=<id>',
     'parsed & dispatched with zero cloud spend'
   )
-  record('P1520', 'macOS open-url Apple Event handler', 'delivered oauth, account, and buddy links')
+  if (macos) {
+    record(
+      'P1520',
+      'macOS open-url Apple Event handler',
+      'delivered oauth, account, and buddy links'
+    )
+  }
 
   // P1521: Single instance lock: launch a real second Videorc binary pointing at the SAME isolated profileDir!
   const beforeHanded = (await smoke('deep-links-state')).received?.length ?? 0
-  await smoke('os-integration-parity-seed', { closeMain: true })
-  await sleep(300)
-  assert.equal((await smoke('main-window-state')).visible, false)
+  if (macos) {
+    await smoke('os-integration-parity-seed', { closeMain: true })
+    await sleep(300)
+    assert.equal((await smoke('main-window-state')).visible, false)
+  } else {
+    // Closing Windows' main window quits the app (P1514), so the window is minimized instead: this app's own
+    // window, found by its PID, and the second launch must bring it back.
+    const pid = app.process?.pid
+    assert.ok(pid, 'the app has a PID')
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Add-Type -Name W -Namespace V -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'; ` +
+          `[V.W]::ShowWindow((Get-Process -Id ${pid}).MainWindowHandle, 6) | Out-Null`
+      ],
+      { stdio: 'ignore' }
+    )
+    await sleep(400)
+    assert.equal(
+      (await smoke('main-window-state')).miniaturized,
+      true,
+      'the main window is minimized before the second launch'
+    )
+  }
 
   const second = spawn(bins.app, ['--profile', profileDir, 'videorc://buddy'], {
     env: {
@@ -722,6 +791,7 @@ try {
     dl = await smoke('deep-links-state')
     if (
       st.visible &&
+      !st.miniaturized &&
       (dl.received ?? []).length > beforeHanded &&
       (dl.received ?? []).some(
         (e) => e.source === 'second-instance' && e.kind === 'buddy' && e.accepted === true
@@ -767,17 +837,38 @@ try {
     `toggled hidden ${privBefore.hidden} -> ${privMid.hidden} -> ${privAfter.hidden}`
   )
 
-  // P1527: Record / stop recording global toggle (fire + verify supported & handled)
-  const recFire = await smoke('global-shortcuts-fire', { action: 'record-toggle' })
-  assert.equal(recFire.fired, 'record-toggle')
-  await sleep(300)
-  // Stop if a synthetic/dev recording started
-  const sessState = await rpc('session.status', {}).catch(() => null)
-  if (sessState?.state === 'recording') {
-    await smoke('global-shortcuts-fire', { action: 'record-toggle' })
-    await sleep(400)
+  // P1527: Record / stop recording: the key starts a recording and the next press stops it. The clips ring (which
+  // starts at launch on Windows) is disarmed for the check and put back after, so the phase read is the recording's.
+  const studioState = () => smoke('studio-state')
+  const waitStudio = async (pred, label, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs
+    let last = null
+    while (Date.now() < deadline) {
+      last = await studioState()
+      if (pred(last)) return last
+      await sleep(150)
+    }
+    throw new Error(`Timed out waiting for ${label}; last ${JSON.stringify(last)}`)
   }
-  record('P1527', 'Global shortcut "Record / stop recording"', 'fired record-toggle cleanly')
+  const idle = (s) => s.phase === 'idle' && !s.startPending && !s.stopPending
+  const clipsArmed = (await studioState()).clips?.armed === true
+  await smoke('studio-replay-buffer', { armed: false })
+  await waitStudio(idle, 'an idle session before Record')
+  assert.equal(
+    (await smoke('global-shortcuts-fire', { action: 'record-toggle' })).fired,
+    'record-toggle'
+  )
+  const recording = await waitStudio(
+    (s) => s.phase === 'recording' && s.status?.replayOnly !== true,
+    'the recording the key started'
+  )
+  await smoke('global-shortcuts-fire', { action: 'record-toggle' })
+  await waitStudio(idle, 'the recording the second press stopped', 30_000)
+  record(
+    'P1527',
+    'Global shortcut "Record / stop recording"',
+    `idle -> ${recording.sessionStatus} -> idle`
+  )
 
   // P1528: Go Live / end livestream global toggle with double-press arm window (local seeded live session, zero RTMP!)
   await smoke('os-integration-parity-seed', { liveSessionStopTest: true })
@@ -798,36 +889,85 @@ try {
     '1st press armed toast; 2nd press confirmed stop'
   )
 
-  // P1529: Mute / unmute microphone
-  const micFire = await smoke('global-shortcuts-fire', { action: 'mic-toggle' })
-  assert.equal(micFire.fired, 'mic-toggle')
-  await sleep(200)
+  // P1529: Mute / unmute microphone: the key flips the microphone's mute (saved for the next session while idle) and
+  // the next press puts it back.
+  await waitStudio(idle, 'an idle session before the mute key')
+  const mutedBefore = (await studioState()).microphoneMuted === true
+  assert.equal((await smoke('global-shortcuts-fire', { action: 'mic-toggle' })).fired, 'mic-toggle')
+  await waitStudio(
+    (s) => (s.microphoneMuted === true) !== mutedBefore,
+    'the microphone mute flipped'
+  )
   await smoke('global-shortcuts-fire', { action: 'mic-toggle' })
-  await sleep(200)
-  record('P1529', 'Global shortcut "Mute / unmute microphone"', 'fired mic-toggle pair cleanly')
+  await waitStudio((s) => (s.microphoneMuted === true) === mutedBefore, 'the microphone mute back')
+  record(
+    'P1529',
+    'Global shortcut "Mute / unmute microphone"',
+    `muted ${mutedBefore} -> ${!mutedBefore} -> ${mutedBefore}`
+  )
 
-  // P1530: Turn system audio on or off (toggle or refusal toast)
-  const sysFire = await smoke('global-shortcuts-fire', { action: 'system-audio-toggle' })
-  assert.equal(sysFire.fired, 'system-audio-toggle')
-  await sleep(300)
+  // The clips ring back as the launch had it. It waits until here: its session would overwrite P1528's seeded live
+  // one, and with no microphone (the smoke profile has none) a running session refuses a mute.
+  if (clipsArmed) {
+    await smoke('studio-replay-buffer', { armed: true })
+    await waitStudio(
+      (s) => s.clips?.running === true && !s.startPending && !s.stopPending,
+      'the clips ring running again'
+    )
+  }
+
+  // P1530: Turn system audio on or off: the key flips the mixer's switch (or says why it can't, once), and the next
+  // press puts it back. Turning it on only captures what the PC plays; nothing is played.
+  const systemAudio = async () => {
+    const cfg = await rpc('ui.settings.get', { keys: ['videorc.captureConfig'] })
+    const raw = cfg?.values?.['videorc.captureConfig'] ?? cfg?.entries?.['videorc.captureConfig']
+    return (typeof raw === 'string' ? JSON.parse(raw) : raw)?.audio?.systemAudioEnabled === true
+  }
+  const waitSystemAudio = async (want, label) => {
+    for (let i = 0; i < 60; i++) {
+      if ((await systemAudio()) === want) return
+      await sleep(150)
+    }
+    throw new Error(`Timed out waiting for ${label}`)
+  }
+  const systemBefore = await systemAudio()
+  assert.equal(
+    (await smoke('global-shortcuts-fire', { action: 'system-audio-toggle' })).fired,
+    'system-audio-toggle'
+  )
+  await waitSystemAudio(!systemBefore, 'System audio flipped')
+  await smoke('global-shortcuts-fire', { action: 'system-audio-toggle' })
+  await waitSystemAudio(systemBefore, 'System audio back')
   record(
     'P1530',
     'Global shortcut "Turn system audio on or off"',
-    'fired system-audio-toggle cleanly'
+    `systemAudioEnabled ${systemBefore} -> ${!systemBefore} -> ${systemBefore}`
   )
 
-  // P1531: Save a 30-second clip / Save a 1-minute clip
+  // P1531: Save a 30-second clip / Save a 1-minute clip: with the clips ring running, a mark saves a clip.
+  const clipNotices = async () =>
+    ((await smoke('notifications-state')).entries ?? []).filter((e) => e.kind === 'clip').length
+  const clipsBefore = await clipNotices()
   assert.equal((await smoke('global-shortcuts-fire', { action: 'clip-mark' })).fired, 'clip-mark')
   await sleep(200)
   assert.equal(
     (await smoke('global-shortcuts-fire', { action: 'clip-mark-long' })).fired,
     'clip-mark-long'
   )
-  await sleep(200)
+  let clipsAfter = clipsBefore
+  if (clipsArmed) {
+    for (let i = 0; i < 60 && clipsAfter === clipsBefore; i++) {
+      await sleep(250)
+      clipsAfter = await clipNotices()
+    }
+    assert.ok(clipsAfter > clipsBefore, 'a clip mark with the ring running must save a clip')
+  }
   record(
     'P1531',
     'Global shortcuts "Save a 30-second clip" / "Save a 1-minute clip"',
-    'fired both clip-mark and clip-mark-long'
+    clipsArmed
+      ? `fired both marks; "Clip saved" notices ${clipsBefore} -> ${clipsAfter}`
+      : 'fired both marks (no clips ring at launch on this platform)'
   )
 
   // P1532, P1533, P1534: Next/Previous scene, Scene 1-9 slots, Per-scene scene:<id>
@@ -922,56 +1062,61 @@ try {
     'armed=true -> expireIdle -> armed=false'
   )
 
-  // Stop primary app before launching isolated kill-switch check for P1506!
-  await stopApp(app)
-  app = null
+  // P1506 is the macOS Window menu.
+  if (macos) {
+    // Stop primary app before launching isolated kill-switch check for P1506!
+    await stopApp(app)
+    app = null
 
-  // ── 6. P1506 Kill Switches (VIDEORC_NOTES/COMMENTS/CAPTIONS_WINDOW=0) ──
-  const ksStateDir = mkdtempSync(join(tmpdir(), 'os-integration-1-ks-'))
-  try {
-    killSwitchApp = await launchGpui(ksStateDir, {
-      VIDEORC_NOTES_WINDOW: '0',
-      VIDEORC_COMMENTS_WINDOW: '0',
-      VIDEORC_CAPTIONS_WINDOW: '0'
-    })
-    const ksSmokeConn = killSwitchApp.connections['preview-motion-ready']
-    const ksSmoke = (command, params = {}) =>
-      requestSmokeCommand(ksSmokeConn, command, params, { timeoutMs: 30_000 })
-    for (let i = 0; i < 30; i++) {
-      try {
-        const s = await ksSmoke('main-window-state')
-        if (s?.visible) break
-      } catch {}
-      await sleep(250)
-    }
-    const ksWinMenu = findSubmenu((await ksSmoke('app-menu')).menus, 'Window')
-    assert.ok(findMenuItem(ksWinMenu.items, 'Preview'), 'Preview remains in Window menu')
-    assert.equal(
-      findMenuItem(ksWinMenu.items, 'Notes'),
-      null,
-      'VIDEORC_NOTES_WINDOW=0 must remove Notes'
-    )
-    assert.equal(
-      findMenuItem(ksWinMenu.items, 'Stream Manager'),
-      null,
-      'VIDEORC_COMMENTS_WINDOW=0 must remove Stream Manager'
-    )
-    assert.equal(
-      findMenuItem(ksWinMenu.items, 'Captions reader'),
-      null,
-      'VIDEORC_CAPTIONS_WINDOW=0 must remove Captions reader'
-    )
-    record(
-      'P1506',
-      'Window menu toggles, reopen main, & VIDEORC_*_WINDOW=0 kill switches',
-      'verified all 4 items + toggles + reopen main + all 3 kill switches'
-    )
-  } finally {
-    await stopApp(killSwitchApp)
-    killSwitchApp = null
+    // ── 6. P1506 Kill Switches (VIDEORC_NOTES/COMMENTS/CAPTIONS_WINDOW=0) ──
+    const ksStateDir = mkdtempSync(join(tmpdir(), 'os-integration-1-ks-'))
     try {
-      rmSync(ksStateDir, { recursive: true, force: true })
-    } catch {}
+      killSwitchApp = await launchGpui(ksStateDir, {
+        VIDEORC_NOTES_WINDOW: '0',
+        VIDEORC_COMMENTS_WINDOW: '0',
+        VIDEORC_CAPTIONS_WINDOW: '0'
+      })
+      const ksSmokeConn = killSwitchApp.connections['preview-motion-ready']
+      const ksSmoke = (command, params = {}) =>
+        requestSmokeCommand(ksSmokeConn, command, params, { timeoutMs: 30_000 })
+      for (let i = 0; i < 30; i++) {
+        try {
+          const s = await ksSmoke('main-window-state')
+          if (s?.visible) break
+        } catch {}
+        await sleep(250)
+      }
+      const ksWinMenu = findSubmenu((await ksSmoke('app-menu')).menus, 'Window')
+      assert.ok(findMenuItem(ksWinMenu.items, 'Preview'), 'Preview remains in Window menu')
+      assert.equal(
+        findMenuItem(ksWinMenu.items, 'Notes'),
+        null,
+        'VIDEORC_NOTES_WINDOW=0 must remove Notes'
+      )
+      assert.equal(
+        findMenuItem(ksWinMenu.items, 'Stream Manager'),
+        null,
+        'VIDEORC_COMMENTS_WINDOW=0 must remove Stream Manager'
+      )
+      assert.equal(
+        findMenuItem(ksWinMenu.items, 'Captions reader'),
+        null,
+        'VIDEORC_CAPTIONS_WINDOW=0 must remove Captions reader'
+      )
+      record(
+        'P1506',
+        'Window menu toggles, reopen main, & VIDEORC_*_WINDOW=0 kill switches',
+        'verified all 4 items + toggles + reopen main + all 3 kill switches'
+      )
+    } finally {
+      await stopApp(killSwitchApp)
+      killSwitchApp = null
+      try {
+        rmSync(ksStateDir, { recursive: true, force: true })
+      } catch {}
+    }
+  } else {
+    console.log("SKIP [P1506] the macOS Window menu's kill switches")
   }
 
   if (values.out) {

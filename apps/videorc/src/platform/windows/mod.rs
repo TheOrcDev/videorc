@@ -315,6 +315,14 @@ pub fn set_title_bar_dark_mode(window: &Window, dark: bool) -> OsResult<()> {
     Ok(())
 }
 
+/// The smoke read of whether `window` is minimized (`IsIconic`), as
+/// macOS's `isMiniaturized`: P1521's second launch must bring it back.
+pub fn is_window_minimized(window: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    // SAFETY: live HWND from this process's window.
+    hwnd(window).is_ok_and(|hwnd| unsafe { IsIconic(hwnd) } != 0)
+}
+
 /// The smokes' read of `window`'s frame as Windows holds it (P043, P045,
 /// P046): its title, the DWM system backdrop (`mica` is
 /// `DWMSBT_MAINWINDOW`, which GPUI sets for `MicaBackdrop`) and the height

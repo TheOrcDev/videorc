@@ -1149,7 +1149,9 @@ impl Shell {
         let visible = true;
         #[cfg(target_os = "macos")]
         let miniaturized = crate::platform::macos::is_window_miniaturized(window);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let miniaturized = crate::platform::windows::is_window_minimized(window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let miniaturized = false;
         // Windows' own read of the frame (title, Mica, the OS title bar).
         #[cfg(target_os = "windows")]
