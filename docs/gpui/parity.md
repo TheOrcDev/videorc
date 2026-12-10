@@ -421,6 +421,24 @@ privacy: nothing went live.
 - **P835** ("Some destinations couldn't be set up") has no row: a partial setup comes only from a real start that
   fails on one platform, which the proof doesn't fake.
 
+## Windows Images page (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-images-page.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 52/52 rows over 20
+states. All 26 lines are ticked on Windows: P1281–P1306. No app change was needed. The banners and takeovers are the
+proof profile's baseline fixtures; within the run's own profile one background is applied and taken off, and one
+slot is removed and restored to its built-in picture. The banners' empty, loading and offline states and the Replace
+dialog come from the debug `studio-scene-banners-parity-seed`; the takeovers' empty list is the backend proxy's answer
+(`--mitm`), its delete answered there too, so no file goes; the recording that locks the takeovers is a pushed
+`recording.status`, so nothing records. Every other question is cancelled and every rename left with Escape.
+
+- **What the proof leaves to the other platforms' proofs**: dragging banners and takeovers, the takeovers' file drop
+  (P1301) and a rename committed with Enter. P1288 is proved on "Empty": as in Electron (`assets-tab.tsx:473`), a tile
+  badges only a slot that isn't ready (Empty, File missing, Unsupported); a ready or applied one shows its state by its
+  name ("Apply … to the scene" / "Remove … from the scene") and its selection. P1306 is proved on "No takeovers yet"; "Loading takeovers…"
+  shows only before the first list answers.
+- **Checker**: a control row now judges the first enabled control of its name (each takeover has a "Move earlier", and
+  the first one's is disabled); a test covers it.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2231,32 +2249,32 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1281 | Page key ⇧⌘G ("Images") | Opens Images | `shared/sidebar-pages.ts:105` | [x] | [ ] | [x] |
-| P1282 | Header "Images" | Page header | `renderer/components/tabs/assets-tab.tsx:207` | [x] | [ ] | [x] |
-| P1283 | Section "Backgrounds" + "Import image…" | Imports a background image | `renderer/components/tabs/assets-tab.tsx:212` | [x] | [ ] | [x] |
-| P1284 | Current-scene background row: style control + "Use no background" | Tunes or removes the current background | `renderer/components/tabs/assets-tab.tsx:222` | [x] | [ ] | [x] |
-| P1285 | Live backgrounds tiles (click applies or removes) | Animated backgrounds | `renderer/components/live-backgrounds-group.tsx:122` | [x] | [ ] | [x] |
-| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [ ] | [x] |
-| P1287 | Image tiles (click applies, removes or imports; double-click renames) | Toggles a background on the scene | `renderer/components/tabs/assets-tab.tsx:400` | [x] | [ ] | [x] |
-| P1288 | Status badges (Empty / Ready / In use / File missing / Unsupported) | Tile status | `renderer/components/tabs/assets-tab.tsx:77` | [x] | [ ] | [x] |
-| P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [ ] | [x] |
-| P1290 | Inline rename input (Enter / Esc) | Renames a background | `renderer/components/tabs/assets-tab.tsx:455` | [x] | [ ] | [x] |
-| P1291 | "Actions for {name}" menu: "Rename…", "Replace image…", Show in Finder/Explorer, "Reset style to defaults", "Remove" | Tile actions *(Reveal label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/assets-tab.tsx:485` | [x] | [ ] | [x] |
-| P1292 | "Adjust style" popover: "Fit" (Fill / Fit / Stretch) + Visibility, Scale, Pan X, Pan Y, Blur, Dim, Saturation | Tunes image placement and look | `renderer/components/tabs/assets-tab.tsx:551` | [x] | [ ] | [x] |
-| P1293 | Confirm "Remove applied background?" / "Remove {name}?" | Confirms removing a background | `renderer/components/tabs/assets-tab.tsx:310` | [x] | [ ] | [x] |
-| P1294 | Dialog "Replace which background?" + "Replace {slot}" | Chooses the slot when all slots are full | `renderer/components/background-replace-dialog.tsx:107` | [x] | [ ] | [x] |
-| P1295 | Section "Banners": "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106` | [x] | [ ] | [x] |
-| P1296 | Banner tiles (drag to reorder, "Showing" chip, timing chip) | Banner gallery | `renderer/components/banners-section.tsx:150` | [x] | [ ] | [x] |
-| P1297 | Banner menu: "Show"/"Hide", "Place on Scene", "Rename…", "Move earlier" (Alt+←), "Move later" (Alt+→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305` | [x] | [ ] | [x] |
-| P1298 | Banner rename input (Enter / Esc) | Renames a banner | `renderer/components/banners-section.tsx:382` | [x] | [ ] | [x] |
-| P1299 | Banner empty "No banners yet" / "Loading banners…" / offline alert | Empty and offline states | `renderer/components/banners-section.tsx:204` | [x] | [ ] | [x] |
-| P1300 | Confirm "Delete banner?" | Deletes a banner | `renderer/components/banners-section.tsx:215` | [x] | [ ] | [x] |
-| P1301 | Section "Takeovers" + "Import images…" (also drag-drop files) | Imports full-frame takeover images *(was ticked with no drop at all, #2786; the drop came with #2938 and macOS is proven again: the owner dragged files from Finder onto Takeovers and Sounds on the signed GPUI 0.38.0 build from main 380aca6c4, 8 Dec 2026, OWNER HAND TEST line of 12:03Z in the plan 260 queue; Linux: a GTK app's file dropped over X11 drag and drop imports, `scripts/fixtures/linux-input/takeover-drop.mjs`)* | `renderer/components/takeover-screens-section.tsx:112` | [x] | [ ] | [x] |
-| P1302 | Quiet alert (editing blocked while recording or live) | Explains the lock | `renderer/components/takeover-screens-section.tsx:152` | [x] | [ ] | [x] |
-| P1303 | Takeover tile: "Takeover name" input + "Save takeover name" | Renames a takeover | `renderer/components/takeover-screens-section.tsx:426` | [x] | [ ] | [x] |
-| P1304 | "Move earlier" / "Move later" (Alt+←/→, drag) | Reorders takeovers | `renderer/components/takeover-screens-section.tsx:452` | [x] | [ ] | [x] |
-| P1305 | "Delete takeover" + confirm "Delete {name}?" | Deletes a takeover | `renderer/components/takeover-screens-section.tsx:490` | [x] | [ ] | [x] |
-| P1306 | Takeover empty "No takeovers yet" / "Loading takeovers…" | Empty states | `renderer/components/takeover-screens-section.tsx:210` | [x] | [ ] | [x] |
+| P1281 | Page key ⇧⌘G ("Images") | Opens Images | `shared/sidebar-pages.ts:105` | [x] | [x] | [x] |
+| P1282 | Header "Images" | Page header | `renderer/components/tabs/assets-tab.tsx:207` | [x] | [x] | [x] |
+| P1283 | Section "Backgrounds" + "Import image…" | Imports a background image | `renderer/components/tabs/assets-tab.tsx:212` | [x] | [x] | [x] |
+| P1284 | Current-scene background row: style control + "Use no background" | Tunes or removes the current background | `renderer/components/tabs/assets-tab.tsx:222` | [x] | [x] | [x] |
+| P1285 | Live backgrounds tiles (click applies or removes) | Animated backgrounds | `renderer/components/live-backgrounds-group.tsx:122` | [x] | [x] | [x] |
+| P1286 | Live "Adjust style": "Look" select, "Motion" segmented, sliders | Tunes a live background | `renderer/components/live-backgrounds-group.tsx:208` | [x] | [x] | [x] |
+| P1287 | Image tiles (click applies, removes or imports; double-click renames) | Toggles a background on the scene | `renderer/components/tabs/assets-tab.tsx:400` | [x] | [x] | [x] |
+| P1288 | Status badges (Empty / Ready / In use / File missing / Unsupported) | Tile status | `renderer/components/tabs/assets-tab.tsx:77` | [x] | [x] | [x] |
+| P1289 | Empty slot "Add image…" / "Restore default" | Fills or restores a slot | `renderer/components/tabs/assets-tab.tsx:442` | [x] | [x] | [x] |
+| P1290 | Inline rename input (Enter / Esc) | Renames a background | `renderer/components/tabs/assets-tab.tsx:455` | [x] | [x] | [x] |
+| P1291 | "Actions for {name}" menu: "Rename…", "Replace image…", Show in Finder/Explorer, "Reset style to defaults", "Remove" | Tile actions *(Reveal label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/assets-tab.tsx:485` | [x] | [x] | [x] |
+| P1292 | "Adjust style" popover: "Fit" (Fill / Fit / Stretch) + Visibility, Scale, Pan X, Pan Y, Blur, Dim, Saturation | Tunes image placement and look | `renderer/components/tabs/assets-tab.tsx:551` | [x] | [x] | [x] |
+| P1293 | Confirm "Remove applied background?" / "Remove {name}?" | Confirms removing a background | `renderer/components/tabs/assets-tab.tsx:310` | [x] | [x] | [x] |
+| P1294 | Dialog "Replace which background?" + "Replace {slot}" | Chooses the slot when all slots are full | `renderer/components/background-replace-dialog.tsx:107` | [x] | [x] | [x] |
+| P1295 | Section "Banners": "Import image…" / "Import HTML…" | Imports a banner | `renderer/components/banners-section.tsx:106` | [x] | [x] | [x] |
+| P1296 | Banner tiles (drag to reorder, "Showing" chip, timing chip) | Banner gallery | `renderer/components/banners-section.tsx:150` | [x] | [x] | [x] |
+| P1297 | Banner menu: "Show"/"Hide", "Place on Scene", "Rename…", "Move earlier" (Alt+←), "Move later" (Alt+→), "Delete…" | Banner actions | `renderer/components/banners-section.tsx:305` | [x] | [x] | [x] |
+| P1298 | Banner rename input (Enter / Esc) | Renames a banner | `renderer/components/banners-section.tsx:382` | [x] | [x] | [x] |
+| P1299 | Banner empty "No banners yet" / "Loading banners…" / offline alert | Empty and offline states | `renderer/components/banners-section.tsx:204` | [x] | [x] | [x] |
+| P1300 | Confirm "Delete banner?" | Deletes a banner | `renderer/components/banners-section.tsx:215` | [x] | [x] | [x] |
+| P1301 | Section "Takeovers" + "Import images…" (also drag-drop files) | Imports full-frame takeover images *(was ticked with no drop at all, #2786; the drop came with #2938 and macOS is proven again: the owner dragged files from Finder onto Takeovers and Sounds on the signed GPUI 0.38.0 build from main 380aca6c4, 8 Dec 2026, OWNER HAND TEST line of 12:03Z in the plan 260 queue; Linux: a GTK app's file dropped over X11 drag and drop imports, `scripts/fixtures/linux-input/takeover-drop.mjs`)* | `renderer/components/takeover-screens-section.tsx:112` | [x] | [x] | [x] |
+| P1302 | Quiet alert (editing blocked while recording or live) | Explains the lock | `renderer/components/takeover-screens-section.tsx:152` | [x] | [x] | [x] |
+| P1303 | Takeover tile: "Takeover name" input + "Save takeover name" | Renames a takeover | `renderer/components/takeover-screens-section.tsx:426` | [x] | [x] | [x] |
+| P1304 | "Move earlier" / "Move later" (Alt+←/→, drag) | Reorders takeovers | `renderer/components/takeover-screens-section.tsx:452` | [x] | [x] | [x] |
+| P1305 | "Delete takeover" + confirm "Delete {name}?" | Deletes a takeover | `renderer/components/takeover-screens-section.tsx:490` | [x] | [x] | [x] |
+| P1306 | Takeover empty "No takeovers yet" / "Loading takeovers…" | Empty states | `renderer/components/takeover-screens-section.tsx:210` | [x] | [x] | [x] |
 
 ### Sounds page (⇧⌘S; tabs/sounds-tab.tsx, sounds-section.tsx)
 

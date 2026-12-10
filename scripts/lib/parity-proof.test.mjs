@@ -262,6 +262,43 @@ test('a control passes with name, focus action and shots; a text line with its w
   assert.match(by.P5.why, /node has no focus action/)
 })
 
+test('a control row judges the first enabled control of its name, a text row the first node', () => {
+  const nodes = [
+    {
+      role: 'button',
+      label: 'Move earlier',
+      focus: true,
+      enabled: false,
+      focused: false,
+      depth: 1
+    },
+    { role: 'button', label: 'Move earlier', focus: true, enabled: true, focused: false, depth: 1 }
+  ]
+  const verdicts = buildVerdicts({
+    rows: [
+      {
+        row: 'P1',
+        title: 'c',
+        kind: 'control',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      },
+      {
+        row: 'P2',
+        title: 't',
+        kind: 'text',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      }
+    ],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })
+  assert.equal(verdicts[0].pass, true, verdicts[0].why)
+  assert.equal(verdicts[1].pass, true, verdicts[1].why)
+})
+
 test('a private state is cited by name only: no node label and no error text is quoted', () => {
   const verdicts = buildVerdicts({
     rows: specs,

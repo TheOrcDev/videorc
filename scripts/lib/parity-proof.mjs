@@ -508,10 +508,18 @@ export function buildVerdicts({ rows, readState }) {
     // matched as plain text (they hold `·`, `+`, `/`). Label and words are always judged on the same state.
     const judge = (state) => {
       const nodes = state?.nodes ?? []
+      const named = (candidate) =>
+        rx ? rx.test(candidate.label) && fits(candidate) : carries(candidate, words[0])
+      // Several controls may share a name (each takeover's "Move earlier", the first one disabled): a control row
+      // judges the first that can take focus and is enabled, else the first by name.
+      const usable = (candidate) => candidate.focus && candidate.enabled !== false
+      const first = nodes.findIndex(named)
+      const firstUsable =
+        spec.kind === 'control'
+          ? nodes.findIndex((candidate) => named(candidate) && usable(candidate))
+          : -1
       return {
-        at: rx
-          ? nodes.findIndex((candidate) => rx.test(candidate.label) && fits(candidate))
-          : nodes.findIndex((candidate) => carries(candidate, words[0])),
+        at: firstUsable >= 0 ? firstUsable : first,
         missing: words.filter((word) => !nodes.some((candidate) => carries(candidate, word)))
       }
     }
