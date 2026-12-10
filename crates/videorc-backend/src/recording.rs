@@ -38754,13 +38754,15 @@ mod tests {
         let mut events = state.events.subscribe();
         let warm_open = state.warm_microphone.hold_open_for_test();
         let start_state = state.clone();
+        // The timeouts only catch a hang: the full `-j 1` suite on a loaded
+        // machine once took over 2 s here.
         // Invalid output keeps this ownership test independent of hardware,
         // but validation occurs after the real warm-open/publication boundary.
         let start =
             tokio::spawn(
                 async move { start_session(start_state, base_params(false, false)).await },
             );
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while state.capture_interruption.capture_admission_is_idle() {
                 tokio::task::yield_now().await;
             }
@@ -38780,14 +38782,14 @@ mod tests {
         );
         drop(warm_open);
         assert!(
-            timeout(Duration::from_secs(2), start)
+            timeout(Duration::from_secs(30), start)
                 .await
                 .unwrap()
                 .unwrap()
                 .is_err()
         );
         assert!(matches!(
-            timeout(Duration::from_secs(2), stop)
+            timeout(Duration::from_secs(30), stop)
                 .await
                 .unwrap()
                 .unwrap()
