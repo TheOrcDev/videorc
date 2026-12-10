@@ -258,6 +258,7 @@ impl Hub {
             || refused_drop_answer(id)
             || refused_layout_answer(id)
             || account_connect_answer(id)
+            || library_work_answer(id)
         {
             cx.emit(Delivery::Press(notice));
             return;
@@ -369,6 +370,17 @@ fn account_connect_answer(id: &str) -> bool {
     id.starts_with("oauth-callback:")
 }
 
+/// A press on a recording's work (W187): the Library's Reduce noise and
+/// Cancel cleanup (Cancel's "Noise cleanup canceled", or why Start or Cancel
+/// was refused), and the Clean cut card's refused Make, Retry or Cancel.
+/// Electron toasts each (`runNoiseCleanupAction`, `clean-cut-card.tsx`), and
+/// so does this app: behind the bell only, the press said nothing where it
+/// happened.
+fn library_work_answer(id: &str) -> bool {
+    videorc_app_core::library::noise::is_press_answer(id)
+        || videorc_app_core::buddy::clean_cut_view::is_press_answer(id)
+}
+
 /// These old producers are replaced above (or by the microphone snapshot).
 /// Filtering is by their stable ids, never timing or a last-click guess.
 fn typed_legacy(notice: &Notice) -> bool {
@@ -413,7 +425,9 @@ fn typed_legacy(notice: &Notice) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_connect_answer, refused_drop_answer, refused_layout_answer};
+    use super::{
+        account_connect_answer, library_work_answer, refused_drop_answer, refused_layout_answer,
+    };
 
     #[test]
     fn a_refused_drop_is_the_press_answer_the_dropped_on_section_toasts() {
@@ -437,5 +451,83 @@ mod tests {
         assert!(account_connect_answer("oauth-callback:provider"));
         assert!(!account_connect_answer("oauth-authorization-link"));
         assert!(!account_connect_answer(""));
+    }
+
+    #[test]
+    fn a_noise_cleanup_or_clean_cut_press_result_is_the_press_answer_electron_toasts() {
+        assert!(library_work_answer("noise-cleanup:session-1"));
+        assert!(library_work_answer("clean-cut-start"));
+        assert!(library_work_answer("clean-cut-cancel"));
+        assert!(!library_work_answer("noise-cleanup:"));
+        assert!(!library_work_answer("clean-cut-ready"));
+        assert!(!library_work_answer(""));
+    }
+
+    /// W186 → W187: Library ⋯ → Cancel cleanup posts its answer through the
+    /// Studio, as the Library does, and the real Hub pops it as the press's
+    /// toast instead of filing it behind the bell. Its Studio's backend
+    /// never starts.
+    #[gpui::test]
+    fn the_noise_cleanup_cancel_answer_pops_as_a_toast(cx: &mut gpui::TestAppContext) {
+        use super::super::{Delivery, Hub};
+        use gpui::AppContext as _;
+        use std::{cell::RefCell, rc::Rc};
+        use videorc_app_core::notices::NoticeCommand;
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // Held: the Hub's loop ends when the backend's state closes.
+        let (_backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+        let studio = std::sync::Arc::new(Studio::new(
+            std::sync::Arc::new(client),
+            StudioConfig::default(),
+        ));
+        let handle = runtime.handle().clone();
+        let hub = cx.new(|cx| Hub::new(studio.clone(), handle, backend, None, cx));
+        let delivered: Rc<RefCell<Vec<Delivery>>> = Rc::default();
+        let sink = delivered.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&hub, move |_, delivery: &Delivery, _| {
+                sink.borrow_mut().push(delivery.clone());
+            })
+        });
+        cx.run_until_parked();
+
+        let job: videorc_app_core::protocol::NoiseCleanupJob = serde_json::from_value(
+            serde_json::json!({
+                "id": "job-1", "sourceSessionId": "session-1", "status": "cancelled",
+                "progressPercent": 40, "preset": "speech-v1", "createdAt": "2026-12-10T10:00:00.000Z",
+                "updatedAt": "2026-12-10T10:00:05.000Z"
+            }),
+        )
+        .unwrap();
+        studio.post_notices(vec![NoticeCommand::Show(
+            videorc_app_core::library::noise::cancellation_toast("session-1", &job),
+        )]);
+        cx.run_until_parked();
+
+        let delivered = delivered.borrow();
+        let pressed: Vec<_> = delivered
+            .iter()
+            .filter_map(|delivery| match delivery {
+                Delivery::Press(notice) => Some(notice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pressed.len(), 1, "one toast answers the press");
+        assert_eq!(pressed[0].title, "Noise cleanup canceled");
+        assert_eq!(pressed[0].id.as_deref(), Some("noise-cleanup:session-1"));
+        assert!(
+            hub.read_with(cx, |hub, _| hub.store.snapshot().is_empty()),
+            "the answer is not filed behind the bell"
+        );
     }
 }
