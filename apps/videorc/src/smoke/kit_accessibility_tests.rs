@@ -230,6 +230,7 @@ impl Render for PaletteResults {
                         label.into(),
                         index == self.selected,
                         None,
+                        None,
                         &focus,
                         Button::new(("row", index)).label(label),
                     )
@@ -305,6 +306,7 @@ impl Render for OffResult {
                 "Start recording".into(),
                 false,
                 None,
+                None,
                 &focus,
                 Button::new(("row", 0usize)).label("Start recording"),
             ))
@@ -313,6 +315,7 @@ impl Render for OffResult {
                 OFF_ROW.into(),
                 true,
                 Some(Some(OFF_REASON)),
+                None,
                 &focus,
                 Button::new(("row", 1usize)).label(OFF_ROW).disabled(true),
             ))
@@ -322,6 +325,7 @@ impl Render for OffResult {
                 OFF_NO_REASON_ROW.into(),
                 false,
                 Some(None),
+                None,
                 &focus,
                 Button::new(("row", 2usize))
                     .label(OFF_NO_REASON_ROW)
