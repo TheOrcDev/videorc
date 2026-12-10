@@ -55,3 +55,30 @@ export function resolveTakeCanvas({ scenario, healthEvents = [], sessionId, plat
   }
   return { width, height, steppedDown: { width, height, message }, failure: null }
 }
+
+/**
+ * The size a smoke judges one take at. Sizes passed on the command line
+ * (`explicitWidth`/`explicitHeight`, null or undefined when not passed) are
+ * judged as given; otherwise the requested profile, giving way only to a
+ * step-down the backend announced for this session (`resolveTakeCanvas`).
+ * W198b: record-latency took a missing size (null) for a given one, so it
+ * never read the announcement and judged a 1280x720 take at 1920x1080. Pure.
+ */
+export function judgedTakeCanvas({
+  explicitWidth = null,
+  explicitHeight = null,
+  scenario,
+  healthEvents = [],
+  sessionId,
+  platform
+}) {
+  if (explicitWidth != null || explicitHeight != null) {
+    return {
+      width: explicitWidth ?? scenario.width,
+      height: explicitHeight ?? scenario.height,
+      steppedDown: null,
+      failure: null
+    }
+  }
+  return resolveTakeCanvas({ scenario, healthEvents, sessionId, platform })
+}

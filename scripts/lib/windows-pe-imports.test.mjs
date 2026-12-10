@@ -173,10 +173,27 @@ test('parsePe refuses files that are not PE images, and truncated ones', () => {
   assert.throws(() => parsePe(Buffer.from('MZ')), /no MZ header/)
 })
 
+test('a directory entry beyond the optional header size is not read (a corrupt directory count)', () => {
+  // PE32+: directories start 112 bytes into the optional header, 8 bytes each.
+  // Shrink the optional header so entry 1 (imports) no longer fits, and claim
+  // all 16 entries: the import directory must read as absent, not as bytes past
+  // the header. The section table moves with the size, so rebuild it there.
+  const pe = buildPe({ imports: ['VCRUNTIME140.dll'] })
+  const coff = 0x80 + 4
+  const optional = coff + 20
+  const shrunk = 112 + 8 // room for entry 0 only
+  pe.copy(pe, optional + shrunk, optional + 240, optional + 240 + 40)
+  pe.writeUInt16LE(shrunk, coff + 16)
+  const info = parsePe(pe)
+  assert.deepEqual(info.imports, [])
+})
+
 test('the runtime patterns match the Visual C++ runtime and the UCRT API sets only', () => {
   for (const name of [
     'VCRUNTIME140.dll',
     'vcruntime140_1.dll',
+    'vcruntime140_threads.dll',
+    'VCRUNTIME140_THREADS.dll',
     'MSVCP140.dll',
     'msvcp140_atomic_wait.dll',
     'MSVCP140_1.dll',

@@ -38,7 +38,7 @@ const MAX_NAME = 512
  * Redistributable.
  */
 export const VC_RUNTIME_DLL =
-  /^(?:vcruntime\d+(?:_\d+)?d?|msvcp\d+(?:_[a-z0-9_]+)?d?|concrt\d+d?|vccorlib\d+d?|vcomp\d+d?|ucrtbased)\.dll$/i
+  /^(?:vcruntime\d+(?:_[a-z0-9_]+)?d?|msvcp\d+(?:_[a-z0-9_]+)?d?|concrt\d+d?|vccorlib\d+d?|vcomp\d+d?|ucrtbased)\.dll$/i
 
 /**
  * The universal CRT's API sets. Windows 10 and 11 ship them, so they are not
@@ -175,8 +175,12 @@ export function parsePe(buffer) {
     const imageBase = pe32Plus ? u64(buffer, optional + 24) : BigInt(u32(buffer, optional + 28))
     const directoryCount = u32(buffer, optional + (pe32Plus ? 108 : 92))
     const directoriesAt = optional + (pe32Plus ? 112 : 96)
+    // An entry counts only when the header says it has it AND it lies inside
+    // the optional header's own size (a corrupt NumberOfRvaAndSizes must not
+    // read section bytes as a directory).
+    const optionalEnd = optional + optionalSize
     const directory = (index) =>
-      index < directoryCount
+      index < directoryCount && directoriesAt + (index + 1) * 8 <= optionalEnd
         ? {
             rva: u32(buffer, directoriesAt + index * 8),
             size: u32(buffer, directoriesAt + index * 8 + 4)

@@ -46,6 +46,8 @@ jobs:
       VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
     outputs:
       debug_build: ${{ steps.debug-build.outcome }}
+      # The sweep job needs the build on the artifact store, not only built.
+      debug_build_uploaded: ${{ steps.upload-debug-build.outcome }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -310,12 +312,30 @@ jobs:
           node scripts/check-gpui-launch.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Stage the debug app's shader sources for the parity sweep job
+        # W198b: a debug GPUI app compiles its DirectX shaders when it starts,
+        # from gpui-pre-windows' src/shaders.hlsl at the absolute crate folder
+        # this runner's cargo registry had at build time (env!
+        # CARGO_MANIFEST_DIR, baked into Videorc.exe). The sweep job's runner
+        # has no such folder, and the app stopped with "Creating DirectX
+        # render pipelines: The system cannot find the path specified." The
+        # script copies the crate's HLSL files and the folder they came from,
+        # and refuses unless Videorc.exe embeds that folder.
+        id: stage-shaders
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          node scripts/gpui-windows-debug-shaders.mjs stage --binary target\debug\Videorc.exe --out target\debug\gpui-debug-shaders
+          exit $LASTEXITCODE
+
       - name: Upload the debug build for the parity sweep job
         # The sweep job runs these exact bytes instead of building again: a
         # second debug build of the app and backend costs a toolchain, the
         # cargo cache and tens of minutes; this is a few hundred MB once. The
-        # FFmpeg binaries go with it (the backend finds them under vendor/).
-        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        # FFmpeg binaries go with it (the backend finds them under vendor/),
+        # and the shader sources the debug app compiles at start.
+        id: upload-debug-build
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' && steps.stage-shaders.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: gpui-windows-debug-build-${{ github.run_id }}-${{ github.run_attempt }}
@@ -323,6 +343,7 @@ jobs:
             target/debug/Videorc.exe
             target/debug/videorc-backend.exe
             target/debug/videorc-mcp.exe
+            target/debug/gpui-debug-shaders/
             vendor/ffmpeg/windows-x64/
           if-no-files-found: error
           retention-days: 1
@@ -464,8 +485,9 @@ jobs:
   gpui-windows-parity:
     name: GPUI Windows parity sweep (proof)
     needs: gpui-windows
-    # Runs whatever the smokes did, as long as the debug build was made.
-    if: ${{ !cancelled() && needs.gpui-windows.outputs.debug_build == 'success' }}
+    # Runs whatever the smokes did, as long as the debug build was made and
+    # uploaded (a failed upload has nothing for this job to run).
+    if: ${{ !cancelled() && needs.gpui-windows.outputs.debug_build == 'success' && needs.gpui-windows.outputs.debug_build_uploaded == 'success' }}
     runs-on: windows-latest
     # A proof, not a release gate: the sweep writes a PASS or FAIL per parity
     # line into its summary and exits 0 for FAIL lines; a red step here means
@@ -498,12 +520,25 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Fetch the smokes job's debug build
+        # A failed download stops the job here: every later step but the
+        # census and the records upload needs its success (the default).
+        id: download-debug-build
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: gpui-windows-debug-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}
 
+      - name: Put the debug app's shader sources where it reads them
+        # The folder the smokes job's runner had (W198b, see the stage step).
+        shell: pwsh
+        run: |
+          node scripts/gpui-windows-debug-shaders.mjs restore --binary target\debug\Videorc.exe --from target\debug\gpui-debug-shaders
+          exit $LASTEXITCODE
+
       - name: Check the debug build can start
+        # Starts the app (isolated profile) and waits for its main window and
+        # backend. W198b: a files-only check passed a build whose window could
+        # never open on this runner.
         id: debug-build
         shell: pwsh
         env:
@@ -514,7 +549,7 @@ jobs:
           $records = Join-Path $env:RUNNER_TEMP 'gpui-windows-parity-records'
           New-Item -ItemType Directory -Force -Path $records | Out-Null
           "RECORDS=$records" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          node scripts/check-gpui-launch.mjs
+          node scripts/check-gpui-launch.mjs --launch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 'Proof: parity sweep (needs #2994 for Windows window shots)'

@@ -58,6 +58,9 @@ export async function withPreservedClipboard({ enabled, read, write, body }) {
 // runner that is the runner's own processes or the services under them. The walk below therefore takes a child only
 // when it was created inside the window in which its parent held that pid.
 
+/** How long the pid table may take. A WMI query on a loaded Windows runner can hang; cleanup must not hang with it. */
+export const PROCESS_TABLE_TIMEOUT_MS = 30_000
+
 /** The Windows table command: `<pid> <parent pid> <creation ms since epoch>` per line. */
 export const WINDOWS_PROCESS_TABLE_COMMAND =
   'Get-CimInstance Win32_Process | ForEach-Object { $t = if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { \'\' }; "$($_.ProcessId) $($_.ParentProcessId) $t" }'

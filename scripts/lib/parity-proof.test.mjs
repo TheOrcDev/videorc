@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  PROCESS_TABLE_TIMEOUT_MS,
   PROOF_LOOKS,
   SWAY_BOUNDS_COMMAND_ROLES,
   buildSwayBoundsCommand,
@@ -1066,4 +1067,18 @@ test('ownedProcessTree off Windows walks a live app and names nothing for an exi
     [600, 601, 602]
   )
   assert.deepEqual(ownedProcessTree(table, 600, { rootAlive: false, requireTimes: false }), [])
+})
+
+// W198b (review nit): a hung WMI query must not hold the sweep's cleanup.
+test('the process table query has a timeout on every platform', () => {
+  assert.ok(PROCESS_TABLE_TIMEOUT_MS > 0 && PROCESS_TABLE_TIMEOUT_MS <= 60_000)
+  const source = readFileSync(new URL('../parity-proof.mjs', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('const processTable = () =>'))
+  const calls = body
+    .slice(0, body.indexOf('return parseProcessTable'))
+    .split('execFileSync(')
+    .slice(1)
+  assert.equal(calls.length, 2)
+  for (const call of calls)
+    assert.match(call, /timeout: PROCESS_TABLE_TIMEOUT_MS,\s*killSignal: 'SIGKILL'/)
 })

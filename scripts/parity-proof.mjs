@@ -66,6 +66,7 @@ import {
   platformModifiers,
   parseHidIdleTime,
   parseProcessTable,
+  PROCESS_TABLE_TIMEOUT_MS,
   renderSummary,
   rowSpecProblem,
   runCommandStep,
@@ -363,12 +364,19 @@ const processTable = () => {
     // Windows has no ps: the same pid/parent table from Win32_Process, with each process's creation time.
     const listing = isWindows
       ? execFileSync('pwsh', ['-NoProfile', '-Command', WINDOWS_PROCESS_TABLE_COMMAND], {
-          encoding: 'utf8'
+          encoding: 'utf8',
+          timeout: PROCESS_TABLE_TIMEOUT_MS,
+          killSignal: 'SIGKILL'
         })
-      : execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+      : execFileSync('ps', ['-axo', 'pid=,ppid='], {
+          encoding: 'utf8',
+          timeout: PROCESS_TABLE_TIMEOUT_MS,
+          killSignal: 'SIGKILL'
+        })
     return parseProcessTable(listing)
   } catch {
-    return null // No table: the app's own stop() is all there is.
+    // No table (or a WMI query that hung past its timeout): the app's own stop() is all there is.
+    return null
   }
 }
 const childAlive = (child) => child && child.exitCode == null && child.signalCode == null
