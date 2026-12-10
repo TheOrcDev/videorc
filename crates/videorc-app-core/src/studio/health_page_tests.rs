@@ -528,6 +528,12 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         now,
     });
     assert_eq!(view.checks.len(), 13);
+    // #2786: the log judges the very checks the page shows.
+    assert_eq!(
+        page_checks(&telemetry, f(&sources), true, "darwin", now),
+        view.checks
+    );
+    assert_eq!(telemetry.diagnostics_revision(), 1);
     assert_eq!(
         copy::show_all_checks(view.checks.len()),
         "Show all checks (13)"
@@ -1129,4 +1135,110 @@ fn the_preview_reads_the_surface_when_the_jpeg_fallback_isnt_running() {
     assert_eq!((live.value.as_str(), live.tone), ("Running", Tone::Good));
     let closed = preview_check(preview_state(Some("unavailable"), Some("stopped")), "", "");
     assert!(!check_needs_attention(closed.tone));
+}
+
+/// #2786: a Rendering blip lasts one stats tick; the log says which check
+/// turned amber, on which numbers, and how long it lasted.
+#[test]
+fn a_health_check_is_logged_as_it_turns_amber_and_recovers() {
+    let row = |value: &str, tone| HealthCheck {
+        id: "rendering",
+        label: "Rendering",
+        value: value.to_string(),
+        tone,
+    };
+    let stats = json!({
+        "renderFps": 29.6,
+        "targetFps": 30.0,
+        "compositorTickGapMaxMs": 312.0,
+        "bottleneck": "none",
+    });
+    let stats = Fields::of(Some(&stats));
+    let mut log = HealthCheckLog::default();
+    let start = Instant::now();
+    assert!(
+        log.observe(&[row("30 fps", Tone::Good)], stats, start)
+            .is_empty()
+    );
+    assert!(
+        log.observe(&[row("30 fps", Tone::Good)], stats, start)
+            .is_empty()
+    );
+    assert_eq!(
+        log.observe(&[row("Frame spikes", Tone::Warn)], stats, start),
+        vec![
+            "[health] Rendering: Frame spikes (warn); renderFps=29.6 targetFps=30.0 compositorTickGapMaxMs=312.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+    assert!(
+        log.observe(&[row("Frame spikes", Tone::Warn)], stats, start)
+            .is_empty(),
+        "an unchanged amber check is logged once"
+    );
+    let later = start + std::time::Duration::from_millis(1500);
+    let back = log.observe(&[row("30 fps", Tone::Good)], stats, later);
+    assert_eq!(back.len(), 1);
+    assert!(
+        back[0].starts_with("[health] Rendering: 30 fps (good) after 1.5 s; "),
+        "{}",
+        back[0]
+    );
+    assert_eq!(
+        HealthCheckLog::default().observe(
+            &[row("Uneven frames", Tone::Warn)],
+            Fields::of(None),
+            start
+        ),
+        vec!["[health] Rendering: Uneven frames (warn); no diagnostics numbers yet".to_string()]
+    );
+}
+
+/// #2786: what judging the checks costs per new stats (about one a second),
+/// on a stats payload as wide as the backend's. Run by hand in release
+/// (`-- --ignored --nocapture`); timing has no place in CI.
+#[test]
+#[ignore = "timing measurement; run by hand in release"]
+fn judging_the_checks_for_the_log_costs_microseconds() {
+    let now = Instant::now();
+    let mut stats = serde_json::Map::new();
+    for index in 0..200 {
+        stats.insert(format!("metric{index}"), json!(index as f64 * 1.5));
+    }
+    for (key, value) in [
+        ("renderFps", json!(29.6)),
+        ("targetFps", json!(30.0)),
+        ("previewTargetFps", json!(30.0)),
+        ("compositorTickGapP95Ms", json!(46.9)),
+        ("compositorTickGapMaxMs", json!(71.0)),
+        ("previewRenderFrameTimeP95Ms", json!(66.2)),
+        ("captureFps", json!(30.0)),
+        ("encoderSpeed", json!(0.98)),
+        ("droppedFrames", json!(0)),
+        ("bottleneck", json!("preview")),
+        ("previewTransport", json!("cpu-shared-memory")),
+    ] {
+        stats.insert(key.to_string(), value);
+    }
+    let mut telemetry = HealthTelemetry::default();
+    telemetry.apply(DIAGNOSTICS_STATS_EVENT, Value::Object(stats), now);
+    let sources = json!({"cameraId": "camera:1", "screenId": "screen:1"});
+    let mut log = HealthCheckLog::default();
+    let rounds = 20_000;
+    let started = Instant::now();
+    let mut lines = 0;
+    for round in 0..rounds {
+        let checks = page_checks(&telemetry, f(&sources), false, "win32", now);
+        // Flip one check every other round: the worst case, a line each time.
+        let mut checks = checks;
+        if round % 2 == 1 {
+            checks[0].value = "Flipped".to_string();
+            checks[0].tone = Tone::Warn;
+        }
+        lines += log
+            .observe(&checks, Fields::of(telemetry.diagnostics.as_ref()), now)
+            .len();
+    }
+    let per_call = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+    eprintln!("page_checks + observe: {per_call:.2} µs per stats ({lines} lines built)");
 }
