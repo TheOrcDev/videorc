@@ -167,3 +167,18 @@ export function gpuiRunVerdict(steps) {
     lines
   }
 }
+
+/**
+ * Why a started app's `ui-tree` answer does not show its main window, or null
+ * when it does (a `window` root with a size). W198b: the files-only check
+ * passed while the debug app could not create its DirectX renderer and never
+ * opened a window; `check-gpui-launch --launch` starts it and asks.
+ */
+export function mainWindowProblem(tree) {
+  if (!tree || typeof tree !== 'object') return 'the app answered ui-tree with no tree'
+  if (tree.role !== 'window')
+    return `the ui-tree root is a ${tree.role ?? 'nameless'} node, not a window`
+  const { width, height } = tree.bounds ?? {}
+  if (!(width > 0 && height > 0)) return `the main window has no size (${width}x${height})`
+  return null
+}

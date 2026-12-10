@@ -549,3 +549,22 @@ test('no runnable GPUI step carries a path in its arguments (every path goes by 
     assert.ok(!step.args.some((arg) => /\s/.test(arg) && !arg.startsWith('--')), step.label)
   }
 })
+
+test('mainWindowProblem accepts a sized window root and names everything else (W198b)', async () => {
+  const { mainWindowProblem } = await import('./gpui-windows-launch.mjs')
+  assert.equal(
+    mainWindowProblem({
+      role: 'window',
+      label: 'Studio',
+      bounds: { x: 0, y: 0, width: 1650, height: 962 }
+    }),
+    null
+  )
+  assert.match(mainWindowProblem(null), /no tree/)
+  assert.match(
+    mainWindowProblem({ role: 'group', bounds: { width: 10, height: 10 } }),
+    /not a window/
+  )
+  assert.match(mainWindowProblem({ role: 'window', bounds: { width: 0, height: 962 } }), /no size/)
+  assert.match(mainWindowProblem({ role: 'window' }), /no size/)
+})

@@ -110,9 +110,10 @@ test('the parity sweep runs in its own job, never in the installer and smokes jo
   assert.equal(parityJob.needs, 'gpui-windows')
   assert.equal(
     parityJob.if,
-    "${{ !cancelled() && needs.gpui-windows.outputs.debug_build == 'success' }}"
+    "${{ !cancelled() && needs.gpui-windows.outputs.debug_build == 'success' && needs.gpui-windows.outputs.debug_build_uploaded == 'success' }}"
   )
   assert.equal(smokesJob.outputs.debug_build, '${{ steps.debug-build.outcome }}')
+  assert.equal(smokesJob.outputs.debug_build_uploaded, '${{ steps.upload-debug-build.outcome }}')
 })
 
 test('the smokes job uploads its records and the installer last, whatever failed', () => {
@@ -148,6 +149,41 @@ test('the sweep job takes the smokes job debug build, not a second build', () =>
   for (const step of allSteps) {
     if (step.uses) assert.match(step.uses, /@[0-9a-f]{40}$/, step.uses)
   }
+})
+
+// W198b: the debug app compiles gpui-pre-windows' HLSL from the absolute
+// crate folder of the build runner's cargo registry. The sweep job's runner
+// has no such folder, and its files-only start check passed a build whose
+// window could never open.
+test('the sweep job gets the shader sources and its start check opens the window', () => {
+  const stage = stepIndex(steps, /^Stage the debug app's shader sources/)
+  const upload = stepIndex(steps, /^Upload the debug build/)
+  assert.ok(stage >= 0 && stage < upload, 'the shaders are staged before the upload')
+  assert.equal(steps[stage].id, 'stage-shaders')
+  assert.match(
+    steps[stage].run,
+    /node scripts\/gpui-windows-debug-shaders\.mjs stage --binary target\\debug\\Videorc\.exe --out target\\debug\\gpui-debug-shaders\s*\n\s*exit \$LASTEXITCODE/
+  )
+  assert.equal(steps[upload].id, 'upload-debug-build')
+  assert.match(steps[upload].if, /steps\.stage-shaders\.outcome == 'success'/)
+  assert.match(steps[upload].with.path, /^target\/debug\/gpui-debug-shaders\/$/m)
+
+  const download = stepIndex(paritySteps, /^Fetch the smokes job's debug build$/)
+  const restore = stepIndex(paritySteps, /^Put the debug app's shader sources/)
+  const check = stepIndex(paritySteps, /^Check the debug build can start$/)
+  const sweep = stepIndex(paritySteps, /^'?Proof: parity sweep/)
+  assert.ok(download >= 0 && download < restore && restore < check && check < sweep)
+  // No step between the download and the sweep runs after a failure.
+  for (const step of paritySteps.slice(download, sweep)) assert.equal(step.if, undefined, step.name)
+  assert.match(
+    paritySteps[restore].run,
+    /node scripts\/gpui-windows-debug-shaders\.mjs restore --binary target\\debug\\Videorc\.exe --from target\\debug\\gpui-debug-shaders\s*\n\s*exit \$LASTEXITCODE/
+  )
+  assert.equal(paritySteps[check].id, 'debug-build')
+  assert.match(
+    paritySteps[check].run,
+    /node scripts\/check-gpui-launch\.mjs --launch\s*\n\s*if \(\$LASTEXITCODE -ne 0\)/
+  )
 })
 
 test('the sweep is a bounded proof whose records are always uploaded', () => {
