@@ -474,7 +474,7 @@ impl Permissions {
             ));
             cx.update(|cx| {
                 if let Some(shared) = cx.try_global::<crate::app::updater::Shared>() {
-                    shared.studio.post_notices(vec![
+                    shared.studio.post_press_answers(vec![
                         videorc_app_core::notices::NoticeCommand::Show(
                             videorc_app_core::notices::Notice {
                                 id: Some("permission-relaunch-refused".to_string()),
@@ -487,6 +487,7 @@ impl Permissions {
                                     Duration::from_secs(6),
                                 ),
                                 on_close: None,
+                                answers_press: true,
                             },
                         ),
                     ]);

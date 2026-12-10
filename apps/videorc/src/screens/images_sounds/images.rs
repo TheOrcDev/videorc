@@ -922,7 +922,7 @@ impl ImagesPanel {
                 context,
                 videorc_app_core::assets::copy::TAKEOVER_DROP_REFUSED_ID,
             ) {
-                self.studio.post_notices(vec![notice]);
+                self.studio.post_press_answers(vec![notice]);
             }
             return;
         }

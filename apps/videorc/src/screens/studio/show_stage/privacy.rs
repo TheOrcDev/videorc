@@ -131,7 +131,7 @@ impl ShowStage {
             this.update(cx, |stage, cx| {
                 let outcome = screen_privacy_outcome(!hidden, answer);
                 if let Some(notice) = outcome.notice {
-                    stage.studio.post_notices(vec![notice]);
+                    stage.studio.post_press_answers(vec![notice]);
                 }
                 if let Some(privacy) = outcome.privacy {
                     stage.privacy_changed(privacy, cx);

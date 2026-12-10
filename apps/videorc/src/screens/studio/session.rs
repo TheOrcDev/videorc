@@ -412,7 +412,7 @@ impl SessionSection {
                     object: "the agents",
                 };
                 if let Some(command) = backend_error_toast(&error, studio.is_connected(), context) {
-                    studio.post_notices(vec![command]);
+                    studio.post_press_answers(vec![command]);
                 }
             }
         });

@@ -42,6 +42,16 @@ impl AvatarScreen {
         } else {
             self.clear_onboarding_for_smoke();
             self.clear_creator_for_smoke();
+            // While the page follows the account store, `refresh` reads no
+            // `account.get`, and the store's changes were held off while the
+            // seed was set: take "signed in" from the store again, as
+            // `follow_account` does, or the seeded value stays until the
+            // next account change.
+            if self.follows_account
+                && let Some(shared) = cx.try_global::<crate::app::accounts::Shared>()
+            {
+                self.signed_in = shared.accounts.now().account.is_signed_in();
+            }
             self.refresh(cx);
             cx.notify();
         }

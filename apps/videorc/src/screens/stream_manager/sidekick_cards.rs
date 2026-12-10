@@ -1090,7 +1090,7 @@ impl SidekickPane {
                             ANSWER_SIDEKICK,
                             "cohost-command",
                         ) {
-                            pane.studio.post_notices(vec![notice]);
+                            pane.studio.post_press_answers(vec![notice]);
                         }
                     }
                     Err(_) => {}
@@ -1129,7 +1129,7 @@ impl SidekickPane {
                         "chat-removal-answer",
                     )
                 {
-                    pane.studio.post_notices(vec![notice]);
+                    pane.studio.post_press_answers(vec![notice]);
                 }
                 cx.notify();
             });
@@ -1173,7 +1173,7 @@ impl SidekickPane {
                         if let Some(notice) =
                             toast_user_error(Failure::Rpc(&error), context, "cohost-utterance")
                         {
-                            pane.studio.post_notices(vec![notice]);
+                            pane.studio.post_press_answers(vec![notice]);
                         }
                     }
                     Err(_) => {}
@@ -1206,7 +1206,7 @@ impl SidekickPane {
                     && let Some(notice) =
                         toast_user_error(Failure::Rpc(&error), UNDO_LINK, "community-link-undo")
                 {
-                    pane.studio.post_notices(vec![notice]);
+                    pane.studio.post_press_answers(vec![notice]);
                 }
                 cx.notify();
             });

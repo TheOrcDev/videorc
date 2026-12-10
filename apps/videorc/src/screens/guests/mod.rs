@@ -451,7 +451,7 @@ impl GuestsPanel {
     }
 
     fn toast_info(&self, id: &str, title: String) {
-        self.studio.post_notices(vec![NoticeCommand::Show(
+        self.studio.post_press_answers(vec![NoticeCommand::Show(
             ToastRequest::info(title).id(id).finish(),
         )]);
     }

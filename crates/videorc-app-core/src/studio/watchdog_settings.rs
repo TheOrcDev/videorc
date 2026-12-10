@@ -153,7 +153,8 @@ impl<B: StudioBackend> Studio<B> {
                 if let Some(command) =
                     toast_user_error(Failure::Rpc(&error), SAVE_SETTINGS, SAVE_TOAST_ID)
                 {
-                    self.post(vec![command]);
+                    // Only a Watchdog control (a press) saves (W189).
+                    self.post_press_answers(vec![command]);
                 }
             }
         }

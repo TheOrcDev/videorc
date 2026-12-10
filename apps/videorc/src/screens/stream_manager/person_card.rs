@@ -408,7 +408,7 @@ impl PersonCardHost {
                     },
                     "community-card",
                 ) {
-                    studio.post_notices(vec![cmd]);
+                    studio.post_press_answers(vec![cmd]);
                 }
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
@@ -446,7 +446,7 @@ impl PersonCardHost {
                     "community-card",
                 )
             {
-                studio.post_notices(vec![cmd]);
+                studio.post_press_answers(vec![cmd]);
             }
             cx.background_executor().timer(WAVED_FOR).await;
             let _ = this.update(cx, |host, cx| {
@@ -596,7 +596,7 @@ impl PersonCardHost {
                             },
                             "community-card",
                         ) {
-                            studio.post_notices(vec![cmd]);
+                            studio.post_press_answers(vec![cmd]);
                         }
                     }
                     Err(_) => {}
@@ -660,7 +660,7 @@ impl PersonCardHost {
                             },
                             "community-card",
                         ) {
-                            studio.post_notices(vec![cmd]);
+                            studio.post_press_answers(vec![cmd]);
                         }
                     }
                     Err(_) => {}

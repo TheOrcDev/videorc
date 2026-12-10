@@ -338,7 +338,8 @@ impl SidekickScreen {
             .id(id)
             .description(view::error_reason(error))
             .finish();
-        self.studio.post_notices(vec![NoticeCommand::Show(toast)]);
+        self.studio
+            .post_press_answers(vec![NoticeCommand::Show(toast)]);
     }
 
     /// Show in Finder / Show in Explorer: the cut copy's file.

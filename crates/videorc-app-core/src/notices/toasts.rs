@@ -183,6 +183,22 @@ pub struct Notice {
     pub cancel: Option<NoticeButton>,
     pub lifetime: NoticeLifetime,
     pub on_close: Option<NoticeClose>,
+    /// W189: the result of something the person just pressed (a click, a
+    /// key, a shortcut, a drop), so it pops up as that press's toast, as
+    /// Electron's `toast.*` / `toastUserError` in a click handler does.
+    /// Only the press's own handler sets it ([`Notice::answering_press`],
+    /// `Studio::post_press_answers`); what Videorc does on its own (timers,
+    /// backend events, reconnects, an agent's action) never does, and waits
+    /// behind the bell.
+    pub answers_press: bool,
+}
+
+impl Notice {
+    /// This notice answers the press that asked for it (W189).
+    pub fn answering_press(mut self) -> Self {
+        self.answers_press = true;
+        self
+    }
 }
 
 /// What the main window's toaster does.
@@ -198,6 +214,15 @@ impl NoticeCommand {
         match self {
             NoticeCommand::Show(notice) => Some(notice),
             NoticeCommand::Dismiss(_) => None,
+        }
+    }
+
+    /// A shown notice marked as the answer to a press
+    /// ([`Notice::answering_press`]); a dismissal is unchanged.
+    pub fn answering_press(self) -> Self {
+        match self {
+            NoticeCommand::Show(notice) => NoticeCommand::Show(notice.answering_press()),
+            dismiss @ NoticeCommand::Dismiss(_) => dismiss,
         }
     }
 }
@@ -531,6 +556,7 @@ impl ToastRequest {
             cancel,
             lifetime,
             on_close: self.on_close,
+            answers_press: false,
         }
     }
 }

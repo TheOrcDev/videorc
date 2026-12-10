@@ -3200,7 +3200,7 @@ pub fn run_watchdog_fix_in_main(
                 let studio = shared.studio.clone();
                 shared.runtime.spawn(async move {
                     if !studio.request_microphone_mute(false).await {
-                        studio.post_notices(vec![NoticeCommand::Show(
+                        studio.post_press_answers(vec![NoticeCommand::Show(
                             ToastRequest::warning(UNMUTE_FIX_FAILED).finish(),
                         )]);
                     }
@@ -3213,7 +3213,7 @@ pub fn run_watchdog_fix_in_main(
                 shared.runtime.spawn(async move {
                     if let Err(error) = studio.backend().screens_clear().await {
                         eprintln!("[videorc-app] Watchdog end takeover: {error}");
-                        studio.post_notices(vec![NoticeCommand::Show(
+                        studio.post_press_answers(vec![NoticeCommand::Show(
                             ToastRequest::warning(END_TAKEOVER_FIX_FAILED).finish(),
                         )]);
                     }
