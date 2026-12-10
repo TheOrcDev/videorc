@@ -175,6 +175,16 @@ impl Hub {
                         }
                     }
                 }
+                // `announceCleanCutReady`: a finished cut, once per job and
+                // cut-list revision, with Review (behind the bell; a short
+                // toast while idle).
+                videorc_app_core::library::CLEAN_CUT_STATUS_EVENT => {
+                    if let Ok(job) =
+                        serde_json::from_value::<videorc_app_core::protocol::CleanCutJob>(payload)
+                    {
+                        self.clean_cut_ready(&job);
+                    }
+                }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
                     if let Some(input) = sources::app::agent_activity_notice(&payload) {
@@ -189,6 +199,26 @@ impl Hub {
             _ => {}
         }
         let _ = cx;
+    }
+    fn clean_cut_ready(&mut self, job: &videorc_app_core::protocol::CleanCutJob) {
+        use videorc_app_core::studio::families;
+        let stored = self.studio.snapshot().settings.families.clean_cut_announced;
+        let mut said = stored.clone();
+        said.extend(self.clean_cut_announced.iter().cloned());
+        let Some(ready) = sources::work::clean_cut_ready_announcement(job, &said) else {
+            return;
+        };
+        self.clean_cut_announced.insert(ready.announced.clone());
+        self.clean_cut_reviews
+            .insert(ready.input.key.clone(), ready.review);
+        self.store.publish(ready.input, now());
+        // Remembered across launches (`videorc.cleanCutAnnounced`); a failed
+        // write still leaves this window's set.
+        let write = families::write_clean_cut_announced(&stored, &ready.announced);
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            let _ = studio.write_settings(vec![write]).await;
+        });
     }
     pub(super) fn legacy(&mut self, command: NoticeCommand, cx: &mut Context<Self>) {
         let notice = match command {
