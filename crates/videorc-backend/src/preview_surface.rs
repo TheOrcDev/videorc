@@ -494,8 +494,19 @@ pub async fn apply_main_owned_preview_surface_bounds(
             .await
             .map_err(|_| PreviewSurfaceBusy::MESSAGE.to_string())?;
         let mut slot = state.preview_surface.lock().await;
-        apply_validated_main_owned_preview_surface_bounds(&mut slot, params)?;
+        let applied = apply_validated_main_owned_preview_surface_bounds(&mut slot, params)?;
         slot.lifecycle_revision = slot.lifecycle_revision.saturating_add(1);
+        drop(slot);
+        if matches!(
+            applied.state,
+            PreviewSurfaceState::Starting | PreviewSurfaceState::Live
+        ) && applied.width > 0
+            && applied.height > 0
+        {
+            state
+                .preview_cpu_ring
+                .set_target_size(applied.width, applied.height);
+        }
     }
 
     reconcile_live_preview_compositor(state).await;
@@ -2410,7 +2421,13 @@ mod tests {
         );
         let service = &state.preview_cpu_ring;
         let (_, _owner) = service
-            .open_without_demand(1, Box::new(move || Some(store.clone())))
+            .open(
+                1,
+                crate::virtual_camera::PixelDemand::new(),
+                Box::new(move || Some(store.clone())),
+                Box::new(|_| None),
+                None,
+            )
             .unwrap();
         let wait_for_size = async |size| {
             within_gate_timeout(&format!("CPU preview ring at {size:?}"), async {
@@ -2438,6 +2455,21 @@ mod tests {
         .await
         .unwrap();
         wait_for_size((320, 180)).await;
+
+        apply_main_owned_preview_surface_bounds(
+            &state,
+            MainOwnedPreviewSurfaceBoundsParams {
+                bounds: MainOwnedPreviewSurfaceBounds {
+                    bounds: bounds(192.0, 108.0),
+                    order_above_window_handle: None,
+                    physical_placement: None,
+                },
+                generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_size((384, 216)).await;
 
         destroy_preview_surface(&state).await.unwrap();
         wait_for_size((1280, 720)).await;

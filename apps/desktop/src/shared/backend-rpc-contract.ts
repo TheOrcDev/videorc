@@ -1576,6 +1576,7 @@ const streamOutputBridgeSchema = enumSchema([
   'videotoolbox-h264-mpegts',
   'windows-media-foundation-h264-mpegts'
 ])
+const compositorBackendSchema = enumSchema(['metal', 'd3d11', 'gles', 'cpu', 'cpu-fallback'])
 const encodeBackendSchema = enumSchema([
   'software-x264',
   'hardware-videotoolbox',
@@ -1675,7 +1676,7 @@ const performanceCheckRungSchema = objectSchema({
   video: videoSettingsSchema,
   verdict: enumSchema(['passed', 'failed', 'skipped']),
   encodeBackend: optionalSchema(encodeBackendSchema),
-  compositorBackend: optionalSchema(enumSchema(['metal', 'd3d11', 'cpu', 'cpu-fallback'])),
+  compositorBackend: optionalSchema(compositorBackendSchema),
   encoderSpeed: optionalSchema(numberSchema({ min: 0 })),
   deliveredFps: optionalSchema(numberSchema({ min: 0 })),
   drainAfterStopMs: optionalSchema(nonNegativeInteger),
@@ -3193,7 +3194,7 @@ const diagnosticStatsSchema = boundedSemanticValue(
     {
       skippedFrames: nonNegativeInteger,
       droppedFrames: nonNegativeInteger,
-      compositorBackend: optionalSchema(enumSchema(['metal', 'd3d11', 'cpu', 'cpu-fallback'])),
+      compositorBackend: optionalSchema(compositorBackendSchema),
       compositorCpuFrames: optionalSchema(nonNegativeInteger),
       compositorCpuFallbackFrames: optionalSchema(nonNegativeInteger),
       compositorTicks: optionalSchema(nonNegativeInteger),

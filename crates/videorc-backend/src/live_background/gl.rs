@@ -509,13 +509,50 @@ pub(crate) fn choose_compositor_node(
 }
 
 #[cfg(target_os = "linux")]
+const COMPOSITOR_DEVICE_PIN: &str = "VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE";
+
+#[cfg(target_os = "linux")]
+fn compositor_quarantine_warning(node: &str) -> String {
+    format!(
+        "GPU compositor (Linux GLES): the previous probe of {node} never returned. To retry, pin the node with {COMPOSITOR_DEVICE_PIN} or clear its entry in {COMPOSITOR_QUARANTINE_DIRECTORY_NAME}/quarantined.json under the app data directory."
+    )
+}
+
+/// An abandoned probe counts even before the directory's owner adopts it.
+/// Consult both profiles read-only, including when the active one is the default.
+#[cfg(target_os = "linux")]
+fn compositor_quarantine_entries(
+    profile_vaapi_dir: &Path,
+    machine_parent: Option<&Path>,
+) -> Vec<QuarantineEntry> {
+    let mut entries = Vec::new();
+    for name in [
+        crate::linux_vaapi::QUARANTINE_DIRECTORY_NAME,
+        LIVE_QUARANTINE_DIRECTORY_NAME,
+        COMPOSITOR_QUARANTINE_DIRECTORY_NAME,
+    ] {
+        let profile = profile_vaapi_dir.with_file_name(name);
+        let machine = machine_parent
+            .map(|parent| parent.join(name))
+            .filter(|dir| dir != &profile);
+        for dir in std::iter::once(profile).chain(machine) {
+            let quarantine = ProbeQuarantine::new(dir);
+            // If another process adopts between reads, the list includes the entry.
+            entries.extend(quarantine.abandoned_pending_probe());
+            entries.extend(quarantine.quarantined());
+        }
+    }
+    entries
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn pick_compositor_node() -> Result<RenderNodeCandidate, LiveBackgroundStillReason> {
     use crate::linux_vaapi::{DEVICE_PIN_ENV, parse_device_pin, render_node_candidates};
     let pin = |name| {
         parse_device_pin(std::env::var(name).ok().as_deref())
             .map_err(|_| LiveBackgroundStillReason::NoGpu)
     };
-    let compositor_pin = pin("VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE")?;
+    let compositor_pin = pin(COMPOSITOR_DEVICE_PIN)?;
     let vaapi_pin = if compositor_pin.is_none() {
         pin(DEVICE_PIN_ENV)?
     } else {
@@ -523,45 +560,22 @@ pub(crate) fn pick_compositor_node() -> Result<RenderNodeCandidate, LiveBackgrou
     };
     let compositor = compositor_quarantine();
     match compositor.adopt_stale_sentinel() {
-        Ok(Some(entry)) => tracing::warn!(
-            "GPU compositor (Linux GLES): {} never came back last time; it is quarantined ({})",
-            entry.node,
-            entry.detail()
-        ),
+        Ok(Some(entry)) => tracing::warn!("{}", compositor_quarantine_warning(&entry.node)),
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(%error, "Could not adopt the compositor probe sentinel");
             return Err(LiveBackgroundStillReason::NoGpu);
         }
     }
-    let mut quarantined = compositor.quarantined();
-    quarantined.extend(live_quarantine().quarantined());
-    // Hardware tests open actual devices too. Consult the machine lists
-    // read-only even when their test profile has an empty quarantine.
-    let mut vaapi = ProbeQuarantine::for_this_profile().quarantined();
-    if let Some(parent) = crate::storage::platform_default_database_path().parent() {
-        if cfg!(test) {
-            vaapi.extend(
-                ProbeQuarantine::new(parent.join(crate::linux_vaapi::QUARANTINE_DIRECTORY_NAME))
-                    .quarantined(),
-            );
-        }
-        let profile = ProbeQuarantine::default_directory();
-        for name in [
-            COMPOSITOR_QUARANTINE_DIRECTORY_NAME,
-            LIVE_QUARANTINE_DIRECTORY_NAME,
-        ] {
-            let machine = parent.join(name);
-            if machine != profile.with_file_name(name) {
-                quarantined.extend(ProbeQuarantine::new(machine).quarantined());
-            }
-        }
-    }
+    let quarantined = compositor_quarantine_entries(
+        &ProbeQuarantine::default_directory(),
+        crate::storage::platform_default_database_path().parent(),
+    );
     choose_compositor_node(
         &render_node_candidates(Path::new("/dev/dri"), Path::new("/sys/class/drm")),
         compositor_pin.as_deref(),
         vaapi_pin.as_deref(),
-        &vaapi,
+        &[],
         &quarantined,
     )
 }
@@ -593,18 +607,24 @@ const GLES3_CONFIG_ATTRIBUTES: [khronos_egl::Int; 5] = [
 
 // EGL returns the same display for both workers on a GPU. eglTerminate
 // invalidates every context on that display, so only the last owner calls it.
-static DISPLAY_USERS: std::sync::LazyLock<Mutex<HashMap<usize, usize>>> =
+type DisplayUsers = Arc<Mutex<usize>>;
+static DISPLAY_USERS: std::sync::LazyLock<Mutex<HashMap<usize, DisplayUsers>>> =
     std::sync::LazyLock::new(Mutex::default);
 
+// Keep the lock for each display handle even at zero users: an acquirer
+// already waiting for termination must share the lock with later arrivals.
+fn with_display_users<T>(key: usize, f: impl FnOnce(&mut usize) -> T) -> T {
+    let users = lock(&DISPLAY_USERS).entry(key).or_default().clone();
+    f(&mut lock(&users))
+}
+
 fn release_display(egl: &Egl, display: khronos_egl::Display) {
-    let mut users = lock(&DISPLAY_USERS);
-    let key = display.as_ptr() as usize;
-    let count = users.get_mut(&key).expect("initialized EGL display");
-    *count -= 1;
-    if *count == 0 {
-        users.remove(&key);
-        let _ = egl.terminate(display);
-    }
+    with_display_users(display.as_ptr() as usize, |users| {
+        *users -= 1;
+        if *users == 0 {
+            let _ = egl.terminate(display);
+        }
+    });
 }
 
 /// One surfaceless GLES 3.0 context on one render node.
@@ -643,17 +663,14 @@ impl HeadlessGlesContext {
             egl.get_platform_display(EGL_PLATFORM_DEVICE_EXT, device, &[khronos_egl::ATTRIB_NONE])
         }
         .map_err(|error| format!("eglGetPlatformDisplay: {error}"))?;
-        {
-            let mut users = lock(&DISPLAY_USERS);
-            match users.entry(display.as_ptr() as usize) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    egl.initialize(display)
-                        .map_err(|error| format!("eglInitialize: {error}"))?;
-                    entry.insert(1);
-                }
+        with_display_users(display.as_ptr() as usize, |users| {
+            if *users == 0 {
+                egl.initialize(display)
+                    .map_err(|error| format!("eglInitialize: {error}"))?;
             }
-        }
+            *users += 1;
+            Ok::<_, String>(())
+        })?;
         let opened = (|| {
             egl.bind_api(khronos_egl::OPENGL_ES_API)
                 .map_err(|error| format!("eglBindAPI: {error}"))?;
@@ -1709,6 +1726,76 @@ mod tests {
             quarantined_at_unix_secs: 0,
             timed_out_after_secs: None,
         }
+    }
+
+    #[test]
+    fn another_display_can_proceed_while_a_driver_call_is_blocked() {
+        let (entered, completed) = std::sync::mpsc::channel();
+        let worker = with_display_users(1, |_| {
+            let worker = std::thread::spawn(move || {
+                with_display_users(2, |_| entered.send(()).unwrap());
+            });
+            completed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second display acquired");
+            worker
+        });
+        worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compositor_warning_names_its_own_pin_and_quarantine() {
+        let warning = compositor_quarantine_warning("renderD129");
+        assert!(warning.contains("VIDEORC_LINUX_GPU_COMPOSITOR_DEVICE"));
+        assert!(!warning.contains("VIDEORC_LINUX_VAAPI_DEVICE"));
+        assert!(warning.contains("linux-gpu-compositor/quarantined.json"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compositor_checks_pending_probes_in_both_profiles_read_only() {
+        use crate::linux_vaapi::QUARANTINE_DIRECTORY_NAME;
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("videorc-compositor-{}", uuid::Uuid::new_v4()));
+        let machine = root.join("default");
+        let isolated = root.join("isolated");
+        let nodes = [candidate("renderD129")];
+        let sentinel = br#"{"node":"renderD129","ffmpegPath":"gles","startedAtUnixSecs":1}"#;
+        for (owner, profile) in [
+            (&machine, &machine),
+            (&machine, &isolated),
+            (&isolated, &isolated),
+        ] {
+            for name in [
+                QUARANTINE_DIRECTORY_NAME,
+                LIVE_QUARANTINE_DIRECTORY_NAME,
+                COMPOSITOR_QUARANTINE_DIRECTORY_NAME,
+            ] {
+                let dir = owner.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("probe-in-progress.json");
+                fs::write(&path, sentinel).unwrap();
+                let entries = compositor_quarantine_entries(
+                    &profile.join(QUARANTINE_DIRECTORY_NAME),
+                    Some(&machine),
+                );
+                assert_eq!(
+                    choose_compositor_node(&nodes, None, None, &[], &entries),
+                    Err(LiveBackgroundStillReason::QuarantinedNode)
+                );
+                assert_eq!(
+                    choose_compositor_node(&nodes, Some(&nodes[0].path), None, &[], &entries),
+                    Ok(nodes[0].clone())
+                );
+                assert_eq!(fs::read(&path).unwrap(), sentinel.as_slice());
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                fs::remove_file(path).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

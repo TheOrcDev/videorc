@@ -353,8 +353,9 @@ pub enum FeedCommand {
     /// recording and streaming have their own legs and never depend on it.
     /// Unlike a park, the element's phase stays (the watchdog treats it as
     /// a hidden page): a Preview that shows again says nothing while its
-    /// first frame comes back. The element sends it after a hold, so a
-    /// quick page flip never stops the feed.
+    /// first frame comes back. Wayland keeps the last picture attached so a
+    /// pending frame callback can wake the feed on uncover. The element
+    /// sends it after a hold, so a quick page flip never stops the feed.
     Rest(bool),
     /// S3.1b: take the backend's native host commands
     /// (`preview.surface.take_native_host_commands`): the element places
@@ -2120,49 +2121,56 @@ impl RingRequest {
 /// are retried independently of frame arrival.
 #[derive(Default)]
 struct SurfaceStartup {
-    scene_pending: bool,
-    ring: Option<RingRequest>,
-    due: Option<tokio::time::Instant>,
+    scene_due: Option<tokio::time::Instant>,
+    session_owns_scene: bool,
+    ring: Option<(RingRequest, tokio::time::Instant)>,
+}
+
+enum StartupScene {
+    Ready,
+    SessionOwned,
+    Failed,
 }
 
 impl SurfaceStartup {
     fn start(scene_pending: bool, has_cpu: bool) -> Self {
-        let mut startup = Self {
-            scene_pending,
-            ring: has_cpu.then_some(RingRequest::Open),
+        let now = tokio::time::Instant::now();
+        Self {
+            scene_due: scene_pending.then_some(now),
+            ring: has_cpu.then_some((RingRequest::Open, now)),
             ..Self::default()
-        };
-        startup.schedule(Duration::ZERO);
-        startup
+        }
     }
 
-    fn schedule(&mut self, delay: Duration) {
-        self.due = (self.scene_pending || self.ring.is_some())
-            .then(|| tokio::time::Instant::now() + delay);
+    fn scene_result(&mut self, result: StartupScene, retry_delay: Duration) {
+        self.session_owns_scene = matches!(result, StartupScene::SessionOwned);
+        self.scene_due = (!matches!(result, StartupScene::Ready))
+            .then(|| tokio::time::Instant::now() + retry_delay);
     }
 
-    fn scene_result(&mut self, committed: bool, retry_delay: Duration) {
-        self.scene_pending = !committed;
-        self.schedule(if committed {
-            Duration::ZERO
+    fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
+        // A session holding the scene can supply its live program while
+        // the Studio's scene waits to be committed.
+        if self.scene_due.is_none() || self.session_owns_scene {
+            self.ring
         } else {
-            retry_delay
-        });
+            None
+        }
+    }
+
+    fn request_ring(&mut self, request: RingRequest) {
+        self.ring = Some((request, tokio::time::Instant::now()));
     }
 
     fn ring_result(&mut self, result: RingOpen) {
-        let delay = match result {
-            RingOpen::Ready => {
-                self.ring = None;
-                Duration::ZERO
-            }
-            RingOpen::Waiting => {
-                self.ring = Some(RingRequest::Status);
-                FIRST_CPU_RING_POLL
-            }
-            RingOpen::Failed => SURFACE_RETRY_DELAY,
+        let now = tokio::time::Instant::now();
+        self.ring = match result {
+            RingOpen::Ready => None,
+            RingOpen::Waiting => Some((RingRequest::Status, now + FIRST_CPU_RING_POLL)),
+            RingOpen::Failed => self
+                .ring
+                .map(|(request, _)| (request, now + SURFACE_RETRY_DELAY)),
         };
-        self.schedule(delay);
     }
 }
 
@@ -2347,8 +2355,9 @@ async fn session_body(
             }));
         }
         let scene_due = policy.due;
-        let startup_due = startup.due;
-        let can_present = surface_up && !startup.scene_pending;
+        let scene_startup_due = startup.scene_due;
+        let ring_startup = startup.ring_request();
+        let can_present = surface_up && scene_startup_due.is_none();
         let bounds_due = surface_up
             && bounds_in_flight.is_none()
             && carried
@@ -2357,42 +2366,40 @@ async fn session_body(
                 .is_some_and(|bounds| *bounds != sent_bounds);
         tokio::select! {
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(bounds_sent_at + BOUNDS_UPDATE_SPACING)), if bounds_due => {}
-            _ = tokio::time::sleep_until(startup_due.unwrap_or_else(tokio::time::Instant::now)), if surface_up && startup_due.is_some() => {
-                if startup.scene_pending {
-                    let request = scene_rx.borrow().clone();
-                    let mut retry_delay = SURFACE_RETRY_DELAY;
-                    let committed = match request {
-                        Some(params) => match commit_scene(control, &params, config, telemetry, "the surface was created again").await {
-                            Ok(_) => {
-                                policy.committed(params);
-                                policy.due = None;
-                                true
+            _ = tokio::time::sleep_until(scene_startup_due.unwrap_or_else(tokio::time::Instant::now)), if surface_up && scene_startup_due.is_some() => {
+                let request = scene_rx.borrow().clone();
+                let mut retry_delay = SURFACE_RETRY_DELAY;
+                let outcome = match request {
+                    Some(params) => match commit_scene(control, &params, config, telemetry, "the surface was created again").await {
+                        Ok(_) => {
+                            policy.committed(params);
+                            policy.due = None;
+                            StartupScene::Ready
+                        }
+                        Err(error) if scene_reload_was_superseded(&error) => {
+                            retry_superseded_commit(&mut policy, config);
+                            if let Some(due) = policy.due.take() {
+                                retry_delay = due.saturating_duration_since(tokio::time::Instant::now());
                             }
-                            Err(error) if scene_reload_was_superseded(&error) => {
-                                retry_superseded_commit(&mut policy, config);
-                                if let Some(due) = policy.due.take() {
-                                    retry_delay = due.saturating_duration_since(tokio::time::Instant::now());
-                                }
-                                false
-                            }
-                            Err(error) => {
-                                config.logger.log(Level::Warn, &format!("[preview] the scene was not committed to the new surface: {error:#}; retrying"));
-                                false
-                            }
-                        },
-                        None => true,
-                    };
-                    startup.scene_result(committed, retry_delay);
-                    if committed && config.frame_source == FrameSource::NativeLease {
-                        pending = frames.borrow().clone();
-                    }
+                            StartupScene::SessionOwned
+                        }
+                        Err(error) => {
+                            config.logger.log(Level::Warn, &format!("[preview] the scene was not committed to the new surface: {error:#}; retrying"));
+                            StartupScene::Failed
+                        }
+                    },
+                    None => StartupScene::Ready,
+                };
+                if matches!(outcome, StartupScene::Ready) && config.frame_source == FrameSource::NativeLease {
+                    pending = frames.borrow().clone();
                 }
-                if !startup.scene_pending
-                    && let (Some(request), Some(cpu)) = (startup.ring, cpu.as_ref())
-                {
-                    let result = open_cpu_ring(lease, cpu, config, telemetry, request.method()).await;
-                    startup.ring_result(result);
-                }
+                startup.scene_result(outcome, retry_delay);
+            }
+            _ = tokio::time::sleep_until(ring_startup.map(|(_, due)| due).unwrap_or_else(tokio::time::Instant::now)), if surface_up && ring_startup.is_some() && cpu.is_some() => {
+                let (request, _) = ring_startup.expect("checked");
+                let cpu = cpu.as_ref().expect("checked");
+                let result = open_cpu_ring(lease, cpu, config, telemetry, request.method()).await;
+                startup.ring_result(result);
             }
             _ = std::future::ready(()), if pending.is_some() && can_present => {
                 let ready = pending.take().expect("checked");
@@ -2415,12 +2422,12 @@ async fn session_body(
                 } else {
                     let request = scene_rx.borrow_and_update().clone();
                     policy.changed(request.as_ref());
-                    if startup.scene_pending {
-                        startup.schedule(SCENE_RELOAD_DELAY);
+                    if startup.scene_due.is_some() {
+                        startup.scene_due = policy.due;
                     }
                 }
             }
-            _ = tokio::time::sleep_until(scene_due.unwrap_or_else(tokio::time::Instant::now)), if scene_due.is_some() && !startup.scene_pending => {
+            _ = tokio::time::sleep_until(scene_due.unwrap_or_else(tokio::time::Instant::now)), if scene_due.is_some() && scene_startup_due.is_none() => {
                 let request = scene_rx.borrow().clone();
                 let adopted = config.scene.adopted_now();
                 let adopting = adopted.as_ref().is_some_and(|(commit, params)| {
@@ -2441,10 +2448,7 @@ async fn session_body(
                 match request {
                     Some(CpuRequest::Reopen) => {
                         if surface_up && startup.ring.is_none() {
-                            startup.ring = Some(RingRequest::Status);
-                            if !startup.scene_pending {
-                                startup.schedule(Duration::ZERO);
-                            }
+                            startup.request_ring(RingRequest::Status);
                         }
                     }
                     None => {
@@ -2458,9 +2462,6 @@ async fn session_body(
                         }
                         *cpu = None;
                         startup.ring = None;
-                        if !startup.scene_pending {
-                            startup.schedule(Duration::ZERO);
-                        }
                     }
                 }
             }
@@ -2480,19 +2481,13 @@ async fn session_body(
                 Some(FeedCommand::TextureSink(sink)) => {
                     carried.idle_command(FeedCommand::TextureSink(sink), telemetry);
                     if sync_cpu_sinks(cpu, carried, config, telemetry) && surface_up {
-                        startup.ring = Some(RingRequest::Open);
-                        if !startup.scene_pending {
-                            startup.schedule(Duration::ZERO);
-                        }
+                        startup.request_ring(RingRequest::Open);
                     }
                 }
                 Some(FeedCommand::CpuPresenter(presenter)) => {
                     carried.idle_command(FeedCommand::CpuPresenter(presenter), telemetry);
                     if sync_cpu_sinks(cpu, carried, config, telemetry) && surface_up {
-                        startup.ring = Some(RingRequest::Open);
-                        if !startup.scene_pending {
-                            startup.schedule(Duration::ZERO);
-                        }
+                        startup.request_ring(RingRequest::Open);
                     }
                 }
                 Some(FeedCommand::ResyncScene) => {
@@ -2521,6 +2516,13 @@ async fn session_body(
                 }
                 Some(command @ (FeedCommand::RecreateSurface | FeedCommand::Suspend(_) | FeedCommand::Park(_) | FeedCommand::Rest(_))) => {
                     let reset = matches!(&command, FeedCommand::RecreateSurface);
+                    if let Some(cpu) = cpu.as_ref() {
+                        match &command {
+                            FeedCommand::RecreateSurface | FeedCommand::Suspend(true) | FeedCommand::Park(true) => cpu.source.set_ring(None),
+                            FeedCommand::Rest(true) if surface_up => cpu.source.rest_ring(),
+                            _ => {}
+                        }
+                    }
                     if !reset {
                         carried.idle_command(command, telemetry);
                     }
@@ -2530,9 +2532,6 @@ async fn session_body(
                         awaiting_resume_frame = None;
                         if let Some(bounds) = bounds_in_flight.take() {
                             bounds.abort();
-                        }
-                        if let Some(cpu) = cpu.as_ref() {
-                            cpu.source.set_ring(None);
                         }
                         let _ = lease.release().await;
                         match control.call::<PreviewSurfaceDestroy>(&()).await {
@@ -2582,7 +2581,7 @@ async fn session_body(
                 let (params, presented) = telemetry.lock()
                     .map(|t| (t.present_params(), t.presented))
                     .unwrap_or_else(|_| (Telemetry::default().present_params(), 0));
-                if startup.due.is_none()
+                if startup.scene_due.is_none() && startup.ring.is_none()
                     && awaiting_resume_frame.is_some_and(|before| presented > before)
                 {
                     awaiting_resume_frame = None;
@@ -3354,26 +3353,68 @@ mod tests {
     fn resume_retries_until_scene_and_ring_are_ready() {
         let mut startup = SurfaceStartup::start(true, true);
         let failed_at = tokio::time::Instant::now();
-        startup.scene_result(false, SURFACE_RETRY_DELAY);
-        assert!(startup.scene_pending);
-        assert!(startup.due.unwrap() >= failed_at + SURFACE_RETRY_DELAY);
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.unwrap() >= failed_at + SURFACE_RETRY_DELAY);
+        assert!(startup.ring_request().is_none());
 
-        startup.scene_result(true, SURFACE_RETRY_DELAY);
-        assert!(!startup.scene_pending);
-        assert!(matches!(startup.ring, Some(RingRequest::Open)));
+        startup.scene_result(StartupScene::Ready, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.is_none());
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
 
         startup.ring_result(RingOpen::Failed);
-        assert!(startup.due.is_some());
-        assert!(matches!(startup.ring, Some(RingRequest::Open)));
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
 
         startup.ring_result(RingOpen::Waiting);
-        assert!(matches!(startup.ring, Some(RingRequest::Status)));
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
         startup.ring_result(RingOpen::Failed);
-        assert!(startup.due.is_some());
-        assert!(matches!(startup.ring, Some(RingRequest::Status)));
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
 
         startup.ring_result(RingOpen::Ready);
-        assert!(startup.due.is_none());
+        assert!(startup.ring_request().is_none());
+    }
+
+    #[test]
+    fn a_superseded_startup_scene_retries_while_the_cpu_ring_shows_the_session() {
+        let mut startup = SurfaceStartup::start(true, true);
+        assert!(startup.ring_request().is_none());
+
+        let refused_at = tokio::time::Instant::now();
+        let retry_delay = Duration::from_secs(1);
+        startup.scene_result(StartupScene::SessionOwned, retry_delay);
+        let scene_due = startup
+            .scene_due
+            .expect("the refused scene will be retried");
+        assert!(scene_due >= refused_at + retry_delay);
+        let (RingRequest::Open, open_due) = startup.ring_request().unwrap() else {
+            panic!("the recording's ring should open");
+        };
+        assert!(open_due <= refused_at);
+
+        startup.ring_result(RingOpen::Waiting);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
+        assert_eq!(startup.scene_due, Some(scene_due));
+
+        startup.ring_result(RingOpen::Ready);
+        assert!(startup.ring_request().is_none());
+        assert_eq!(startup.scene_due, Some(scene_due));
+
+        startup.scene_result(StartupScene::Ready, Duration::ZERO);
+        assert!(startup.scene_due.is_none());
     }
 
     /// #1639, as the renderer's reload effect: a session stops and the

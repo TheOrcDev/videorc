@@ -2695,6 +2695,7 @@ pub struct PerformanceCheckState {
 /// - `Metal`: the GPU path (macOS OBS-parity target).
 /// - `D3d11`: the Windows GPU path when the complete capture/compositor/encoder
 ///   capability probe agrees on one adapter and generation.
+/// - `Gles`: the Linux hardware EGL/GLES compositor.
 /// - `Cpu`: the CPU compositor as the expected path on platforms without a
 ///   supported GPU backend, and as the named Windows legacy path before a
 ///   D3D11 session starts.
@@ -2706,6 +2707,7 @@ pub struct PerformanceCheckState {
 pub enum CompositorBackend {
     Metal,
     D3d11,
+    Gles,
     Cpu,
     CpuFallback,
 }

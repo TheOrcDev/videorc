@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 
@@ -103,8 +103,8 @@ pub(crate) struct GpuLayer {
     pub(crate) source: GpuTextureSource,
     /// x, y, width, height in top-down canvas pixels.
     pub(crate) dest_rect: [i32; 4],
-    /// u, v, width, height in normalized top-down texture coordinates.
-    pub(crate) src_uv_rect: [f32; 4],
+    /// Origin and extent in top-down source pixels, before normalization.
+    pub(crate) src_pixel_rect: [f32; 4],
     pub(crate) mirror_x: bool,
     pub(crate) bilinear: bool,
     pub(crate) mask: GpuLayerMask,
@@ -126,6 +126,35 @@ pub(crate) struct GpuCompositeRequest {
     pub(crate) output_preview_bgra: Option<Vec<u8>>,
 }
 
+impl GpuCompositeRequest {
+    pub(crate) fn scene(
+        canvas: (u32, u32),
+        layers: Vec<GpuLayer>,
+        privacy_generation: u64,
+        max_size: u32,
+        bytes: &mut Vec<u8>,
+    ) -> Option<Self> {
+        if !valid_texture_size(canvas, max_size)
+            || layers.iter().any(|layer| {
+                !valid_texture_size((layer.source.width, layer.source.height), max_size)
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            canvas_width: canvas.0,
+            canvas_height: canvas.1,
+            background_rgba: [0, 0, 0, 255],
+            layers,
+            preview_size: None,
+            cpu_scene_sampling: true,
+            privacy_generation,
+            output_i420: std::mem::take(bytes),
+            output_preview_bgra: None,
+        })
+    }
+}
+
 pub(crate) struct GpuCompositeOutput {
     pub(crate) i420: Vec<u8>,
     #[cfg_attr(not(test), allow(dead_code, reason = "optional preview readback"))]
@@ -137,7 +166,13 @@ pub(crate) struct GpuCompositeOutput {
     pub(crate) cache_misses: usize,
 }
 
-type CompositeResult = Result<GpuCompositeOutput, GpuFallbackReason>;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+pub(crate) static HARDWARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
     Composite(GpuCompositeRequest, mpsc::Sender<CompositeResult>),
     Invalidate(mpsc::Sender<()>),
@@ -148,6 +183,8 @@ enum Command {
 pub(crate) struct LinuxGlCompositor {
     commands: mpsc::SyncSender<Command>,
     worker: Option<JoinHandle<()>>,
+    max_texture_size: u32,
+    healthy: bool,
 }
 
 impl LinuxGlCompositor {
@@ -159,100 +196,144 @@ impl LinuxGlCompositor {
     }
 
     fn start() -> Result<Self, GpuFallbackReason> {
-        let node = pick_compositor_node().map_err(|reason| match reason {
-            LiveBackgroundStillReason::QuarantinedNode => GpuFallbackReason::Quarantined,
-            _ => GpuFallbackReason::NoHardware,
-        })?;
-        let (commands, rx) = mpsc::sync_channel(0);
+        let (commands, rx) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("linux-gpu-compositor".into())
             .spawn(move || {
-                let quarantine = compositor_quarantine();
-                let probe = match quarantine.begin_probe(&node, "linux-gpu-compositor-gles") {
-                    Ok(probe) => probe,
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not arm the compositor probe sentinel");
-                        let _ = ready.send(Err(GpuFallbackReason::ContextLost));
-                        return;
-                    }
-                };
-                let mut startup_probe = Some(probe);
-                let context = match HeadlessGlesContext::open(&node.path) {
-                    Ok(context) => context,
-                    Err(detail) => {
-                        tracing::warn!(%detail, "Could not open compositor EGL context");
-                        let _ = ready.send(Err(GpuFallbackReason::NoHardware));
-                        return;
-                    }
-                };
-                if is_software_renderer(&context.renderer_name()) {
-                    let _ = ready.send(Err(GpuFallbackReason::SoftwareRenderer));
-                    return;
-                }
-                let mut state = match Renderer::new(&context) {
-                    Ok(state) => state,
-                    Err(detail) => {
-                        tracing::warn!(%detail, "Could not initialize compositor GL resources");
-                        let _ = ready.send(Err(GpuFallbackReason::ContextLost));
-                        return;
-                    }
-                };
-                let _ = ready.send(Ok(()));
-                while let Ok(command) = rx.recv() {
-                    match command {
-                        Command::Composite(request, reply) => {
-                            let result = state.render(request);
-                            if result.is_ok()
-                                && let Some(probe) = startup_probe.take()
-                                && let Err(error) = probe.finish()
-                            {
-                                tracing::warn!(%error, "Could not clear the compositor probe sentinel");
-                            }
-                            let lost = matches!(result, Err(GpuFallbackReason::ContextLost));
-                            let _ = reply.send(result);
-                            if lost {
-                                break;
-                            }
-                        }
-                        Command::Invalidate(reply) => {
-                            state.clear_sources();
-                            let _ = reply.send(());
-                        }
-                        Command::Stop => break,
-                    }
+                if let Err(reason) = run_worker(&ready, rx) {
+                    // The EGL context and probe guard have both been dropped.
+                    let _ = ready.send(Err(reason));
                 }
             })
             .map_err(|_| GpuFallbackReason::ContextLost)?;
-        let owner = Self {
+        // Until startup succeeds the handle is detached on error. EGL setup or
+        // cleanup may still be inside the driver when the deadline expires.
+        let max_texture_size = startup
+            .recv_timeout(STARTUP_TIMEOUT)
+            .map_err(|_| GpuFallbackReason::ContextLost)??;
+        Ok(Self {
             commands,
             worker: Some(worker),
+            max_texture_size,
+            healthy: true,
+        })
+    }
+
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.max_texture_size
+    }
+
+    fn round_trip<T>(
+        &mut self,
+        command: Command,
+        reply: mpsc::Receiver<T>,
+    ) -> Result<T, Option<Vec<u8>>> {
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let unsent = if self.healthy {
+            match self.commands.try_send(command) {
+                Ok(()) => {
+                    return reply
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|_| {
+                            self.healthy = false;
+                            None
+                        });
+                }
+                Err(
+                    mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command),
+                ) => command,
+            }
+        } else {
+            command
         };
-        startup
-            .recv()
-            .map_err(|_| GpuFallbackReason::ContextLost)??;
-        Ok(owner)
+        self.healthy = false;
+        Err(match unsent {
+            Command::Composite(request, _) => Some(request.output_i420),
+            _ => None,
+        })
     }
 
-    pub(crate) fn composite(&self, request: GpuCompositeRequest) -> CompositeResult {
+    pub(crate) fn composite(&mut self, request: GpuCompositeRequest) -> CompositeResult {
         let (reply, rx) = mpsc::channel();
-        self.commands
-            .send(Command::Composite(request, reply))
-            .map_err(|_| GpuFallbackReason::ContextLost)?;
-        rx.recv().map_err(|_| GpuFallbackReason::ContextLost)?
+        let result = self
+            .round_trip(Command::Composite(request, reply), rx)
+            .map_err(|bytes| (GpuFallbackReason::ContextLost, bytes))?;
+        if matches!(result, Err((GpuFallbackReason::ContextLost, _))) {
+            self.healthy = false;
+        }
+        result
     }
 
-    pub(crate) fn invalidate_sources(&self) -> Result<(), GpuFallbackReason> {
+    pub(crate) fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
         let (reply, rx) = mpsc::channel();
-        self.commands
-            .send(Command::Invalidate(reply))
-            .map_err(|_| GpuFallbackReason::ContextLost)?;
-        rx.recv().map_err(|_| GpuFallbackReason::ContextLost)
+        self.round_trip(Command::Invalidate(reply), rx)
+            .map_err(|_| GpuFallbackReason::ContextLost)
     }
+}
+
+fn run_worker(
+    ready: &mpsc::Sender<Result<u32, GpuFallbackReason>>,
+    rx: mpsc::Receiver<Command>,
+) -> Result<(), GpuFallbackReason> {
+    let node = pick_compositor_node().map_err(|reason| match reason {
+        LiveBackgroundStillReason::QuarantinedNode => GpuFallbackReason::Quarantined,
+        _ => GpuFallbackReason::NoHardware,
+    })?;
+    let quarantine = compositor_quarantine();
+    let probe = quarantine
+        .begin_probe(&node, "linux-gpu-compositor-gles")
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not arm the compositor probe sentinel");
+            GpuFallbackReason::ContextLost
+        })?;
+    let mut startup_probe = Some(probe);
+    let context = HeadlessGlesContext::open(&node.path).map_err(|detail| {
+        tracing::warn!(%detail, "Could not open compositor EGL context");
+        GpuFallbackReason::NoHardware
+    })?;
+    if is_software_renderer(&context.renderer_name()) {
+        return Err(GpuFallbackReason::SoftwareRenderer);
+    }
+    let mut state = Renderer::new(&context).map_err(|detail| {
+        tracing::warn!(%detail, "Could not initialize compositor GL resources");
+        GpuFallbackReason::ContextLost
+    })?;
+    if ready.send(Ok(state.max_size)).is_err() {
+        return Ok(());
+    }
+    while let Ok(command) = rx.recv() {
+        match command {
+            Command::Composite(mut request, reply) => {
+                let result = state.render(&mut request);
+                if result.is_ok()
+                    && let Some(probe) = startup_probe.take()
+                    && let Err(error) = probe.finish()
+                {
+                    tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+                }
+                let lost = matches!(result, Err(GpuFallbackReason::ContextLost));
+                let result = result.map_err(|reason| (reason, Some(request.output_i420)));
+                let _ = reply.send(result);
+                if lost {
+                    break;
+                }
+            }
+            Command::Invalidate(reply) => {
+                state.clear_sources();
+                let _ = reply.send(());
+            }
+            Command::Stop => break,
+        }
+    }
+    Ok(())
 }
 
 impl Drop for LinuxGlCompositor {
     fn drop(&mut self) {
+        if !self.healthy {
+            return; // Drop the sender and detach the potentially wedged worker.
+        }
         let _ = self.commands.send(Command::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -271,7 +352,7 @@ void main() {
 const DRAW: &str = "#version 300 es
 precision highp float;
 uniform highp sampler2D src;
-uniform vec4 crop;
+uniform vec4 pixelCrop;
 uniform vec2 extent;
 uniform float radius;
 uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample;
@@ -288,11 +369,11 @@ void main() {
         if (length(max(distanceFromCenter - halfSize + r, 0.0)) > r) discard;
     }
     vec2 uv = vec2(mirrorX ? 1.0-local.x : local.x, local.y);
-    uv = crop.xy + crop.zw * uv;
+    vec2 size = vec2(textureSize(src, 0));
+    uv = (pixelCrop.xy + pixelCrop.zw * uv) / size;
     if (cpuScene) {
-        vec2 size = vec2(textureSize(src, 0));
-        vec2 origin = crop.xy * size;
-        vec2 span = crop.zw * size;
+        vec2 origin = pixelCrop.xy;
+        vec2 span = pixelCrop.zw;
         vec2 index = floor(local * extent);
         if (linearSample) {
             vec2 lo = clamp(origin, vec2(0), size - 1.0);
@@ -360,6 +441,14 @@ const CACHE_BYTES: u64 = 128 << 20;
 
 fn rgba_bytes(size: Size) -> u64 {
     u64::from(size.0) * u64::from(size.1) * 4
+}
+
+fn valid_texture_size(size: Size, max_size: u32) -> bool {
+    size.0 > 0
+        && size.1 > 0
+        && size.0 <= max_size
+        && size.1 <= max_size
+        && rgba_bytes(size) <= i32::MAX as u64
 }
 
 fn filter(gl: &glow::Context, bilinear: bool) {
@@ -654,7 +743,7 @@ impl<'g> Renderer<'g> {
             DRAW,
             &[
                 "rect",
-                "crop",
+                "pixelCrop",
                 "extent",
                 "radius",
                 "mirrorX",
@@ -700,14 +789,6 @@ impl<'g> Renderer<'g> {
     fn clear_sources(&mut self) {
         self.sources.clear();
         self.cache_bytes = 0;
-    }
-
-    fn valid_size(&self, size: Size) -> bool {
-        size.0 > 0
-            && size.1 > 0
-            && size.0 <= self.max_size
-            && size.1 <= self.max_size
-            && rgba_bytes(size) <= i32::MAX as u64
     }
 
     /// A cache hit returns no upload time. Sources above the byte budget live
@@ -775,7 +856,7 @@ impl<'g> Renderer<'g> {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             filter(gl, layer.bilinear);
-            gl.uniform_4_f32_slice(self.draw.at("crop"), &layer.src_uv_rect);
+            gl.uniform_4_f32_slice(self.draw.at("pixelCrop"), &layer.src_pixel_rect);
             gl.uniform_2_f32(self.draw.at("extent"), w, h);
             gl.uniform_1_f32(self.draw.at("radius"), radius);
             gl.uniform_3_f32(
@@ -810,21 +891,24 @@ impl<'g> Renderer<'g> {
         Ok(target.texture.name)
     }
 
-    fn render(&mut self, request: GpuCompositeRequest) -> CompositeResult {
+    fn render(
+        &mut self,
+        request: &mut GpuCompositeRequest,
+    ) -> Result<GpuCompositeOutput, GpuFallbackReason> {
         if self.generation != Some(request.privacy_generation) {
             self.clear_sources();
             self.generation = Some(request.privacy_generation);
         }
         let canvas = (request.canvas_width, request.canvas_height);
         preflight(GpuCompositorMode::Auto, canvas, false, false, Ok(()))?;
-        if !self.valid_size(canvas)
+        if !valid_texture_size(canvas, self.max_size)
             || request
                 .preview_size
-                .is_some_and(|size| !self.valid_size(size))
+                .is_some_and(|size| !valid_texture_size(size, self.max_size))
             || request.layers.iter().any(|layer| {
                 let src = &layer.source;
                 let size = (src.width, src.height);
-                !self.valid_size(size)
+                !valid_texture_size(size, self.max_size)
                     || src.pixels.as_ref().as_ref().len() as u64 != rgba_bytes(size)
             })
         {
@@ -838,7 +922,7 @@ impl<'g> Renderer<'g> {
 
     fn render_frame(
         &mut self,
-        request: GpuCompositeRequest,
+        request: &mut GpuCompositeRequest,
         canvas: Size,
     ) -> Result<GpuCompositeOutput, String> {
         let started = Instant::now();
@@ -874,11 +958,11 @@ impl<'g> Renderer<'g> {
         unsafe {
             gl.disable(glow::BLEND);
         }
-        let mut i420 = request.output_i420;
+        let i420 = &mut request.output_i420;
         i420.clear();
         let mut preview = request
             .preview_size
-            .map(|_| request.output_preview_bgra.unwrap_or_default());
+            .map(|_| request.output_preview_bgra.take().unwrap_or_default());
         if let Some(bytes) = &mut preview {
             bytes.clear();
         }
@@ -916,16 +1000,16 @@ impl<'g> Renderer<'g> {
                 preview: plane == 3,
             })?;
             if plane > 0 {
-                self.pbos[(plane - 1) % 2].collect(&mut i420, &mut preview)?;
+                self.pbos[(plane - 1) % 2].collect(i420, &mut preview)?;
             }
             readback += before.elapsed();
         }
         let before = Instant::now();
-        self.pbos[(passes - 1) % 2].collect(&mut i420, &mut preview)?;
+        self.pbos[(passes - 1) % 2].collect(i420, &mut preview)?;
         readback += before.elapsed();
         let render = started.elapsed().saturating_sub(upload + readback);
         Ok(GpuCompositeOutput {
-            i420,
+            i420: std::mem::take(i420),
             preview_bgra: preview,
             upload_us: upload.as_micros() as u64,
             render_us: render.as_micros() as u64,
@@ -1027,7 +1111,7 @@ mod tests {
                 pixels: Arc::new(pixels),
             },
             dest_rect: [0, 0, size.0 as i32, size.1 as i32],
-            src_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            src_pixel_rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
             mirror_x: false,
             bilinear: false,
             mask: GpuLayerMask::None,
@@ -1056,7 +1140,66 @@ mod tests {
         }
     }
 
-    fn parity(worker: &LinuxGlCompositor, size: Size) {
+    #[test]
+    fn unsent_frames_keep_their_buffers_and_retire_the_worker() {
+        for disconnected in [false, true] {
+            let (commands, rx) = mpsc::sync_channel(1);
+            if disconnected {
+                drop(rx);
+            } else {
+                assert!(commands.try_send(Command::Stop).is_ok());
+            }
+            let mut compositor = LinuxGlCompositor {
+                commands,
+                worker: None,
+                max_texture_size: 8,
+                healthy: true,
+            };
+            // The first call encounters the send error. The second is already unhealthy.
+            for _ in 0..2 {
+                let frame = request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
+                let allocation = frame.output_i420.as_ptr();
+                let Err((GpuFallbackReason::ContextLost, Some(bytes))) =
+                    compositor.composite(frame)
+                else {
+                    panic!("an unsent request must return its buffer");
+                };
+                assert_eq!(bytes.as_ptr(), allocation);
+                assert!(!compositor.healthy);
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_composite_times_out_and_detaches_on_drop() {
+        let (commands, rx) = mpsc::sync_channel(1);
+        let (release, stalled) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let command = rx.recv().unwrap();
+            // Keep the reply sender alive as a stalled driver would. The outer
+            // limit also lets the test finish if Drop regresses to joining.
+            let _ = stalled.recv_timeout(Duration::from_secs(5));
+            drop(command);
+        });
+        let mut compositor = LinuxGlCompositor {
+            commands,
+            worker: Some(worker),
+            max_texture_size: 8,
+            healthy: true,
+        };
+        let frame = request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
+        assert!(matches!(
+            compositor.composite(frame),
+            Err((GpuFallbackReason::ContextLost, None))
+        ));
+        assert!(!compositor.healthy);
+        drop(compositor);
+        release
+            .send(())
+            .expect("render thread waited for the stalled worker");
+    }
+
+    fn parity(worker: &mut LinuxGlCompositor, size: Size) {
         let (w, h) = size;
         // Vary both axes and all four members of each 2x2 chroma footprint.
         let rgb = |x: u32, y: u32| {
@@ -1106,7 +1249,7 @@ mod tests {
         }
     }
 
-    fn cache_and_preview(worker: &LinuxGlCompositor) {
+    fn cache_and_preview(worker: &mut LinuxGlCompositor) {
         // Bilinear 2:1 downsampling averages each asymmetric BGRA block.
         let mut src = layer(
             (4, 4),
@@ -1115,12 +1258,12 @@ mod tests {
                 .collect(),
         );
         src.source.is_bgra = true;
-        let composite = |src: &GpuLayer, generation| {
+        let composite = |worker: &mut LinuxGlCompositor, src: &GpuLayer, generation| {
             worker
                 .composite(request((4, 4), src.clone(), Some((2, 2)), generation))
                 .unwrap()
         };
-        let original = composite(&src, 1);
+        let original = composite(worker, &src, 1);
         let expected = [
             20, 30, 150, 255, 100, 30, 150, 255, 20, 150, 150, 255, 100, 150, 150, 255,
         ];
@@ -1128,27 +1271,27 @@ mod tests {
         assert_eq!((original.cache_hits, original.cache_misses), (0, 1));
 
         src.source.pixels = Arc::new([51, 71, 91, 255].repeat(16));
-        let cached = composite(&src, 1);
+        let cached = composite(worker, &src, 1);
         assert_eq!(
             (cached.cache_hits, cached.cache_misses, cached.upload_us),
             (1, 0, 0)
         );
         assert_eq!(cached.preview_bgra, original.preview_bgra);
-        let fresh = composite(&src, 2);
+        let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
         assert_eq!(fresh.preview_bgra.unwrap(), [51, 71, 91, 255].repeat(4));
         worker.invalidate_sources().unwrap();
-        let fresh = composite(&src, 2);
+        let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
 
         // A new frame for this source evicts its predecessor in the same generation.
         src.source.frame_id = 2;
-        assert_eq!(composite(&src, 2).cache_misses, 1);
+        assert_eq!(composite(worker, &src, 2).cache_misses, 1);
         src.source.frame_id = 1;
-        assert_eq!(composite(&src, 2).cache_misses, 1);
+        assert_eq!(composite(worker, &src, 2).cache_misses, 1);
     }
 
-    fn masks_and_look(worker: &LinuxGlCompositor) {
+    fn masks_and_look(worker: &mut LinuxGlCompositor) {
         let mut src = layer((1, 1), vec![200, 120, 40, 255]);
         src.dest_rect = [0, 0, 12, 12];
         src.camera_look = Some(GpuCameraLook {
@@ -1180,7 +1323,7 @@ mod tests {
         }
     }
 
-    fn layer_order_and_alpha(worker: &LinuxGlCompositor) {
+    fn layer_order_and_alpha(worker: &mut LinuxGlCompositor) {
         let mut base = layer((1, 1), vec![0, 0, 100, 255]);
         base.dest_rect = [0, 0, 3, 1];
         for premult in [false, true] {
@@ -1193,7 +1336,7 @@ mod tests {
             );
             overlay.source.frame_id = u64::from(premult);
             overlay.dest_rect = [-1, 0, 3, 1];
-            overlay.src_uv_rect = [0.0, 0.0, 0.75, 1.0];
+            overlay.src_pixel_rect = [0.0, 0.0, 3.0, 1.0];
             overlay.mirror_x = true;
             overlay.opaque = false;
             overlay.premultiplied_alpha = premult;
@@ -1214,7 +1357,10 @@ mod tests {
 
     #[test]
     fn hardware_compositor_pixels_and_privacy() {
-        let worker = match LinuxGlCompositor::start() {
+        let _probe = HARDWARE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut worker = match LinuxGlCompositor::start() {
             Ok(worker) => worker,
             Err(
                 reason @ (GpuFallbackReason::NoHardware
@@ -1227,11 +1373,17 @@ mod tests {
             }
             Err(reason) => panic!("GPU compositor startup: {reason:?}"),
         };
+        let invalid = request((2, 2), layer((2, 2), vec![]), None, 0);
+        let allocation = invalid.output_i420.as_ptr();
+        let Err((GpuFallbackReason::InvalidInput, Some(bytes))) = worker.composite(invalid) else {
+            panic!("invalid texture must return the supplied I420 buffer");
+        };
+        assert_eq!(bytes.as_ptr(), allocation);
         for size in [(640, 360), (322, 182), (17, 9)] {
-            parity(&worker, size);
+            parity(&mut worker, size);
         }
-        cache_and_preview(&worker);
-        masks_and_look(&worker);
-        layer_order_and_alpha(&worker);
+        cache_and_preview(&mut worker);
+        masks_and_look(&mut worker);
+        layer_order_and_alpha(&mut worker);
     }
 }

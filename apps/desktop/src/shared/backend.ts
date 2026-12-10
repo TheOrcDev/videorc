@@ -2508,7 +2508,7 @@ export interface StreamOutputTopologyProbeResult {
   encoderSelectionReason?: string
 }
 
-export type CompositorBackend = 'metal' | 'd3d11' | 'cpu' | 'cpu-fallback'
+export type CompositorBackend = 'metal' | 'd3d11' | 'gles' | 'cpu' | 'cpu-fallback'
 
 /**
  * Performance check: the backend records short synthetic sessions through the

@@ -221,10 +221,13 @@ impl Control {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RingOrder {
-    /// The ring to map next (`None`: nothing to show).
+    /// The ring to map next (`None`: stop reading).
     handle: Option<PreviewCpuRing>,
+    retain_picture: bool,
+    /// A hard clear must survive a newer handover arriving before it is read.
+    detach_picture: bool,
     /// Bumped on every `set_ring`, so the thread tells a new order from the
     /// one it already mapped.
     order: u64,
@@ -287,8 +290,19 @@ impl CpuFrameSource {
     /// The ring to map (the backend's `preview.cpu.open` or `.status`
     /// answer); `None` takes the frames away.
     pub fn set_ring(&self, ring: Option<PreviewCpuRing>) {
+        self.order_ring(ring, false);
+    }
+
+    /// Stop reading while the Wayland picture stays up for the uncover probe.
+    pub fn rest_ring(&self) {
+        self.order_ring(None, true);
+    }
+
+    fn order_ring(&self, ring: Option<PreviewCpuRing>, retain_picture: bool) {
         self.control.update(|orders| {
+            orders.ring.detach_picture |= ring.is_none() && !retain_picture;
             orders.ring.handle = ring;
+            orders.ring.retain_picture = retain_picture;
             orders.ring.order += 1;
         });
     }
@@ -398,15 +412,19 @@ impl Reader {
     }
 
     /// Waits for a ring order newer than `seen`; `None` on stop.
-    fn next_order(&self, seen: u64) -> Option<(u64, Option<PreviewCpuRing>)> {
-        let orders = self
+    fn next_order(&self, seen: u64) -> Option<RingOrder> {
+        let mut orders = self
             .control
             .changed
             .wait_while(self.control.orders(), |orders| {
                 !orders.stop && orders.ring.order == seen
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (!orders.stop).then(|| (orders.ring.order, orders.ring.handle.clone()))
+        (!orders.stop).then(|| {
+            let order = orders.ring.clone();
+            orders.ring.detach_picture = false;
+            order
+        })
     }
 
     /// Let the backend publish a ring before asking again. A new ring order
@@ -430,13 +448,21 @@ impl Reader {
         // backend not having moved on yet.
         let mut retired: Option<u64> = None;
         self.refresh_sinks();
-        while let Some((order, ring)) = self.next_order(seen) {
+        while let Some(RingOrder {
+            handle,
+            retain_picture,
+            detach_picture,
+            order,
+        }) = self.next_order(seen)
+        {
             seen = order;
-            let Some(ring) = ring else {
+            if detach_picture || handle.is_none() {
+                self.set_current_ring(None, retain_picture && !detach_picture);
+            }
+            let Some(ring) = handle else {
                 // No ring yet (the backend waits for its first frame with
                 // pixels): ask again shortly.
                 self.note_ring(false, 0);
-                self.set_current_ring(None);
                 self.retry_reopen(seen);
                 continue;
             };
@@ -467,7 +493,7 @@ impl Reader {
                         t.last_error = Some(format!("CPU preview ring: {error}"));
                     }
                     self.note_ring(false, 0);
-                    self.set_current_ring(None);
+                    self.set_current_ring(None, false);
                     self.retry_reopen(seen);
                     continue;
                 }
@@ -485,11 +511,11 @@ impl Reader {
                 ),
             );
             self.note_ring(true, ring.generation);
-            self.set_current_ring(Some(&reader));
+            self.set_current_ring(Some(&reader), false);
             let exit = self.present_from(&reader, seen);
             self.note_ring(false, ring.generation);
             if exit == PresentExit::Retired {
-                self.set_current_ring(None);
+                self.set_current_ring(None, false);
             }
             if exit == PresentExit::Stopped || self.stopped() {
                 break;
@@ -500,13 +526,13 @@ impl Reader {
                 let _ = self.requests.send(CpuRequest::Reopen);
             }
         }
-        self.set_current_ring(None);
+        self.set_current_ring(None, false);
     }
 
     /// The ring the presenter builds its buffers over follows the one the
     /// reader has (a duplicate of the descriptor; nothing on Windows).
     #[cfg(target_os = "linux")]
-    fn set_current_ring(&mut self, reader: Option<&RingReader>) {
+    fn set_current_ring(&mut self, reader: Option<&RingReader>, retain_picture: bool) {
         self.current_ring = reader.and_then(|reader| match reader.fd().try_clone_to_owned() {
             Ok(fd) => Some((fd, *reader.info())),
             Err(error) => {
@@ -517,11 +543,17 @@ impl Reader {
                 None
             }
         });
-        self.tell_presenter_ring();
+        if retain_picture {
+            if let Some(crate::CpuPresenterClient::Child(presenter)) = &self.sinks.presenter {
+                presenter.rest_ring();
+            }
+        } else {
+            self.tell_presenter_ring();
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn set_current_ring(&mut self, _reader: Option<&RingReader>) {}
+    fn set_current_ring(&mut self, _reader: Option<&RingReader>, _retain_picture: bool) {}
 
     fn note_ring(&self, open: bool, generation: u64) {
         if let Ok(mut t) = self.telemetry.lock() {
@@ -961,7 +993,7 @@ mod tests {
     fn kick_interrupts_the_frame_wait_and_replays_an_idle_ring() {
         use videorc_preview_ring::RingWriter;
 
-        let mut writer = RingWriter::create(7, 2, 2, 4).expect("ring");
+        let mut writer = RingWriter::create(77, 2, 2, 4).expect("ring");
         let frame_id = writer.begin().unwrap().publish(1, 0);
         let handle = writer.handle().clone();
         let control = Arc::new(Control::default());

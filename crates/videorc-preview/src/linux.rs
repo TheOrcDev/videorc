@@ -183,6 +183,8 @@ pub struct RingMapping {
 enum Command {
     /// The ring to build buffers over (`None` takes them down).
     Ring(Option<RingMapping>),
+    /// Pause presentation and keep the Wayland picture for uncover probes.
+    RestRing,
     Present {
         slot: u32,
         frame_id: u64,
@@ -390,6 +392,10 @@ impl PresenterClient {
     /// The ring whose slots the buffers map; `None` takes them down.
     pub fn set_ring(&self, ring: Option<RingMapping>) {
         self.send(Command::Ring(ring));
+    }
+
+    pub(crate) fn rest_ring(&self) {
+        self.send(Command::RestRing);
     }
 
     /// Hands a leased slot to the thread. The lease may go back once the
@@ -867,7 +873,8 @@ mod wayland {
 
     #[derive(Default)]
     struct State {
-        pool_id: u64,
+        pool_id: Option<u64>,
+        next_pool_id: u64,
         slots: DisplaySlots,
         retired: HashMap<u64, (Pool, DisplaySlots)>,
         replay_latest: bool,
@@ -878,6 +885,21 @@ mod wayland {
     }
 
     impl DisplaySlots {
+        fn take_for_retirement(&mut self, retain_picture: bool) -> Option<Self> {
+            if retain_picture {
+                return None;
+            }
+            if let Some(last) = self.last_attached.take() {
+                self.unpin_if_unused(last);
+            }
+            self.deferred = false;
+            Some(std::mem::take(self))
+        }
+
+        fn has_in_flight(&self) -> bool {
+            self.in_flight.iter().any(|uses| *uses != 0)
+        }
+
         /// The caller holds the reader lease. Under pressure, remember only
         /// to request the newest frame on release, holding no lease or pin.
         fn try_pin(&mut self, slot: usize) -> bool {
@@ -1043,11 +1065,11 @@ mod wayland {
             _: &QueueHandle<Self>,
         ) {
             if let wl_buffer::Event::Release = event {
-                if state.pool_id == buffer.pool_id {
+                if state.pool_id == Some(buffer.pool_id) {
                     state.replay_latest |= state.slots.release_buffer(proxy, buffer.slot);
                 } else if let Some((_, slots)) = state.retired.get_mut(&buffer.pool_id) {
                     slots.release_buffer(proxy, buffer.slot);
-                    if slots.in_flight.iter().all(|uses| *uses == 0) {
+                    if !slots.has_in_flight() {
                         state.retired.remove(&buffer.pool_id);
                     }
                 }
@@ -1068,6 +1090,7 @@ mod wayland {
     /// Zero-copy `wl_shm` pool mapped directly over the shared-memory ring's
     /// memfd, with one reusable `WlBuffer` per ring slot.
     struct Pool {
+        id: u64,
         info: videorc_preview_ring::RingInfo,
         ring_identity: (u64, u64),
         _ring_file: File,
@@ -1076,7 +1099,7 @@ mod wayland {
     }
 
     impl Pool {
-        fn create_buffer(&self, qh: &QueueHandle<State>, pool_id: u64, slot: usize) -> WlBuffer {
+        fn create_buffer(&self, qh: &QueueHandle<State>, slot: usize) -> WlBuffer {
             let info = &self.info;
             self.shm_pool.create_buffer(
                 info.slot_start(slot as u32) as i32,
@@ -1085,7 +1108,10 @@ mod wayland {
                 info.stride as i32,
                 wl_shm::Format::Argb8888,
                 qh,
-                VideoBuffer { pool_id, slot },
+                VideoBuffer {
+                    pool_id: self.id,
+                    slot,
+                },
             )
         }
     }
@@ -1252,23 +1278,35 @@ mod wayland {
         }
 
         fn set_ring(&mut self, ring: Option<RingMapping>) -> Result<(), String> {
-            self.ring_ready = false;
-            // Keep the last picture mapped during rest so its occlusion
-            // callback can resume the feed. A repeated live ring needs no remap.
             let Some(ring) = ring else {
+                self.clear_ring(false);
                 return Ok(());
             };
+            self.ring_ready = false;
             let info = ring.info;
             let file = File::from(ring.fd);
             let metadata = file
                 .metadata()
                 .map_err(|error| format!("reading the ring descriptor: {error}"))?;
             let ring_identity = (metadata.dev(), metadata.ino());
-            if self
-                .pool
-                .as_ref()
-                .is_some_and(|pool| pool.info == info && pool.ring_identity == ring_identity)
-            {
+            let maps_ring = |pool: &Pool| pool.info == info && pool.ring_identity == ring_identity;
+            if self.pool.as_ref().is_some_and(maps_ring) {
+                self.ring_ready = true;
+                return Ok(());
+            }
+            // An active session can hand back the same ring before the
+            // compositor releases its old buffers. Reuse its slots so each
+            // pin still has one owner.
+            let retired_id = self
+                .state
+                .retired
+                .iter()
+                .find_map(|(&id, (pool, _))| maps_ring(pool).then_some(id));
+            if let Some((pool, slots)) = retired_id.and_then(|id| self.state.retired.remove(&id)) {
+                self.clear_ring(false);
+                self.state.pool_id = Some(pool.id);
+                self.state.slots = slots;
+                self.pool = Some(pool);
                 self.ring_ready = true;
                 return Ok(());
             }
@@ -1280,39 +1318,40 @@ mod wayland {
             let qh = self.queue.handle();
             let shm_pool = self.shm.create_pool(file.as_fd(), pool_len, &qh, ());
             let slot_count = info.slot_count as usize;
+            self.clear_ring(false);
+            self.state.next_pool_id += 1;
             let mut pool = Pool {
+                id: self.state.next_pool_id,
                 info,
                 ring_identity,
                 _ring_file: file,
                 shm_pool,
                 buffers: Vec::new(),
             };
-            if let Some(old_pool) = self.pool.take() {
-                let mut slots = std::mem::take(&mut self.state.slots);
-                if let Some(last) = slots.last_attached.take() {
-                    slots.unpin_if_unused(last);
-                }
-                if slots.in_flight.iter().any(|uses| *uses != 0) {
-                    self.state
-                        .retired
-                        .insert(self.state.pool_id, (old_pool, slots));
-                }
-                self.applied_placement = None;
-                self.child.attach(None, 0, 0);
-                self.viewport.set_destination(-1, -1);
-                self.child.commit();
-                self.occlusion.reset();
-            }
-            self.state.pool_id += 1;
             pool.buffers = (0..slot_count)
-                .map(|slot| pool.create_buffer(&qh, self.state.pool_id, slot))
+                .map(|slot| pool.create_buffer(&qh, slot))
                 .collect();
+            self.state.pool_id = Some(pool.id);
             self.state.slots.in_flight = vec![0; slot_count];
             self.state.slots.pins = Some(pins);
-            self.state.replay_latest = false;
             self.pool = Some(pool);
             self.ring_ready = true;
             Ok(())
+        }
+
+        fn clear_ring(&mut self, retain_picture: bool) {
+            self.ring_ready = false;
+            let Some(slots) = self.state.slots.take_for_retirement(retain_picture) else {
+                return;
+            };
+            self.state.pool_id = None;
+            self.state.replay_latest = false;
+            if let Some(pool) = self.pool.take() {
+                self.unmap_child();
+                if slots.has_in_flight() {
+                    self.state.retired.insert(pool.id, (pool, slots));
+                }
+            }
         }
 
         fn unmap_child(&mut self) {
@@ -1394,7 +1433,7 @@ mod wayland {
                 // A quick remap can overtake the old buffer's release. Use
                 // another proxy for these same pinned pixels so each use
                 // has its own release event.
-                let remap = pool.create_buffer(&self.queue.handle(), self.state.pool_id, index);
+                let remap = pool.create_buffer(&self.queue.handle(), index);
                 self.child.attach(Some(&remap), 0, 0);
                 self.state.slots.remap_buffers.push(remap);
             }
@@ -1428,6 +1467,7 @@ mod wayland {
                                 eprintln!("[preview] wayland presenter: {error}");
                             }
                         }
+                        Command::RestRing => self.clear_ring(true),
                         Command::Place { placement, force } => self.place(placement, force),
                         Command::Hidden(hidden) => match self.mapping.set_hidden(hidden) {
                             SurfaceMappingAction::Unmap => {
@@ -1826,6 +1866,42 @@ mod wayland {
             !slots.release_slot(attached[1]),
             "the replay cleared the request"
         );
+    }
+
+    #[test]
+    fn rest_keeps_the_picture_but_a_ring_clear_retires_only_in_flight_pins() {
+        use videorc_preview_ring::{RingReader, RingWriter};
+
+        let writer = RingWriter::create(78, 2, 2, 4).unwrap();
+        let reader = RingReader::open(writer.handle()).unwrap();
+        let pins = RingSlotPins::map(reader.fd(), 4).unwrap();
+        pins.pin(0);
+        pins.pin(1);
+        let mut slots = DisplaySlots {
+            in_flight: vec![2, 1, 0, 0],
+            last_attached: Some(1),
+            pins: Some(pins),
+            ..DisplaySlots::default()
+        };
+
+        assert!(slots.take_for_retirement(true).is_none());
+        slots.release_slot(1);
+        assert_eq!(slots.last_attached, Some(1));
+        assert_eq!(writer.pinned_slots(), 0b11);
+
+        let mut retired = slots.take_for_retirement(false).unwrap();
+        assert_eq!(
+            slots.last_attached, None,
+            "reveal cannot remap the old frame"
+        );
+        assert_eq!(retired.last_attached, None);
+        assert!(retired.has_in_flight());
+        assert_eq!(writer.pinned_slots(), 0b01);
+        retired.release_slot(0);
+        assert_eq!(writer.pinned_slots(), 0b01);
+        retired.release_slot(0);
+        assert!(!retired.has_in_flight());
+        assert_eq!(writer.pinned_slots(), 0);
     }
 
     #[test]
@@ -2363,6 +2439,9 @@ mod x11 {
                             if let Err(error) = self.set_ring(ring) {
                                 eprintln!("[preview] x11 presenter: {error}");
                             }
+                        }
+                        Command::RestRing => {
+                            let _ = self.set_ring(None);
                         }
                         Command::Place { placement, .. } => {
                             if let Err(error) = self.place(placement) {

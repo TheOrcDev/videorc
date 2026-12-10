@@ -1416,6 +1416,7 @@ fn format_graphics_path(stats: Fields) -> String {
     match stats.text("compositorBackend") {
         Some("metal") => "Metal".to_string(),
         Some("d3d11") => "D3D11".to_string(),
+        Some("gles") => "GLES".to_string(),
         Some("cpu") => "CPU".to_string(),
         Some("cpu-fallback") => {
             let frames = plural(stats.count("compositorCpuFallbackFrames") as i64, "frame");

@@ -1340,6 +1340,8 @@ function formatGraphicsPath(stats: DiagnosticStats): string {
       return 'Metal'
     case 'd3d11':
       return 'D3D11'
+    case 'gles':
+      return 'GLES'
     case 'cpu':
       return 'CPU'
     case 'cpu-fallback': {

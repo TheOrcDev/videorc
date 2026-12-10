@@ -10762,10 +10762,8 @@ fn publish_compositor_frame(
     #[cfg(target_os = "linux")]
     live_sources.linux_gl.observe_sources(
         [screen_key, camera_key],
-        [
-            primary_screen_frame.is_some(),
-            primary_camera_frame.is_some(),
-        ],
+        primary_screen_frame,
+        primary_camera_frame,
     );
     let fingerprint = evidence_fingerprint(
         primary_camera_frame.map(|frame| (frame.sequence, frame.captured_at)),
@@ -11130,6 +11128,7 @@ fn publish_compositor_frame(
                         &editor_chrome,
                         &mut bytes,
                     ) {
+                        compositor_backend = CompositorBackend::Gles;
                         bytes = output.i420;
                         let gpu_timings = GpuCompositorTimings {
                             source_texture_ms: output.upload_us as f64 / 1000.0,
@@ -12187,7 +12186,16 @@ struct LinuxGlCompositorSlot {
 
 #[cfg(target_os = "linux")]
 impl LinuxGlCompositorSlot {
-    fn observe_sources(&mut self, devices: [Option<&SourceKey>; 2], present: [bool; 2]) {
+    fn observe_sources(
+        &mut self,
+        devices: [Option<&SourceKey>; 2],
+        screen: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+        camera: Option<&FrameHandle<PreviewCameraPixelFormat>>,
+    ) {
+        let present = [
+            screen.is_some(),
+            camera.is_some_and(|frame| !source_frame_is_too_stale(frame.captured_at)),
+        ];
         let changed = self.devices.each_ref().map(Option::as_ref) != devices;
         let disappeared = self
             .present
@@ -12200,7 +12208,7 @@ impl LinuxGlCompositorSlot {
         }
         if changed || disappeared {
             self.privacy_generation = self.privacy_generation.wrapping_add(1);
-            if let Some(Ok(worker)) = &self.worker
+            if let Some(Ok(worker)) = &mut self.worker
                 && let Err(reason) = worker.invalidate_sources()
             {
                 self.disable(reason);
@@ -12279,7 +12287,13 @@ fn linux_layer(
         options.crop,
         options.pan,
     )?;
-    let (w, h) = (f64::from(source.width), f64::from(source.height));
+    // The CPU blit can write boundary chroma from the first layer pixel.
+    // GLES samples the composed canvas at the even origin of the 2x2 block.
+    if (fit.x & 1 != 0 || fit.y & 1 != 0)
+        && fit.uses_untransformed_blit(source.width, source.height, options)
+    {
+        return None;
+    }
     Some(GpuLayer {
         source,
         dest_rect: [
@@ -12288,11 +12302,11 @@ fn linux_layer(
             fit.width.try_into().ok()?,
             fit.height.try_into().ok()?,
         ],
-        src_uv_rect: [
-            (fit.source_x / w) as f32,
-            (fit.source_y / h) as f32,
-            (fit.source_width / w) as f32,
-            (fit.source_height / h) as f32,
+        src_pixel_rect: [
+            fit.source_x as f32,
+            fit.source_y as f32,
+            fit.source_width as f32,
+            fit.source_height as f32,
         ],
         mirror_x: options.mirror_x,
         bilinear: options.linear && cpu_fit_is_scaled(&fit),
@@ -12424,22 +12438,21 @@ fn try_linux_gl_compose(
             }
             worker
         })
-        .as_ref()
+        .as_mut()
         .ok()?;
-    let request = GpuCompositeRequest {
-        canvas_width: inputs.width,
-        canvas_height: inputs.height,
-        background_rgba: [0, 0, 0, 255],
+    let request = GpuCompositeRequest::scene(
+        (inputs.width, inputs.height),
         layers,
-        preview_size: None,
-        cpu_scene_sampling: true,
-        privacy_generation: slot.privacy_generation,
-        output_i420: std::mem::take(bytes),
-        output_preview_bgra: None,
-    };
+        slot.privacy_generation,
+        worker.max_texture_size(),
+        bytes,
+    )?;
     match worker.composite(request) {
         Ok(output) => Some(output),
-        Err(reason) => {
+        Err((reason, recycled)) => {
+            if let Some(buffer) = recycled {
+                *bytes = buffer;
+            }
             if reason == GpuFallbackReason::ContextLost {
                 slot.disable(reason);
             }
@@ -14114,17 +14127,7 @@ fn blit_rgba_to_yuv420p(
     let draw_top = cut.visible.y as usize;
     let draw_right = draw_left + cut.visible.width as usize;
     let draw_bottom = draw_top + cut.visible.height as usize;
-    if options.mask == SceneMask::None
-        && options.chroma_key.is_none()
-        && options.camera_look.is_neutral()
-        && !options.mirror_x
-        && fit.source_x == 0.0
-        && fit.source_y == 0.0
-        && fit.source_width == f64::from(source.width)
-        && fit.source_height == f64::from(source.height)
-        && fit.width == source.width
-        && fit.height == source.height
-    {
+    if fit.uses_untransformed_blit(source.width, source.height, options) {
         compositor_cpu_pool().install(|| {
             blit_untransformed_rgba_to_yuv420p(
                 source,
@@ -15078,6 +15081,24 @@ struct SourceFit {
 }
 
 impl SourceFit {
+    fn uses_untransformed_blit(
+        &self,
+        source_width: u32,
+        source_height: u32,
+        options: SourceRenderOptions,
+    ) -> bool {
+        options.mask == SceneMask::None
+            && options.chroma_key.is_none()
+            && options.camera_look.is_neutral()
+            && !options.mirror_x
+            && self.source_x == 0.0
+            && self.source_y == 0.0
+            && self.source_width == f64::from(source_width)
+            && self.source_height == f64::from(source_height)
+            && self.width == source_width
+            && self.height == source_height
+    }
+
     /// The fitted box, uncut.
     fn rect(&self) -> SignedPixelRect {
         SignedPixelRect {
@@ -18884,6 +18905,109 @@ mod tests {
             }
         }
 
+        fn hardware_output(
+            slot: &mut LinuxGlCompositorSlot,
+            inputs: CompositorRenderInputs<'_>,
+            bytes: &mut Vec<u8>,
+        ) -> Option<GpuCompositeOutput> {
+            let output = try_linux_gl_compose(slot, inputs, &[], bytes);
+            if output.is_none() {
+                match slot.worker {
+                    Some(Err(
+                        reason @ (GpuFallbackReason::NoHardware
+                        | GpuFallbackReason::SoftwareRenderer
+                        | GpuFallbackReason::Quarantined
+                        | GpuFallbackReason::Disabled),
+                    )) => eprintln!("SKIP Linux scene parity: {reason:?}"),
+                    _ => panic!("eligible GLES scene failed: {:?}", slot.worker),
+                }
+            }
+            output
+        }
+
+        #[test]
+        fn fill_screen_starts_at_exact_pixel_63() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            scene.layout.layout_preset = LayoutPreset::SideBySide; // Fill the screen's box.
+            let mut pixels = [0, 0, 0, 255].repeat(1920 * 2);
+            for row in pixels.chunks_exact_mut(1920 * 4) {
+                row[63 * 4 + 2] = 255;
+            }
+            let screen = FrameStore::new(0).publish(
+                1,
+                1920,
+                2,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                pixels,
+            );
+            let inputs = screen_crop_inputs(&scene, &screen, 1794, 2);
+            let layers = linux_scene_layers(inputs, &[]).unwrap();
+            assert_eq!(layers[0].src_pixel_rect, [63.0, 0.0, 1794.0, 2.0]);
+            let mut bytes = vec![0; raw_yuv420p_len(1794, 2)];
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            let first = bytes[0];
+            assert_eq!(first, rgb_to_y(255, 0, 0));
+            let _probe = crate::linux_gl_compositor::HARDWARE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(output) =
+                hardware_output(&mut LinuxGlCompositorSlot::default(), inputs, &mut bytes)
+            {
+                assert_eq!(output.i420[0], first);
+            }
+        }
+
+        #[test]
+        fn odd_origin_fit_background_keeps_red_boundary_chroma() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None);
+            let composition = scene.scene.as_mut().unwrap();
+            composition.sources.clear();
+            composition.background = Some(EffectiveSceneBackground {
+                fit: BackgroundFit::Fit,
+                ..graded_test_background(0.0)
+            });
+            let background = CompositorImageSource {
+                width: Some(1918),
+                height: Some(1080),
+                rgba: Some(Arc::new([255, 0, 0, 255].repeat(1918 * 1080))),
+                ..image()
+            };
+            let screen = screen_frame(Instant::now());
+            let inputs = CompositorRenderInputs {
+                background_image_source: Some(&background),
+                ..screen_crop_inputs(&scene, &screen, 1920, 1080)
+            };
+            assert!(linux_scene_layers(inputs, &[]).is_none());
+            let mut bytes = vec![0; raw_yuv420p_len(1920, 1080)];
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            let (y, u, v) = rgb_to_yuv(255, 0, 0);
+            assert_eq!(&bytes[..2], &[16, y]);
+            let y_len = 1920 * 1080;
+            assert_eq!((bytes[y_len], bytes[y_len + y_len / 4]), (u, v));
+        }
+
+        #[test]
+        fn oversized_background_preserves_the_cpu_output_allocation() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None);
+            let composition = scene.scene.as_mut().unwrap();
+            composition.sources.clear();
+            composition.background = Some(graded_test_background(0.0));
+            let background = image(); // 16x8, twice the simulated texture limit.
+            let screen = screen_frame(Instant::now());
+            let inputs = CompositorRenderInputs {
+                background_image_source: Some(&background),
+                ..screen_crop_inputs(&scene, &screen, 8, 4)
+            };
+            let layers = linux_scene_layers(inputs, &[]).unwrap();
+            let mut bytes = vec![0xee; raw_yuv420p_len(8, 4)];
+            let allocation = bytes.as_ptr();
+            assert!(GpuCompositeRequest::scene((8, 4), layers, 0, 8, &mut bytes).is_none());
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            assert_eq!(bytes.as_ptr(), allocation);
+            assert_ne!(bytes[0], 0xee);
+        }
+
         #[test]
         fn unsupported_ticks_leave_the_pixel_buffer_and_worker_untouched() {
             let mut scene = test_scene_snapshot(
@@ -19010,16 +19134,23 @@ mod tests {
             let screen = SourceKey::screen("screen-1");
             let camera = SourceKey::camera("camera-1");
             let devices = [Some(&screen), Some(&camera)];
-            slot.observe_sources(devices, [true, true]);
+            let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
+            let still_screen = screen_frame(stale_at);
+            let fresh_camera = camera_frame(sustained_camera_fixture_time());
+            let stale_camera = camera_frame(stale_at);
+            slot.observe_sources(devices, Some(&still_screen), Some(&fresh_camera));
             let generation = slot.privacy_generation;
-            slot.observe_sources(devices, [true, true]);
-            assert_eq!(slot.privacy_generation, generation);
-            slot.observe_sources(devices, [false, true]);
-            slot.observe_sources(devices, [false, false]);
+            slot.observe_sources(devices, Some(&still_screen), Some(&stale_camera));
+            assert_eq!(slot.present, [true, false]);
+            assert_eq!(slot.privacy_generation, generation + 1);
+            slot.observe_sources(devices, Some(&still_screen), None);
+            assert_eq!(slot.privacy_generation, generation + 1);
+            slot.observe_sources(devices, None, None);
             assert_eq!(slot.privacy_generation, generation + 2);
             slot.observe_sources(
                 [Some(&SourceKey::screen("screen-2")), Some(&camera)],
-                [false, false],
+                None,
+                None,
             );
             assert_eq!(slot.privacy_generation, generation + 3);
             assert!(slot.worker.is_none());
@@ -19027,6 +19158,9 @@ mod tests {
 
         #[test]
         fn screen_camera_and_background_match_cpu_i420() {
+            let _probe = crate::linux_gl_compositor::HARDWARE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut scene = test_scene_snapshot(
                 LayoutPreset::ScreenCamera,
                 Some("screen-1"),
@@ -19081,18 +19215,8 @@ mod tests {
                 render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
                 let mut bytes = vec![0; reference.len()];
                 let allocation = bytes.as_ptr();
-                let Some(output) = try_linux_gl_compose(&mut slot, inputs, &[], &mut bytes) else {
-                    if let Some(Err(
-                        reason @ (GpuFallbackReason::NoHardware
-                        | GpuFallbackReason::SoftwareRenderer
-                        | GpuFallbackReason::Quarantined
-                        | GpuFallbackReason::Disabled),
-                    )) = slot.worker
-                    {
-                        eprintln!("SKIP Linux scene parity: {reason:?}");
-                        return;
-                    }
-                    panic!("eligible GLES scene failed: {:?}", slot.worker);
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
                 };
                 assert_eq!(output.i420.as_ptr(), allocation);
                 assert_eq!(output.i420.len(), reference.len());

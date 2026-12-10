@@ -111,14 +111,14 @@ impl Shared {
         let _ = self.tick.try_send(());
     }
 
-    /// Waits for a tick, the stop, or `IDLE_WAIT`.
-    fn wait_tick(&self) {
+    /// Waits for a tick, the stop, or the next scheduled check.
+    fn wait_tick(&self, timeout: Duration) {
         if !self.stop.load(Ordering::Acquire) {
             let _ = self
                 .ticks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv_timeout(IDLE_WAIT);
+                .recv_timeout(timeout);
         }
     }
 }
@@ -203,7 +203,14 @@ impl PreviewCpuRingService {
         scene_of: SceneOfFrame,
         readback: Option<Arc<CpuPreviewReadback>>,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, Some(pixel_demand), picker, Some(scene_of), readback)
+        self.open_with(
+            owner,
+            Some(pixel_demand),
+            picker,
+            Some(scene_of),
+            readback,
+            cfg!(target_os = "linux"),
+        )
     }
 
     /// [`Self::open`] for a ring whose frames come from a store something
@@ -214,7 +221,7 @@ impl PreviewCpuRingService {
         owner: u64,
         picker: StorePicker,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
-        self.open_with(owner, None, picker, None, None)
+        self.open_with(owner, None, picker, None, None, false)
     }
 
     fn open_with(
@@ -224,6 +231,7 @@ impl PreviewCpuRingService {
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
+        apply_default_cap: bool,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         {
             let mut current = self
@@ -267,7 +275,9 @@ impl PreviewCpuRingService {
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("videorc-preview-ring".to_string())
-            .spawn(move || Writer::new(thread_shared, picker, scene_of, readback).run())
+            .spawn(move || {
+                Writer::new(thread_shared, picker, scene_of, readback, apply_default_cap).run();
+            })
             .map_err(|error| {
                 *self
                     .owner
@@ -497,6 +507,10 @@ struct Writer {
     scene_of: Option<SceneOfFrame>,
     last_store: Option<CompositorFrameStore>,
     last_frame: Option<FramePublication>,
+    apply_default_cap: bool,
+    viewport_target: u64,
+    last_viewport_change: Option<Instant>,
+    resize_settle_at: Option<Instant>,
     sampling: Option<SamplingIndices>,
     ring: Option<RingWriter>,
     /// Plan 220 S4.2c: rings replaced by a newer size stay open (retired)
@@ -514,7 +528,7 @@ struct Writer {
 #[derive(Clone, Copy)]
 struct FramePublication {
     id: u64,
-    target_size: u64,
+    ring_generation: Option<u64>,
     evidence: Option<FrameEvidence>,
 }
 
@@ -607,12 +621,17 @@ fn preview_ring_convert_pool() -> &'static rayon::ThreadPool {
 /// How long a replaced ring's memory file stays open after its retirement.
 const RETIRED_GRACE: Duration = Duration::from_secs(3);
 
+/// Apply the first resize immediately, then wait for a drag to settle so
+/// a burst does not accumulate a new shared-memory file on every tick.
+const RESIZE_COALESCE_INTERVAL: Duration = Duration::from_millis(150);
+
 impl Writer {
     fn new(
         shared: Arc<Shared>,
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
+        apply_default_cap: bool,
     ) -> Self {
         Self {
             shared,
@@ -620,6 +639,10 @@ impl Writer {
             scene_of,
             last_store: None,
             last_frame: None,
+            apply_default_cap,
+            viewport_target: 0,
+            last_viewport_change: None,
+            resize_settle_at: None,
             sampling: None,
             ring: None,
             retired: Vec::new(),
@@ -642,34 +665,34 @@ impl Writer {
         else {
             return false;
         };
-        let target_size = self.shared.target_size.load(Ordering::Relaxed);
+        self.write_readback_frame(&frame);
+        true
+    }
+
+    fn write_readback_frame(&mut self, frame: &ReadbackFrame) {
+        let readback_size = frame.ring_dimensions();
+        let source_size = (frame.width, frame.height);
+        let requested = if let Some(target) = unpack_target_size(self.viewport_target) {
+            preview_ring_target_dimensions(frame.width, frame.height, Some(target), false)
+        } else {
+            readback_size
+        };
+        if !self.ensure_ring(requested, true) {
+            return;
+        }
+        let Some(ring) = self.ring.as_mut() else {
+            return;
+        };
+        let (width, height) = (ring.info().width, ring.info().height);
+        let generation = ring.info().generation;
         if self
             .last_readback
-            .is_some_and(|last| last.id == frame.id && last.target_size == target_size)
+            .is_some_and(|last| last.id == frame.id && last.ring_generation == Some(generation))
         {
             self.shared
                 .counters
                 .frames_idle
                 .fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        self.write_readback_frame(&frame, target_size);
-        true
-    }
-
-    fn write_readback_frame(&mut self, frame: &ReadbackFrame, target_size: u64) {
-        let readback_size = frame.ring_dimensions();
-        let source_size = (frame.width, frame.height);
-        let (width, height) = if let Some(target) = unpack_target_size(target_size) {
-            preview_ring_target_dimensions(frame.width, frame.height, Some(target), false)
-        } else {
-            readback_size
-        };
-        let ring_fits = self
-            .ring
-            .as_ref()
-            .is_some_and(|ring| ring.info().width == width && ring.info().height == height);
-        if !ring_fits && !self.replace_ring(width, height) {
             return;
         }
         let evidence = self
@@ -680,9 +703,6 @@ impl Writer {
                 captured_at_micros: captured_at_micros(frame.captured_at),
                 scene_revision: frame.scene_revision,
             });
-        let Some(ring) = self.ring.as_mut() else {
-            return;
-        };
         let Some(mut slot) = ring.begin() else {
             self.shared
                 .counters
@@ -715,7 +735,7 @@ impl Writer {
         );
         self.last_readback = Some(FramePublication {
             id: frame.id,
-            target_size,
+            ring_generation: Some(generation),
             evidence: Some(evidence),
         });
         let counters = &self.shared.counters;
@@ -733,16 +753,37 @@ impl Writer {
 
     fn run(mut self) {
         while !self.shared.stop.load(Ordering::Acquire) {
-            self.tick();
-            self.shared.wait_tick();
+            self.tick(Instant::now());
+            let timeout = self.resize_settle_at.map_or(IDLE_WAIT, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            self.shared.wait_tick(timeout);
         }
         // The drop of the ring retires it, which wakes a waiting reader.
     }
 
     /// One look at the newest program frame.
-    fn tick(&mut self) {
+    fn tick(&mut self, now: Instant) {
         self.retired
             .retain(|(retired_at, _)| retired_at.elapsed() < RETIRED_GRACE);
+        let viewport_target = self.shared.target_size.load(Ordering::Relaxed);
+        if viewport_target != self.viewport_target {
+            self.viewport_target = viewport_target;
+            // The initial ring doesn't count as a resize. Every later change
+            // during a burst extends the wait, even if it fits the old ring.
+            if self.ring.is_some() {
+                self.resize_settle_at = self
+                    .last_viewport_change
+                    .filter(|last| now.duration_since(*last) < RESIZE_COALESCE_INTERVAL)
+                    .map(|_| now + RESIZE_COALESCE_INTERVAL);
+                self.last_viewport_change = Some(now);
+            }
+        } else if self
+            .resize_settle_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.resize_settle_at = None;
+        }
         if self.write_readback() {
             return;
         }
@@ -777,42 +818,46 @@ impl Writer {
         let source = FramePixels::of(&frame);
         // Metal targets provide a whole-frame copy. CPU frames can be sampled
         // directly at the viewport size.
-        let target_size = if matches!(source, Some((FramePixels::CpuI420, _, _))) {
-            self.shared.target_size.load(Ordering::Relaxed)
-        } else {
-            0
-        };
+        let can_scale = matches!(source, Some((FramePixels::CpuI420, _, _)));
         let previous = self.last_frame.filter(|last| last.id == frame.sequence);
-        if previous.is_some_and(|last| last.target_size == target_size) {
+        let Some((source, source_width, source_height)) = source else {
+            let counter = if previous.is_some() {
+                &self.shared.counters.frames_idle
+            } else {
+                &self.shared.counters.frames_without_pixels
+            };
+            self.last_frame = Some(FramePublication {
+                id: frame.sequence,
+                ring_generation: None,
+                evidence: None,
+            });
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let viewport_target = if can_scale {
+            unpack_target_size(self.viewport_target)
+        } else {
+            None
+        };
+        let requested = preview_ring_target_dimensions(
+            source_width,
+            source_height,
+            viewport_target,
+            self.apply_default_cap,
+        );
+        if !self.ensure_ring(requested, can_scale) {
+            return;
+        }
+        let Some(ring) = self.ring.as_mut() else {
+            return;
+        };
+        let (width, height) = (ring.info().width, ring.info().height);
+        let generation = ring.info().generation;
+        if previous.is_some_and(|last| last.ring_generation == Some(generation)) {
             self.shared
                 .counters
                 .frames_idle
                 .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let Some((source, source_width, source_height)) = source else {
-            self.last_frame = Some(FramePublication {
-                id: frame.sequence,
-                target_size,
-                evidence: None,
-            });
-            self.shared
-                .counters
-                .frames_without_pixels
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let (width, height) = preview_ring_target_dimensions(
-            source_width,
-            source_height,
-            unpack_target_size(target_size),
-            cfg!(target_os = "linux"),
-        );
-        let ring_fits = self
-            .ring
-            .as_ref()
-            .is_some_and(|ring| ring.info().width == width && ring.info().height == height);
-        if !ring_fits && !self.replace_ring(width, height) {
             return;
         }
         let previous_evidence = previous.and_then(|last| last.evidence);
@@ -820,9 +865,6 @@ impl Writer {
             || captured_at_micros(frame.captured_at),
             |evidence| evidence.captured_at_micros,
         );
-        let Some(ring) = self.ring.as_mut() else {
-            return;
-        };
         let Some(mut slot) = ring.begin() else {
             self.shared
                 .counters
@@ -863,7 +905,7 @@ impl Writer {
         slot.publish_with_scene(frame.sequence, captured_at_micros, scene_revision);
         self.last_frame = Some(FramePublication {
             id: frame.sequence,
-            target_size,
+            ring_generation: Some(generation),
             evidence: Some(FrameEvidence {
                 captured_at_micros,
                 scene_revision,
@@ -880,6 +922,15 @@ impl Writer {
         counters
             .last_source_sequence
             .store(frame.sequence, Ordering::Relaxed);
+    }
+
+    /// Keep publishing at the active size while the viewport is changing.
+    fn ensure_ring(&mut self, (width, height): (u32, u32), can_scale: bool) -> bool {
+        let keep_ring = self.ring.as_ref().is_some_and(|ring| {
+            (ring.info().width, ring.info().height) == (width, height)
+                || (can_scale && self.resize_settle_at.is_some())
+        });
+        keep_ring || self.replace_ring(width, height)
     }
 
     /// A new ring for a new frame size; the old one retires (its reader
@@ -922,13 +973,8 @@ impl Writer {
                 true
             }
             Err(error) => {
+                // The reader can keep using the current handle while we retry.
                 eprintln!("[preview-cpu-ring] no ring for {width}x{height}: {error}");
-                self.ring = None;
-                *self
-                    .shared
-                    .ring
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 false
             }
         }
@@ -1681,6 +1727,134 @@ mod tests {
         assert!(status.ring.is_none());
         assert!(status.message.unwrap().contains("No CPU preview ring"));
         assert!(!service.close_for(1));
+    }
+
+    fn publish_i420(store: &CompositorFrameStore, sequence: u64, width: u32, height: u32) {
+        store.lock().unwrap().publish(
+            sequence,
+            width,
+            height,
+            CompositorPixelFormat::yuv420p_cpu_buffer(),
+            Instant::now(),
+            vec![128; i420_len(width, height)],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn playback_ring_keeps_the_decoder_resolution_on_linux() {
+        let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+        publish_i420(&store, 1, 1920, 1080);
+        let service = Arc::new(PreviewCpuRingService::default());
+        let (_, _owner) = service
+            .open_without_demand(1, Box::new(move || Some(store.clone())))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ring = loop {
+            let status = service.status();
+            if status.frames_written > 0 {
+                break status.ring.unwrap();
+            }
+            assert!(Instant::now() < deadline, "no playback frame within 5 s");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((ring.width, ring.height), (1920, 1080));
+    }
+
+    #[test]
+    fn viewport_drag_coalesces_rings_until_the_exact_final_size() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+        publish_i420(&store, 1, 256, 128);
+        let service = PreviewCpuRingService::default();
+        let shared = Arc::new(Shared {
+            target_size: service.target_size.clone(),
+            ..Shared::default()
+        });
+        let picker_store = store.clone();
+        let mut writer = Writer::new(
+            shared.clone(),
+            Box::new(move || Some(picker_store.clone())),
+            None,
+            None,
+            false,
+        );
+        let started = Instant::now();
+        writer.tick(started);
+
+        service.set_target_size(252, 126);
+        writer.tick(started + Duration::from_millis(50));
+        let active = shared.ring.lock().unwrap().clone().unwrap();
+        assert_eq!((active.width, active.height), (252, 126));
+
+        publish_i420(&store, 2, 256, 128);
+        for step in 2..=60 {
+            service.set_target_size(256 - 4 * step, 128 - 2 * step);
+            writer.tick(started + Duration::from_millis(u64::from(step) * 50));
+            assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
+        }
+        assert_eq!(writer.retired.len(), 1);
+        assert_eq!(shared.counters.frames_written.load(Ordering::Relaxed), 3);
+
+        let settled_at = started + Duration::from_secs(3) + RESIZE_COALESCE_INTERVAL;
+        assert_eq!(writer.resize_settle_at, Some(settled_at));
+        writer.tick(settled_at - Duration::from_millis(1));
+        assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
+        writer.tick(settled_at);
+        let final_ring = shared.ring.lock().unwrap().clone().unwrap();
+        assert_eq!((final_ring.width, final_ring.height), (16, 8));
+        assert_eq!(final_ring.generation, active.generation + 1);
+        assert_eq!(shared.counters.frames_written.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn failed_ring_resize_keeps_the_working_ring_and_handle() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+        publish_i420(&store, 1, 16, 8);
+        let shared = Arc::new(Shared::default());
+        let picker_store = store.clone();
+        let mut writer = Writer::new(
+            shared.clone(),
+            Box::new(move || Some(picker_store.clone())),
+            None,
+            None,
+            false,
+        );
+        let started = Instant::now();
+        writer.tick(started);
+        let active = shared.ring.lock().unwrap().clone().unwrap();
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&active.handle_kind).unwrap(),
+            name: active.handle.clone(),
+            bytes: active.bytes,
+        })
+        .unwrap();
+        let videorc_preview_ring::Wait::NewFrame(id) = reader.wait_newer(0, Duration::from_secs(5))
+        else {
+            panic!("the working ring has no initial frame");
+        };
+
+        assert!(!writer.replace_ring(0, 8));
+        assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
+        assert!(writer.retired.is_empty());
+        assert_eq!(
+            writer.last_frame.unwrap().ring_generation,
+            Some(active.generation)
+        );
+
+        publish_i420(&store, 2, 16, 8);
+        writer.tick(started);
+        assert_eq!(shared.ring.lock().unwrap().as_ref(), Some(&active));
+        assert!(matches!(
+            reader.wait_newer(id, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::NewFrame(_)
+        ));
+        assert_eq!(reader.lease_latest().unwrap().source_sequence, 2);
     }
 
     #[test]

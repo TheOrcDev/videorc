@@ -797,6 +797,7 @@ pub(crate) mod native {
     const VIDIOC_DQBUF: u32 = iowr(17, size_of::<Buffer>());
     const VIDIOC_STREAMON: u32 = (1 << 30) | (4 << 16) | (b'V' as u32) << 8 | 18;
     const VIDIOC_STREAMOFF: u32 = VIDIOC_STREAMON + 1;
+    const VIDIOC_G_PARM: u32 = iowr(21, 204);
     const VIDIOC_S_PARM: u32 = iowr(22, 204);
 
     fn control<T>(file: &File, request: u32, arg: &mut T) -> io::Result<()> {
@@ -825,11 +826,29 @@ pub(crate) mod native {
         }
     }
 
+    const V4L2_PIX_FMT_PRIV_MAGIC: u32 = 0xfeed_cafe;
+
+    fn yuyv_is_bt601_limited(colorspace: u32, ycbcr_enc: u32, quantization: u32) -> bool {
+        // For DEFAULT encoding accept the known 601 defaults in videodev2.h.
+        colorspace != 7
+            && matches!(quantization, 0 | 2)
+            && match ycbcr_enc {
+                0 => matches!(colorspace, 0 | 1 | 5 | 6 | 8 | 9),
+                1 | 3 => true, // 601 or XV601
+                _ => false,
+            }
+    }
+
+    fn timeperframe_fps(numerator: u32, denominator: u32) -> Option<f64> {
+        (numerator != 0 && denominator != 0).then(|| f64::from(denominator) / f64::from(numerator))
+    }
+
     pub(crate) struct Capture {
         maps: Vec<Mapping>,
         file: File,
         mode: V4l2Mode,
         stride: usize,
+        negotiated_fps: Option<f64>,
     }
     impl Drop for Capture {
         fn drop(&mut self) {
@@ -848,6 +867,7 @@ pub(crate) mod native {
                 .open(path)?;
             let mut words = [0u32; 50];
             words[..3].copy_from_slice(&[mode.width, mode.height, mode.fourcc]);
+            words[7] = V4L2_PIX_FMT_PRIV_MAGIC;
             let mut format = Format {
                 kind: VIDEO_CAPTURE,
                 data: FormatData { words },
@@ -862,6 +882,20 @@ pub(crate) mod native {
                 return Err(io::Error::other(
                     "V4L2 returned a different or invalid mode",
                 ));
+            }
+            // Offsets within v4l2_pix_format (relative to the format union):
+            // colorspace at 24, ycbcr_enc at 36, quantization at 40, all u32.
+            if mode.fourcc == FOURCC_YUYV {
+                let (encoding, quantization) = if actual[7] == V4L2_PIX_FMT_PRIV_MAGIC {
+                    (actual[9], actual[10])
+                } else {
+                    (0, 0)
+                };
+                if !yuyv_is_bt601_limited(actual[6], encoding, quantization) {
+                    return Err(io::Error::other(
+                        "V4L2 YUYV requires a different color conversion",
+                    ));
+                }
             }
             let stride = actual[4] as usize;
             if mode.fourcc == FOURCC_YUYV
@@ -881,13 +915,19 @@ pub(crate) mod native {
                 fps
             }
             .max(1);
-            if let Err(error) = control(&file, VIDIOC_S_PARM, &mut parm) {
+            let interval = control(&file, VIDIOC_S_PARM, &mut parm).or_else(|error| {
                 tracing::warn!(
                     camera = path,
                     %error,
                     "V4L2 VIDIOC_S_PARM failed; continuing with the driver's frame interval"
                 );
-            }
+                parm = [0; 51];
+                parm[0] = VIDEO_CAPTURE;
+                control(&file, VIDIOC_G_PARM, &mut parm)
+            });
+            let negotiated_fps = interval
+                .ok()
+                .and_then(|()| timeperframe_fps(parm[3], parm[4]));
             let mut request = [4u32, VIDEO_CAPTURE, MMAP, 0, 0];
             control(&file, VIDIOC_REQBUFS, &mut request)?;
             let mut capture = Self {
@@ -895,6 +935,7 @@ pub(crate) mod native {
                 maps: Vec::new(),
                 mode,
                 stride,
+                negotiated_fps,
             };
             if request[0] < 2 {
                 return Err(io::Error::other("V4L2 granted fewer than two mmap buffers"));
@@ -934,6 +975,10 @@ pub(crate) mod native {
                 "Started V4L2 mmap capture"
             );
             Ok(capture)
+        }
+
+        pub(crate) fn negotiated_fps(&self) -> Option<f64> {
+            self.negotiated_fps
         }
 
         fn queue(&self, index: u32) -> io::Result<()> {
@@ -981,7 +1026,7 @@ pub(crate) mod native {
             output: (u32, u32),
             buffer: Vec<u8>,
             stop: impl Fn() -> bool,
-            publish: impl FnMut(Vec<u8>, Instant, f64) -> Vec<u8> + Send,
+            publish: impl FnMut(Vec<u8>, Instant) -> Vec<u8> + Send,
         ) -> io::Result<()> {
             if bgra_len(output) != Some(buffer.len()) {
                 return Err(io::Error::other("invalid camera publication buffer"));
@@ -1479,7 +1524,7 @@ pub(crate) mod native {
         stride: usize,
         output: (u32, u32),
         mut buffer: Vec<u8>,
-        mut publish: impl FnMut(Vec<u8>, Instant, f64) -> Vec<u8>,
+        mut publish: impl FnMut(Vec<u8>, Instant) -> Vec<u8>,
     ) {
         let mut decoder = Decoder {
             mode,
@@ -1494,16 +1539,14 @@ pub(crate) mod native {
         let mut recycle = Vec::new();
         let mut backend = None;
         while let Some(frame) = slot.take(recycle) {
-            let start = Instant::now();
             if let Some(name) = decoder.decode(&frame.bytes, output, &mut buffer) {
-                let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
                 if backend.replace(name) != Some(name) {
                     tracing::info!(decoder = name, "V4L2 camera decoder selected");
                 }
                 if slot.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
                     break;
                 }
-                buffer = publish(buffer, frame.at, decode_ms);
+                buffer = publish(buffer, frame.at);
             }
             recycle = frame.bytes;
         }
@@ -1512,6 +1555,31 @@ pub(crate) mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn yuyv_requires_a_limited_range_601_matrix() {
+            for space in [0, 1, 5, 6, 8, 9] {
+                // DEFAULT, SMPTE170M, 470_SYSTEM_M/BG, SRGB, OPRGB
+                assert!(yuyv_is_bt601_limited(space, 0, 0));
+                assert!(yuyv_is_bt601_limited(space, 1, 2));
+                assert!(!yuyv_is_bt601_limited(space, 1, 1));
+                assert!(!yuyv_is_bt601_limited(space, 2, 2));
+            }
+            for space in [2, 3, 10, 12, u32::MAX] {
+                assert!(!yuyv_is_bt601_limited(space, 0, 2));
+                assert!(yuyv_is_bt601_limited(space, 3, 2));
+            }
+            assert!(!yuyv_is_bt601_limited(7, 0, 0));
+            assert!(!yuyv_is_bt601_limited(7, 1, 2));
+        }
+
+        #[test]
+        fn negotiated_interval_reports_frames_per_second() {
+            assert_eq!(timeperframe_fps(1, 15), Some(15.0));
+            assert_eq!(timeperframe_fps(1001, 30000), Some(30000.0 / 1001.0));
+            assert_eq!(timeperframe_fps(1, 0), None);
+            assert_eq!(timeperframe_fps(0, 30), None);
+        }
 
         #[test]
         fn drain_requeues_invalid_and_superseded_buffers() {
