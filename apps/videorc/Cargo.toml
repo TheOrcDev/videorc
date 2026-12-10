@@ -77,6 +77,9 @@ gpui = { workspace = true, features = ["test-support"] }
 [build-dependencies]
 # build.rs reads the release version from apps/desktop/package.json.
 serde_json = "1.0"
+# build.rs compiles Videorc.exe's icon and VERSIONINFO on Windows (W199):
+# the resource compiler GPUI's manifest already uses, same version.
+embed-resource = "3.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `settings`: the desktop's contrast preference (`platform/linux/contrast.rs`).
@@ -123,6 +126,8 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # `platform::windows::window_capture`).
 # `Win32_System_LibraryLoader`: the module handle for the contrast
 # listener's window class (`platform::windows::contrast`, #2990).
+# `Win32_UI_HiDpi`: the window frame's size at 96 DPI
+# (`platform::windows::window_frame_insets`, W199).
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
@@ -135,6 +140,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

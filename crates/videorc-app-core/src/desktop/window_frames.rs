@@ -190,6 +190,46 @@ pub fn centered_frame_in_work_area(
     }
 }
 
+/// What a window's frame (title bar and borders) takes around its content,
+/// in the same logical pixels as a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameInsets {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl FrameInsets {
+    /// GPUI on Windows (gpui-pre-windows 0.3.14, `calculate_window_rect`)
+    /// takes a window's bounds as its client area and grows the window
+    /// rectangle by the frame's whole width and height split in half: half
+    /// to the left and top, the rest to the right and bottom. So content
+    /// placed at the work area's top edge put the title bar above the screen
+    /// and the bottom edge behind the taskbar (W199, a 1280×800 display).
+    pub fn split_evenly(width: f64, height: f64) -> Self {
+        let left = (width / 2.0).floor();
+        let top = (height / 2.0).floor();
+        Self {
+            left,
+            top,
+            right: width - left,
+            bottom: height - top,
+        }
+    }
+}
+
+/// The part of `work_area` a window's content may fill when its frame
+/// (`insets`) must stay inside `work_area` too.
+pub fn content_area_inside_frame(work_area: Rect, insets: FrameInsets) -> Rect {
+    Rect {
+        x: work_area.x + insets.left,
+        y: work_area.y + insets.top,
+        width: (work_area.width - insets.left - insets.right).max(1.0),
+        height: (work_area.height - insets.top - insets.bottom).max(1.0),
+    }
+}
+
 /// Clamp a restored frame to the matching display's work area while preserving
 /// at least `min_size` whenever the work area has room.
 pub fn clamp_restored_frame_to_work_area(
@@ -437,6 +477,60 @@ mod tests {
             bounds: Rect::new(x, y, width, height),
             work_area: Rect::new(x, y + menu, width, height - menu),
         }
+    }
+
+    /// W199: a 1280×800 display with a 48 px taskbar. The main window's
+    /// content (1180×780 wanted, 960×660 at least) and GPUI's frame around it
+    /// (16 × 39 at 96 DPI, split in half) both stay inside the work area.
+    #[test]
+    fn the_first_window_and_its_frame_fit_a_small_work_area() {
+        let work_area = Rect::new(0.0, 0.0, 1280.0, 752.0);
+        let insets = FrameInsets::split_evenly(16.0, 39.0);
+        assert_eq!(
+            insets,
+            FrameInsets {
+                left: 8.0,
+                top: 19.0,
+                right: 8.0,
+                bottom: 20.0
+            }
+        );
+        let content_area = content_area_inside_frame(work_area, insets);
+        let content = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), content_area);
+        assert_eq!(content, Rect::new(50.0, 19.0, 1180.0, 713.0));
+        let window = Rect::new(
+            content.x - insets.left,
+            content.y - insets.top,
+            content.width + insets.left + insets.right,
+            content.height + insets.top + insets.bottom,
+        );
+        assert!(
+            window.x >= work_area.x && window.y >= work_area.y,
+            "{window:?}"
+        );
+        assert!(window.right() <= work_area.right(), "{window:?}");
+        assert!(window.bottom() <= work_area.bottom(), "{window:?}");
+        // Without the frame the content alone filled the work area: GPUI then
+        // put the title bar 19 px above the screen's top edge.
+        let unclamped = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), work_area);
+        assert_eq!(unclamped.y - insets.top, -19.0);
+    }
+
+    /// A display with room keeps the wanted size, centred, and a work area
+    /// smaller than the frame still leaves a positive content area.
+    #[test]
+    fn a_large_work_area_keeps_the_wanted_size_and_a_tiny_one_stays_positive() {
+        let insets = FrameInsets::split_evenly(16.0, 39.0);
+        let content_area = content_area_inside_frame(Rect::new(0.0, 0.0, 1920.0, 1032.0), insets);
+        let content = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), content_area);
+        assert_eq!((content.width, content.height), (1180.0, 780.0));
+        assert_eq!(content.x, 8.0 + (1904.0 - 1180.0) / 2.0);
+        let tiny = content_area_inside_frame(Rect::new(0.0, 0.0, 10.0, 20.0), insets);
+        assert_eq!((tiny.width, tiny.height), (1.0, 1.0));
+        assert_eq!(
+            content_area_inside_frame(content_area, FrameInsets::default()),
+            content_area
+        );
     }
 
     #[test]

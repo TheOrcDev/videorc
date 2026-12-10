@@ -551,16 +551,17 @@ fn probe_identity(pid: u32) -> RawProbe {
         "$target = Get-Process -Id {pid} -ErrorAction Stop; $identity = [PSCustomObject]@{{ birthToken = $target.StartTime.ToUniversalTime().Ticks.ToString(); executablePath = $target.Path }}; $identity | ConvertTo-Json -Compress"
     );
     for powershell in windows_powershell_executables() {
-        let Ok(output) = std::process::Command::new(&powershell)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &script,
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
+        let Ok(output) =
+            crate::process::hide_console_window(&mut std::process::Command::new(&powershell))
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script,
+                ])
+                .stdin(std::process::Stdio::null())
+                .output()
         else {
             continue;
         };

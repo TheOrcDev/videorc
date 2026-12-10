@@ -987,27 +987,64 @@ jobs:
           Invoke-TrustedSigning @payloadParams
           foreach ($file in $signedFiles) { Assert-VideorcSignature $file.FullName }
 
-          # 2. The NSIS installer, built from the signed folder with the same
-          #    script package:gpui:windows writes (one implementation).
+          # 2. The NSIS scripts, from the signed folder with the same code
+          #    package:gpui:windows uses (one implementation): an uninstaller
+          #    generator and the installer that carries its signed output.
           $packageRoot = (Resolve-Path $env:GPUI_PACKAGE_ROOT).Path
           node --input-type=module -e @'
           import path from 'node:path'
           import fs from 'node:fs'
-          import { renderNsisScript, windowsInstallerFilename } from './scripts/lib/gpui-windows-bundle.mjs'
+          import {
+            UNINSTALLER_DIR,
+            UNINSTALLER_EXE,
+            UNINSTALLER_GENERATOR_EXE,
+            UNINSTALLER_GENERATOR_NSI,
+            renderNsisScript,
+            windowsInstallerFilename
+          } from './scripts/lib/gpui-windows-bundle.mjs'
           const out = path.resolve(process.env.GPUI_PACKAGE_ROOT)
           const stagingDir = path.join(out, 'win-unpacked')
           const version = process.env.VERSION
           const staged = fs.readFileSync(path.join(stagingDir, 'resources', 'version.txt'), 'utf8').trim()
           if (staged !== version) throw new Error(`staged version ${staged}, expected ${version}`)
+          const iconPath = path.join(stagingDir, 'resources', 'icon.ico')
+          const uninstaller = path.join(out, UNINSTALLER_DIR, UNINSTALLER_EXE)
+          fs.mkdirSync(path.dirname(uninstaller), { recursive: true })
+          const generator = renderNsisScript({
+            version,
+            stagingDir,
+            outputExe: path.join(out, UNINSTALLER_GENERATOR_EXE),
+            iconPath,
+            uninstaller: { mode: 'generate', outFile: uninstaller }
+          })
+          fs.writeFileSync(path.join(out, UNINSTALLER_GENERATOR_NSI), generator, 'utf8')
           const nsi = renderNsisScript({
             version,
             stagingDir,
             outputExe: path.join(out, windowsInstallerFilename(version)),
-            iconPath: path.join(stagingDir, 'resources', 'icon.ico')
+            iconPath,
+            uninstaller: { mode: 'prebuilt', file: uninstaller }
           })
           fs.writeFileSync(path.join(out, 'installer.nsi'), nsi, 'utf8')
           '@
-          if ($LASTEXITCODE -ne 0) { throw 'Rendering the GPUI NSIS script failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Rendering the GPUI NSIS scripts failed.' }
+
+          # 3. The uninstaller (W199: it shipped NotSigned). The pinned NSIS has
+          #    no !uninstfinalize, so as electron-builder does: build the
+          #    generator, run it to write the uninstaller, sign that file.
+          & $env:MAKENSIS /V3 (Join-Path $packageRoot 'uninstaller-generator.nsi')
+          if ($LASTEXITCODE -ne 0) { throw 'makensis failed on the uninstaller generator.' }
+          $generator = Start-Process -FilePath (Join-Path $packageRoot 'uninstaller-generator.exe') -Wait -PassThru
+          if ($generator.ExitCode -ne 0) { throw "The uninstaller generator exited $($generator.ExitCode)." }
+          $uninstaller = Join-Path $packageRoot 'uninstaller\Uninstall Videorc.exe'
+          if (-not (Test-Path -LiteralPath $uninstaller)) { throw "The generator did not write $uninstaller." }
+          $uninstallerParams = $credentialParams.Clone()
+          $uninstallerParams.Files = $uninstaller
+          Invoke-TrustedSigning @uninstallerParams
+          Assert-VideorcSignature $uninstaller
+          $signedFiles = @($signedFiles) + @(Get-Item -LiteralPath $uninstaller)
+
+          # 4. The NSIS installer, carrying the signed uninstaller.
           & $env:MAKENSIS /V3 (Join-Path $packageRoot 'installer.nsi')
           if ($LASTEXITCODE -ne 0) { throw 'makensis failed.' }
           $installer = Join-Path $packageRoot "Videorc-$env:VERSION-win-x64.exe"
@@ -1015,7 +1052,7 @@ jobs:
           # Staged files must still be the signed ones (makensis only reads).
           foreach ($file in $signedFiles) { Assert-VideorcSignature $file.FullName }
 
-          # 3. The installer itself.
+          # 5. The installer itself.
           $installerParams = $credentialParams.Clone()
           $installerParams.Files = $installer
           Invoke-TrustedSigning @installerParams
