@@ -631,7 +631,7 @@ impl Render for SessionSection {
             Alert::new("session-camera-shared")
                 .variant(AlertVariant::Warning)
                 .title(CAMERA_SHARED_TITLE)
-                .description(notice)
+                .description(notice_body("session-camera-shared-message", &notice))
         });
         let runtime_alert = self
             .view

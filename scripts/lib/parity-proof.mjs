@@ -513,14 +513,22 @@ export function fieldsProblem(actual, expected, path = '') {
  */
 export function treeProblem(tree, { has = [], lacks = [], focused } = {}) {
   const nodes = collectNodes(tree)
-  // A name, or `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog).
+  // A name, `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog), or
+  // `{ id }` for a node the app names by id (a control whose words change with the state).
   const shows = (want) =>
     nodes.some((node) =>
       typeof want === 'string'
         ? node.label === want
-        : node.label === want.label && node.role === want.role
+        : want.id !== undefined
+          ? node.id === want.id
+          : node.label === want.label && node.role === want.role
     )
-  const named = (want) => (typeof want === 'string' ? want : `${want.role} ${want.label}`)
+  const named = (want) =>
+    typeof want === 'string'
+      ? want
+      : want.id !== undefined
+        ? `#${want.id}`
+        : `${want.role} ${want.label}`
   const missing = has.find((want) => !shows(want))
   if (missing !== undefined) return `"${named(missing)}" is not in the tree`
   const present = lacks.find((want) => shows(want))

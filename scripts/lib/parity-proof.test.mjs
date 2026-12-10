@@ -1337,9 +1337,16 @@ test('treeProblem names the label that is missing, still there, or the wrong foc
     label: 'Sources – Videorc',
     children: [
       { role: 'heading', label: 'Sources', focused: true, actions: ['focus'] },
-      { role: 'button', label: 'Search', actions: ['focus'] }
+      { role: 'button', label: 'Search', id: 'sidebar-search', actions: ['focus'] }
     ]
   }
+  // By id, whatever the node's words.
+  assert.equal(treeProblem(tree, { has: [{ id: 'sidebar-search' }] }), null)
+  assert.equal(treeProblem(tree, { has: [{ id: 'gone' }] }), '"#gone" is not in the tree')
+  assert.equal(
+    treeProblem(tree, { lacks: [{ id: 'sidebar-search' }] }),
+    '"#sidebar-search" is still in the tree'
+  )
   assert.equal(
     treeProblem(tree, { has: ['Search'], lacks: ['Notes'], focused: 'heading Sources' }),
     null

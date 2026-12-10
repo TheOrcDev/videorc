@@ -33,6 +33,7 @@ use videorc_app_core::studio::session::{END_LIVESTREAM_LABEL, StopConfirmation};
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView, stop_overrun_copy};
 use videorc_app_core::{BackendClient, StopOrigin, Studio, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, faded_over, hsla};
 use videorc_kit::tokens::{size, text};
 use videorc_kit::{Alert, AlertVariant, Button, ButtonSize, ButtonVariant, ShortcutKeys};
@@ -219,6 +220,9 @@ pub struct Transport {
     runtime: tokio::runtime::Handle,
     controls: Entity<Mirror<SessionControls>>,
     talk_show: Entity<Mirror<TalkShowRoomView>>,
+    /// Go Live's checks running (`goLiveConfirmationPending`): Go Live reads
+    /// "Checking…" and Record waits (P150).
+    go_live_pending: Entity<Mirror<bool>>,
 }
 
 impl EventEmitter<OpenPage> for Transport {}
@@ -233,15 +237,30 @@ impl Transport {
     ) -> Self {
         cx.observe(&controls, |_, _, cx| cx.notify()).detach();
         cx.observe(&talk_show, |_, _, cx| cx.notify()).detach();
+        let go_live_pending =
+            crate::app::bridge::mirror(cx, studio.go_live(), |state| state.pending);
+        cx.observe(&go_live_pending, |_, _, cx| cx.notify())
+            .detach();
         Self {
             studio,
             runtime,
             controls,
             talk_show,
+            go_live_pending,
         }
     }
 
     pub fn view(&self, cx: &gpui::App) -> TransportView {
+        // The mirrored view knows nothing of Go Live's checks; while they run
+        // the view is read again with them (as the Destinations page does).
+        if *self.go_live_pending.read(cx).value() {
+            let snapshot = self.studio.snapshot();
+            return TransportView::from_snapshot(
+                &snapshot,
+                &StartGates::of_snapshot(&snapshot),
+                true,
+            );
+        }
         self.controls.read(cx).value().transport.clone()
     }
 
@@ -354,8 +373,12 @@ impl Transport {
             .when(record.shortcut, |button| {
                 button.child(div().ml(px(2.)).child(space_keys().on_filled(record_ink)))
             })
+            // The reason on hover and, for assistive technology, as the
+            // button's description (P153: hover or focus tells why).
             .when_some(record.reason.clone(), |button, reason| {
-                button.tooltip(reason)
+                button
+                    .tooltip(reason.clone())
+                    .accessibility_description(reason)
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
                 if stops_cloud {
@@ -387,7 +410,11 @@ impl Transport {
                             ink(theme.chrome_copper_ink, go_live.disabled),
                         ))
                         .child(go_live.label)
-                        .when_some(go_live.reason, |button, reason| button.tooltip(reason))
+                        .when_some(go_live.reason, |button, reason| {
+                            button
+                                .tooltip(reason.clone())
+                                .accessibility_description(reason)
+                        })
                         .on_click(cx.listener(move |this, _, _, _| {
                             if ends {
                                 this.stop(StopOrigin::Button);
@@ -414,7 +441,7 @@ impl Transport {
                         .id("session-stop-note")
                         .type_scale(text::META)
                         .text_color(muted)
-                        .child(note),
+                        .child(static_text_with_id("session-stop-note-text", note)),
                 )
             })
             .when_some(
@@ -451,7 +478,12 @@ impl Transport {
                             .type_scale(text::META)
                             .text_color(muted)
                             .child(icon(IconName::Info, 14., muted))
-                            .child(div().min_w_0().child(reason)),
+                            .child(
+                                div().min_w_0().child(static_text_with_id(
+                                    "session-blocked-reason-text",
+                                    reason,
+                                )),
+                            ),
                     )
                 },
             )
@@ -460,7 +492,10 @@ impl Transport {
                     Alert::new("session-stop-overrun")
                         .variant(AlertVariant::Warning)
                         .title(stop_overrun_copy::TITLE)
-                        .description(stop_overrun_copy::DESCRIPTION),
+                        .description(static_text_with_id(
+                            "session-stop-overrun-text",
+                            stop_overrun_copy::DESCRIPTION,
+                        )),
                 )
             })
             .into_any_element()
@@ -470,10 +505,9 @@ impl Transport {
 impl Render for Transport {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::resolve(None, window, cx);
-        let controls = self.controls.read(cx).value().clone();
-        let view = &controls.transport;
+        let view = self.view(cx);
         let outputs = self.talk_show.read(cx).value().transport_outputs();
-        self.render_default(theme, view, outputs.as_ref(), cx)
+        self.render_default(theme, &view, outputs.as_ref(), cx)
     }
 }
 

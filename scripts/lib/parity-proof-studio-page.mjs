@@ -65,11 +65,11 @@ const HEALED = { event: 'diagnostics.stats', payload: {}, wait: 800 }
 
 // The proof profile's three destinations (rust-ui-baseline-profile.mjs), switched on the Destinations page.
 const DESTINATIONS = ['YouTube', 'Twitch', 'Custom RTMP']
-const NO_DESTINATION = 'Turn on a destination in Destinations before you go live.'
+export const NO_DESTINATION = 'Turn on a destination in Destinations before you go live.'
 const SWITCH = (name) => ({ label: `Enable ${name}`, role: 'switch' })
 // Each switch is pressed and checked, from the top of the page: Custom RTMP sits under the window, and a click
 // that scrolled the page down for it made the next round's presses miss.
-const SWITCH_ALL = (checked) => [
+export const SWITCH_ALL = (checked) => [
   { cmd: ['open-tab', { tab: 'live' }], wait: 1500 },
   ...DESTINATIONS.flatMap((name) => [
     { scroll: { dy: -5000 }, wait: 400 },
