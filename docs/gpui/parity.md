@@ -383,6 +383,43 @@ linked, marked, exported or imported, and the preview is never played. No sound 
 - **Still unticked**: P1209 ("Copied" shows for 1.5 s, as in Electron, and is gone before the shots; the line and
   "Copy" pass).
 
+## Windows Sidekick → Clean cut (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-clean-cut.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 48/49 rows over 21
+states. 26 lines are ticked on Windows: P1228–P1243, P1245, P1246 and P1248–P1255. The recordings and
+cuts are fake: the backend proxy (`--mitm`) answers the account, Premium, the cloud AI capabilities, the recordings
+(files that don't exist), the cuts (ready, condensed, being made, failed), each cut's removals and transcript, and the
+Sidekick report. Nothing is made, saved, retried or discarded on disk: the review's one edit is left unsaved, and the
+consent dialog is answered Not now. No sound plays.
+
+- **Words in the tree**: the status line, its reason, the empty states, a failed cut's detail, the consent dialog's
+  lines and both section descriptions were bare strings and are now text nodes. `ListRow`'s title and context are text
+  nodes with ids of the row's own (`<row id>/title`, `<row id>/context`), so every list row now reads in the tree.
+- **P1250**: the keep/cut button is each condensed part's (Drop / Keep / Leave out / Bring back, Electron's
+  `BlockRow`), proved in the condensed review.
+- **P1244** "Cut selection" is disabled until words are selected; the proof selects none, so it stays unticked.
+  **P1247** (the review's keys) has no row yet.
+
+## Windows Go Live dialog (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-go-live-dialog.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 49/49 rows over 14
+states. 26 lines are ticked on Windows: P814–P834 and P836–P840. The destinations are fake (a loopback URL, a stream
+key that is never real) and go in through `studio-capture-configure`; the preflight, output check, measurement and
+overlay switches through the debug-only `studio-go-live {action: "seed"}`, as the Linux fixture
+(`scripts/fixtures/linux-input/go-live.mjs`) does. No platform is called, Reconnect's page is captured, recording is
+off except in the one state whose advice needs it (it presses nothing), and the privacy step is answered Change
+privacy: nothing went live.
+
+- **Words in the tree**: the alerts' lines (Fix before going live, Chat limits, a partial setup), the captions' words
+  and the left-out note were bare strings and are now text nodes, as is every kit `Dialog`'s description.
+- **P838**: the blocked Go live button carries "Fix the items above, then go live." as its accessible description,
+  not only as a tooltip.
+- **A debug panic fixed on the way**: `StatusBadge` named its words' nodes after the words, so two equal badges under
+  one parent (three "Ready" rows here) were one accessibility id twice, a debug-build panic. `StatusBadge::id` now
+  scopes them; the Go Live rows, Health's checks, Settings → Permissions and First run's lists set it.
+- **P835** ("Some destinations couldn't be set up") has no row: a partial setup comes only from a real start that
+  fails on one platform, which the proof doesn't fake.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1533,33 +1570,33 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P814 | Dialog "Go live" | Pre-flight check before starting | `renderer/components/go-live-dialog.tsx:285` | [x] | [ ] | [x] |
-| P815 | "Stream details" (Title/Description/Privacy) | Edit instant broadcast details; first focus | `renderer/components/go-live-dialog.tsx:299` | [x] | [ ] | [x] |
-| P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [ ] | [x] |
-| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [ ] | [x] |
-| P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [ ] | [x] |
-| P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [ ] | [x] |
-| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [ ] | [x] |
-| P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [ ] | [x] |
-| P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [ ] | [x] |
-| P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [ ] | [x] |
-| P824 | Excluded row "Left out" + "Add back" | Re-includes excluded destination | `renderer/components/go-live-dialog.tsx:875,879` | [x] | [ ] | [x] |
-| P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [ ] | [x] |
-| P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [ ] | [x] |
-| P827 | "Go live without captions" | Skips captions for this livestream *(Linux: n/a, readiness answers skipped before blocked there (captions-preflight.ts:162), so the button never shows)* | `renderer/components/go-live-dialog.tsx:673` | [x] | [ ] | n/a |
-| P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [ ] | [x] |
-| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [ ] | [x] |
-| P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [ ] | [x] |
-| P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [x] | [ ] | [x] |
-| P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [ ] | [x] |
-| P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice (the start steps a stream down and shares one encode, #2870) | `renderer/components/go-live-dialog.tsx:597` | [x] | [ ] | [x] |
-| P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [x] | [ ] | [x] |
+| P814 | Dialog "Go live" | Pre-flight check before starting | `renderer/components/go-live-dialog.tsx:285` | [x] | [x] | [x] |
+| P815 | "Stream details" (Title/Description/Privacy) | Edit instant broadcast details; first focus | `renderer/components/go-live-dialog.tsx:299` | [x] | [x] | [x] |
+| P816 | Destinations summary badge | Ready/warn summary | `renderer/components/go-live-dialog.tsx:331` | [x] | [x] | [x] |
+| P817 | Scheduled-event alert | Scheduled event starts now | `renderer/components/go-live-dialog.tsx:339` | [x] | [x] | [x] |
+| P818 | Destination row ("Ready"/"Needs attention", scheduled, privacy line) | Per-destination readiness | `renderer/components/go-live-dialog.tsx:780` | [x] | [x] | [x] |
+| P819 | Chat "Read"/"Send" status badges | Chat capability per destination | `renderer/components/go-live-dialog.tsx:930` | [x] | [x] | [x] |
+| P820 | "Sign in to Videorc" | Signs in for chat relay | `renderer/components/go-live-dialog.tsx:937` | [x] | [x] | [x] |
+| P821 | "Connect/Reconnect {platform}…" then "Check again" | Re-auth then re-run preflight | `renderer/components/go-live-dialog.tsx:811` | [x] | [x] | [x] |
+| P822 | "Use stream key" (row) | Saves switch to manual key | `renderer/components/go-live-dialog.tsx:827` | [x] | [x] | [x] |
+| P823 | "Go live without {label}" | Excludes destination for this livestream only | `renderer/components/go-live-dialog.tsx:835` | [x] | [x] | [x] |
+| P824 | Excluded row "Left out" + "Add back" | Re-includes excluded destination | `renderer/components/go-live-dialog.tsx:875,879` | [x] | [x] | [x] |
+| P825 | "No destination is on…" empty line | No destinations enabled | `renderer/components/go-live-dialog.tsx:377` | [x] | [x] | [x] |
+| P826 | Captions status ("Captions can't start"/"No captions this time"/Ready row) | Caption readiness | `renderer/components/go-live-dialog.tsx:669` | [x] | [x] | [x] |
+| P827 | "Go live without captions" | Skips captions for this livestream *(Linux: n/a, readiness answers skipped before blocked there (captions-preflight.ts:162), so the button never shows)* | `renderer/components/go-live-dialog.tsx:673` | [x] | [x] | n/a |
+| P828 | Entitlement LockAlert | Plan lock blocking Go Live | `renderer/components/go-live-dialog.tsx:392` | [x] | [x] | [x] |
+| P829 | "Fix before going live" alert | General blockers list | `renderer/components/go-live-dialog.tsx:399` | [x] | [x] | [x] |
+| P830 | "Chat limits" alert | Chat warnings | `renderer/components/go-live-dialog.tsx:412` | [x] | [x] | [x] |
+| P831 | "Streaming both orientations" alert | Simulcast bandwidth advice | `renderer/components/go-live-dialog.tsx:1000` | [x] | [x] | [x] |
+| P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [x] | [x] |
+| P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice (the start steps a stream down and shares one encode, #2870) | `renderer/components/go-live-dialog.tsx:597` | [x] | [x] | [x] |
+| P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [x] | [x] | [x] |
 | P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [ ] | [x] |
-| P836 | "Cancel" | Closes dialog | `renderer/components/go-live-dialog.tsx:500` | [x] | [ ] | [x] |
-| P837 | Primary "Go live" / "Go live on N destinations" / "Go live on {ready}" + key chip | Starts livestream; pending label names phase | `renderer/components/go-live-dialog.tsx:510,534` | [x] | [ ] | [x] |
-| P838 | Disabled reason "Fix the items above, then go live." | Hover/focus reason when blocked | `renderer/components/go-live-dialog.tsx:533` | [x] | [ ] | [x] |
-| P839 | ⌘↵ / Ctrl+↵ | Triggers primary anywhere in dialog | `renderer/components/go-live-dialog.tsx:243` | [x] | [ ] | [x] |
-| P840 | Privacy confirm "Go live unlisted?" ("Go live unlisted"/"Change privacy"/"Go back") | Confirms non-public YouTube | `renderer/components/go-live-dialog.tsx:561` | [x] | [ ] | [x] |
+| P836 | "Cancel" | Closes dialog | `renderer/components/go-live-dialog.tsx:500` | [x] | [x] | [x] |
+| P837 | Primary "Go live" / "Go live on N destinations" / "Go live on {ready}" + key chip | Starts livestream; pending label names phase | `renderer/components/go-live-dialog.tsx:510,534` | [x] | [x] | [x] |
+| P838 | Disabled reason "Fix the items above, then go live." | Hover/focus reason when blocked | `renderer/components/go-live-dialog.tsx:533` | [x] | [x] | [x] |
+| P839 | ⌘↵ / Ctrl+↵ | Triggers primary anywhere in dialog | `renderer/components/go-live-dialog.tsx:243` | [x] | [x] | [x] |
+| P840 | Privacy confirm "Go live unlisted?" ("Go live unlisted"/"Change privacy"/"Go back") | Confirms non-public YouTube | `renderer/components/go-live-dialog.tsx:561` | [x] | [x] | [x] |
 
 ### Upcoming view (scheduled-streams.tsx)
 
@@ -2130,34 +2167,34 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1228 | Lock alert | Says why Clean cut is locked | `renderer/components/clean-cut/clean-cut-card.tsx:278` | [x] | [ ] | [x] |
-| P1229 | Section "Clean cut": "Make a clean cut of every recording" switch | Auto-cuts every recording | `renderer/components/clean-cut/clean-cut-card.tsx:299` | [x] | [ ] | [x] |
-| P1230 | Section "Recordings": "Search recordings…" | Filters recordings | `renderer/components/clean-cut/clean-cut-card.tsx:477` | [x] | [ ] | [x] |
-| P1231 | Recording rows / "No recordings match" / "Show all (n)" / "Show fewer" | Picks a recording | `renderer/components/clean-cut/clean-cut-card.tsx:487` | [x] | [ ] | [x] |
-| P1232 | "Kind of cut" (Clean / Condensed) | Chooses the cut type | `renderer/components/clean-cut/clean-cut-card.tsx:333` | [x] | [ ] | [x] |
-| P1233 | "Condensed length" segmented + "Make again" | Sets the condensed target length | `renderer/components/clean-cut/clean-cut-card.tsx:342` | [x] | [ ] | [x] |
-| P1234 | "Make a clean cut" / "Make a condensed cut" | Starts the cut job | `renderer/components/clean-cut/clean-cut-card.tsx:600` | [x] | [ ] | [x] |
-| P1235 | "Review" / "Cancel" (while busy) | Opens the review or cancels the job | `renderer/components/clean-cut/clean-cut-card.tsx:610` | [x] | [ ] | [x] |
-| P1236 | "Show in Finder" / "Show in Explorer" | Reveals the output file *(Label varies: "Show in Finder" on macOS, "Show in Explorer" on Windows, other text on Linux (lib/platform.ts:114))* | `renderer/components/clean-cut/clean-cut-card.tsx:630 (label renderer/lib/platform.ts:114)` | [x] | [ ] | [x] |
-| P1237 | "Open in Library" | Opens the output session in Library | `renderer/components/clean-cut/clean-cut-card.tsx:638` | [x] | [ ] | [x] |
-| P1238 | "Allow cloud AI…" | Opens the consent dialog | `renderer/components/clean-cut/clean-cut-card.tsx:685` | [x] | [ ] | [x] |
-| P1239 | Failed status alert + toasts with "Retry" | Retries a failed cut | `renderer/components/clean-cut/clean-cut-card.tsx:374` | [x] | [ ] | [x] |
-| P1240 | Consent dialog "Make a clean cut?" / "Turn on Clean cut?" | Asks for cloud-AI consent ("Allow and make it" / "Allow and turn on") | `renderer/components/clean-cut/clean-cut-consent-dialog.tsx:48` | [x] | [ ] | [x] |
-| P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [ ] | [x] |
-| P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [ ] | [x] |
-| P1243 | "What plays" (Preview the cut / Original) | Chooses the playback source | `renderer/components/clean-cut/clean-cut-review.tsx:766` | [x] | [ ] | [x] |
+| P1228 | Lock alert | Says why Clean cut is locked | `renderer/components/clean-cut/clean-cut-card.tsx:278` | [x] | [x] | [x] |
+| P1229 | Section "Clean cut": "Make a clean cut of every recording" switch | Auto-cuts every recording | `renderer/components/clean-cut/clean-cut-card.tsx:299` | [x] | [x] | [x] |
+| P1230 | Section "Recordings": "Search recordings…" | Filters recordings | `renderer/components/clean-cut/clean-cut-card.tsx:477` | [x] | [x] | [x] |
+| P1231 | Recording rows / "No recordings match" / "Show all (n)" / "Show fewer" | Picks a recording | `renderer/components/clean-cut/clean-cut-card.tsx:487` | [x] | [x] | [x] |
+| P1232 | "Kind of cut" (Clean / Condensed) | Chooses the cut type | `renderer/components/clean-cut/clean-cut-card.tsx:333` | [x] | [x] | [x] |
+| P1233 | "Condensed length" segmented + "Make again" | Sets the condensed target length | `renderer/components/clean-cut/clean-cut-card.tsx:342` | [x] | [x] | [x] |
+| P1234 | "Make a clean cut" / "Make a condensed cut" | Starts the cut job | `renderer/components/clean-cut/clean-cut-card.tsx:600` | [x] | [x] | [x] |
+| P1235 | "Review" / "Cancel" (while busy) | Opens the review or cancels the job | `renderer/components/clean-cut/clean-cut-card.tsx:610` | [x] | [x] | [x] |
+| P1236 | "Show in Finder" / "Show in Explorer" | Reveals the output file *(Label varies: "Show in Finder" on macOS, "Show in Explorer" on Windows, other text on Linux (lib/platform.ts:114))* | `renderer/components/clean-cut/clean-cut-card.tsx:630 (label renderer/lib/platform.ts:114)` | [x] | [x] | [x] |
+| P1237 | "Open in Library" | Opens the output session in Library | `renderer/components/clean-cut/clean-cut-card.tsx:638` | [x] | [x] | [x] |
+| P1238 | "Allow cloud AI…" | Opens the consent dialog | `renderer/components/clean-cut/clean-cut-card.tsx:685` | [x] | [x] | [x] |
+| P1239 | Failed status alert + toasts with "Retry" | Retries a failed cut | `renderer/components/clean-cut/clean-cut-card.tsx:374` | [x] | [x] | [x] |
+| P1240 | Consent dialog "Make a clean cut?" / "Turn on Clean cut?" | Asks for cloud-AI consent ("Allow and make it" / "Allow and turn on") | `renderer/components/clean-cut/clean-cut-consent-dialog.tsx:48` | [x] | [x] | [x] |
+| P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [x] | [x] |
+| P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [x] | [x] |
+| P1243 | "What plays" (Preview the cut / Original) | Chooses the playback source | `renderer/components/clean-cut/clean-cut-review.tsx:766` | [x] | [x] | [x] |
 | P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [ ] | [x] |
-| P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [ ] | [x] |
-| P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [ ] | [x] |
+| P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [x] | [x] |
+| P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [x] | [x] |
 | P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [x] |
-| P1248 | "Kinds of cuts" toggle chips | Turns categories of removals on or off | `renderer/components/clean-cut/clean-cut-review.tsx:1087` | [x] | [ ] | [x] |
-| P1249 | Timeline pins (tooltip, click seeks) | Jumps to a removal | `renderer/components/clean-cut/clean-cut-review.tsx:1172` | [x] | [ ] | [x] |
-| P1250 | Transcript words / removal blocks with keep/cut button | Toggles individual removals | `renderer/components/clean-cut/clean-cut-transcript.tsx:513` | [x] | [ ] | [x] |
-| P1251 | Transcript-unreadable alert + "Try again" / empty "No speech found" | Fallback states | `renderer/components/clean-cut/clean-cut-review.tsx:861` | [x] | [ ] | [x] |
-| P1252 | Footer "Retry", "Open in Library", "Discard" | Footer actions for the job and draft | `renderer/components/clean-cut/clean-cut-review.tsx:939` | [x] | [ ] | [x] |
-| P1253 | "Save changes" (⌘/Ctrl+S) | Saves the edited cut | `renderer/components/clean-cut/clean-cut-review.tsx:978` | [x] | [ ] | [x] |
-| P1254 | Confirm "Leave without saving?" ("Keep editing" / "Discard changes") | Guards against leaving unsaved edits | `renderer/components/clean-cut/clean-cut-review.tsx:990` | [x] | [ ] | [x] |
-| P1255 | "Couldn't open the cut" + "Try again" / waiting empty state + "Open Clean cut" | Error and waiting states | `renderer/components/clean-cut/clean-cut-review.tsx:1034` | [x] | [ ] | [x] |
+| P1248 | "Kinds of cuts" toggle chips | Turns categories of removals on or off | `renderer/components/clean-cut/clean-cut-review.tsx:1087` | [x] | [x] | [x] |
+| P1249 | Timeline pins (tooltip, click seeks) | Jumps to a removal | `renderer/components/clean-cut/clean-cut-review.tsx:1172` | [x] | [x] | [x] |
+| P1250 | Transcript words / removal blocks with keep/cut button | Toggles individual removals | `renderer/components/clean-cut/clean-cut-transcript.tsx:513` | [x] | [x] | [x] |
+| P1251 | Transcript-unreadable alert + "Try again" / empty "No speech found" | Fallback states | `renderer/components/clean-cut/clean-cut-review.tsx:861` | [x] | [x] | [x] |
+| P1252 | Footer "Retry", "Open in Library", "Discard" | Footer actions for the job and draft | `renderer/components/clean-cut/clean-cut-review.tsx:939` | [x] | [x] | [x] |
+| P1253 | "Save changes" (⌘/Ctrl+S) | Saves the edited cut | `renderer/components/clean-cut/clean-cut-review.tsx:978` | [x] | [x] | [x] |
+| P1254 | Confirm "Leave without saving?" ("Keep editing" / "Discard changes") | Guards against leaving unsaved edits | `renderer/components/clean-cut/clean-cut-review.tsx:990` | [x] | [x] | [x] |
+| P1255 | "Couldn't open the cut" + "Try again" / waiting empty state + "Open Clean cut" | Error and waiting states | `renderer/components/clean-cut/clean-cut-review.tsx:1034` | [x] | [x] | [x] |
 
 ### Co-host pane (Stream Manager; cohost-pane.tsx, cohost-*.tsx)
 

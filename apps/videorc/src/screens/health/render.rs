@@ -364,15 +364,17 @@ impl Render for HealthScreen {
         // (xs ghost) at the start of the line, 8 px apart.
         let mut checks = div().flex().flex_wrap().items_center().gap(px(8.));
         let mut shown = 0;
-        for check in self
+        for (index, check) in self
             .view
             .checks
             .iter()
             .filter(|check| self.show_all || h::check_needs_attention(check.tone))
+            .enumerate()
         {
             shown += 1;
             checks = checks.child(
                 StatusBadge::new(check.value.clone())
+                    .id(("health-check", index))
                     .label(check.label)
                     .tone(tone(check.tone)),
             );

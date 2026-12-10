@@ -115,7 +115,11 @@ impl SettingsScreen {
                         .text_color(hsla(t.foreground))
                         .child(row.label),
                 )
-                .child(StatusBadge::new(row.status).tone(status_tone(row.tone)));
+                .child(
+                    StatusBadge::new(row.status)
+                        .id(("permissions-status", index))
+                        .tone(status_tone(row.tone)),
+                );
             if row.spinning {
                 heading = heading.child(
                     Spinner::new(("permission-checking", index))

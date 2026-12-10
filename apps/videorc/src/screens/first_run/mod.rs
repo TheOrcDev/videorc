@@ -1974,7 +1974,11 @@ fn permissions_body(
                     .items_center()
                     .gap(px(8.))
                     .child(row_title(row.label, t))
-                    .child(StatusBadge::new(status).tone(status_tone(tone)))
+                    .child(
+                        StatusBadge::new(status)
+                            .id(("first-run-access-status", index))
+                            .tone(status_tone(tone)),
+                    )
                     .children(checking.then(|| {
                         Spinner::new(("first-run-checking", index))
                             .accessibility_label("Checking permission…")
@@ -2868,6 +2872,7 @@ fn destinations_body(
                         } else {
                             "Not connected"
                         })
+                        .id(SharedString::from(format!("first-run-dest-status-{id}")))
                         .tone(if connected {
                             StatusTone::Good
                         } else {

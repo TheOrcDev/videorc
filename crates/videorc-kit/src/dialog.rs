@@ -231,7 +231,11 @@ impl RenderOnce for Dialog {
                     .text_size(px(14.0))
                     .line_height(px(20.0))
                     .text_color(hsla(t.muted_foreground))
-                    .child(description)
+                    // A text node, so a screen reader reads it.
+                    .child(crate::label::static_text_with_id(
+                        "dialog-description",
+                        description,
+                    ))
             }));
         let body = div()
             .id("dialog-body")

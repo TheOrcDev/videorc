@@ -13,6 +13,8 @@
 //                                                   frame, and steps `{ mitm: { method: override } }`,
 //                                                   `{ mitmClear: true }` and `{ event, payload }` force backend
 //                                                   replies and events (the seeding launch never runs behind it)
+//   PROOF_APP_LOG=1 pnpm proof:parity …             print the app's and backend's log lines (`[app] …`), to see
+//                                                   why an app stopped answering (a debug panic)
 //
 // Records go OUTSIDE the repo (`--out`, else $VIDEORC_PARITY_PROOF_DIR, else ~/videorc-parity-proof); a folder inside
 // the checkout is refused. States whose shots list the owner's open windows (PRIVATE_STATES) keep their records in
@@ -333,7 +335,8 @@ const launchRaw = (behindMitm = null) =>
       cwd: repo
     },
     timeoutMs: 180_000,
-    requiredMarkers: ['preview-motion-ready', 'backend-ready']
+    requiredMarkers: ['preview-motion-ready', 'backend-ready'],
+    ...(process.env.PROOF_APP_LOG ? { onLine: (line) => console.log(`[app] ${line}`) } : {})
   })
 
 // Every exit path stops the apps this run launched, by recorded pid and its descendants (a SIGINT or an error thrown
