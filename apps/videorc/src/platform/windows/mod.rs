@@ -20,7 +20,7 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE,
+    WDA_MONITOR, WDA_NONE,
 };
 
 use super::{OsResult, Platform, ScreenFrame, SmokeWindowLevel};
@@ -313,6 +313,26 @@ pub fn set_title_bar_dark_mode(window: &Window, dark: bool) -> OsResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The smoke read of `window`'s display affinity (P1547, P1548):
+/// `exclude-from-capture` while Hide from stream protects it, `none` when
+/// every capture app sees it, `monitor` for the older black-box affinity.
+pub fn display_affinity(window: &Window) -> &'static str {
+    let Ok(hwnd) = hwnd(window) else {
+        return "unknown";
+    };
+    let mut affinity = 0u32;
+    // SAFETY: live HWND from this process's window; affinity out-param.
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } == 0 {
+        return "unknown";
+    }
+    match affinity {
+        WDA_NONE => "none",
+        WDA_EXCLUDEFROMCAPTURE => "exclude-from-capture",
+        WDA_MONITOR => "monitor",
+        _ => "unknown",
+    }
 }
 
 /// The smoke read of whether `window` is minimized (`IsIconic`), as

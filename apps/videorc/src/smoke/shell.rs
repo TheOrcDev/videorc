@@ -301,7 +301,10 @@ impl ShellSmoke for ShellWindows {
                 .update(cx, |_, window, _| {
                     #[cfg(target_os = "macos")]
                     let sharing = crate::platform::macos::window_sharing_type(window);
-                    #[cfg(not(target_os = "macos"))]
+                    // Windows' display affinity in its place.
+                    #[cfg(target_os = "windows")]
+                    let sharing = Some(crate::platform::windows::display_affinity(window));
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     let sharing: Option<&str> = None;
                     let capture_id = crate::platform::current().capture_window_id(window);
                     json!({

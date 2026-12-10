@@ -59,6 +59,8 @@ const { values } = parseArgs({
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function descendants(rootPid) {
+  // Windows has no `ps -axo`; the app's own stop reaps its backend there.
+  if (process.platform === 'win32') return []
   try {
     const out = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
     const rows = out
@@ -110,13 +112,30 @@ function pmsetHasSleepAssertion(pid) {
     )
 }
 
+// Windows lists display requests only to an administrator (`powercfg /requests`), so there the guard is read from
+// its own log: "display sleep guard on (…)" once `SetThreadExecutionState` took, "off (…)" once it was released, and
+// "refused" when the OS said no.
+const sleepGuardLog = { held: false, refused: null }
+function followSleepGuard(line) {
+  if (line.includes('display sleep guard on (')) sleepGuardLog.held = true
+  else if (line.includes('display sleep guard off (')) sleepGuardLog.held = false
+  else if (line.includes('display sleep guard refused')) sleepGuardLog.refused = line
+}
+const sleepGuardHeld = (pid) =>
+  process.platform === 'win32' ? sleepGuardLog.held : pmsetHasSleepAssertion(pid)
+
 async function waitForAssertion(pid, expected, timeoutMs = 6000) {
   const until = Date.now() + timeoutMs
   while (Date.now() < until) {
-    if (pmsetHasSleepAssertion(pid) === expected) return true
+    if (sleepGuardHeld(pid) === expected) return true
     await sleep(150)
   }
-  return pmsetHasSleepAssertion(pid) === expected
+  assert.equal(
+    sleepGuardLog.refused,
+    null,
+    `the OS refused the sleep guard: ${sleepGuardLog.refused}`
+  )
+  return sleepGuardHeld(pid) === expected
 }
 
 const buildDir = realpathSync(resolve(values.build ?? join(repo, 'target', 'debug')))
@@ -132,7 +151,9 @@ const place = (name) => {
   }
   return target
 }
-const bins = { app: place('Videorc'), backend: place('videorc-backend') }
+const macos = process.platform === 'darwin'
+const exe = process.platform === 'win32' ? '.exe' : ''
+const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
 
 const stateDir = mkdtempSync(join(tmpdir(), 'os-integration-2-state-'))
 const persistStateDir = mkdtempSync(join(tmpdir(), 'os-integration-2-persist-'))
@@ -214,6 +235,7 @@ const launchGpui = (dir, { enablePersistence = false, extraEnv = {} } = {}) => {
     timeoutMs: 180_000,
     requiredMarkers: ['preview-motion-ready', 'backend-ready'],
     onLine: (line) => {
+      followSleepGuard(line)
       if (line.includes('panic') || line.includes('FATAL') || line.includes('SIG')) {
         console.error('[app]', line)
       }
@@ -276,32 +298,45 @@ try {
   await smoke('permissions-request', { pane: 'screen', openSettings: true })
   await smoke('permissions-request', { pane: 'privacy', openSettings: true })
   const urlRes = await smoke('os-integration-2-parity-seed', {})
-  assert.deepEqual(urlRes.openedUrls, [
-    'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera',
-    'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
-    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-    'x-apple.systempreferences:com.apple.preference.security'
-  ])
+  // Windows' panes as Electron's `WINDOWS_PERMISSION_URLS` (runtime-info.ts): Screen and the rest open Privacy.
+  const expectedUrls = macos
+    ? [
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera',
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+        'x-apple.systempreferences:com.apple.preference.security'
+      ]
+    : [
+        'ms-settings:privacy-webcam',
+        'ms-settings:privacy-microphone',
+        'ms-settings:privacy',
+        'ms-settings:privacy'
+      ]
+  assert.deepEqual(urlRes.openedUrls, expectedUrls)
   record(
     'P1543',
     'OS settings privacy deep links',
-    'all 4 x-apple.systempreferences URLs captured cleanly'
+    `all 4 URLs captured: ${expectedUrls.join(', ')}`
   )
 
-  // P1538: Screen Recording in-place request (debug override, zero TCC prompt)
-  await smoke('os-integration-2-parity-seed', {
-    clear: true,
-    permissionsOverride: { screen: 'not-determined' }
-  })
-  const screenReq = await smoke('permissions-request', { pane: 'screen' })
-  assert.equal(screenReq.granted, false)
-  const screenState = await smoke('permissions-state')
-  assert.equal(screenState.smoke.screenRequestCount, 1, 'request_screen_access must run once')
-  record(
-    'P1538',
-    'Screen Recording priming / in-place request',
-    'not-determined -> request_screen_access -> watch armed'
-  )
+  if (macos) {
+    // P1538: Screen Recording in-place request (debug override, zero TCC prompt)
+    await smoke('os-integration-2-parity-seed', {
+      clear: true,
+      permissionsOverride: { screen: 'not-determined' }
+    })
+    const screenReq = await smoke('permissions-request', { pane: 'screen' })
+    assert.equal(screenReq.granted, false)
+    const screenState = await smoke('permissions-state')
+    assert.equal(screenState.smoke.screenRequestCount, 1, 'request_screen_access must run once')
+    record(
+      'P1538',
+      'Screen Recording priming / in-place request',
+      'not-determined -> request_screen_access -> watch armed'
+    )
+  } else {
+    console.log('SKIP [P1538] Screen Recording priming is macOS only')
+  }
 
   // P1539: Camera & Microphone "Allow..." prompt (debug override, zero TCC prompt)
   await smoke('os-integration-2-parity-seed', {
@@ -336,19 +371,25 @@ try {
 
   // Let any backend restart triggered by P1539's camera/mic grants finish reconnecting
   // before snapshotting the backend PID for P1540/P1542.
-  for (let i = 0; i < 30; i++) {
+  // The backend's PID: its process under the app's on macOS and Linux; Windows has no `ps`, and the Studio's
+  // connection names the PID it talks to.
+  const childBackendPid = async () =>
+    process.platform === 'win32'
+      ? String((await smoke('studio-state')).connection?.pid ?? '')
+      : descendants(appPid).join(',')
+  for (let i = 0; i < 150; i++) {
     const ps = await smoke('permissions-state')
-    const pid = descendants(appPid).join(',')
-    if (!ps.deferredReason && pid.length > 0) {
-      break
-    }
+    if (!ps.deferredReason && (await childBackendPid()).length > 0) break
     await sleep(200)
   }
   await sleep(600)
 
   // P1540 & P1542: Grant watcher -> deferred restart during capture/cloud room -> real backend PID restart on idle
-  const childBackendPid = () => descendants(appPid).join(',')
-  const pidBefore = childBackendPid()
+  let pidBefore = await childBackendPid()
+  for (let i = 0; i < 150 && !pidBefore; i++) {
+    await sleep(200)
+    pidBefore = await childBackendPid()
+  }
   assert.ok(pidBefore.length > 0, 'Expected live videorc-backend child PID')
   await smoke('os-integration-2-parity-seed', {
     clear: true,
@@ -403,7 +444,7 @@ try {
   // Wait for real videorc-backend child PID to change after restart
   let pidAfter = pidBefore
   for (let i = 0; i < 40; i++) {
-    const candidate = childBackendPid()
+    const candidate = await childBackendPid()
     if (candidate && candidate !== pidBefore) {
       pidAfter = candidate
       break
@@ -495,60 +536,64 @@ try {
   assert.ok(await waitForAssertion(appPid, false), 'Sleep guard must release when cloud room ends')
   record(
     'P1546',
-    'Sleep guard (IOPMAssertion)',
-    'verified live via pmset -g assertions: idle/replay OFF, recording & cloud room ON, released on stop'
+    macos ? 'Sleep guard (IOPMAssertion)' : 'Sleep guard (SetThreadExecutionState)',
+    `verified live via ${macos ? 'pmset -g assertions' : "the guard's on/off log"}: idle/replay OFF, recording & cloud room ON, released on stop`
   )
 
-  // P1544 & P1545: Videorc Camera system extension phases & approval URL (Darwin 23 vs 24+)
-  await smoke('os-integration-2-parity-seed', { clear: true, interceptUrls: true })
-  const extInit = await smoke('camera-extension-request')
-  assert.equal(
-    extInit.phase,
-    'unavailable',
-    'Dev binary without embedded sysext reports unavailable'
-  )
+  if (macos) {
+    // P1544 & P1545: Videorc Camera system extension phases & approval URL (Darwin 23 vs 24+)
+    await smoke('os-integration-2-parity-seed', { clear: true, interceptUrls: true })
+    const extInit = await smoke('camera-extension-request')
+    assert.equal(
+      extInit.phase,
+      'unavailable',
+      'Dev binary without embedded sysext reports unavailable'
+    )
 
-  for (const [phase, detail] of [
-    ['needs-approval', 'Approve Videorc Camera in System Settings.'],
-    ['reboot-required', 'Restart your Mac to finish installing Videorc Camera.'],
-    ['active', null]
-  ]) {
-    const rep = await smoke('camera-extension-request', { phase, detail })
-    assert.ok(rep.reported, `Expected platform report for ${phase}`)
+    for (const [phase, detail] of [
+      ['needs-approval', 'Approve Videorc Camera in System Settings.'],
+      ['reboot-required', 'Restart your Mac to finish installing Videorc Camera.'],
+      ['active', null]
+    ]) {
+      const rep = await smoke('camera-extension-request', { phase, detail })
+      assert.ok(rep.reported, `Expected platform report for ${phase}`)
+    }
+    record(
+      'P1544',
+      'Videorc Camera system extension states',
+      'verified dev-build unavailable + needs-approval, reboot-required, active backend reports'
+    )
+
+    // Verify Output -> Open System Settings uses Darwin 24+ URL AND Darwin 23 URL!
+    await smoke('open-tab', { tab: 'recording' })
+    await sleep(300)
+    await smoke('camera-extension-request', {
+      phase: 'needs-approval',
+      detail: 'Approve Videorc Camera in System Settings.'
+    })
+    await waitForUiTree(smoke)
+    await smoke('ui-scroll', { dy: 900 })
+    await sleep(250)
+
+    await smoke('os-integration-2-parity-seed', { interceptUrls: true, osRelease: '24.3.0' })
+    await smoke('ui-click', { role: 'button', label: 'Open System Settings' })
+    await sleep(250)
+    let urls24 = (await smoke('os-integration-2-parity-seed', {})).openedUrls
+    assert.deepEqual(urls24, ['x-apple.systempreferences:com.apple.LoginItems-Settings.extension'])
+
+    await smoke('os-integration-2-parity-seed', { interceptUrls: true, osRelease: '23.6.0' })
+    await smoke('ui-click', { role: 'button', label: 'Open System Settings' })
+    await sleep(250)
+    let urls23 = (await smoke('os-integration-2-parity-seed', {})).openedUrls
+    assert.deepEqual(urls23, ['x-apple.systempreferences:com.apple.preference.security'])
+    record(
+      'P1545',
+      'Virtual camera setup action (macOS)',
+      'verified Open System Settings URL on Darwin 24+ (LoginItems) and Darwin 23 (Security)'
+    )
+  } else {
+    console.log('SKIP [P1544, P1545] the macOS Videorc Camera system extension')
   }
-  record(
-    'P1544',
-    'Videorc Camera system extension states',
-    'verified dev-build unavailable + needs-approval, reboot-required, active backend reports'
-  )
-
-  // Verify Output -> Open System Settings uses Darwin 24+ URL AND Darwin 23 URL!
-  await smoke('open-tab', { tab: 'recording' })
-  await sleep(300)
-  await smoke('camera-extension-request', {
-    phase: 'needs-approval',
-    detail: 'Approve Videorc Camera in System Settings.'
-  })
-  await waitForUiTree(smoke)
-  await smoke('ui-scroll', { dy: 900 })
-  await sleep(250)
-
-  await smoke('os-integration-2-parity-seed', { interceptUrls: true, osRelease: '24.3.0' })
-  await smoke('ui-click', { role: 'button', label: 'Open System Settings' })
-  await sleep(250)
-  let urls24 = (await smoke('os-integration-2-parity-seed', {})).openedUrls
-  assert.deepEqual(urls24, ['x-apple.systempreferences:com.apple.LoginItems-Settings.extension'])
-
-  await smoke('os-integration-2-parity-seed', { interceptUrls: true, osRelease: '23.6.0' })
-  await smoke('ui-click', { role: 'button', label: 'Open System Settings' })
-  await sleep(250)
-  let urls23 = (await smoke('os-integration-2-parity-seed', {})).openedUrls
-  assert.deepEqual(urls23, ['x-apple.systempreferences:com.apple.preference.security'])
-  record(
-    'P1545',
-    'Virtual camera setup action (macOS)',
-    'verified Open System Settings URL on Darwin 24+ (LoginItems) and Darwin 23 (Security)'
-  )
 
   // P1547 & P1548: Window capture protection (real NSWindow.sharingType + HideFromStream.filtered)
   await smoke('os-integration-2-parity-seed', { clear: true })
@@ -564,82 +609,124 @@ try {
   let prot = (await smoke('os-integration-2-parity-seed', {})).windowProtection
   const filteredOn = prot.filteredIds ?? []
 
-  // P1548: Main, Preview, Captions NEVER hidden from capture!
-  assert.equal(prot.main.sharingType, 'read-only', 'Main window must have NSWindowSharingReadOnly')
-  assert.ok(
-    !filteredOn.includes(prot.main.captureWindowId),
-    'Main window must never be in capture filter'
-  )
-  assert.equal(
-    prot.preview.sharingType,
-    'read-only',
-    'Preview window must have NSWindowSharingReadOnly'
-  )
-  assert.ok(
-    !filteredOn.includes(prot.preview.captureWindowId),
-    'Preview window must never be in capture filter'
-  )
-  assert.equal(
-    prot.captions.sharingType,
-    'read-only',
-    'Captions reader must have NSWindowSharingReadOnly'
-  )
-  assert.ok(
-    !filteredOn.includes(prot.captions.captureWindowId),
-    'Captions reader must never be in capture filter'
-  )
-  // Contrast: Notes IS protected with NSWindowSharingNone AND in capture filter!
-  assert.equal(prot.notes.sharingType, 'none', 'Notes window must have NSWindowSharingNone')
-  assert.ok(
-    filteredOn.includes(prot.notes.captureWindowId),
-    'Notes window must be in capture filter'
-  )
-  record(
-    'P1548',
-    'Main, Preview, Captions never hidden from capture',
-    'verified live NSWindow.sharingType=read-only & absent from HideFromStream filter'
-  )
+  if (macos) {
+    // P1548: Main, Preview, Captions NEVER hidden from capture!
+    assert.equal(
+      prot.main.sharingType,
+      'read-only',
+      'Main window must have NSWindowSharingReadOnly'
+    )
+    assert.ok(
+      !filteredOn.includes(prot.main.captureWindowId),
+      'Main window must never be in capture filter'
+    )
+    assert.equal(
+      prot.preview.sharingType,
+      'read-only',
+      'Preview window must have NSWindowSharingReadOnly'
+    )
+    assert.ok(
+      !filteredOn.includes(prot.preview.captureWindowId),
+      'Preview window must never be in capture filter'
+    )
+    assert.equal(
+      prot.captions.sharingType,
+      'read-only',
+      'Captions reader must have NSWindowSharingReadOnly'
+    )
+    assert.ok(
+      !filteredOn.includes(prot.captions.captureWindowId),
+      'Captions reader must never be in capture filter'
+    )
+    // Contrast: Notes IS protected with NSWindowSharingNone AND in capture filter!
+    assert.equal(prot.notes.sharingType, 'none', 'Notes window must have NSWindowSharingNone')
+    assert.ok(
+      filteredOn.includes(prot.notes.captureWindowId),
+      'Notes window must be in capture filter'
+    )
+    record(
+      'P1548',
+      'Main, Preview, Captions never hidden from capture',
+      'verified live NSWindow.sharingType=read-only & absent from HideFromStream filter'
+    )
 
-  // P1547: Stream Manager uses capture-filter on macOS (sharingType=read-only, joins/leaves filteredIds)
-  assert.equal(
-    prot.streamManager.sharingType,
-    'read-only',
-    'Stream Manager on macOS uses capture-filter, not NSWindowSharingNone'
-  )
-  assert.ok(
-    filteredOn.includes(prot.streamManager.captureWindowId),
-    'Stream Manager must enter capture filter when hidden=true'
-  )
-  const smStateOn = await smoke('comments-window-state')
-  assert.equal(smStateOn.hiddenFromStream, true)
-  assert.equal(smStateOn.hideFromStreamMethod, 'capture-filter')
-  assert.equal(smStateOn.protected, false)
+    // P1547: Stream Manager uses capture-filter on macOS (sharingType=read-only, joins/leaves filteredIds)
+    assert.equal(
+      prot.streamManager.sharingType,
+      'read-only',
+      'Stream Manager on macOS uses capture-filter, not NSWindowSharingNone'
+    )
+    assert.ok(
+      filteredOn.includes(prot.streamManager.captureWindowId),
+      'Stream Manager must enter capture filter when hidden=true'
+    )
+    const smStateOn = await smoke('comments-window-state')
+    assert.equal(smStateOn.hiddenFromStream, true)
+    assert.equal(smStateOn.hideFromStreamMethod, 'capture-filter')
+    assert.equal(smStateOn.protected, false)
 
-  await smoke('comments-window-set-hidden-from-stream', { hidden: false })
-  await sleep(300)
-  prot = (await smoke('os-integration-2-parity-seed', {})).windowProtection
-  assert.ok(
-    !(prot.filteredIds ?? []).includes(prot.streamManager.captureWindowId),
-    'Stream Manager must leave capture filter when hidden=false'
-  )
-  record(
-    'P1547',
-    'Stream Manager Hide from stream (macOS capture-filter)',
-    'verified capture-filter add/remove + sharingType=read-only as-is'
-  )
+    await smoke('comments-window-set-hidden-from-stream', { hidden: false })
+    await sleep(300)
+    prot = (await smoke('os-integration-2-parity-seed', {})).windowProtection
+    assert.ok(
+      !(prot.filteredIds ?? []).includes(prot.streamManager.captureWindowId),
+      'Stream Manager must leave capture filter when hidden=false'
+    )
+    record(
+      'P1547',
+      'Stream Manager Hide from stream (macOS capture-filter)',
+      'verified capture-filter add/remove + sharingType=read-only as-is'
+    )
+  } else {
+    // Windows: content protection is the whole route (no capture filter). A protected window's display affinity is
+    // WDA_EXCLUDEFROMCAPTURE; every other window keeps WDA_NONE.
+    const affinity = (info) => info?.sharingType
+    assert.equal(affinity(prot.main), 'none', 'Main window must stay visible to capture')
+    assert.equal(affinity(prot.preview), 'none', 'Preview window must stay visible to capture')
+    assert.equal(affinity(prot.captions), 'none', 'Captions reader must stay visible to capture')
+    assert.equal(affinity(prot.notes), 'exclude-from-capture', 'Notes must be hidden from capture')
+    record(
+      'P1548',
+      'Main, Preview, Captions never hidden from capture',
+      'display affinity WDA_NONE on Main, Preview and Captions; Notes WDA_EXCLUDEFROMCAPTURE'
+    )
+    assert.equal(
+      affinity(prot.streamManager),
+      'exclude-from-capture',
+      'Stream Manager must be protected while Hide from stream is on'
+    )
+    const smOn = await smoke('comments-window-state')
+    assert.equal(smOn.hiddenFromStream, true)
+    assert.equal(smOn.hideFromStreamMethod, 'content-protection')
+    await smoke('comments-window-set-hidden-from-stream', { hidden: false })
+    await sleep(300)
+    prot = (await smoke('os-integration-2-parity-seed', {})).windowProtection
+    assert.equal(
+      affinity(prot.streamManager),
+      'none',
+      'Stream Manager must be visible to capture again once Hide from stream is off'
+    )
+    record(
+      'P1547',
+      'Stream Manager Hide from stream (Windows content protection)',
+      'WDA_EXCLUDEFROMCAPTURE while on, WDA_NONE once off'
+    )
+  }
 
+  // ⌘ is Ctrl off macOS (renderer/lib/platform.ts), as the page keys are.
+  const cmdMod = macos ? 'meta' : 'control'
   // P1559: Aux-window key forwarding (honest live check from Notes, Captions, and Stream Manager)
   await smoke('open-tab', { tab: 'studio' })
   await sleep(250)
   // From Notes: Cmd+2 -> Sources, Shift+Cmd+N -> closes Notes
-  await smoke('ui-key', { window: 'notes', key: '2', modifiers: ['meta'] })
+  await smoke('ui-key', { window: 'notes', key: '2', modifiers: [cmdMod] })
   await sleep(300)
   assert.equal(
     (await smoke('main-window-state')).page,
     'Sources',
     'Cmd+2 from Notes must switch main window to Sources'
   )
-  await smoke('ui-key', { window: 'notes', key: 'n', modifiers: ['meta', 'shift'] })
+  await smoke('ui-key', { window: 'notes', key: 'n', modifiers: [cmdMod, 'shift'] })
   await sleep(350)
   assert.equal(
     (await smoke('main-window-state')).notesOpen,
@@ -648,14 +735,14 @@ try {
   )
 
   // From Captions: Cmd+3 -> Scene (Layouts), Shift+Cmd+C -> closes Captions
-  await smoke('ui-key', { window: 'captions', key: '3', modifiers: ['meta'] })
+  await smoke('ui-key', { window: 'captions', key: '3', modifiers: [cmdMod] })
   await sleep(300)
   assert.equal(
     (await smoke('main-window-state')).page,
     'Layouts',
     'Cmd+3 from Captions must switch main window to Scene (Layouts)'
   )
-  await smoke('ui-key', { window: 'captions', key: 'c', modifiers: ['meta', 'shift'] })
+  await smoke('ui-key', { window: 'captions', key: 'c', modifiers: [cmdMod, 'shift'] })
   await sleep(350)
   assert.equal(
     (await smoke('main-window-state')).captionsOpen,
@@ -664,14 +751,14 @@ try {
   )
 
   // From Stream Manager: Cmd+4 -> Captions page; Shift+Cmd+J -> check honestly!
-  await smoke('ui-key', { window: 'stream-manager', key: '4', modifiers: ['meta'] })
+  await smoke('ui-key', { window: 'stream-manager', key: '4', modifiers: [cmdMod] })
   await sleep(300)
   assert.equal(
     (await smoke('main-window-state')).page,
     'Captions',
     'Cmd+4 from Stream Manager must switch main window to Captions'
   )
-  await smoke('ui-key', { window: 'stream-manager', key: 'j', modifiers: ['meta', 'shift'] })
+  await smoke('ui-key', { window: 'stream-manager', key: 'j', modifiers: [cmdMod, 'shift'] })
   await sleep(350)
   const smClosedByChord = !(await smoke('main-window-state')).streamManagerOpen
   if (smClosedByChord) {
@@ -794,9 +881,25 @@ try {
   )
 
   // Hide main window, then simulate clicking the Watchdog notification -> restores main window & switches to Studio!
-  await smoke('os-integration-parity-seed', { closeMain: true })
-  await sleep(350)
-  assert.equal((await smoke('main-window-state')).visible, false)
+  if (macos) {
+    await smoke('os-integration-parity-seed', { closeMain: true })
+    await sleep(350)
+    assert.equal((await smoke('main-window-state')).visible, false)
+  } else {
+    // Closing Windows' main window quits the app (P1514): it is minimized instead (this app's own window, by PID).
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Add-Type -Name W -Namespace V -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'; ` +
+          `[V.W]::ShowWindow((Get-Process -Id ${appPid}).MainWindowHandle, 6) | Out-Null`
+      ],
+      { stdio: 'ignore' }
+    )
+    await sleep(400)
+    assert.equal((await smoke('main-window-state')).miniaturized, true, 'main window minimized')
+  }
   const clicked = await smoke('os-integration-2-parity-seed', {
     clickWatchdogNotification: wdNotif.tag
   })
@@ -807,6 +910,11 @@ try {
     afterClick.visible,
     true,
     'Watchdog notification click must restore hidden main window'
+  )
+  assert.equal(
+    afterClick.miniaturized,
+    false,
+    'Watchdog notification click must restore the main window'
   )
   assert.equal(afterClick.page, 'Studio', 'Watchdog notification click must open Studio page')
   record(
@@ -852,6 +960,16 @@ try {
   await sleep(400)
   await pSmoke('preview-window-set-bounds', { x: 140, y: 120, width: 640, height: 388 })
   await sleep(250)
+  // The Preview window keeps the program's shape: on Windows the title bar
+  // takes part of the requested height, so the frame it settles on is a
+  // 16:9 fit inside 640x388. Persistence must keep the frame it took.
+  const previewSet = (await pSmoke('preview-window-state')).contentBounds
+  assert.ok(
+    previewSet.width <= 644 && previewSet.width >= 560 && previewSet.height <= 392,
+    `Expected the Preview to take a frame inside 640x388, got ${JSON.stringify(previewSet)}`
+  )
+  const previewW = previewSet.width
+  const previewH = previewSet.height
   await pSmoke('open-tab', { tab: 'studio' })
   await pSmoke('main-window-focus')
   await sleep(250)
@@ -900,12 +1018,12 @@ try {
   assert.equal(previewJson.mode, 'floating')
   assert.equal(previewJson.alwaysOnTop, true)
   assert.ok(
-    Math.abs(previewJson.frame.width - 640) <= 4,
-    `Expected previewJson.frame.width ~640, got ${previewJson.frame.width}`
+    Math.abs(previewJson.frame.width - previewW) <= 4,
+    `Expected previewJson.frame.width ~${previewW}, got ${previewJson.frame.width}`
   )
   assert.ok(
-    Math.abs(previewJson.frame.height - 388) <= 4,
-    `Expected previewJson.frame.height ~388, got ${previewJson.frame.height}`
+    Math.abs(previewJson.frame.height - previewH) <= 4,
+    `Expected previewJson.frame.height ~${previewH}, got ${previewJson.frame.height}`
   )
 
   assert.equal(notesJson.open, true)
@@ -980,12 +1098,12 @@ try {
   assert.equal(previewRestored.open, true)
   assert.equal(previewRestored.mode, 'floating')
   assert.ok(
-    Math.abs(previewRestored.contentBounds.width - 640) <= 4,
-    `Expected restored Preview width ~640, got ${JSON.stringify(previewRestored.contentBounds)}`
+    Math.abs(previewRestored.contentBounds.width - previewW) <= 4,
+    `Expected restored Preview width ~${previewW}, got ${JSON.stringify(previewRestored.contentBounds)}`
   )
   assert.ok(
-    Math.abs(previewRestored.contentBounds.height - 388) <= 4,
-    `Expected restored Preview height ~388, got ${JSON.stringify(previewRestored.contentBounds)}`
+    Math.abs(previewRestored.contentBounds.height - previewH) <= 4,
+    `Expected restored Preview height ~${previewH}, got ${JSON.stringify(previewRestored.contentBounds)}`
   )
   const studioTree = await waitForUiTree(pSmoke)
   const findNode = (node, pred) => {
@@ -1009,7 +1127,7 @@ try {
   record(
     'P1549',
     'Saved frame: Preview (preview-window.json)',
-    'restored floating 640x388 + alwaysOnTop=true across real app restart'
+    `restored floating ${Math.round(previewW)}x${Math.round(previewH)} + alwaysOnTop=true across real app restart`
   )
 
   // P1550: Notes restored open with frame & saved document text

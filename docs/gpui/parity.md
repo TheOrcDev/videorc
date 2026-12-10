@@ -684,6 +684,35 @@ lines are ticked on Windows: P1517–P1519, P1521 and P1526–P1534. P1535 (the 
   session refuses a mute.
 - **Not judged here**: the keys as the OS delivers them; `global-shortcuts-state` shows each registered.
 
+## Windows OS integration: permissions, windows and updates (2026-12-10, #2786)
+
+`scripts/smoke-os-integration-2-parity.mjs` now runs on Windows: ALL 17/17 checks pass on isolated profiles, across
+two real app launches. 13 lines are ticked on Windows: P1539, P1540, P1542, P1543, P1546 and P1548–P1552, P1554,
+P1558 and P1559.
+
+- **Permissions**: the Privacy links are `ms-settings:privacy-webcam`, `ms-settings:privacy-microphone` and
+  `ms-settings:privacy` (Electron's `runtime-info.ts`), caught before they open. A late grant restarts the backend
+  (its PID changes, read from the Studio's connection, since Windows has no `ps`); while recording or in a cloud room
+  the restart waits and runs once idle. P1538 (Screen Recording priming) and P1544/P1545 (the macOS camera extension)
+  are skipped by name.
+- **Sleep guard**: judged from the guard's own log lines, since `powercfg /requests` needs an admin shell. It is off
+  when idle and with only the clips ring, on while recording and in a cloud room, and released on Stop.
+- **Capture**: each window's display affinity is read with `GetWindowDisplayAffinity`. Main, Preview and Captions are
+  `WDA_NONE`; Notes is `WDA_EXCLUDEFROMCAPTURE`; the Stream Manager is `WDA_EXCLUDEFROMCAPTURE` while Hide from stream
+  is on and `WDA_NONE` once it is off (P1547, already ticked).
+- **Saved frames**: Preview, Notes, Captions and the Stream Manager (with its per-screen frames) come back with their
+  frames, open state, keep on top and Notes text after a real quit and relaunch; the main window doesn't (P1553). The
+  Preview keeps the program's shape: a 640×388 request settles on 625×351 under Windows' title bar, and that frame
+  is the one saved and restored.
+- **Notifications**: "Videorc 0.99.0 is ready" waits until capture ends; the watchdog notice is suppressed while the
+  Studio is in front and fires when it isn't, and its click brings the minimized window back to the Studio (closing
+  Windows' main window quits the app, P1514, so the smoke minimizes it). Notes, Captions and the Stream Manager pass
+  page and toggle keys (Ctrl in place of ⌘) to the Studio.
+- **App changes**: `smoke/shell.rs` reports the display affinity as Windows' `sharingType`. The capture-state smoke
+  seam (`app/capture.rs`) holds a seeded cloud room until the smoke clears it: on Windows the clips ring's status
+  republishes replaced it mid-check.
+- **Not judged here**: P1557 (the Windows feed states) and the real Settings panes.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2907,27 +2936,27 @@ are in `briefs/gpui-remaining-gaps.md`.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1538 | Screen Recording priming / in-place request | Logs status at launch; requests via desktopCapturer *(macOS only (index.ts:12691))* | `main/index.ts:12690; index.ts:12719` | [x] | n/a | n/a |
-| P1539 | Camera/Microphone "Allow…" prompt | `askForMediaAccess`; on Windows it only re-reads status *(macOS prompt; Windows status only; Linux none)* | `main/index.ts:16547` | [x] | [ ] | [x] |
-| P1540 | Grant watcher → backend restart | Restarts capture once after a late grant *(macOS / Windows)* | `main/index.ts:12730` | [x] | [ ] | n/a |
+| P1539 | Camera/Microphone "Allow…" prompt | `askForMediaAccess`; on Windows it only re-reads status *(macOS prompt; Windows status only; Linux none)* | `main/index.ts:16547` | [x] | [x] | [x] |
+| P1540 | Grant watcher → backend restart | Restarts capture once after a late grant *(macOS / Windows)* | `main/index.ts:12730` | [x] | [x] | n/a |
 | P1541 | "Reopen Videorc" (relaunch for permission) | `app.relaunch` + quit, refused while capturing *(macOS)* | `main/index.ts:12750; main/permission-relaunch.ts:11` | [x] | n/a | n/a |
-| P1542 | Deferred permission restart | Waits for the recording to stop before restarting *(Linux: n/a, Electron's permission restart runs only on macOS and Windows (assertPermissionShortcutSupported); GPUI's media access is NotApplicable there)* | `main/deferred-permission-restart.ts:15` | [x] | [ ] | n/a |
-| P1543 | OS settings deep links | Opens Privacy panes (x-apple.systempreferences / ms-settings) *(macOS / Windows)* | `main/runtime-info.ts:12` | [x] | [ ] | n/a |
+| P1542 | Deferred permission restart | Waits for the recording to stop before restarting *(Linux: n/a, Electron's permission restart runs only on macOS and Windows (assertPermissionShortcutSupported); GPUI's media access is NotApplicable there)* | `main/deferred-permission-restart.ts:15` | [x] | [x] | n/a |
+| P1543 | OS settings deep links | Opens Privacy panes (x-apple.systempreferences / ms-settings) *(macOS / Windows)* | `main/runtime-info.ts:12` | [x] | [x] | n/a |
 | P1544 | Videorc Camera system extension activate/deactivate | OSSystemExtensionRequest; states include needs-approval and reboot *(macOS only (camera-extension.ts:181))* | `main/camera-extension.ts:181; main/index.ts:18431` | [x] | n/a | n/a |
 | P1545 | Virtual camera setup action | macOS extension; Windows setUp; Linux v4l2loopback module *(per-OS branches (virtual-camera-action.ts:107))* *(Windows: hidden until proven, plan 260 "What parity means")* | `main/virtual-camera-action.ts:91` | [x] | n/a | [x] |
-| P1546 | Sleep guard | Blocks display sleep while recording, live, or in a cloud room | `main/index.ts:1211; main/display-sleep-guard.ts:22` | [x] | [ ] | [x] |
+| P1546 | Sleep guard | Blocks display sleep while recording, live, or in a cloud room | `main/index.ts:1211; main/display-sleep-guard.ts:22` | [x] | [x] | [x] |
 | P1547 | Stream Manager "Hide from stream" | Capture filter on mac; content protection on Windows *(macOS / Windows; unsupported on Linux)* | `main/window-capture-protection.ts:57; main/index.ts:4111` | [x] | [x] | n/a |
-| P1548 | Main, Preview, Captions windows | Never hidden from capture (stay visible) | `main/window-capture-protection.ts:92` | [x] | [ ] | [x] |
-| P1549 | Saved frame: Preview (`preview-window.json`: frame, open, keep on top, mode) | Restored, and clamped on-screen, at launch | `main/index.ts:3489` | [x] | [ ] | [x] |
-| P1550 | Saved frame: Notes (`notes-window.json`: frame, open, keep on top, text) | Restored on open | `main/index.ts:3581; index.ts:3844` | [x] | [ ] | [x] |
-| P1551 | Saved frame: Stream Manager (`comments-window.json`, per-screen frames) | Restored on open | `main/index.ts:3997; index.ts:4708` | [x] | [ ] | [x] |
-| P1552 | Saved frame: Captions reader (`captions-window.json`) | Restored on open | `main/index.ts:5068; index.ts:5209` | [x] | [ ] | [x] |
+| P1548 | Main, Preview, Captions windows | Never hidden from capture (stay visible) | `main/window-capture-protection.ts:92` | [x] | [x] | [x] |
+| P1549 | Saved frame: Preview (`preview-window.json`: frame, open, keep on top, mode) | Restored, and clamped on-screen, at launch | `main/index.ts:3489` | [x] | [x] | [x] |
+| P1550 | Saved frame: Notes (`notes-window.json`: frame, open, keep on top, text) | Restored on open | `main/index.ts:3581; index.ts:3844` | [x] | [x] | [x] |
+| P1551 | Saved frame: Stream Manager (`comments-window.json`, per-screen frames) | Restored on open | `main/index.ts:3997; index.ts:4708` | [x] | [x] | [x] |
+| P1552 | Saved frame: Captions reader (`captions-window.json`) | Restored on open | `main/index.ts:5068; index.ts:5209` | [x] | [x] | [x] |
 | P1553 | Main window frame | Not persisted; always 1180×780 | `main/index.ts:3043` | [x] | [x] | [x] |
-| P1554 | Update ready system notification "Videorc {v} is ready" | "Restart Videorc to finish updating…"; never during capture *(macOS / Windows)* | `main/updater.ts:380; main/updater-status.ts:133` | [x] | [ ] | n/a |
+| P1554 | Update ready system notification "Videorc {v} is ready" | "Restart Videorc to finish updating…"; never during capture *(macOS / Windows)* | `main/updater.ts:380; main/updater-status.ts:133` | [x] | [x] | n/a |
 | P1555 | Settings → About update row ("Check for updates", "Check again", "Restart & install {v}") | Check, install, or show reason; install refused while capturing *(macOS / Windows)* | `renderer/lib/about-update-view.ts:32; main/updater.ts:571` | [x] | [x] | n/a |
 | P1556 | Linux update notice ("Open downloads page") | Points to videorc.com only, no auto-install *(Linux only)* | `main/updater.ts:75; renderer/src/lib/about-update-view.ts:81` | n/a | n/a | [x] |
 | P1557 | Windows feed states ("Open account page") | Pilot/alpha feed gating; differential download off *(Windows only)* | `main/updater.ts:99; renderer/src/lib/about-update-view.ts:97` | n/a | [ ] | n/a |
-| P1558 | Watchdog system notification | Stream alert when Studio isn't front; click focuses its card | `main/index.ts:19698; main/watchdog-notify.ts:1` | [x] | [ ] | [x] |
-| P1559 | Aux-window key forwarding | Page keys and ⇧⌘N/J/C work from Notes, Stream Manager and Captions | `main/index.ts:3711` | [x] | [ ] | [x] |
+| P1558 | Watchdog system notification | Stream alert when Studio isn't front; click focuses its card | `main/index.ts:19698; main/watchdog-notify.ts:1` | [x] | [x] | [x] |
+| P1559 | Aux-window key forwarding | Page keys and ⇧⌘N/J/C work from Notes, Stream Manager and Captions | `main/index.ts:3711` | [x] | [x] | [x] |
 
 ## Added by S5.0 (2026-11-28)
 
