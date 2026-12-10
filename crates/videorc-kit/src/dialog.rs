@@ -10,8 +10,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, FontWeight, IntoElement, ParentElement, SharedString,
-    Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, App, Div, ElementId, FocusHandle, FontWeight, IntoElement, ParentElement,
+    SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
 };
 pub use gpui_base::{DialogChangeReason, DialogHandle};
 use smallvec::SmallVec;
@@ -283,9 +283,7 @@ impl RenderOnce for Dialog {
                 .child(footer),
         )
         .id("dialog-surface")
-        // The page behind an open dialog is left out of the accessibility
-        // tree, as Radix's `aria-hidden` on the rest of the page.
-        .when(open, |surface| surface.aria_modal())
+        .map(|surface| modal(surface, open))
         .occlude()
         .w(px(self.size.width()))
         .max_h(px(max_height))
@@ -346,6 +344,20 @@ impl RenderOnce for Dialog {
                 .close_on_backdrop_press(false)
         }
     }
+}
+
+/// The page behind an open dialog is left out of the accessibility tree, as
+/// Radix's `aria-hidden` on the rest of the page. `aria_modal` is Videorc's
+/// gpui-pre patch, which this repo does not build with: the kit's
+/// `aria-modal` feature turns it on where the patch is (Videorc's kit).
+#[cfg(feature = "aria-modal")]
+fn modal(surface: Stateful<Div>, open: bool) -> Stateful<Div> {
+    surface.when(open, |surface| surface.aria_modal())
+}
+
+#[cfg(not(feature = "aria-modal"))]
+fn modal(surface: Stateful<Div>, _open: bool) -> Stateful<Div> {
+    surface
 }
 
 /// A dialog's focus: its own handle, what had focus before it opened,

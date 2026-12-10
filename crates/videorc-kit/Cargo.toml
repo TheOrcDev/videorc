@@ -6,6 +6,13 @@ license = "AGPL-3.0-only"
 publish = false
 description = "Plan 260: Videorc's design system on GPUI, synced from the GPUI flavour of videorc-ui (ui."
 
+[features]
+# The synced dialog hides the page behind it from assistive technology
+# through `aria_modal`, which only Videorc's patched gpui-pre has (W193), so
+# the kit turns it on here; videorc-ui builds the same file with it off.
+default = ["aria-modal"]
+aria-modal = []
+
 [dependencies]
 gpui.workspace = true
 gpui_base.workspace = true
