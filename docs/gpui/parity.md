@@ -595,6 +595,20 @@ livestream. Nothing went live and nothing played a sound.
   A click leaves the focus on its button and opening the open Studio page again does not give the page the focus back,
   so the Space states leave for another page in `close`.
 
+## Windows Settings → General (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-settings-general.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 35/35 rows over
+eight states. 17 lines are ticked on Windows: P1378–P1380, P1382, P1384–P1388, P1390–P1397. Ctrl+, opens Settings
+(checked through `main-window-state`). The two save failures are refused `liveChat.emotes.set` and `usageStats.set`
+(mitm), so no setting changes; the proof profile turns usage stats off by its environment, which disables the switch,
+so that state answers `usageStats.get` as allowed first. The OBS dialog's found, not found and error states are the
+debug `shell-dialogs-parity-seed`, and its looking state holds `obs.discover`, so the real OBS config on this PC is
+never read. Import setup and Run setup again are never pressed.
+
+- **App change**: the page's section and row descriptions are text nodes (they were bare strings).
+- **Left open**: P1383 (Graphics acceleration status and Retry on next launch, Windows only) is not built in the GPUI
+  app.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2532,25 +2546,25 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1378 | Page key ⌘, | Opens Settings | `shared/sidebar-pages.ts:108` | [x] | [ ] | [x] |
-| P1379 | Tabs "General", "Permissions", "Shortcuts", "Remote", "About" | Settings sections. Refreshes on window focus | `renderer/components/tabs/settings-tab.tsx:43` | [x] | [ ] | [x] |
-| P1380 | "Appearance" → "Theme" (Light / Dark / System) | Sets the color theme *(all ("Mac"/"PC" wording via platformCopy))* | `renderer/components/settings/general-settings.tsx:77` | [x] | [ ] | [x] |
-| P1382 | "Animate scene changes" → Scene | Link to the Scene page | `renderer/components/settings/general-settings.tsx:102` | [x] | [ ] | [x] |
+| P1378 | Page key ⌘, | Opens Settings | `shared/sidebar-pages.ts:108` | [x] | [x] | [x] |
+| P1379 | Tabs "General", "Permissions", "Shortcuts", "Remote", "About" | Settings sections. Refreshes on window focus | `renderer/components/tabs/settings-tab.tsx:43` | [x] | [x] | [x] |
+| P1380 | "Appearance" → "Theme" (Light / Dark / System) | Sets the color theme *(all ("Mac"/"PC" wording via platformCopy))* | `renderer/components/settings/general-settings.tsx:77` | [x] | [x] | [x] |
+| P1382 | "Animate scene changes" → Scene | Link to the Scene page | `renderer/components/settings/general-settings.tsx:102` | [x] | [x] | [x] |
 | P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* | `renderer/components/settings/general-settings.tsx:107` | n/a | [ ] | n/a |
-| P1384 | "Chat" → "Show 7TV emotes in chat" switch | Shows 7TV emotes | `renderer/components/settings/seventv-emotes-field.tsx:97` | [x] | [ ] | [x] |
-| P1385 | "GIFs in Twitch chat" (Animated / Still / Off) | How Twitch GIFs render | `renderer/components/settings/seventv-emotes-field.tsx:133` | [x] | [ ] | [x] |
-| P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [ ] | [x] |
-| P1387 | "Chat in Studio" switch | Shows chat in Studio while live | `renderer/components/settings/general-settings.tsx:146` | [x] | [ ] | [x] |
-| P1388 | "Open Stream Manager when you go live" switch | Auto-opens the comments window | `renderer/components/settings/general-settings.tsx:159` | [x] | [ ] | [x] |
+| P1384 | "Chat" → "Show 7TV emotes in chat" switch | Shows 7TV emotes | `renderer/components/settings/seventv-emotes-field.tsx:97` | [x] | [x] | [x] |
+| P1385 | "GIFs in Twitch chat" (Animated / Still / Off) | How Twitch GIFs render | `renderer/components/settings/seventv-emotes-field.tsx:133` | [x] | [x] | [x] |
+| P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [x] | [x] |
+| P1387 | "Chat in Studio" switch | Shows chat in Studio while live | `renderer/components/settings/general-settings.tsx:146` | [x] | [x] | [x] |
+| P1388 | "Open Stream Manager when you go live" switch | Auto-opens the comments window | `renderer/components/settings/general-settings.tsx:159` | [x] | [x] | [x] |
 | P1389 | "Notifications" → "Quiet while recording or live" switch | Holds notifications back while on air *(removed: Electron retired the switch in #1909; `RETIRED_SETTINGS_KEYS` in `lib/capture.ts`)* | `renderer/components/settings/general-settings.tsx:181` | removed | removed | removed |
-| P1390 | "Setup" → "Run setup again…" | Reopens first-run setup | `renderer/components/settings/general-settings.tsx:239` | [x] | [ ] | [x] |
-| P1391 | "Import" → "Import from OBS…" | Opens the OBS import dialog | `renderer/components/settings/general-settings.tsx:208` | [x] | [ ] | [x] |
-| P1392 | OBS dialog "Import from OBS": "Scene collection" and "Profile" selects | Chooses the OBS source | `renderer/components/obs-import-dialog.tsx:270` | [x] | [ ] | [x] |
-| P1393 | OBS errors + "Try again" / not-found / looking states | Discovery states | `renderer/components/obs-import-dialog.tsx:253` | [x] | [ ] | [x] |
-| P1394 | OBS "Cancel" / "Import setup" | Applies the import | `renderer/components/obs-import-dialog.tsx:384` | [x] | [ ] | [x] |
-| P1395 | "Privacy" → "Share anonymous usage stats" switch | Opts in or out of usage pings | `renderer/components/settings/usage-stats-field.tsx:57` | [x] | [ ] | [x] |
-| P1396 | Usage stats error alert | Save failure | `renderer/components/settings/usage-stats-field.tsx:41` | [x] | [ ] | [x] |
-| P1397 | "Elsewhere" rows (Account and Premium, Sidekick…, Your avatar…, Recording quality…, Destinations…, Checks…) | Links to settings on other pages | `renderer/components/settings/general-settings.tsx:261` | [x] | [ ] | [x] |
+| P1390 | "Setup" → "Run setup again…" | Reopens first-run setup | `renderer/components/settings/general-settings.tsx:239` | [x] | [x] | [x] |
+| P1391 | "Import" → "Import from OBS…" | Opens the OBS import dialog | `renderer/components/settings/general-settings.tsx:208` | [x] | [x] | [x] |
+| P1392 | OBS dialog "Import from OBS": "Scene collection" and "Profile" selects | Chooses the OBS source | `renderer/components/obs-import-dialog.tsx:270` | [x] | [x] | [x] |
+| P1393 | OBS errors + "Try again" / not-found / looking states | Discovery states | `renderer/components/obs-import-dialog.tsx:253` | [x] | [x] | [x] |
+| P1394 | OBS "Cancel" / "Import setup" | Applies the import | `renderer/components/obs-import-dialog.tsx:384` | [x] | [x] | [x] |
+| P1395 | "Privacy" → "Share anonymous usage stats" switch | Opts in or out of usage pings | `renderer/components/settings/usage-stats-field.tsx:57` | [x] | [x] | [x] |
+| P1396 | Usage stats error alert | Save failure | `renderer/components/settings/usage-stats-field.tsx:41` | [x] | [x] | [x] |
+| P1397 | "Elsewhere" rows (Account and Premium, Sidekick…, Your avatar…, Recording quality…, Destinations…, Checks…) | Links to settings on other pages | `renderer/components/settings/general-settings.tsx:261` | [x] | [x] | [x] |
 
 ### Settings → Permissions (settings/permissions-settings.tsx)
 

@@ -8,6 +8,7 @@ use videorc_app_core::{
 use videorc_kit::{
     button::{Button, ButtonVariant},
     icon::{IconName, icon},
+    label::static_text,
     list_row::GroupedList,
     navigable_row::NavigableRow,
     page::ConfigGrid,
@@ -127,12 +128,12 @@ impl SettingsScreen {
         };
         let appearance = PanelSection::new(c::APPEARANCE)
             .title(c::APPEARANCE)
-            .description(c::APPEARANCE_DESCRIPTION)
+            .description(static_text(c::APPEARANCE_DESCRIPTION))
             .child(
                 GroupedList::new()
                     .item(
                         SettingsRow::new("theme-row", c::THEME)
-                            .description(model.theme_description)
+                            .description(static_text(model.theme_description))
                             .child(theme),
                     )
                     .row(scene_row),
@@ -184,7 +185,7 @@ impl SettingsScreen {
         // Electron's order: the section's own rows, then the emote fields.
         let chat = PanelSection::new(c::CHAT)
             .title(c::CHAT)
-            .description(c::CHAT_DESCRIPTION)
+            .description(static_text(c::CHAT_DESCRIPTION))
             .children(
                 model
                     .chat_error
@@ -194,7 +195,7 @@ impl SettingsScreen {
                 GroupedList::new()
                     .item(
                         SettingsRow::new("studio-chat-row", c::CHAT_IN_STUDIO)
-                            .description(c::CHAT_IN_STUDIO_DESCRIPTION)
+                            .description(static_text(c::CHAT_IN_STUDIO_DESCRIPTION))
                             .child(self.studio_switch(
                                 "studioChat",
                                 c::CHAT_IN_STUDIO,
@@ -204,7 +205,7 @@ impl SettingsScreen {
                     )
                     .item(
                         SettingsRow::new("stream-manager-row", c::OPEN_STREAM_MANAGER)
-                            .description(c::OPEN_STREAM_MANAGER_DESCRIPTION)
+                            .description(static_text(c::OPEN_STREAM_MANAGER_DESCRIPTION))
                             .child(self.studio_switch(
                                 "openStreamManagerOnLive",
                                 c::OPEN_STREAM_MANAGER,
@@ -214,12 +215,12 @@ impl SettingsScreen {
                     )
                     .item(
                         SettingsRow::new("emotes-row", c::SEVEN_TV)
-                            .description(seven_tv_description)
+                            .description(static_text(seven_tv_description))
                             .child(emotes),
                     )
                     .item(
                         SettingsRow::new("gif-row", c::TWITCH_GIFS)
-                            .description(c::TWITCH_GIFS_DESCRIPTION)
+                            .description(static_text(c::TWITCH_GIFS_DESCRIPTION))
                             .child(div().flex_none().w(px(128.)).child(gifs)),
                     ),
             );
@@ -247,7 +248,7 @@ impl SettingsScreen {
         };
         let privacy = PanelSection::new(c::PRIVACY)
             .title(c::PRIVACY)
-            .description(c::PRIVACY_DESCRIPTION)
+            .description(static_text(c::PRIVACY_DESCRIPTION))
             .children(
                 model
                     .usage_error
@@ -256,18 +257,18 @@ impl SettingsScreen {
             .child(
                 GroupedList::new().item(
                     SettingsRow::new("usage-row", c::USAGE_STATS)
-                        .description(usage_description)
+                        .description(static_text(usage_description))
                         .child(usage),
                 ),
             );
         let setup = PanelSection::new(c::SETUP)
             .title(c::SETUP)
-            .description(c::SETUP_DESCRIPTION)
+            .description(static_text(c::SETUP_DESCRIPTION))
             .last(true)
             .child(
                 GroupedList::new().item(
                     SettingsRow::new("setup-row", c::FIRST_RUN_SETUP)
-                        .description(model.setup_description)
+                        .description(static_text(model.setup_description))
                         .child(
                             Button::new("replay-setup")
                                 .label(c::RUN_SETUP_AGAIN)
@@ -283,11 +284,11 @@ impl SettingsScreen {
         // Leading DownloadIcon, then the words (a label would draw first).
         let import = PanelSection::new(c::IMPORT)
             .title(c::IMPORT)
-            .description(c::IMPORT_DESCRIPTION)
+            .description(static_text(c::IMPORT_DESCRIPTION))
             .child(
                 GroupedList::new().item(
                     SettingsRow::new("obs-row", c::OBS_STUDIO)
-                        .description(c::OBS_DESCRIPTION)
+                        .description(static_text(c::OBS_DESCRIPTION))
                         .child(
                             Button::new("import-obs")
                                 .accessibility_label(c::IMPORT_FROM_OBS)
@@ -347,7 +348,7 @@ impl SettingsScreen {
                 div().child(import).child(privacy).child(
                     PanelSection::new(c::ELSEWHERE)
                         .title(c::ELSEWHERE)
-                        .description(c::ELSEWHERE_DESCRIPTION)
+                        .description(static_text(c::ELSEWHERE_DESCRIPTION))
                         .last(true)
                         .child(elsewhere),
                 ),
