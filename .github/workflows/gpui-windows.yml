@@ -302,8 +302,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 'Smoke: first run'
+        # The GPUI first-run smoke has no Windows port yet: Windows' Permissions
+        # step (camera and microphone privacy rows) is not in the shared gate,
+        # and its window shots and raise are macOS/Linux only. While the script
+        # still refuses Windows, the step says so and records a skip; once the
+        # refusal is gone it runs the smoke with no workflow change.
         if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
-        run: pnpm smoke:first-run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $refusal = 'Windows is owner-owed'
+          if (Select-String -Quiet -SimpleMatch -Pattern $refusal -LiteralPath 'scripts/smoke-first-run-gpui.mjs') {
+            New-Item -ItemType Directory -Force -Path $env:VIDEORC_SMOKE_OUTPUT_DIR | Out-Null
+            $note = 'smoke:first-run skipped: the GPUI first-run smoke runs on macOS and Linux only (scripts/smoke-first-run-gpui.mjs refuses Windows). A Windows port needs the Windows Permissions step in the shared gate and window shots through the app capture-page command.'
+            Write-Host "::notice title=smoke:first-run skipped::$note"
+            @{ schemaVersion = 1; kind = 'videorc.gpui-windows-first-run'; status = 'skipped'; reason = $note } |
+              ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:VIDEORC_SMOKE_OUTPUT_DIR 'first-run-skipped.json')
+            exit 0
+          }
+          pnpm smoke:first-run
+          exit $LASTEXITCODE
         env:
           VIDEORC_APP: gpui
           VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
