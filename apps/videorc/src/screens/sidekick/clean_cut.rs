@@ -320,7 +320,7 @@ impl SidekickScreen {
                     }
                 }
                 if let Ok(Err(error)) = &result {
-                    screen.clean_cut_failed("clean-cut-start", view::RENDER_FAILED_TITLE, error);
+                    screen.clean_cut_failed(view::START_TOAST_ID, view::RENDER_FAILED_TITLE, error);
                 }
                 cx.notify();
             });

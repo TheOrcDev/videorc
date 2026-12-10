@@ -2,8 +2,9 @@ use super::*;
 use gpui::{FontWeight, Role, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
-    noise::{NoiseCleanupAction, latest_job_for_session},
+    noise::{self, NoiseCleanupAction, latest_job_for_session},
 };
+use videorc_app_core::notices::NoticeCommand;
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     Checkbox, CheckboxChecked, MenuShortcut,
@@ -289,17 +290,24 @@ impl LibraryScreen {
                     self.focus_session(Some(source.as_str()), window, cx);
                 }
             }
+            // The row shows the job's progress: that is the confirmation
+            // (J2-11). A refusal is the press's toast.
             NoiseCleanupAction::Start => {
                 let core = self.core.clone();
-                let id = id.to_string();
+                let session_id = id.to_string();
                 self.task(
-                    async move {
-                        core.start_noise_cleanup(&id)
-                            .await
-                            .map(|_| ())
-                            .map_err(|_| "Couldn't start noise cleanup.".to_string())
+                    async move { Ok(core.start_noise_cleanup(&session_id).await) },
+                    {
+                        let session_id = id.to_string();
+                        move |this, result, _| match result {
+                            Ok(answer) => this.noise_press_answered(
+                                &session_id,
+                                noise::Press::Start,
+                                answer.map(|_| ()),
+                            ),
+                            Err(error) => this.message = Some(error),
+                        }
                     },
-                    |this, result, _| this.message = result.err(),
                     cx,
                 );
             }
@@ -312,33 +320,43 @@ impl LibraryScreen {
                     return;
                 };
                 let core = self.core.clone();
-                let studio = self.studio.clone();
-                let toast_id = format!("noise-cleanup:{id}");
+                let session_id = id.to_string();
                 self.task(
-                    async move {
-                        core.cancel_noise_cleanup(&job_id)
-                            .await
-                            .map_err(|_| "Couldn't cancel noise cleanup.".to_string())
-                    },
+                    async move { Ok(core.cancel_noise_cleanup(&job_id).await) },
                     move |this, result, _| match result {
                         // `noiseCleanupCancellationNotice`: canceled only
                         // once the backend says so.
-                        Ok(job) => {
-                            let (title, description) =
-                                videorc_app_core::library::noise::cancellation_notice(&job);
-                            let toast = videorc_app_core::notices::ToastRequest::info(title)
-                                .id(toast_id)
-                                .description(description)
-                                .finish();
-                            studio.post_notices(vec![
-                                videorc_app_core::notices::NoticeCommand::Show(toast),
-                            ]);
+                        Ok(Ok(job)) => this.studio.post_notices(vec![NoticeCommand::Show(
+                            noise::cancellation_toast(&session_id, &job),
+                        )]),
+                        Ok(Err(error)) => {
+                            this.noise_press_answered(&session_id, noise::Press::Cancel, Err(error))
                         }
                         Err(error) => this.message = Some(error),
                     },
                     cx,
                 );
             }
+        }
+    }
+
+    /// A noise cleanup press's answer: nothing when it went through (the
+    /// row says so), else `toastUserError`'s toast, the raw text logged.
+    fn noise_press_answered(
+        &self,
+        session_id: &str,
+        press: noise::Press,
+        answer: Result<(), videorc_app_core::client::RpcError>,
+    ) {
+        let Err(error) = answer else {
+            return;
+        };
+        eprintln!(
+            "[videorc-app] Noise cleanup: {} failed ({}): {}",
+            error.method, error.code, error.message
+        );
+        if let Some(command) = noise::press_failed_toast(session_id, press, &error) {
+            self.studio.post_notices(vec![command]);
         }
     }
 
@@ -802,15 +820,24 @@ impl LibraryScreen {
         } else {
             ""
         };
-        let selection = Checkbox::new(SharedString::from(format!("pick-{id}")))
-            .checked(row.selected)
-            .disabled(!row.selectable)
-            .disabled_reason(reason)
-            .accessibility_label(format!("Select {}", row.title))
-            .on_change(Self::change(cx, {
-                let id = id.clone();
-                move |this, _, _, cx| this.pick(&id, v::PickModifier::Toggle, cx)
-            }));
+        // Electron's row checkbox is only disabled: the hold's words live in
+        // the ⋯ menu and the selection bar. The Checkbox's own reason line
+        // spilled out of this narrow column under the poster, over the date
+        // (W186), so the cell carries it on hover instead (`DisabledReason`:
+        // a disabled control takes no hover).
+        let selection = div()
+            .id(SharedString::from(format!("pick-cell-{id}")))
+            .when(!row.selectable, |cell| cell.tooltip(tooltip(reason)))
+            .child(
+                Checkbox::new(SharedString::from(format!("pick-{id}")))
+                    .checked(row.selected)
+                    .disabled(!row.selectable)
+                    .accessibility_label(format!("Select {}", row.title))
+                    .on_change(Self::change(cx, {
+                        let id = id.clone();
+                        move |this, _, _, cx| this.pick(&id, v::PickModifier::Toggle, cx)
+                    })),
+            );
 
         // Name: the poster, the title with its chips, and the meta line.
         let mut title_line = div().min_w(px(0.)).flex().items_center().gap(px(8.)).child(

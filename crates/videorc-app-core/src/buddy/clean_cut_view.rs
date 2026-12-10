@@ -113,6 +113,17 @@ pub fn failed_title(mode: CleanCutMode) -> &'static str {
     }
 }
 
+/// The card's toast ids (`clean-cut-card.tsx`): a refused Make (or Retry's
+/// redo) and a refused Cancel. Each answers the press on the card, so it
+/// pops up rather than waiting behind the bell.
+pub const START_TOAST_ID: &str = "clean-cut-start";
+pub const CANCEL_TOAST_ID: &str = "clean-cut-cancel";
+
+/// Whether a toast is the answer to a press on the Clean cut card.
+pub fn is_press_answer(id: &str) -> bool {
+    id == START_TOAST_ID || id == CANCEL_TOAST_ID
+}
+
 /// The toast when `cleanCut.start` is refused.
 pub fn start_failed_title(mode: CleanCutMode) -> &'static str {
     match mode {

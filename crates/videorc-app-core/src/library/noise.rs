@@ -301,6 +301,59 @@ pub fn cancellation_notice(job: &NoiseCleanupJob) -> (&'static str, String) {
     }
 }
 
+/// The toast id of a recording's noise cleanup press (`noise-cleanup:` and
+/// the recording's id, as `runNoiseCleanupAction` names its refusal): one
+/// toast per recording, so a second press replaces the first.
+pub fn toast_id(session_id: &str) -> String {
+    format!("noise-cleanup:{session_id}")
+}
+
+/// Whether a toast is a noise cleanup press's answer ([`toast_id`]): the
+/// person pressed Reduce noise or Cancel cleanup and waits for it, so it
+/// pops up, as Electron's `toast.info` and `toastUserError` do.
+pub fn is_press_answer(id: &str) -> bool {
+    id.strip_prefix("noise-cleanup:")
+        .is_some_and(|session| !session.is_empty())
+}
+
+/// Cancel's answer (`toast.info(notice.title, { description })`).
+pub fn cancellation_toast(session_id: &str, job: &NoiseCleanupJob) -> crate::notices::Notice {
+    let (title, description) = cancellation_notice(job);
+    crate::notices::ToastRequest::info(title)
+        .id(toast_id(session_id))
+        .description(description)
+        .finish()
+}
+
+/// What was pressed: Reduce noise (or Retry cleanup) starts a job, Cancel
+/// cleanup stops one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Start,
+    Cancel,
+}
+
+/// A refused Start or Cancel (`toastUserError(error, { action, object:
+/// 'noise cleanup' }, { id })`): "Couldn't start noise cleanup" over the
+/// cause when the backend's code is a known one, else the next step; the
+/// raw text is the log's, never the toast's (plan 174 S2.4). Nothing for a
+/// request that was itself canceled.
+pub fn press_failed_toast(
+    session_id: &str,
+    press: Press,
+    error: &RpcError,
+) -> Option<crate::notices::NoticeCommand> {
+    use crate::user_error::{Failure, UserErrorContext, toast_user_error};
+    let context = UserErrorContext {
+        action: match press {
+            Press::Start => "start",
+            Press::Cancel => "cancel",
+        },
+        object: "noise cleanup",
+    };
+    toast_user_error(Failure::Rpc(error), context, &toast_id(session_id))
+}
+
 // ── The jobs (`use-studio.tsx`'s `noiseCleanupJobs`) ─────────────────────
 
 /// Each job's progress and outcome, pushed by the backend.
@@ -644,6 +697,62 @@ mod tests {
                 "Cancellation requested"
             );
         }
+    }
+
+    /// W187: Cancel's answer and a refused press carry the recording's
+    /// toast id, the one the notification router pops up as a press's
+    /// answer.
+    #[test]
+    fn a_noise_cleanup_press_answers_with_the_recordings_toast() {
+        use crate::notices::{NoticeCommand, NoticeKind};
+        let canceled = cancellation_toast("session-1", &job(json!({"status": "cancelled"})));
+        assert_eq!(canceled.id.as_deref(), Some("noise-cleanup:session-1"));
+        assert_eq!(canceled.kind, NoticeKind::Info);
+        assert_eq!(canceled.title, "Noise cleanup canceled");
+        assert_eq!(
+            canceled.description.as_deref(),
+            Some("The original recording wasn't changed.")
+        );
+        assert!(is_press_answer(canceled.id.as_deref().unwrap()));
+        assert!(!is_press_answer("noise-cleanup:"));
+        assert!(!is_press_answer("noise-cleanup"));
+        assert!(!is_press_answer("clean-cut-start"));
+
+        // A refusal with a known cause keeps it; one without gets the next
+        // step, never the backend's raw text.
+        let busy = RpcError::new(
+            "noiseCleanup.start",
+            "noise-cleanup-mutation-blocked",
+            "raw backend text",
+        );
+        let Some(NoticeCommand::Show(refused)) =
+            press_failed_toast("session-1", Press::Start, &busy)
+        else {
+            panic!("a refused start toasts");
+        };
+        assert_eq!(refused.id.as_deref(), Some("noise-cleanup:session-1"));
+        assert_eq!(refused.title, "Couldn't start noise cleanup");
+        assert_eq!(
+            refused.description.as_deref(),
+            Some("Noise cleanup is still working on this recording. Try again when it finishes.")
+        );
+        let unknown = RpcError::new(
+            "noiseCleanup.cancel",
+            "noise-cleanup-cancel-failed",
+            "raw backend text",
+        );
+        let Some(NoticeCommand::Show(refused)) =
+            press_failed_toast("session-1", Press::Cancel, &unknown)
+        else {
+            panic!("a refused cancel toasts");
+        };
+        assert_eq!(refused.title, "Couldn't cancel noise cleanup");
+        assert_eq!(
+            refused.description.as_deref(),
+            Some(crate::user_error::UNKNOWN_REASON)
+        );
+        let aborted = RpcError::new("noiseCleanup.start", "aborted", "");
+        assert!(press_failed_toast("session-1", Press::Start, &aborted).is_none());
     }
 
     #[test]
