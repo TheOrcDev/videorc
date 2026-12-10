@@ -76,7 +76,8 @@ import {
   stopName,
   waitForQuiet,
   WINDOWS_PROCESS_TABLE_COMMAND,
-  withPreservedClipboard
+  withPreservedClipboard,
+  withScrollIntoView
 } from './lib/parity-proof.mjs'
 import { onPlatform, PRIVATE_STATES, ROWS, SCENARIOS } from './lib/parity-proof-rows.mjs'
 import * as seedLib from './lib/rust-ui-baseline-profile.mjs'
@@ -700,6 +701,15 @@ try {
         .filter(Boolean)
     )
 
+  const scrollViewport =
+    (windowName) =>
+    ({ dx, dy }) =>
+      command('ui-scroll', {
+        ...(dx ? { dx } : {}),
+        ...(dy ? { dy } : {}),
+        ...(windowName ? { window: windowName } : {})
+      })
+
   let currentId = ''
   const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
@@ -745,13 +755,18 @@ try {
       }
       if (step.click) {
         try {
-          if (windowName) {
-            await command('ui-click', {
-              ...gpuiSelector(step.click),
-              timeoutMs: step.opt ? 1500 : 4000,
-              window: windowName
-            })
-          } else await ui.click(step.click, { timeoutMs: step.opt ? 1500 : 4000 })
+          const timeoutMs = step.opt ? 1500 : 4000
+          await withScrollIntoView(
+            () =>
+              windowName
+                ? command('ui-click', {
+                    ...gpuiSelector(step.click),
+                    timeoutMs,
+                    window: windowName
+                  })
+                : ui.click(step.click, { timeoutMs }),
+            { scroll: scrollViewport(windowName), sleep }
+          )
         } catch (error) {
           if (!step.opt) throw error
         }
@@ -774,13 +789,17 @@ try {
           })
         else await ui.press(step.key, step.mods ? { modifiers: platformModifiers(step.mods) } : {})
       } else if (step.type) {
-        if (windowName) {
-          await command('ui-type', {
-            ...gpuiSelector(step.type.selector),
-            text: step.type.text,
-            window: windowName
-          })
-        } else await ui.type(step.type.selector, step.type.text)
+        await withScrollIntoView(
+          () =>
+            windowName
+              ? command('ui-type', {
+                  ...gpuiSelector(step.type.selector),
+                  text: step.type.text,
+                  window: windowName
+                })
+              : ui.type(step.type.selector, step.type.text),
+          { scroll: scrollViewport(windowName), sleep }
+        )
       } else if (step.cmd) await runCommandStep(step, command)
       else if (step.mitm || step.mitmClear || step.event) {
         if (!mitm) throw new Error('A backend override or event step needs --mitm.')
@@ -1005,7 +1024,11 @@ try {
           let clicked = false
           for (const name of step.names) {
             try {
-              await ui.click(step.role ? { name, role: step.role } : { name }, { timeoutMs: 2500 })
+              await withScrollIntoView(
+                () =>
+                  ui.click(step.role ? { name, role: step.role } : { name }, { timeoutMs: 2500 }),
+                { scroll: scrollViewport(null), sleep }
+              )
               clicked = true
               break
             } catch {

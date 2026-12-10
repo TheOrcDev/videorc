@@ -158,15 +158,15 @@ export const ALL_SCENARIOS = [
     close: [{ cmd: ['preview-toggle-open'] }]
   },
   // P607: the banner at the front, so "Send to back" is the enabled one and "Bring to front" is disabled.
+  // Restore it in `close` so every look starts from the back and a missed click is never hidden by `opt`.
   {
     id: 'sc-banner-front',
     open: sceneTab,
-    // The click moves the banner to the front, which disables the very button the driver then waits on again.
     steps: [
       { click: { name: 'Select banner-lower-third' } },
-      { click: { name: 'Bring to front' }, opt: true }
+      { click: { name: 'Bring to front' } }
     ],
-    close: []
+    close: [{ click: { name: 'Send to back' }, opt: true }]
   },
   // P608: the Timing section open and its "Hide after" list open. The select closes its own combo node when it opens,
   // so the driver's last wait on it is optional.
