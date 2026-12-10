@@ -2162,14 +2162,14 @@ impl SurfaceStartup {
         }
     }
 
-    fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
+    fn can_present(&self) -> bool {
         // A session holding the scene can supply its live program while
         // the Studio's scene waits to be committed.
-        if self.scene_due.is_none() || self.session_owns_scene {
-            self.ring
-        } else {
-            None
-        }
+        self.scene_due.is_none() || self.session_owns_scene
+    }
+
+    fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
+        self.can_present().then_some(self.ring).flatten()
     }
 
     fn request_ring(&mut self, request: RingRequest) {
@@ -2387,7 +2387,7 @@ async fn session_body(
         let scene_due = policy.due;
         let scene_startup_due = startup.scene_due;
         let ring_startup = startup.ring_request();
-        let can_present = surface_up && scene_startup_due.is_none();
+        let can_present = surface_up && startup.can_present();
         let bounds_due = surface_up
             && bounds_in_flight.is_none()
             && carried
@@ -2420,7 +2420,9 @@ async fn session_body(
                     },
                     None => StartupScene::Ready,
                 };
-                if matches!(outcome, StartupScene::Ready) && config.frame_source == FrameSource::NativeLease {
+                if matches!(outcome, StartupScene::Ready | StartupScene::SessionOwned)
+                    && config.frame_source == FrameSource::NativeLease
+                {
                     pending = frames.borrow().clone();
                 }
                 startup.scene_result(outcome, retry_delay);
@@ -2631,7 +2633,8 @@ async fn session_body(
                 let (params, presented) = telemetry.lock()
                     .map(|t| (t.present_params(), t.presented))
                     .unwrap_or_else(|_| (Telemetry::default().present_params(), 0));
-                if startup.scene_due.is_none() && startup.ring.is_none()
+                if startup.can_present()
+                    && startup.ring.is_none()
                     && awaiting_resume_frame.is_some_and(|before| presented > before)
                 {
                     awaiting_resume_frame = None;
@@ -3441,11 +3444,16 @@ mod tests {
     #[test]
     fn a_superseded_startup_scene_retries_while_the_cpu_ring_shows_the_session() {
         let mut startup = SurfaceStartup::start(true, true);
+        assert!(!startup.can_present());
         assert!(startup.ring_request().is_none());
 
         let refused_at = tokio::time::Instant::now();
         let retry_delay = Duration::from_secs(1);
         startup.scene_result(StartupScene::SessionOwned, retry_delay);
+        assert!(
+            startup.can_present(),
+            "native presentation must stay live while a session owns the scene"
+        );
         let scene_due = startup
             .scene_due
             .expect("the refused scene will be retried");
@@ -3466,7 +3474,13 @@ mod tests {
         assert!(startup.ring_request().is_none());
         assert_eq!(startup.scene_due, Some(scene_due));
 
+        // A real commit failure closes the presentation gate again.
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(!startup.can_present());
+        assert!(startup.scene_due.is_some());
+
         startup.scene_result(StartupScene::Ready, Duration::ZERO);
+        assert!(startup.can_present());
         assert!(startup.scene_due.is_none());
     }
 
