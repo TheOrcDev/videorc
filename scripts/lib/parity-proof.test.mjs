@@ -23,6 +23,7 @@ import {
   buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
+  fieldsProblem,
   flatTree,
   focusedKey,
   focusedStop,
@@ -43,6 +44,7 @@ import {
   scrollDeltaForOutsideWindow,
   selectSwayWindow,
   shiftTabExpectation,
+  treeProblem,
   waitForQuiet,
   withPreservedClipboard,
   withScrollIntoView,
@@ -1301,5 +1303,46 @@ test('sc-banner-front clicks Bring to front without opt and restores banner orde
   assert.ok(
     scenario.close?.some((step) => step.click?.name === 'Send to back'),
     'restores banner order so every look starts from the back'
+  )
+})
+
+test('fieldsProblem matches nested fields, patterns and number bounds', () => {
+  const state = { notesOpen: true, page: 'Settings', bounds: { width: 960, height: 660 } }
+  assert.equal(fieldsProblem(state, { notesOpen: true, page: /^Settings$/ }), null)
+  assert.equal(fieldsProblem(state, { bounds: { width: { min: 950, max: 970 } } }), null)
+  assert.equal(fieldsProblem(state, { notesOpen: false }), 'notesOpen is true, wanted false')
+  assert.equal(
+    fieldsProblem(state, { bounds: { height: { max: 600 } } }),
+    'bounds.height is 660, wanted {"max":600}'
+  )
+  // A missing field never passes a bound or a pattern.
+  assert.match(fieldsProblem(state, { frame: { title: /Videorc/ } }), /^frame\.title is undefined/)
+  assert.match(fieldsProblem({}, { width: { min: 0 } }), /^width is undefined/)
+})
+
+test('treeProblem names the label that is missing, still there, or the wrong focus', () => {
+  const tree = {
+    role: 'window',
+    label: 'Sources – Videorc',
+    children: [
+      { role: 'heading', label: 'Sources', focused: true, actions: ['focus'] },
+      { role: 'button', label: 'Search', actions: ['focus'] }
+    ]
+  }
+  assert.equal(
+    treeProblem(tree, { has: ['Search'], lacks: ['Notes'], focused: 'heading Sources' }),
+    null
+  )
+  assert.equal(treeProblem(tree, { has: ['Notes'] }), '"Notes" is not in the tree')
+  assert.equal(treeProblem(tree, { lacks: ['Search'] }), '"Search" is still in the tree')
+  // By role too: the button named Search is not a dialog named Search.
+  assert.equal(treeProblem(tree, { lacks: [{ role: 'dialog', label: 'Search' }] }), null)
+  assert.equal(
+    treeProblem(tree, { has: [{ role: 'dialog', label: 'Search' }] }),
+    '"dialog Search" is not in the tree'
+  )
+  assert.equal(
+    treeProblem(tree, { focused: 'button Search' }),
+    'the focus is on heading Sources, wanted button Search'
   )
 })

@@ -59,6 +59,7 @@ import {
   buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
+  fieldsProblem,
   flatTree,
   focusedStop,
   focusedKey,
@@ -75,6 +76,7 @@ import {
   runWithCleanup,
   selectSwayWindow,
   shiftTabExpectation,
+  treeProblem,
   stopName,
   waitForQuiet,
   WINDOWS_PROCESS_TABLE_COMMAND,
@@ -738,6 +740,35 @@ try {
           if (tree && !labelsIn(tree).has(step.gone)) break
           await sleep(300)
         }
+        continue
+      }
+      // `check: { cmd: [name, params], fields, has, lacks, focused, window }` proves what a key did: the command's
+      // answer must hold `fields`, the tree (of `window`, else the step's) must have `has`, lack `lacks` and focus
+      // `focused`. It retries for `timeoutMs` (4 s by default), then throws, so the state is not reached.
+      if (step.check) {
+        const { cmd, fields, window: checkWindow, timeoutMs = 4000, ...treeWants } = step.check
+        const where = checkWindow ?? windowName
+        const deadline = Date.now() + timeoutMs
+        let problem
+        do {
+          problem = null
+          if (cmd) {
+            const answer = await command(cmd[0], cmd[1] ?? {}).catch((error) => ({
+              error: error.message
+            }))
+            problem = answer?.error ? `${cmd[0]}: ${answer.error}` : fieldsProblem(answer, fields)
+          }
+          if (!problem && Object.keys(treeWants).length > 0) {
+            const tree = await command('ui-tree', {
+              depth: Number(values.depth),
+              ...(where ? { window: where } : inWindow())
+            }).catch((error) => ({ error: error.message }))
+            problem = tree?.error ? `no tree: ${tree.error}` : treeProblem(tree, treeWants)
+          }
+          if (problem && Date.now() < deadline) await sleep(300)
+        } while (problem && Date.now() < deadline)
+        if (problem) throw new Error(`check failed: ${problem}`)
+        await sleep(step.wait ?? 200)
         continue
       }
       if (step.group) {

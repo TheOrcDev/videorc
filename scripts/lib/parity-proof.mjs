@@ -468,6 +468,61 @@ export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
 }
 
 /**
+ * Why a command's answer does not hold the `expected` fields, or null. Nested objects match field by field (extra fields
+ * are fine), a RegExp tests the field as text, `{ min, max }` bounds a number, anything else is compared with `===`.
+ * A `check` step throws this, so a state whose key did nothing is not reached and none of its rows pass.
+ */
+export function fieldsProblem(actual, expected, path = '') {
+  for (const [key, want] of Object.entries(expected ?? {})) {
+    const at = path ? `${path}.${key}` : key
+    const got = actual?.[key]
+    if (want instanceof RegExp) {
+      if (!want.test(String(got ?? ''))) return `${at} is ${JSON.stringify(got)}, wanted ${want}`
+    } else if (
+      want &&
+      typeof want === 'object' &&
+      Object.keys(want).every((name) => name === 'min' || name === 'max')
+    ) {
+      const number = Number(got)
+      if (
+        typeof got !== 'number' ||
+        (want.min !== undefined && number < want.min) ||
+        (want.max !== undefined && number > want.max)
+      )
+        return `${at} is ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`
+    } else if (want && typeof want === 'object') {
+      const problem = fieldsProblem(got, want, at)
+      if (problem) return problem
+    } else if (got !== want)
+      return `${at} is ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`
+  }
+  return null
+}
+
+/**
+ * Why a tree does not show what a `check` step asks, or null: `has` names that must be in it, `lacks` names that must
+ * not (a name, or `{ role, label }`), `focused` the focused stop (`role label`, as a Tab walk names it).
+ */
+export function treeProblem(tree, { has = [], lacks = [], focused } = {}) {
+  const nodes = collectNodes(tree)
+  // A name, or `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog).
+  const shows = (want) =>
+    nodes.some((node) =>
+      typeof want === 'string'
+        ? node.label === want
+        : node.label === want.label && node.role === want.role
+    )
+  const named = (want) => (typeof want === 'string' ? want : `${want.role} ${want.label}`)
+  const missing = has.find((want) => !shows(want))
+  if (missing !== undefined) return `"${named(missing)}" is not in the tree`
+  const present = lacks.find((want) => shows(want))
+  if (present !== undefined) return `"${named(present)}" is still in the tree`
+  if (focused !== undefined && focusedStop(tree) !== focused)
+    return `the focus is on ${focusedStop(tree)}, wanted ${focused}`
+  return null
+}
+
+/**
  * Why a row spec cannot be judged, or null. A row names what it checks with `label` (a regex source) or `words` (plain
  * strings the tree must carry); a row with neither would match every node, so it never passes.
  */

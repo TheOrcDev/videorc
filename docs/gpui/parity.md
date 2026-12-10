@@ -570,6 +570,31 @@ are never pressed.
   controls' column wheels over one of its own nodes (`label`, not `name`, in a `scroll` step). The Spoken language select
   takes the wheel itself.
 
+## Windows shell: frame, tabs and keys (2026-12-10, #2786)
+
+`scripts/lib/parity-proof-shell-frame.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 33/33 rows over 23
+states. 18 lines are ticked on Windows: P043, P045–P061. Each key a state presses is checked by what it did before the
+shots (a `check` step reads `main-window-state` or the tree and throws, leaving the state unreached, when the key did
+nothing): Ctrl+K opens Search and closes it from inside; Ctrl+P docks the closed Preview and closes it again;
+Ctrl+Shift+N, Ctrl+Shift+J and Ctrl+Shift+C open and close Notes, Stream Manager and the Captions reader, and
+Ctrl+Shift+N works from Stream Manager; Ctrl+J shows Stream Manager; Ctrl+Shift+B opens and closes the notification
+centre; Ctrl+/ opens Settings → Shortcuts; Ctrl+2 puts the focus on the page's title; D flips the theme; and behind a
+dialog Ctrl+J, Ctrl+Shift+N, Ctrl+Shift+C and Ctrl+2 do nothing. Space on the Studio page pressed Record against a
+refused `session.start` (a mitm answer), so nothing recorded, and while live (the debug live seed) it asked End
+livestream. Nothing went live and nothing played a sound.
+
+- **Frame**: Windows' own reads (`main-window-state`'s new `frame`): the title is "Studio – Videorc", DWM reports the
+  Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE` is `DWMSBT_MAINWINDOW`), and the OS draws a title bar above the client
+  area. A 600×400 request comes back as 960×660. The 1180×780 the window opens at is W03's (P1553); the harness sizes
+  every run's window to 1280×800.
+- **App change**: the WindowHeader title (Notes, Stream Manager, the Captions reader) is a level-1 heading, as
+  Electron's `<h1>`; the theme toggle's description says what a press does ("Switch to dark theme"); the notification
+  centre's title and empty state are text nodes.
+- **Proof change**: a `check` step (`fieldsProblem`, `treeProblem`, with tests).
+- **Proof note**: Electron's page error panel offers Reload page (Try again is the root panel's), and so does this one.
+  A click leaves the focus on its button and opening the open Studio page again does not give the page the focus back,
+  so the Space states leave for another page in `close`.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -645,25 +670,25 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P043 | Main window 1180×780 (min 960×660), title "Videorc" | Main window; its frame is not saved | `main/index.ts:3042` | [x] | [ ] | [x] |
+| P043 | Main window 1180×780 (min 960×660), title "Videorc" | Main window; its frame is not saved | `main/index.ts:3042` | [x] | [x] | [x] |
 | P044 | Hidden-inset title bar + traffic lights | Native buttons sit in the 40 px header band *(macOS only (window-glass.ts:268))* | `main/window-glass.ts:268` | [x] | n/a | n/a |
-| P045 | Mica backdrop | Windows 11 window material *(Windows only (window-glass.ts:147))* | `main/window-glass.ts:285` | n/a | [ ] | n/a |
-| P046 | Native frame / title bar | OS draws the title bar *(Windows and Linux)* | `main/window-glass.ts:161` | n/a | [ ] | [x] |
-| P047 | Toolbar page title (h1, drag region) | Active page name; gets focus after keyboard navigation | `renderer/components/pane.tsx:21; app-shell.tsx:664` | [x] | [ ] | [x] |
-| P048 | WindowHeader (aux windows) | Title, optional meta and controls; drag band | `renderer/components/window-frame.tsx:64` | [x] | [ ] | [x] |
-| P049 | PageTabs strip | Shared pinned tab list pages use | `renderer/components/page-tabs.tsx:57` | [x] | [ ] | [x] |
-| P050 | Page error panel "This page hit a problem" + "Try again" | Page crash stays inside the page | `renderer/components/page-error-panel.tsx:22; app-shell.tsx:676` | [x] | [ ] | [x] |
-| P051 | ⌘K | Toggles Search; closes it from inside its dialog | `renderer/lib/shell-shortcuts.ts:57` | [x] | [ ] | [x] |
-| P052 | ⌘P | Toggles Preview window | `renderer/lib/shell-shortcuts.ts:58` | [x] | [ ] | [x] |
-| P053 | ⇧⌘N | Toggles Notes; also works from aux windows | `renderer/lib/shell-shortcuts.ts:52; main/index.ts:3716` | [x] | [ ] | [x] |
-| P054 | ⌘J | Shows Stream Manager | `renderer/lib/shell-shortcuts.ts:61` | [x] | [ ] | [x] |
-| P055 | ⇧⌘J | Toggles Stream Manager | `renderer/lib/shell-shortcuts.ts:53` | [x] | [ ] | [x] |
-| P056 | ⇧⌘C | Toggles Captions reader | `renderer/lib/shell-shortcuts.ts:54` | [x] | [ ] | [x] |
-| P057 | ⇧⌘B | Toggles notification centre | `renderer/lib/shell-shortcuts.ts:51` | [x] | [ ] | [x] |
-| P058 | ⌘/ | Opens Settings → Shortcuts | `renderer/lib/shell-shortcuts.ts:62` | [x] | [ ] | [x] |
-| P059 | Space (Studio page) | Record / stop, or asks End livestream while live | `renderer/lib/shortcuts.ts:57` | [x] | [ ] | [x] |
-| P060 | D | Toggle light/dark theme | `renderer/lib/shortcuts.ts:188` | [x] | [ ] | [x] |
-| P061 | Modal gate | No shell chord fires while a dialog or menu is open | `renderer/lib/shell-shortcuts.ts:46` | [x] | [ ] | [x] |
+| P045 | Mica backdrop | Windows 11 window material *(Windows only (window-glass.ts:147))* | `main/window-glass.ts:285` | n/a | [x] | n/a |
+| P046 | Native frame / title bar | OS draws the title bar *(Windows and Linux)* | `main/window-glass.ts:161` | n/a | [x] | [x] |
+| P047 | Toolbar page title (h1, drag region) | Active page name; gets focus after keyboard navigation | `renderer/components/pane.tsx:21; app-shell.tsx:664` | [x] | [x] | [x] |
+| P048 | WindowHeader (aux windows) | Title, optional meta and controls; drag band | `renderer/components/window-frame.tsx:64` | [x] | [x] | [x] |
+| P049 | PageTabs strip | Shared pinned tab list pages use | `renderer/components/page-tabs.tsx:57` | [x] | [x] | [x] |
+| P050 | Page error panel "This page hit a problem" + "Try again" | Page crash stays inside the page | `renderer/components/page-error-panel.tsx:22; app-shell.tsx:676` | [x] | [x] | [x] |
+| P051 | ⌘K | Toggles Search; closes it from inside its dialog | `renderer/lib/shell-shortcuts.ts:57` | [x] | [x] | [x] |
+| P052 | ⌘P | Toggles Preview window | `renderer/lib/shell-shortcuts.ts:58` | [x] | [x] | [x] |
+| P053 | ⇧⌘N | Toggles Notes; also works from aux windows | `renderer/lib/shell-shortcuts.ts:52; main/index.ts:3716` | [x] | [x] | [x] |
+| P054 | ⌘J | Shows Stream Manager | `renderer/lib/shell-shortcuts.ts:61` | [x] | [x] | [x] |
+| P055 | ⇧⌘J | Toggles Stream Manager | `renderer/lib/shell-shortcuts.ts:53` | [x] | [x] | [x] |
+| P056 | ⇧⌘C | Toggles Captions reader | `renderer/lib/shell-shortcuts.ts:54` | [x] | [x] | [x] |
+| P057 | ⇧⌘B | Toggles notification centre | `renderer/lib/shell-shortcuts.ts:51` | [x] | [x] | [x] |
+| P058 | ⌘/ | Opens Settings → Shortcuts | `renderer/lib/shell-shortcuts.ts:62` | [x] | [x] | [x] |
+| P059 | Space (Studio page) | Record / stop, or asks End livestream while live | `renderer/lib/shortcuts.ts:57` | [x] | [x] | [x] |
+| P060 | D | Toggle light/dark theme | `renderer/lib/shortcuts.ts:188` | [x] | [x] | [x] |
+| P061 | Modal gate | No shell chord fires while a dialog or menu is open | `renderer/lib/shell-shortcuts.ts:46` | [x] | [x] | [x] |
 
 ### Health page (diagnostics-tab, cloud-program-health)
 
